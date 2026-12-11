@@ -18,6 +18,7 @@ fn listed_in_all(code: ErrorCode) -> bool {
         | ErrorCode::DriverUnsafe
         | ErrorCode::BlenderError
         | ErrorCode::JobCancelled
+        | ErrorCode::SessionStopping
         | ErrorCode::Timeout
         | ErrorCode::ScriptError
         | ErrorCode::InternalError => ErrorCode::ALL.contains(&code),

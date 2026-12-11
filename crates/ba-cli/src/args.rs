@@ -37,12 +37,16 @@ pub struct Globals {
     pub pretty: bool,
     pub no_start: bool,
     pub timeout_ms: u64,
-    /// Tracks whether `--timeout` was explicitly passed (for conflict checks).
-    timeout_explicit: bool,
+    /// Where timeout_ms came from: "--timeout", "BLENDER_AGENT_TIMEOUT_MS" or "default".
+    pub timeout_from: &'static str,
 }
 
 impl Default for Globals {
     fn default() -> Self {
+        let (timeout_ms, timeout_from) = match env_timeout_ms() {
+            Some(ms) => (ms, "BLENDER_AGENT_TIMEOUT_MS"),
+            None => (DEFAULT_TIMEOUT_MS, "default"),
+        };
         Self {
             session: None,
             socket: None,
@@ -50,8 +54,8 @@ impl Default for Globals {
             runtime_dir: None,
             pretty: false,
             no_start: false,
-            timeout_ms: env_timeout_ms(),
-            timeout_explicit: false,
+            timeout_ms,
+            timeout_from,
         }
     }
 }
@@ -85,39 +89,16 @@ impl Globals {
             .filter(|s| !s.is_empty())
     }
 
+    /// How long the client waits for the daemon to say anything. A daemon working on a request
+    /// sends keepalives (ba_protocol::KEEPALIVE_INTERVAL), so this never cuts a long command
+    /// short: commands bound themselves (script.run's and job.wait's timeout_ms).
     pub fn timeout(&self) -> Duration {
         Duration::from_millis(self.timeout_ms.max(1))
     }
 
     /// The timeout when `--timeout` was passed on this command line.
     pub fn explicit_timeout(&self) -> Option<Duration> {
-        self.timeout_explicit.then(|| self.timeout())
-    }
-
-    /// Socket timeout for one request.
-    ///
-    /// `job.wait` legitimately blocks for its own `timeout_ms` (default 600 s,
-    /// maximum 24 h) and only then replies with `timed_out: true`, so the
-    /// client must outlast that deadline instead of cutting the call short at
-    /// the generic request timeout. The extra grace covers the reply round trip.
-    pub fn timeout_for(&self, command: &str, params: &serde_json::Value) -> Duration {
-        let base = self.timeout();
-        // script.run bounds itself by its own timeout_ms.
-        if command == "script.run"
-            && let Some(ms) = params.get("timeout_ms").and_then(serde_json::Value::as_u64)
-        {
-            return base.max(Duration::from_millis(ms.min(86_400_000)) + Duration::from_secs(5));
-        }
-        if command != "job.wait" {
-            return base;
-        }
-        // Mirrors ba-commands' wait_timeout_from_params (default 600 s).
-        let wait_ms = params
-            .get("timeout_ms")
-            .and_then(serde_json::Value::as_f64)
-            .unwrap_or(DEFAULT_TIMEOUT_MS as f64)
-            .clamp(0.0, 86_400_000.0) as u64;
-        base.max(Duration::from_millis(wait_ms) + Duration::from_secs(5))
+        (self.timeout_from == "--timeout").then(|| self.timeout())
     }
 }
 
@@ -537,7 +518,7 @@ fn apply_global(globals: &mut Globals, name: &str, value: Option<String>) -> Res
         }
         "timeout" => {
             let parsed = parse_timeout(&value)?;
-            if globals.timeout_explicit && globals.timeout_ms != parsed {
+            if globals.timeout_from == "--timeout" && globals.timeout_ms != parsed {
                 return Err(CliError::parse(format!(
                     "conflicting --timeout values: {}ms vs {}ms",
                     globals.timeout_ms, parsed
@@ -545,7 +526,7 @@ fn apply_global(globals: &mut Globals, name: &str, value: Option<String>) -> Res
                 .with_hint("Pass --timeout only once."));
             }
             globals.timeout_ms = parsed;
-            globals.timeout_explicit = true;
+            globals.timeout_from = "--timeout";
         }
         "pretty" => {
             globals.pretty = parse_bool(&value).ok_or_else(|| {
@@ -617,25 +598,13 @@ fn parse_timeout(raw: &str) -> Result<u64, CliError> {
     Ok((value * multiplier).round() as u64)
 }
 
-fn env_timeout_ms() -> u64 {
-    let parse_pos = |s: String| s.trim().parse::<u64>().ok().filter(|v| *v > 0);
+fn env_timeout_ms() -> Option<u64> {
     std::env::var("BLENDER_AGENT_TIMEOUT_MS")
+        .ok()?
+        .trim()
+        .parse::<u64>()
         .ok()
-        .and_then(parse_pos)
-        .or_else(|| {
-            std::env::var("BLENDER_AGENT_DEFAULT_TIMEOUT_MS")
-                .ok()
-                .and_then(parse_pos)
-        })
-        .or_else(|| {
-            let legacy = std::env::var("BA_TIMEOUT_MS").ok()?;
-            let val = parse_pos(legacy)?;
-            eprintln!(
-                "[ba] warning: BA_TIMEOUT_MS is deprecated; use BLENDER_AGENT_TIMEOUT_MS instead"
-            );
-            Some(val)
-        })
-        .unwrap_or(DEFAULT_TIMEOUT_MS)
+        .filter(|v| *v > 0)
 }
 
 #[cfg(test)]
@@ -793,36 +762,6 @@ mod tests {
     fn rejects_unknown_global_flag() {
         let err = parse(&["--nope".to_string(), "session.ping".to_string()]).expect_err("unknown");
         assert_eq!(err.exit, 2);
-    }
-
-    #[test]
-    fn job_wait_client_timeout_covers_its_deadline() {
-        let globals = Globals::default();
-        assert_eq!(globals.timeout(), Duration::from_millis(DEFAULT_TIMEOUT_MS));
-        // Ordinary commands keep the request timeout.
-        assert_eq!(
-            globals.timeout_for("job.list", &serde_json::json!({})),
-            globals.timeout()
-        );
-        // A wait longer than the request timeout gets its own deadline + grace.
-        assert_eq!(
-            globals.timeout_for("job.wait", &serde_json::json!({"timeout_ms": 1_200_000})),
-            Duration::from_secs(1205)
-        );
-        assert_eq!(
-            globals.timeout_for("job.wait", &serde_json::json!({"timeout_ms": 900_000})),
-            Duration::from_millis(900_000) + Duration::from_secs(5)
-        );
-        // The documented default (600 s) is covered as well.
-        assert_eq!(
-            globals.timeout_for("job.wait", &serde_json::json!({})),
-            Duration::from_secs(605)
-        );
-        // Shorter waits never shrink the user's request timeout.
-        assert_eq!(
-            globals.timeout_for("job.wait", &serde_json::json!({"timeout_ms": 0})),
-            globals.timeout()
-        );
     }
 
     #[test]

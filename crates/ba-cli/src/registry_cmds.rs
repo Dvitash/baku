@@ -41,7 +41,7 @@ pub fn help(globals: &Globals) -> i32 {
     );
     text.push_str("  --runtime-dir PATH  runtime folder (default: $BLENDER_AGENT_RUNTIME_DIR or ~/.blender-agent)\n");
     text.push_str(
-        "  --timeout MS        request timeout in ms, or with an s/ms suffix (default 600000)\n",
+        "  --timeout MS        longest silence from the daemon in ms, or with an s/ms suffix (default\n                      600000); a working daemon sends keepalives, so a long command never times out\n",
     );
     text.push_str("  --pretty            pretty-print JSON output\n");
     text.push_str("  --no-start          never auto-start a daemon\n");
@@ -54,9 +54,7 @@ pub fn help(globals: &Globals) -> i32 {
     text.push_str(
         "  BLENDER_AGENT_BOOT_TIMEOUT_MS    daemon readiness budget in ms (default: 60000)\n",
     );
-    text.push_str(
-        "  BLENDER_AGENT_TIMEOUT_MS         default CLI request timeout in ms (default: 600000)\n",
-    );
+    text.push_str("  BLENDER_AGENT_TIMEOUT_MS         default --timeout in ms (default: 600000)\n");
     text.push_str("  BLENDER_AGENT_CONFIG             config file path override\n\n");
     output::print_text(&text);
     let _ = globals;

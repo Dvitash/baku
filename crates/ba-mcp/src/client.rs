@@ -216,9 +216,13 @@ fn io_error_to_client(error: io::Error, timeout: Duration) -> ClientError {
     ) {
         ClientError::new(
             CODE_TIMEOUT,
-            format!("daemon did not answer within {} ms", timeout.as_millis()),
+            format!(
+                "the daemon sent nothing for {} ms (BLENDER_AGENT_MCP_TIMEOUT_MS)",
+                timeout.as_millis()
+            ),
         )
-        .with_hint("Increase BLENDER_AGENT_MCP_TIMEOUT_MS or check daemon logs.")
+        .with_hint("A daemon working on a request sends keepalives, so this one is hung or gone; the command may or may not have run. Check the daemon log.")
+        .with_details(json!({"timeout_ms": timeout.as_millis() as u64}))
     } else {
         ClientError::connection(format!("lost connection to daemon: {error}"))
     }
@@ -236,6 +240,7 @@ fn error_code_name(code: ErrorCode) -> &'static str {
         ErrorCode::BlenderError => "BLENDER_ERROR",
         ErrorCode::JobCancelled => "JOB_CANCELLED",
         ErrorCode::Timeout => "TIMEOUT",
+        ErrorCode::SessionStopping => "SESSION_STOPPING",
         ErrorCode::ScriptError => "SCRIPT_ERROR",
         ErrorCode::InternalError => "INTERNAL_ERROR",
     }
@@ -430,10 +435,23 @@ impl RpcClient for SessionClient {
         if self.conn.is_none() {
             self.connect()?;
         }
-        let result = match self.conn.as_mut() {
-            Some(conn) => conn.call_streaming(cmd, params, progress),
+        let mut result = match self.conn.as_mut() {
+            Some(conn) => conn.call_streaming(cmd, params.clone(), progress),
             None => Err(ClientError::connection("daemon connection is not open")),
         };
+        // A daemon shutting down refused it unrun: send it to the fresh one the supervisor starts
+        // once the old one has exited.
+        if let Err(error) = &result
+            && error.code == ErrorCode::SessionStopping.as_str()
+            && self.options.autostart
+            && !self.explicit_socket()
+        {
+            self.conn = None;
+            self.start_daemon()?;
+            if let Some(conn) = self.conn.as_mut() {
+                result = conn.call_streaming(cmd, params, progress);
+            }
+        }
         if let Some(build) = self.conn.as_ref().and_then(BlenderClient::daemon_build) {
             self.build = Some(build);
         }

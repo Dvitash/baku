@@ -126,23 +126,27 @@ fn run_command(globals: &Globals, command: &str, tokens: &[String]) -> i32 {
         token: session.token.clone(),
         gpu_admitted: ba_protocol::env_gpu_admitted(),
     };
-    let timeout = globals.timeout_for(command, &params);
+    let timeout = globals.timeout();
     let mut result = connection.exchange(&request(&resolved), timeout);
     // A connection that drops before the first reply means the daemon died (e.g. it was
     // just killed and its exiting threads still held the listener). A request that was
     // never fully written can't have run, so it is retried on the recovered session; one
     // the daemon may have read is retried only for non-mutating commands, so a mutation
     // never runs twice.
+    // A daemon shutting down refuses it unrun (SESSION_STOPPING): the recovered session is a
+    // fresh daemon, started once the old one has exited.
     let retry = match &result {
         Err(client::CallError::Unsent(_)) => true,
         Err(client::CallError::NoReply(_)) => !spec.mutating,
-        _ => false,
+        Ok(response) => response.error_code() == Some(ba_protocol::ErrorCode::SessionStopping),
+        Err(client::CallError::Failed(_)) => false,
     };
     if retry && can_start && !recovered {
+        // Done with the old daemon: recovery may need it to answer on a connection of its own.
+        drop(connection);
         match recover_session(globals) {
-            Ok((fresh, conn)) => {
+            Ok((fresh, mut connection)) => {
                 resolved = fresh;
-                connection = conn;
                 result = connection.exchange(&request(&resolved), timeout);
             }
             Err(error) => {
@@ -194,11 +198,27 @@ fn run_command(globals: &Globals, command: &str, tokens: &[String]) -> i32 {
             error.exit
         }
         Err(error) => {
-            let error = error.into_error();
+            let error = name_timeout(error.into_error(), globals);
             out::print_error(&error, globals.pretty);
             error.exit
         }
     }
+}
+
+/// A TIMEOUT names where its value came from: --timeout, BLENDER_AGENT_TIMEOUT_MS or the default.
+fn name_timeout(mut error: CliError, globals: &Globals) -> CliError {
+    if error.code != "TIMEOUT" {
+        return error;
+    }
+    let from = match globals.timeout_from {
+        "default" => "the default --timeout",
+        from => from,
+    };
+    error.message = format!("{} ({from})", error.message);
+    if let Some(Value::Object(details)) = &mut error.details {
+        details.insert("timeout_from".into(), globals.timeout_from.into());
+    }
+    error
 }
 
 /// Start or recover the named session through the supervisor (restoring the last

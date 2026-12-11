@@ -46,9 +46,9 @@ impl Client {
         if let Err(error) = write_frame(&mut self.stream, request) {
             return Err(match error.kind() {
                 io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut => {
-                    CallError::Failed(io_error(error))
+                    CallError::Failed(io_error(error, timeout))
                 }
-                _ => CallError::Unsent(io_error(error)),
+                _ => CallError::Unsent(io_error(error, timeout)),
             });
         }
         match Response::read(&mut self.stream, &mut |_| {}) {
@@ -66,9 +66,9 @@ impl Client {
                         | io::ErrorKind::UnexpectedEof
                 ) =>
             {
-                Err(CallError::NoReply(io_error(error)))
+                Err(CallError::NoReply(io_error(error, timeout)))
             }
-            Err(error) => Err(CallError::Failed(io_error(error))),
+            Err(error) => Err(CallError::Failed(io_error(error, timeout))),
         }
     }
 }
@@ -93,12 +93,18 @@ impl CallError {
     }
 }
 
-fn io_error(error: io::Error) -> CliError {
+/// A read or write that hit `timeout`: the daemon said nothing for that long, not even a
+/// keepalive, so it is hung or gone (a long command alone never gets here).
+fn io_error(error: io::Error, timeout: Duration) -> CliError {
     match error.kind() {
         io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut => CliError::timeout(format!(
-            "timed out waiting for the daemon: {error}"
+            "the daemon sent nothing for {} ms",
+            timeout.as_millis()
         ))
-        .with_hint("Raise --timeout (ms) or check whether a long render is blocking the session."),
+        .with_hint(
+            "A daemon working on a request sends keepalives, so this one is hung or gone; the command may or may not have run. Check it with \"ba daemon status\".",
+        )
+        .with_details(serde_json::json!({ "timeout_ms": timeout.as_millis() as u64 })),
         _ => CliError::connection(format!("socket I/O error: {error}")),
     }
 }

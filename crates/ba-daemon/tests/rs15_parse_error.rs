@@ -56,7 +56,7 @@ fn connect_retry(socket: &Path) -> UnixStream {
 
 fn call(stream: &mut UnixStream, request: &Request) -> Response {
     write_frame(stream, request).expect("write request");
-    read_frame(stream)
+    Response::read(stream, &mut |_| {})
         .expect("read response frame")
         .expect("daemon closed the connection")
 }

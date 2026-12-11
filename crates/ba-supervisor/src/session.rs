@@ -953,11 +953,12 @@ impl SessionManager {
                     None => snapshots.remove(session_id),
                 };
             }
+            let mut stopped_as_asked = false;
             let clean_exit = if liveness.is_alive() {
-                if self
-                    .probe(&record, Duration::from_secs(2), Some(session_id))
-                    .is_some()
-                {
+                let pong = self.probe(&record, Duration::from_secs(2), Some(session_id));
+                // A daemon shutting down refuses new work: wait for it to exit and start afresh.
+                let stopping = pong.as_ref().is_some_and(|pong| pong["stopping"] == true);
+                if pong.is_some() && !stopping {
                     let client =
                         SessionClient::new(record.socket_path, record.token, self.call_timeout);
                     return Ok(EnsureOutcome {
@@ -968,14 +969,14 @@ impl SessionManager {
                 }
                 // Without its socket file the daemon is unreachable until it re-binds it, but
                 // not broken: it is never replaced or signalled for that.
-                if !record.socket_path.exists() {
+                if !stopping && !record.socket_path.exists() {
                     return Err(self.unreachable(
                         session_id,
                         liveness,
                         "its socket file is missing (the daemon re-binds it)",
                     ));
                 }
-                // It holds the session but does not answer (hung, or still exiting).
+                // It holds the session but is stopping or does not answer (hung, or still exiting).
                 if !self.end_daemon(session_id, Some(&record), STOP_GRACE, true)? {
                     return Err(self.unreachable(
                         session_id,
@@ -983,7 +984,13 @@ impl SessionManager {
                         "its daemon does not answer and did not exit when signalled",
                     ));
                 }
-                original_error = Some("previous daemon was alive but unresponsive".to_string());
+                // A clean exit removes the daemon's record, socket and snapshots.
+                stopped_as_asked = stopping && self.read_record(session_id).is_none();
+                original_error = Some(if stopping {
+                    "previous daemon was shutting down and was ended".to_string()
+                } else {
+                    "previous daemon was alive but unresponsive".to_string()
+                });
                 false
             } else {
                 original_error =
@@ -992,13 +999,17 @@ impl SessionManager {
                 // socket and snapshots; a crashed one leaves both behind.
                 !record.socket_path.exists()
             };
-            if clean_exit {
+            if stopped_as_asked {
+                // It shut down as asked: nothing to recover, as if it had exited before this call.
+                original_error = None;
+            } else if clean_exit {
                 self.cleanup_files(&record, false);
+                replaced = true;
             } else {
                 self.adopt_crash_snapshot(session_id);
                 self.cleanup_files(&record, true);
+                replaced = true;
             }
-            replaced = true;
         } else {
             if liveness.is_alive() {
                 return Err(self.unreachable(
@@ -1357,8 +1368,15 @@ impl SessionManager {
         recover: bool,
     ) -> Result<Value> {
         validate_session_id(session_id)?;
-        let (client, recovery) = self.ensure_running_ex(session_id)?;
-        match client.call(cmd, params.clone()) {
+        let (mut client, mut recovery) = self.ensure_running_ex(session_id)?;
+        let mut outcome = client.call(cmd, params.clone());
+        // A daemon shutting down refused it unrun: send it to the fresh one ensure starts.
+        if matches!(&outcome, Err(SupervisorError::Remote(error)) if error.code == ErrorCode::SessionStopping)
+        {
+            (client, recovery) = self.ensure_running_ex(session_id)?;
+            outcome = client.call(cmd, params.clone());
+        }
+        match outcome {
             Ok(result) => {
                 self.track_snapshot(session_id, cmd, &params, &result);
                 Ok(attach_recovery(result, recovery))

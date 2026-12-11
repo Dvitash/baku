@@ -242,6 +242,16 @@ impl Actor {
     }
 }
 
+/// The answer to a request the actor will not run because the daemon is stopping.
+fn refused(req: &Request) -> Response {
+    Response::err(
+        req.id.clone(),
+        crate::server::stopping_error().to_body(),
+        0.0,
+    )
+    .with_build(crate::server::build())
+}
+
 fn stopping(actor: &Actor, shared: &Shared) -> bool {
     actor.state.shutdown_requested
         || shared.stop_requested.load(Ordering::SeqCst)
@@ -272,11 +282,26 @@ fn handle_msg(actor: &mut Actor, shared: &Shared, msg: ActorMsg) {
             // Jobs queued before this request was accepted run first (documented order),
             // even when their Wake is still behind other messages in the channel.
             drain_jobs(actor, shared);
+            // A stopping daemon runs nothing more; the client starts a fresh one for it.
+            if stopping(actor, shared) {
+                let _ = reply.send(refused(&req));
+                return;
+            }
+            *shared.running.lock().unwrap_or_else(|e| e.into_inner()) = Some(Arc::clone(&gone));
             // A command is work from here to its answer: `idle_seconds` reads 0 meanwhile
             // and the idle window starts when it ends.
             handlers::session::work_started();
-            let resp = handlers::gpu::with_request_cancel(gone, || actor.dispatch(&req, &admitted));
+            let resp = if gone.load(Ordering::SeqCst) {
+                let error = CommandError::new(
+                    ErrorCode::JobCancelled,
+                    "Cancelled before it ran: the client disconnected",
+                );
+                Response::err(req.id.clone(), error.to_body(), 0.0)
+            } else {
+                cmd_jobs::with_request_cancel(gone, || actor.dispatch(&req, &admitted))
+            };
             handlers::session::work_finished();
+            *shared.running.lock().unwrap_or_else(|e| e.into_inner()) = None;
             shared.publish_config(&actor.config);
             let _ = reply.send(resp);
         }
@@ -362,6 +387,13 @@ pub(crate) fn run(
             break "idle timeout";
         }
     };
+    // Whatever comes in from here on is refused unrun, and so is every request still queued.
+    shared.stop_requested.store(true, Ordering::SeqCst);
+    while let Ok(msg) = rx.try_recv() {
+        if let ActorMsg::Dispatch { req, reply, .. } = msg {
+            let _ = reply.send(refused(&req));
+        }
+    }
     while let Some(job) = actor.queue.take_next() {
         actor.queue.finish(
             &job.id,

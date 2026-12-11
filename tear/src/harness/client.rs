@@ -125,7 +125,9 @@ impl Client {
                 ));
             };
             let Some(ok) = frame.get("ok") else {
-                self.progress.push(frame);
+                if frame.get("keepalive").is_none() {
+                    self.progress.push(frame);
+                }
                 continue;
             };
             if frame.get("id").and_then(Value::as_str) != Some(id.as_str()) {

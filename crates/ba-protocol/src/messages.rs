@@ -7,6 +7,16 @@ use serde_json::Value;
 
 pub const PROTOCOL_VERSION: &str = "2.0";
 
+/// How often a daemon writes [`keepalive`] on a connection whose request it is still working on.
+/// A client's read timeout therefore only fires when the daemon goes silent (hung or gone), never
+/// because a command runs long: commands bound themselves (script.run's timeout_ms, job.wait's).
+pub const KEEPALIVE_INTERVAL: std::time::Duration = std::time::Duration::from_millis(200);
+
+/// The keepalive frame: `{"keepalive": true}`. [`Response::read`] skips it.
+pub fn keepalive() -> Value {
+    serde_json::json!({"keepalive": true})
+}
+
 /// Environment variable an external scheduler sets while it holds GPU admission for the
 /// command it runs (for example a flock-based GPU slot wrapper). Clients copy it into each
 /// request's `gpu_admitted`; a daemon whose own environment has it treats every call as
@@ -146,9 +156,9 @@ impl<'de> Deserialize<'de> for Response {
 }
 
 impl Response {
-    /// Read the response to a request just written: frames without `ok` before it are
-    /// ProgressEvents (job.wait stream_progress) and go to `progress`. `Ok(None)` when the
-    /// peer closed the stream cleanly before responding.
+    /// Read the response to a request just written: keepalive frames before it are skipped,
+    /// other frames without `ok` are ProgressEvents (job.wait stream_progress) and go to
+    /// `progress`. `Ok(None)` when the peer closed the stream cleanly before responding.
     pub fn read<R: std::io::Read>(
         r: &mut R,
         progress: &mut dyn FnMut(Value),
@@ -158,7 +168,9 @@ impl Response {
                 return Ok(None);
             };
             if frame.get("ok").is_none() {
-                progress(frame);
+                if frame.get("keepalive").is_none() {
+                    progress(frame);
+                }
                 continue;
             }
             return serde_json::from_value(frame)

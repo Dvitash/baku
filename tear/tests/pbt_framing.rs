@@ -847,6 +847,7 @@ const ALL_ERROR_CODES: &[ErrorCode] = &[
     ErrorCode::DriverUnsafe,
     ErrorCode::BlenderError,
     ErrorCode::JobCancelled,
+    ErrorCode::SessionStopping,
     ErrorCode::Timeout,
     ErrorCode::ScriptError,
     ErrorCode::InternalError,
@@ -865,6 +866,7 @@ fn is_listed(code: ErrorCode) -> bool {
         | ErrorCode::DriverUnsafe
         | ErrorCode::BlenderError
         | ErrorCode::JobCancelled
+        | ErrorCode::SessionStopping
         | ErrorCode::Timeout
         | ErrorCode::ScriptError
         | ErrorCode::InternalError => ALL_ERROR_CODES.contains(&code),

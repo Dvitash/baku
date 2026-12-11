@@ -113,7 +113,7 @@ fn a_cpu_render_in_a_gpu_session_needs_no_admission() {
         std::thread::sleep(Duration::from_millis(500));
         flag.store(true, Ordering::SeqCst);
     });
-    let busy = ba_commands::handlers::gpu::with_request_cancel(gone, || {
+    let busy = ba_commands::handlers::jobs::with_request_cancel(gone, || {
         call("render.frame", json!({"path": out}))
     })
     .unwrap_err();

@@ -45,9 +45,10 @@ pub fn specs() -> Vec<CommandSpec> {
                     "blender_version": {"type": "string", "description": "For example '5.3.0'."},
                     "uptime_s": {"type": "number", "description": "Since daemon start."},
                     "idle_seconds": {"type": "number", "minimum": 0, "description": "Since this session last finished a command or job; 0 while one is running, so a session in the middle of a long render is never reported as idle. Liveness and monitoring calls (session.ping, config.get, job.*) do not count, so polling does not reset it; the idle shutdown measures the same clock."},
-                    "gpu": gpu_info
+                    "gpu": gpu_info,
+                    "stopping": {"type": "boolean", "description": "True once session.shutdown was answered: the daemon refuses new work with SESSION_STOPPING until it has exited."}
                 },
-                "required": ["pong", "session_id", "blender_version", "uptime_s", "idle_seconds", "gpu"]
+                "required": ["pong", "session_id", "blender_version", "uptime_s", "idle_seconds", "gpu", "stopping"]
             }),
             examples: vec![
                 CommandExample { params: json!({}), note: "Liveness check without touching the GPU.".into() },
@@ -265,7 +266,7 @@ pub fn specs() -> Vec<CommandSpec> {
             name: "session.shutdown".into(),
             category: "session".into(),
             summary: "Stops this session's daemon and deletes its snapshots. → session.reset: clear and keep running.".into(),
-            description: "Answers before stopping the socket server, removing its snapshot files and socket, and shutting Blender down; the connection closes immediately after.\nDoes not wait for jobs: a running job is asked to stop at its next safe point, queued jobs are cancelled.\nUnsaved changes are lost; call session.save or snapshot.save first.".into(),
+            description: "Answers before stopping the socket server, removing its snapshot files and socket, and shutting Blender down; the connection closes immediately after.\nDoes not wait for work: the running command or job is cancelled at its next safe point (a script is rolled back), queued jobs are cancelled, and new requests are refused with SESSION_STOPPING (ba and MCP send them to a fresh daemon).\nUnsaved changes are lost; call session.save or snapshot.save first.".into(),
             side_effects: "Terminates the daemon process and deletes its snapshots; irreversible for unsaved scene changes.".into(),
             cost_hint: "Cheap; through ba or MCP, blocks until the process exits.".into(),
             params_schema: json!({"type": "object", "properties": {}, "additionalProperties": false}),

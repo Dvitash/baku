@@ -1030,6 +1030,16 @@ fn respond(stream: &mut UnixStream, id: &Option<String>, result: &str) {
     let _ = stream.write_all(body.as_bytes());
 }
 
+fn refuse(stream: &mut UnixStream, id: &Option<String>, code: &str) {
+    let id = id.as_deref().unwrap_or("");
+    let body = format!(
+        "{{\"id\":\"{}\",\"ok\":false,\"ms\":0.1,\"error\":{{\"code\":\"{}\",\"message\":\"stub\"}}}}",
+        id, code
+    );
+    let _ = stream.write_all(&(body.len() as u32).to_be_bytes());
+    let _ = stream.write_all(body.as_bytes());
+}
+
 /// Accept connections, read one request each and close without replying.
 fn drop_requests(listener: &UnixListener) {
     loop {
@@ -1063,6 +1073,7 @@ fn main() {
     let pid = std::process::id();
     let mut opened = String::from("null");
     let mut ignore_shutdown = false;
+    let mut stopping = false;
     let mut last_activity = Instant::now();
     loop {
         let mut stream = match listener.accept() {
@@ -1081,7 +1092,20 @@ fn main() {
             let id = field(&frame, "id");
             match field(&frame, "cmd").unwrap_or_default().as_str() {
                 "session.ping" => respond(&mut stream, &id, &format!(
-                    "{{\"pong\":true,\"session_id\":\"{}\"}}", session)),
+                    "{{\"pong\":true,\"session_id\":\"{}\",\"stopping\":{}}}", session, stopping)),
+                // A daemon shutting down with a command still running: it refuses new work
+                // unrun and exits a second later, once the command has stopped.
+                "test.stopping" => {
+                    stopping = true;
+                    respond(&mut stream, &id, "{}");
+                    let (socket, sessions, session) = (socket.clone(), sessions.clone(), session.clone());
+                    std::thread::spawn(move || {
+                        std::thread::sleep(Duration::from_secs(1));
+                        clean_exit(&socket, &sessions, &session, pid);
+                    });
+                }
+                "session.shutdown" if stopping => respond(&mut stream, &id, "{\"bye\":true}"),
+                _ if stopping => refuse(&mut stream, &id, "SESSION_STOPPING"),
                 "session.info" => respond(&mut stream, &id, &format!(
                     "{{\"session_id\":\"{}\",\"pid\":{},\"opened\":{}}}", session, pid, opened)),
                 "session.open" => {
@@ -1369,6 +1393,69 @@ fn cli_recovers_when_the_dying_daemon_drops_the_first_request() {
 
     let stop = ok_json(&run(&["--session", &session, "daemon", "stop"]));
     assert_eq!(stop["stopped"], true);
+}
+
+#[test]
+fn a_command_refused_by_a_stopping_daemon_runs_on_a_fresh_one() {
+    let runtime = TempDir::new("stopping");
+    let run = stub_runner(runtime.path());
+    let session = format!("teartest-stopping{}", std::process::id());
+    let _daemons = StubDaemons::new(runtime.path()).session(&session);
+    ok_json(&run(&["--session", &session, "daemon", "start"]));
+    let stopping = record_pid(runtime.path(), &session);
+    raw_call(runtime.path(), &session, "test.stopping");
+
+    // snapshot.save mutates: it is sent again only because the refusal says it never ran.
+    let saved = ok_json(&run(&["--session", &session, "snapshot.save"]));
+    assert!(saved["path"].is_string(), "{saved}");
+    let info = ok_json(&run(&["--session", &session, "session.info"]));
+    assert_ne!(info["pid"], json!(stopping), "{info}");
+    // A daemon that stopped as asked is not a crash: nothing was recovered.
+    assert_eq!(info.get("_recovered"), None, "{info}");
+    assert_eq!(saved.get("_recovered"), None, "{saved}");
+
+    let stop = ok_json(&run(&["--session", &session, "daemon", "stop"]));
+    assert_eq!(stop["stopped"], true);
+}
+
+#[test]
+fn a_timeout_names_its_value_and_where_it_came_from() {
+    let runtime = TempDir::new("silent");
+    let socket = runtime.path().join("silent.sock");
+    let listener = UnixListener::bind(&socket).expect("bind");
+    // A daemon that takes requests and never says anything.
+    let silent = std::thread::spawn(move || listener.incoming().take(2).collect::<Vec<_>>());
+    let ping = |timeout: Option<&str>, env: &str| {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_ba"));
+        command.args(["--socket", socket.to_str().unwrap()]);
+        if let Some(timeout) = timeout {
+            command.args(["--timeout", timeout]);
+        }
+        command
+            .arg("session.ping")
+            .env_clear()
+            .env("PATH", "/usr/bin:/bin")
+            .env("BLENDER_AGENT_RUNTIME_DIR", runtime.path())
+            .env("BLENDER_AGENT_TIMEOUT_MS", env)
+            .output()
+            .expect("run ba")
+    };
+
+    let flag = ping(Some("300ms"), "900000");
+    assert_eq!(error_code(&flag), "TIMEOUT");
+    let details = &stderr_json(&flag)["error"]["details"];
+    assert_eq!(details["timeout_ms"], 300, "{details}");
+    assert_eq!(details["timeout_from"], "--timeout", "{details}");
+
+    let env = ping(None, "400");
+    assert_eq!(error_code(&env), "TIMEOUT");
+    let details = &stderr_json(&env)["error"]["details"];
+    assert_eq!(details["timeout_ms"], 400, "{details}");
+    assert_eq!(
+        details["timeout_from"], "BLENDER_AGENT_TIMEOUT_MS",
+        "{details}"
+    );
+    drop(silent.join());
 }
 
 #[test]

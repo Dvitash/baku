@@ -1604,10 +1604,11 @@ export default Object.freeze({ data, context });
             .offload(false)
             .program_lines(program_line, u32::MAX)
             .program(prepared.code(), &prepared.program_options());
-        // job.cancel of a background script: the program computes on this thread, so a watcher
-        // stops it at its next step; host calls check the flag themselves.
-        let _watch = crate::handlers::jobs::current_scope()
-            .map(|scope| CancelWatch::start(Arc::clone(&scope.cancel), program.suspender()));
+        // A cancelled run (job.cancel, its client gone, daemon shutdown): the program computes on
+        // this thread, so a watcher stops it at its next step; host calls check the flag themselves.
+        let _watch = crate::handlers::jobs::cancellable().then(|| {
+            CancelWatch::start(crate::handlers::jobs::cancel_check(), program.suspender())
+        });
         match block_on(program.run_resumable_async()) {
             Ok(RunOutcome::Done(outcome)) => Some(outcome),
             Ok(RunOutcome::Suspended(_)) | Err(_) => None,
@@ -1711,14 +1712,14 @@ export default Object.freeze({ data, context });
         })
     }
 
-    /// A thread that suspends the run once its job is cancelled; it ends with the run.
+    /// A thread that suspends the run once it is cancelled; it ends with the run.
     struct CancelWatch {
         done: Arc<AtomicBool>,
         thread: Option<std::thread::JoinHandle<()>>,
     }
 
     impl CancelWatch {
-        fn start(cancel: Arc<AtomicBool>, suspender: Suspender) -> Self {
+        fn start(cancelled: impl Fn() -> bool + Send + 'static, suspender: Suspender) -> Self {
             let done = Arc::new(AtomicBool::new(false));
             let watching = Arc::clone(&done);
             let thread = std::thread::Builder::new()
@@ -1726,7 +1727,7 @@ export default Object.freeze({ data, context });
                 .spawn(move || {
                     while !watching.load(Ordering::Relaxed) {
                         // A suspend is refused while a host call runs; the call checks the flag.
-                        if cancel.load(Ordering::Relaxed) && suspender.suspend(None).is_ok() {
+                        if cancelled() && suspender.suspend(None).is_ok() {
                             return;
                         }
                         std::thread::sleep(CANCEL_POLL);

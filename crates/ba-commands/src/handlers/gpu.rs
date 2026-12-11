@@ -24,9 +24,9 @@
 //!
 //! Waiting is a machine-wide fair queue (`gpu_slot::acquire`): first come first served within a
 //! priority (config.gpu_priority by session), with no deadline. A wait ends when the render is
-//! admitted or its caller gives up: job.cancel for a background job, the client disconnecting
-//! for a synchronous request ([`with_request_cancel`]), or daemon shutdown
-//! ([`interrupt_waits`]); those fail it with JOB_CANCELLED. While it waits, its place in the
+//! admitted or its command is cancelled ([`cmd_jobs::is_cancelled`]: job.cancel for a background
+//! job, the client disconnecting for a synchronous request, or daemon shutdown); that fails it
+//! with JOB_CANCELLED. While it waits, its place in the
 //! queue and the slots' holders are logged on each change, shown as the job's stage gpu_wait
 //! and, for any request, as `gpu_queue` in session.ping ([`waiting`]). The cap
 //! (config.gpu_slots) and VRAM headroom (config.gpu_min_free_mib) are read again while waiting.
@@ -41,7 +41,7 @@ use serde_json::{Map, Value, json};
 use std::cell::RefCell;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
 /// GPU module info (backend, vendor, renderer) once session.ping init_gpu has read it.
@@ -207,32 +207,6 @@ pub fn settings_for(config: &BaConfig, gpu_engine: bool, pool_worker: bool) -> O
     })
 }
 
-thread_local! {
-    /// Set while a synchronous request runs: true once its client disconnected.
-    static REQUEST_GONE: RefCell<Option<Arc<AtomicBool>>> = const { RefCell::new(None) };
-}
-
-/// Run `f` (one synchronous request) with `gone`, which the daemon sets when the request's
-/// client disconnects: a GPU wait then ends instead of admitting a render nobody waits for.
-pub fn with_request_cancel<T>(gone: Arc<AtomicBool>, f: impl FnOnce() -> T) -> T {
-    struct Restore(Option<Arc<AtomicBool>>);
-    impl Drop for Restore {
-        fn drop(&mut self) {
-            REQUEST_GONE.with(|g| *g.borrow_mut() = self.0.take());
-        }
-    }
-    let _restore = Restore(REQUEST_GONE.with(|g| g.borrow_mut().replace(gone)));
-    f()
-}
-
-fn request_gone() -> bool {
-    REQUEST_GONE.with(|g| {
-        g.borrow()
-            .as_ref()
-            .is_some_and(|f| f.load(Ordering::SeqCst))
-    })
-}
-
 /// The waits in progress in this process, by the thread waiting: {position, queued,
 /// waiting_for, waited_ms, holders}, for session.ping and job views while the actor waits (a
 /// daemon has one actor thread, so one at most).
@@ -272,14 +246,7 @@ thread_local! {
     static SCOPE: RefCell<Option<Scope>> = const { RefCell::new(None) };
 }
 
-static INTERRUPTED: AtomicBool = AtomicBool::new(false);
 static VRAM_UNKNOWN_WARNED: AtomicBool = AtomicBool::new(false);
-
-/// Stop every GPU slot wait in this process (daemon shutdown); waiting commands fail with
-/// JOB_CANCELLED.
-pub fn interrupt_waits() {
-    INTERRUPTED.store(true, Ordering::SeqCst);
-}
 
 /// Clears the scope even if the handler panics.
 struct ScopeGuard;
@@ -405,16 +372,11 @@ pub fn acquire() -> Result<(), CommandError> {
     request.refresh = Some(live_admission);
     let mut probe = settings.probe;
     let started = std::time::Instant::now();
-    let result = gpu_slot::acquire(
-        &request,
-        &mut probe,
-        || cmd_jobs::is_cancelled() || request_gone() || INTERRUPTED.load(Ordering::SeqCst),
-        |waiting| {
-            let row = note_wait(waiting, &settings, started.elapsed());
-            set_waiting(Some(row));
-            cmd_jobs::stage("gpu_wait");
-        },
-    );
+    let result = gpu_slot::acquire(&request, &mut probe, cmd_jobs::is_cancelled, |waiting| {
+        let row = note_wait(waiting, &settings, started.elapsed());
+        set_waiting(Some(row));
+        cmd_jobs::stage("gpu_wait");
+    });
     set_waiting(None);
     let admission = match result {
         Ok(admission) => admission,
@@ -604,9 +566,9 @@ fn acquire_error(error: AcquireError, settings: &Settings) -> CommandError {
             waited,
             waiting_for,
         } => {
-            let by = if request_gone() {
+            let by = if cmd_jobs::request_gone() {
                 "the client disconnected"
-            } else if INTERRUPTED.load(Ordering::SeqCst) {
+            } else if cmd_jobs::stopping() {
                 "the daemon is shutting down"
             } else {
                 "job.cancel"
@@ -636,6 +598,7 @@ fn acquire_error(error: AcquireError, settings: &Settings) -> CommandError {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Arc;
 
     #[test]
     fn gpu_state_says_whether_the_session_has_the_gpu() {
@@ -979,7 +942,7 @@ mod tests {
             std::thread::sleep(Duration::from_millis(200));
             flag.store(true, Ordering::SeqCst);
         });
-        let error = with_request_cancel(gone, || {
+        let error = cmd_jobs::with_request_cancel(gone, || {
             run_command(Some(s), || {
                 acquire()?;
                 Ok(json!({}))
