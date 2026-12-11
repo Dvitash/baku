@@ -1,6 +1,8 @@
 //! A warm (persistent-data) Cycles render after a Cycles settings change equals a cold render
 //! of the same saved state: sample count (the scene's samples and the render.frame override, and
-//! the restore after the override), adaptive sampling, seed, sampling pattern, bounces, denoise.
+//! the restore after the override), adaptive sampling, seed, sampling pattern, bounces, denoise,
+//! and with motion blur on: the shutter time, the motion blur position and the sample count (set
+//! and keyed).
 //! Cycles CPU, so it runs without a GPU.
 
 #![cfg(feature = "script")]
@@ -51,6 +53,32 @@ const background = sc.world.node_tree.nodes.get('Background');
 background.inputs.get('Color').default_value = [0.05, 0.06, 0.08, 1];
 background.inputs.get('Strength').default_value = 1.0;
 return true;
+"#;
+
+/// Motion blur on, the monkey moving +0.75 along x per frame around frames 1 to 5, a still cube
+/// below it whose `velocity` attribute (36 units/s along x) is its motion, the settings
+/// the earlier checks changed back to the scene's, and the world as the only light: an object
+/// Cycles re-syncs on every render (a light) would resample every object's motion and hide a
+/// stale shutter interval.
+const MOTION: &str = r#"
+const sc = C.scene;
+D.objects.remove(D.objects.get('Key'));
+sc.world.node_tree.nodes.get('Background').inputs.get('Strength').default_value = 3.0;
+sc.cycles.samples = 4;
+sc.cycles.use_denoising = false;
+sc.cycles.sampling_pattern = 'AUTOMATIC';
+sc.render.use_motion_blur = true;
+const base = D.objects.get('Base');
+for (const [frame, x] of [[-20, -17.25], [1, -1.5], [5, 1.5], [25, 16.5]]) {
+  base.location = [x, 0, 0];
+  base.keyframe_insert('location', {index: 0, frame});
+}
+await bpy.ops.mesh.primitive_cube_add({size: 1, location: [0, 0, -1.6]});
+const streak = C.active_object;
+streak.name = 'Streak';
+const velocity = streak.data.attributes.new('velocity', 'FLOAT_VECTOR', 'POINT');
+velocity.data.foreach_set('vector', new Float32Array(streak.data.vertices.length * 3).map((_, i) => (i % 3 === 0 ? 36.0 : 0.0)));
+sc.frame_set(1);
 "#;
 
 /// render.configure's samples write both engines' sample counts.
@@ -238,6 +266,65 @@ fn warm_cycles_render_after_settings_change_equals_cold() {
         &|ok| run(ok, "C.scene.cycles.samples = 3;"),
         json!({}),
     ));
+    // Motion blur on the moving monkey and the velocity cube: the shutter interval (shutter time, position)
+    // and the sample count, which indexes the blue-noise sequence the shutter time is drawn from.
+    run(&mut ok, MOTION);
+    failures.extend(check(
+        &mut ok,
+        "motion_blur_shutter",
+        &rna("render.motion_blur_shutter", json!(1.5)),
+        json!({}),
+    ));
+    failures.extend(check(
+        &mut ok,
+        "motion_blur_position",
+        &rna("render.motion_blur_position", json!("START")),
+        json!({}),
+    ));
+    failures.extend(check(
+        &mut ok,
+        "motion_samples_down",
+        &|ok| run(ok, &samples(1)),
+        json!({}),
+    ));
+    // Keyed samples: frame 2 renders at 8 spp, then frame 1 at 1 spp warm, while the scene's
+    // own value stays at frame 1's.
+    {
+        run(
+            &mut ok,
+            "const c = C.scene.cycles;\n\
+             c.samples = 1; c.keyframe_insert('samples', {frame: 1});\n\
+             c.samples = 8; c.keyframe_insert('samples', {frame: 2});\n\
+             C.scene.frame_set(1);",
+        );
+        ok(
+            "render.frame",
+            json!({"frame": 2, "path": png("keyed_samples_before").to_string_lossy()}),
+        );
+        ok(
+            "render.frame",
+            json!({"frame": 1, "path": png("keyed_samples_warm").to_string_lossy()}),
+        );
+        let blend = dir.join("keyed_samples.blend");
+        ok(
+            "session.save",
+            json!({"path": blend.to_string_lossy(), "copy": true}),
+        );
+        ok("session.open", json!({"path": blend.to_string_lossy()}));
+        ok(
+            "render.frame",
+            json!({"frame": 1, "path": png("keyed_samples_cold").to_string_lossy()}),
+        );
+        let d = max_diff(
+            &read_rgba(&png("keyed_samples_warm")),
+            &read_rgba(&png("keyed_samples_cold")),
+        );
+        if d != 0 {
+            failures.push(format!(
+                "keyed_samples: warm differs from cold by up to {d}/255"
+            ));
+        }
+    }
     let _ = std::fs::remove_dir_all(&dir);
     assert!(
         failures.is_empty(),
