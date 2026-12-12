@@ -132,6 +132,29 @@ ninja -C "${BUILD_DIR}" -j "${JOBS}" install
 # with no option to leave it out, and nothing in Baku runs it (libbaku embeds Python).
 rm -rf "${INSTALL_DIR}/5.3/python/bin"
 
+# Bundled Python that nothing in Baku reaches: not imported by Blender's startup, Cycles, glTF
+# (with numpy and Draco), FBX or any other kept module, and opened by no boot, render or export
+# (traced). The ones a script could still reach through preferences.addon_enable are add-ons.
+(
+  cd "${INSTALL_DIR}/5.3"
+  shopt -s nullglob
+  py=python/lib/python3.13
+  # The static libpython, twice (two copies): only for linking extensions against it.
+  rm -f python/lib/libpython3.*.a "${py}"/config-3.*/libpython3.*.a
+  # Packaging and build tools: no pip, setuptools or Cython build runs here.
+  rm -rf "${py}"/ensurepip "${py}"/venv "${py}"/site-packages/{pip,setuptools,pkg_resources,_distutils_hack,Cython,pyximport,pyproject_metadata}
+  rm -rf "${py}"/site-packages/{pip,setuptools,Cython,pyproject_metadata}-*.{dist,egg}-info "${py}"/site-packages/{cython.py,distutils-precedence.pth}
+  # Python bindings of libraries Blender itself uses natively (USD, MaterialX, OpenTimelineIO,
+  # OpenVDB, OpenEXR, OpenColorIO): no kept module imports them. OpenImageIO's stay: the UV layout
+  # export (io_mesh_uv_layout, enabled) writes PNGs with it.
+  rm -rf "${py}"/site-packages/{pxr,MaterialX,opentimelineio,PyOpenColorIO,Imath.py}
+  rm -f "${py}"/site-packages/{openvdb,OpenEXR}.*.so
+  # Developer tools: docs, formatting and the interactive help's topics.
+  rm -rf "${py}"/site-packages/{docutils,autopep8.py,pycodestyle.py} "${py}"/site-packages/{docutils,autopep8,pycodestyle}-*.dist-info "${py}"/pydoc_data
+  # Add-ons not enabled at start, for interactive Blender: rigging (rigify), Hydra Storm (built
+  # without its Python bindings above), VR (built WITH_XR_OPENXR=OFF), translation and node-editor UI.
+  rm -rf scripts/addons_core/{rigify,hydra_storm,viewport_vr_preview,ui_translate,node_wrangler}
+)
 # Cycles' precompiled CUDA/OptiX kernels (Linux), from the official Blender 5.3.0 at
 # PORTABLE_BLENDER_DIR (tools/fetch-cycles-kernels.sh fetches just them): this build makes none
 # (WITH_CYCLES_CUDA_BINARIES=OFF), and without them Cycles has no NVIDIA GPU, so missing ones fail.
