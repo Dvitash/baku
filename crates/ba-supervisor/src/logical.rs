@@ -148,7 +148,7 @@ pub fn list(root: &Path) -> Result<Value, String> {
 pub fn lock(root: &Path, id: &str) -> Result<FileLock, String> {
     let path = lock_path(root, id)?;
     FileLock::acquire(&path)
-        .map_err(|e| format!("acquire materialization lock {}: {e}", path.display()))
+        .map_err(|e| format!("{e} (acquiring document lock {})", path.display()))
 }
 
 pub(crate) fn lock_path(root: &Path, id: &str) -> Result<PathBuf, String> {
@@ -393,7 +393,7 @@ fn with_reservation_lock<T>(
 ) -> Result<T, String> {
     let path = state_dir(root).join("reserve.lock");
     let _lock = FileLock::acquire(&path)
-        .map_err(|error| format!("acquire reservation lock {}: {error}", path.display()))?;
+        .map_err(|error| format!("{error} (acquiring reservation lock {})", path.display()))?;
     action()
 }
 

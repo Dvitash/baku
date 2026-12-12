@@ -51,6 +51,7 @@ impl Wait {
     pub(crate) fn begin() -> io::Result<Self> {
         let context = REQUEST.with_borrow(Clone::clone);
         if let Some(req) = &context {
+            req.check()?;
             req.available
                 .try_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_sub(1))
                 .map_err(|_| {
@@ -60,16 +61,15 @@ impl Wait {
                     )
                 })?;
         }
-        let wait = Self(context);
-        wait.check()?;
-        Ok(wait)
+        Ok(Self(context))
     }
     pub(crate) fn check(&self) -> io::Result<()> {
-        if self
-            .0
-            .as_ref()
-            .is_some_and(|r| r.cancelled.load(Ordering::Acquire))
-        {
+        self.0.as_ref().map_or(Ok(()), |req| req.check())
+    }
+}
+impl Request {
+    fn check(&self) -> io::Result<()> {
+        if self.cancelled.load(Ordering::Acquire) {
             return Err(io::Error::new(
                 io::ErrorKind::Interrupted,
                 "JOB_CANCELLED: cancelled before dispatch",
@@ -101,10 +101,13 @@ impl FileLock {
                 return Ok(lock);
             }
             let wait = Wait::begin()?;
+            // Most handoffs are short; back off only for long boots.
+            let mut backoff = Duration::from_micros(250);
             loop {
                 // No portable flock unlock notification. Never enter a
                 // blocking syscall that would outlive the client.
-                std::thread::sleep(Duration::from_millis(10));
+                std::thread::sleep(backoff);
+                backoff = (backoff * 2).min(Duration::from_millis(10));
                 wait.check()?;
                 if let Some(lock) = Self::try_acquire(path)? {
                     return Ok(lock);

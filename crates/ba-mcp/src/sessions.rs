@@ -306,7 +306,7 @@ impl Route<'_> {
         // handles never become a new scene, including when supplied to a creator.
         self.options.autostart &= pending.is_some() || self.anonymous || self.named_start;
         let mut client = SessionClient::new(self.options);
-        client.set_cancellation(self.cancel);
+        client.set_cancellation(self.cancel.clone());
         client.set_unclaimed(self.anonymous);
         if let Some(reset) = pending {
             if command.starts_with("job.") {
@@ -323,6 +323,14 @@ impl Route<'_> {
         // connection, admission or startup must not poison a retry.
         if let Some(op) = receipt {
             client.prepare_creator()?;
+            // Connection, identity and boot can all outlive the request.
+            // Do not create a possible-delivery record for a known cancellation.
+            if self.cancel.cancelled() {
+                return Err(ClientError::new(
+                    "JOB_CANCELLED",
+                    "Cancelled before dispatch",
+                ));
+            }
             op.sending(&session).map_err(state)?;
         }
         let mut value=client.call_streaming(command,args,progress).map_err(|error| {

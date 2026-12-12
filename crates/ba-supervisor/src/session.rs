@@ -754,8 +754,6 @@ impl SessionManager {
         socket_path: &Path,
         log_file: &Path,
     ) -> Result<()> {
-        let wait = crate::process::Wait::begin()
-            .map_err(|e| SupervisorError::io("wait for daemon startup", e))?;
         let program = self.resolve_daemon_program()?;
         self.shader_cache.ensure()?;
         if let Some(parent) = socket_path.parent() {
@@ -832,6 +830,9 @@ impl SessionManager {
             });
         }
 
+        // Setup may itself need a lock. Reserve a boot wait only at spawn.
+        let wait = crate::process::Wait::begin()
+            .map_err(|e| SupervisorError::io("wait for daemon startup", e))?;
         let mut child = command
             .spawn()
             .map_err(|e| SupervisorError::io(format!("spawn {}", program.display()), e))?;

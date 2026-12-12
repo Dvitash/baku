@@ -1,8 +1,8 @@
 //! Keyed creator delivery over real stdio. A call refused before dispatch frees its
 //! request key for a same-key retry; one whose frame was written keeps it and a retry
 //! reports OUTCOME_UNKNOWN. The daemon is a fake fixed socket answering only
-//! session.ping: no Blender, supervisor or GPU. Cancellation is released only after
-//! the transport has signalled it, and key freedom is a flock probe, never a sleep.
+//! session.ping and a scripted mutation. Document-lock and frame-delivery
+//! barriers separate cancellation before dispatch from losing an answer.
 use ba_mcp::{McpServer, SessionClient, SessionClientOptions};
 use ba_protocol::error::{ErrorBody, ErrorCode};
 use ba_protocol::{Request, Response, read_frame, write_frame};
@@ -11,14 +11,14 @@ use std::io::{BufRead, BufReader, Write};
 use std::os::unix::io::AsRawFd;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
-use std::sync::mpsc::{Receiver, Sender, channel};
+use std::sync::mpsc::{Sender, channel};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 const SESSION: &str = "keyed";
 const KEY: &str = "one-key";
-const WAIT: Duration = Duration::from_secs(5);
+const WAIT: Duration = Duration::from_secs(15);
 
 struct Root(PathBuf);
 impl Root {
@@ -39,10 +39,7 @@ enum Step {
     Reply(Option<ErrorCode>),
     RejectWrites,
     LoseReply,
-    Hold {
-        started: Sender<()>,
-        go: Receiver<()>,
-    },
+    Delivered(Sender<()>),
 }
 struct Fake {
     socket: PathBuf,
@@ -63,10 +60,6 @@ impl Fake {
                 let Ok(Some(ping)) = read_frame::<_, Request>(&mut stream) else {
                     continue;
                 };
-                if let Step::Hold { started, go } = &step {
-                    started.send(()).unwrap();
-                    go.recv_timeout(WAIT).unwrap();
-                }
                 // Let identity succeed but make the mutation's first write fail.
                 if matches!(step, Step::RejectWrites) {
                     stream.shutdown(std::net::Shutdown::Read).unwrap();
@@ -89,9 +82,13 @@ impl Fake {
                     Step::LoseReply => {
                         let _ = command(&mut stream, &log, WAIT);
                     }
-                    // A cancelled caller must not send its command.
-                    Step::Hold { .. } => {
-                        let _ = command(&mut stream, &log, Duration::from_millis(700));
+                    Step::Delivered(started) => {
+                        let delivered =
+                            command(&mut stream, &log, WAIT).expect("mutation delivered");
+                        assert_eq!(delivered.cmd, "session.reset");
+                        started.send(()).unwrap();
+                        // The transport must shut down the in-flight socket.
+                        assert!(read_frame::<_, Request>(&mut stream).unwrap().is_none());
                     }
                     Step::RejectWrites => {}
                 }
@@ -125,11 +122,11 @@ struct Mcp {
     server: Option<JoinHandle<std::io::Result<usize>>>,
 }
 impl Mcp {
-    fn start(root: &Path, socket: &Path) -> Self {
+    fn start(root: &Path, socket: Option<&Path>) -> Self {
         let options = SessionClientOptions {
             session_id: SESSION.into(),
             runtime_dir: Some(root.into()),
-            socket_path: Some(socket.into()),
+            socket_path: socket.map(Path::to_path_buf),
             token: None,
             autostart: false,
             respect_env: false,
@@ -200,23 +197,39 @@ fn receipt_count(root: &Path) -> usize {
     dir.filter(|entry| entry.path().extension().is_some_and(|ext| ext == "json"))
         .count()
 }
-/// Whether the key lock is free: the pending operation's outcome is settled.
-fn key_free(root: &Path) -> bool {
-    let Ok(entries) = std::fs::read_dir(root.join("receipts")) else {
-        return false;
-    };
-    let key = |entry: &std::fs::DirEntry| entry.file_name().to_string_lossy().starts_with("key-");
-    let Some(entry) = entries.filter_map(Result::ok).find(key) else {
-        return false;
-    };
-    let Ok(file) = std::fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .open(entry.path())
-    else {
-        return false;
-    };
-    unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) == 0 }
+/// Observe the real key lock, never a successful try-lock on a file
+/// the worker hasn't created yet.
+fn wait_key(root: &Path, held: bool) {
+    let deadline = Instant::now() + WAIT;
+    loop {
+        if let Ok(entries) = std::fs::read_dir(root.join("receipts"))
+            && let Some(entry) = entries
+                .filter_map(Result::ok)
+                .find(|entry| entry.file_name().to_string_lossy().starts_with("key-"))
+        {
+            let file = std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(entry.path())
+                .unwrap();
+            let locked =
+                unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0;
+            if locked {
+                assert_eq!(
+                    std::io::Error::last_os_error().kind(),
+                    std::io::ErrorKind::WouldBlock
+                );
+            }
+            if locked == held {
+                return;
+            }
+        }
+        assert!(
+            Instant::now() < deadline,
+            "key lock never reached held={held}"
+        );
+        thread::sleep(Duration::from_millis(5));
+    }
 }
 
 #[test]
@@ -230,7 +243,7 @@ fn a_pre_send_failure_and_a_definite_refusal_free_the_key() {
         Step::Reply(None),
     ];
     let mut fake = Fake::start(&root.0, steps);
-    let mut mcp = Mcp::start(&root.0, &fake.socket);
+    let mut mcp = Mcp::start(&root.0, Some(&fake.socket));
     let failed = mcp.call(1, "before");
     assert_eq!(code(&failed), "CONNECTION_ERROR", "{failed}");
     assert_eq!(receipt_count(&root.0), 0, "a failed write kept a fence");
@@ -256,7 +269,7 @@ fn a_pre_send_failure_and_a_definite_refusal_free_the_key() {
 fn a_reply_lost_after_the_send_keeps_the_key_unknown() {
     let root = Root::new("post-send");
     let mut fake = Fake::start(&root.0, vec![Step::LoseReply]);
-    let mut mcp = Mcp::start(&root.0, &fake.socket);
+    let mut mcp = Mcp::start(&root.0, Some(&fake.socket));
     let lost = mcp.call(1, KEY);
     assert_eq!(code(&lost), "OUTCOME_UNKNOWN", "{lost}");
     assert_eq!(receipt_count(&root.0), 1, "a written call kept no receipt");
@@ -268,46 +281,86 @@ fn a_reply_lost_after_the_send_keeps_the_key_unknown() {
     fake.finish();
 }
 
-fn assert_cancelled_discards(tag: &str, eof: bool) {
-    let root = Root::new(tag);
-    let (started, started_rx) = channel();
-    let (go, go_rx) = channel();
-    let mut fake = Fake::start(&root.0, vec![Step::Hold { started, go: go_rx }]);
-    let mut mcp = Mcp::start(&root.0, &fake.socket);
-    mcp.send(call_frame(1, KEY));
-    started_rx.recv_timeout(WAIT).unwrap();
+fn cancel(mcp: &mut Mcp, eof: bool) {
     if eof {
-        mcp.close();
+        mcp.close()
     } else {
-        let cancel = json!({"jsonrpc": "2.0", "method": "notifications/cancelled", "params": {"requestId": 1}});
-        mcp.send(cancel);
-        // This answer proves the reader handled the cancellation before it.
-        let list =
-            json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {"_meta": meta()}});
-        mcp.send(list);
-        mcp.reply(2);
+        mcp.send(
+            json!({"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":1}}),
+        );
     }
-    assert_eq!(receipt_count(&root.0), 0, "the fence preceded identity");
-    go.send(()).unwrap();
-    let deadline = Instant::now() + WAIT;
-    while !key_free(&root.0) {
-        assert!(Instant::now() < deadline, "the operation did not settle");
-        thread::sleep(Duration::from_millis(10));
-    }
-    assert_eq!(receipt_count(&root.0), 0, "a cancelled call kept its fence");
+}
+
+fn cancellation(tag: &str, eof: bool) {
+    // The key is acquired before the document. There is no socket
+    // handshake (or two-second identity timeout) while we hold the latter.
+    let root = Root::new(tag);
+    let document = ba_supervisor::logical::lock(&root.0, SESSION).unwrap();
+    let mut mcp = Mcp::start(&root.0, None);
+    mcp.send(call_frame(1, KEY));
+    wait_key(&root.0, true);
+    cancel(&mut mcp, eof);
+    wait_key(&root.0, false);
+    assert_eq!(receipt_count(&root.0), 0, "unsent request left a fence");
     if !eof {
-        mcp.close();
+        mcp.close()
+    }
+    drop(document);
+
+    // Reuse that exact key. Once the daemon has the frame, cancelling
+    // must preserve the fence and a retry must not dispatch again.
+    let (tx, rx) = channel();
+    let mut fake = Fake::start(&root.0, vec![Step::Delivered(tx)]);
+    let mut mcp = Mcp::start(&root.0, Some(&fake.socket));
+    mcp.send(call_frame(1, KEY));
+    rx.recv_timeout(WAIT).unwrap();
+    assert_eq!(receipt_count(&root.0), 1, "missing send fence");
+    wait_key(&root.0, true);
+    cancel(&mut mcp, eof);
+    wait_key(&root.0, false);
+    if !eof {
+        mcp.close()
     }
     fake.finish();
-    assert_eq!(fake.commands(), 0, "a cancelled call sent its command");
+    let mut retry = Mcp::start(&root.0, Some(&fake.socket));
+    let reply = retry.call(2, KEY);
+    assert_eq!(code(&reply), "OUTCOME_UNKNOWN", "{reply}");
+    assert_eq!(fake.commands(), 1);
+    retry.close();
 }
 
 #[test]
-fn a_cancel_notification_before_the_send_discards_the_fence() {
-    assert_cancelled_discards("cancel", false);
+fn cancellation_respects_the_delivery_boundary() {
+    cancellation("cancel", false)
+}
+#[test]
+fn eof_respects_the_delivery_boundary() {
+    cancellation("eof", true)
 }
 
 #[test]
-fn stdin_eof_before_the_send_discards_the_fence() {
-    assert_cancelled_discards("eof", true);
+fn document_lock_wait_codes_reach_the_caller() {
+    let root = Root::new("codes");
+    let _held = ba_supervisor::logical::lock(&root.0, SESSION).unwrap();
+    for (cancelled, expected) in [(false, "SERVER_BUSY"), (true, "JOB_CANCELLED")] {
+        let err = ba_supervisor::process::WaitBudget::new(0)
+            .run(
+                Arc::new(std::sync::atomic::AtomicBool::new(cancelled)),
+                || {
+                    ba_mcp::logical_call(
+                        SessionClientOptions {
+                            session_id: SESSION.into(),
+                            runtime_dir: Some(root.0.clone()),
+                            respect_env: false,
+                            ..Default::default()
+                        },
+                        "session.reset",
+                        json!({}),
+                        None,
+                    )
+                },
+            )
+            .unwrap_err();
+        assert_eq!(err.code, expected, "{err}");
+    }
 }
