@@ -100,6 +100,7 @@ pub(super) fn skeleton(doc: &mut Doc, ob: R, node: usize) -> Result<Vec<Joint>> 
 
     let mut joints: Vec<Joint> = Vec::with_capacity(order.len());
     let mut placed: Vec<Option<usize>> = vec![None; count];
+    let arm_world = ob.matrix("matrix_world")?;
     for index in order {
         let bone = &bones[index];
         let parent = bone
@@ -112,19 +113,15 @@ pub(super) fn skeleton(doc: &mut Doc, ob: R, node: usize) -> Result<Vec<Joint>> 
         // additionally carries the Z-up to Y-up basis, exactly like the exporter's bone
         // correction matrix, so rest and animated transforms agree; deeper bones are relative
         // to their parent bone.
-        let local = match parent.and_then(|parent| placed[parent]) {
-            Some(parent) => {
-                (inverse(joints[parent].rest).as_dmat4() * bone.rest.as_dmat4()).as_mat4()
-            }
-            None => super::AXIS * bone.rest,
+        let rest = doc.opt("export_rest_position_armature", true);
+        let world = |bone: &Bone| {
+            product(
+                product(arm_world, if rest { bone.rest } else { bone.pose }),
+                super::AXIS,
+            )
         };
-        let local = if doc.opt("export_rest_position_armature", true) {
-            local
-        } else if let Some(p) = parent {
-            inverse(bones[p].pose) * bone.pose
-        } else {
-            super::AXIS * bone.pose
-        };
+        let parent_world = parent.map(|i| world(&bones[i])).unwrap_or(arm_world);
+        let local = super::yup(product(inverse(parent_world), world(bone)));
         let mut value = json!({ "name": bone.name.as_str() });
         trs(&mut value, local);
         let (_, rotation, _) = super::decompose(local);
@@ -278,11 +275,27 @@ pub(super) fn product(a: Mat4, b: Mat4) -> Mat4 {
 }
 
 pub(super) fn inverse(matrix: Mat4) -> Mat4 {
-    if matrix.determinant() == 0.0 {
-        Mat4::IDENTITY
-    } else {
-        matrix.inverse()
+    // mathutils forms the adjugate from column minors and divides each
+    // coefficient by the determinant, rather than multiplying by its reciprocal.
+    let a = matrix.to_cols_array_2d();
+    let minor = |col: usize, row: usize| {
+        let indices = [[1, 2, 3], [0, 2, 3], [0, 1, 3], [0, 1, 2]];
+        let [i, j, k] = indices[col];
+        let [x, y, z] = indices[row];
+        let value = a[i][x] * (a[j][y] * a[k][z] - a[k][y] * a[j][z])
+            - a[i][y] * (a[j][x] * a[k][z] - a[k][x] * a[j][z])
+            + a[i][z] * (a[j][x] * a[k][y] - a[k][x] * a[j][y]);
+        if (col + row).is_multiple_of(2) {
+            value
+        } else {
+            -value
+        }
+    };
+    let det = (0..4).map(|r| a[0][r] * minor(0, r)).sum::<f32>();
+    if det == 0. {
+        return Mat4::IDENTITY;
     }
+    Mat4::from_cols_array(&std::array::from_fn(|i| minor(i % 4, i / 4) / det))
 }
 
 /// Blender's natural name order (`_natural_sort_key`): case-insensitive, numbers compared as

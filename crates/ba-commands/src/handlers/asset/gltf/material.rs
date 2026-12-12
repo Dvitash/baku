@@ -3,7 +3,7 @@
 //! Mirrors the parts of Blender's glTF exporter that drive a Principled surface:
 //! PBR factors and packed textures, normal/occlusion, emission, alpha mode,
 //! double sided, and the common KHR material extensions. Node groups and
-//! reroutes are followed; vertices colors, UDIMs and animation pointers are not.
+//! reroutes are followed. Shared socket bindings drive material animation in both directions.
 
 use std::collections::HashSet;
 
@@ -23,11 +23,26 @@ pub(super) fn write(doc: &mut Doc, mat: R) -> Result<usize> {
     } else {
         name
     };
-    let key = format!("{name}|{:?}|{}", doc.uv_names, doc.active_uv);
+    let has_images = mat.opt("node_tree")?.is_some_and(|tree| {
+        sockets(tree, "nodes").iter().any(|n| {
+            matches!(
+                node_kind(*n).as_str(),
+                "ShaderNodeTexImage" | "ShaderNodeGroup"
+            )
+        })
+    });
+    let key = if has_images {
+        format!("{name}|{:?}|{}", doc.uv_names, doc.active_uv)
+    } else {
+        name.clone()
+    };
     if let Some(&index) = doc.materials.get(&key) {
         return Ok(index);
     }
-    doc.material_start = doc.root["textures"].as_array().map_or(0, Vec::len);
+    doc.material_start = *doc
+        .material_offsets
+        .entry(name.clone())
+        .or_insert_with(|| doc.root["textures"].as_array().map_or(0, Vec::len));
     doc.material_tree = mat.opt("node_tree")?;
     let mut value = gather(doc, mat, &name)?;
     doc.material_tree = None;
@@ -845,7 +860,7 @@ fn occlusion_texture(
         if let Some(feed) = trace_back(socket)
             && node_kind(feed.node) == "ShaderNodeMix"
             && let Some(factor) = input_at(feed.node, 0).and_then(scalar_of)
-            && factor != 1.
+            && (factor != 1. || doc.opt("export_pointer_animation", false))
         {
             let color_a = input_at(feed.node, 6).is_some_and(is_linked);
             info["strength"] = json!(if color_a { 1. - factor } else { factor });
@@ -919,7 +934,9 @@ fn emission_factor(
         let info = texture::write(doc, node, "rgb")?;
         if !info.is_null() {
             out.insert("emissiveTexture".into(), info);
-            if factor.iter().all(|value| *value <= 0.0) {
+            if factor.iter().all(|value| *value <= 0.0)
+                && !doc.opt("export_pointer_animation", false)
+            {
                 out.insert("emissiveFactor".into(), json!([1.0, 1.0, 1.0]));
             }
         }
@@ -995,7 +1012,7 @@ fn unlit(doc: &mut Doc, mat: R, name: &str, surface: R) -> Result<Value> {
                 .flatten()
         })
         .unwrap_or(1.);
-    if alpha < 1. {
+    if alpha < 1. || mat.string("surface_render_method")?.as_str() == "BLENDED" {
         out.insert("alphaMode".into(), json!("BLEND"));
     }
     if color != [1., 1., 1.] || alpha != 1. {
@@ -1006,6 +1023,8 @@ fn unlit(doc: &mut Doc, mat: R, name: &str, surface: R) -> Result<Value> {
     }
     out.insert("pbrMetallicRoughness".into(), Value::Object(pbr));
     let mut extensions = Map::new();
+    out["pbrMetallicRoughness"]["metallicFactor"] = json!(0);
+    out["pbrMetallicRoughness"]["roughnessFactor"] = json!(0.9);
     add_extension(doc, &mut extensions, "KHR_materials_unlit", json!({}));
     out.insert("extensions".into(), Value::Object(extensions));
     if !mat.boolean("use_backface_culling").unwrap_or(false) {
@@ -1492,142 +1511,5 @@ fn add_extension(doc: &mut Doc, extensions: &mut Map<String, Value>, name: &str,
     extensions.insert(name.to_string(), value);
 }
 
-/// Scene-mode keying of material factors is data animation, not a transform
-/// of the mesh object. Sample the evaluated inputs and omit constant tracks.
-pub(super) fn animate(doc: &mut Doc, engine: &blender_sys::BlenderEngine, scene: R) -> Result<()> {
-    struct Data {
-        id: usize,
-        color: Option<R>,
-        alpha: Option<R>,
-        dispersion: Option<R>,
-        iridescence: Option<R>,
-        iridescence_values: Vec<f32>,
-        rgba: Vec<f32>,
-        values: Vec<f32>,
-    }
-    let Some(materials) = doc.root.get("materials").and_then(Value::as_array) else {
-        return Ok(());
-    };
-    let mut tracks = vec![];
-    let data = R::data()?.ptr("materials")?;
-    for (id, material) in materials.iter().enumerate() {
-        let Some(name) = material["name"].as_str() else {
-            continue;
-        };
-        let Some(mat) = data.named(name)? else {
-            continue;
-        };
-        let Some(tree) = mat.opt("node_tree")? else {
-            continue;
-        };
-        if tree.opt("animation_data")?.is_none() {
-            continue;
-        }
-        let Some(p) = surface_shaders(tree).0 else {
-            continue;
-        };
-        tracks.push(Data {
-            id,
-            color: input(p, "Base Color"),
-            alpha: input(p, "Alpha"),
-            dispersion: gltf_socket(tree, "Dispersion"),
-            iridescence: gltf_socket(tree, "Iridescence Factor"),
-            iridescence_values: vec![],
-            rgba: vec![],
-            values: vec![],
-        });
-    }
-    if tracks.is_empty() {
-        return Ok(());
-    }
-    let start = scene.int("frame_start")?;
-    let end = scene.int("frame_end")?;
-    let step = doc
-        .setting("export_frame_step", "1")
-        .parse()
-        .unwrap_or(1usize)
-        .clamp(1, 120);
-    let fps = super::animation::frames_per_second(scene);
-    let mut times = vec![];
-    for frame in (start..=end).step_by(step) {
-        engine.scene_set_frame(frame).map_err(|e| e.message)?;
-        times.push((frame - start.min(0)) as f32 / fps);
-        for t in &mut tracks {
-            let color = t.color.and_then(color_of).unwrap_or([1.; 3]);
-            t.rgba.extend(color);
-            t.rgba.push(t.alpha.and_then(scalar_of).unwrap_or(1.));
-            if let Some(socket) = t.iridescence {
-                t.iridescence_values.push(socket.num("default_value")?);
-            }
-            if let Some(socket) = t.dispersion {
-                t.values.push(socket.num("default_value")?);
-            }
-        }
-    }
-    let mut samplers = vec![];
-    let mut channels = vec![];
-    let mut input = None;
-    for t in tracks {
-        for (kind, field, width, values) in [
-            ("VEC4", "pbrMetallicRoughness/baseColorFactor", 4, t.rgba),
-            (
-                "SCALAR",
-                "extensions/KHR_materials_iridescence/iridescenceFactor",
-                1,
-                t.iridescence_values,
-            ),
-            (
-                "SCALAR",
-                "extensions/KHR_materials_dispersion/dispersion",
-                1,
-                t.values,
-            ),
-        ] {
-            if values.is_empty()
-                || values
-                    .chunks_exact(width)
-                    .all(|row| row == &values[..width])
-            {
-                continue;
-            }
-            if width == 4 {
-                let material = &mut doc.root["materials"][t.id];
-                if values.as_chunks::<4>().0.iter().any(|v| v[3] != values[3]) {
-                    material["alphaMode"] = json!("BLEND");
-                    material.as_object_mut().unwrap().remove("alphaCutoff");
-                }
-                material["pbrMetallicRoughness"]["baseColorFactor"] = json!(&values[..4]);
-            }
-            if input.is_none() {
-                input = Some(doc.floats("SCALAR", &times, true, false)?);
-            }
-            let output = doc.floats(kind, &values, false, false)?;
-            // Match Blender's final extension cleanup. A zero-thickness film
-            // has no usable channel; dispersion requires a transmissive volume.
-            if field.contains("iridescence")
-                && !doc.root["materials"][t.id]["extensions"]["KHR_materials_iridescence"]
-                    .is_object()
-            {
-                continue;
-            }
-            if field.ends_with("/dispersion")
-                && !doc.root["materials"][t.id]["extensions"]["KHR_materials_dispersion"]
-                    .is_object()
-            {
-                samplers.push(json!({"input":input,"interpolation":"LINEAR","output":output}));
-                continue;
-            }
-            let pointer = format!("/materials/{}/{field}", t.id);
-            channels.push(json!({"sampler":samplers.len(),"target":{"extensions":{"KHR_animation_pointer":{"pointer":pointer}},"path":"pointer"}}));
-            samplers.push(json!({"input":input,"interpolation":"LINEAR","output":output}));
-        }
-    }
-    if !channels.is_empty() {
-        doc.extension("KHR_animation_pointer");
-        doc.push(
-            "animations",
-            json!({"name":"Material","channels":channels,"samplers":samplers}),
-        );
-    }
-    Ok(())
-}
+pub(super) mod tracks;
+pub(super) use tracks::animate;

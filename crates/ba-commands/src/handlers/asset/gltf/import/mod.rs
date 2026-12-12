@@ -4,6 +4,7 @@ mod geometry;
 mod input;
 mod materials;
 mod motion;
+mod pointers;
 use super::{AXIS, Handles, R, Result, rna::Arg};
 use blender_sys::BlenderEngine;
 use glam::{Mat4, Quat, Vec3};
@@ -234,218 +235,297 @@ pub(crate) fn load(engine: &BlenderEngine, path: &Path, options: &Value) -> Resu
     let scene = ctx.ptr("scene")?;
     let frame = scene.int("frame_current")?;
     let sub = scene.num("frame_subframe")?;
-    let mats = materials::read(&input)?;
-    let mut objects = vec![None; nodes.len()];
-    let mut mesh_objects = vec![None; nodes.len()];
-    let mut names = vec![];
-    let mut mesh_cache = HashMap::new();
-    let mut skeletons = vec![];
-    let mut joints = HashSet::new();
-    for (i, skin) in items(&root["skins"]).iter().enumerate() {
-        let skeleton = motion::skeleton(engine, &input, i, skin, &parents)?;
-        for &j in &skeleton.ids {
-            joints.insert(j);
-        }
-        if let Some(id) = skeleton.parent {
-            objects[id] = Some(skeleton.ob);
-        }
-        names.push(skeleton.ob.string("name")?);
-        skeletons.push(skeleton);
+    // The reader only adds datablocks. Remember the pre-existing IDs so
+    // an error part way through construction can unwind without reopening
+    // the user's file or invalidating an enclosing script's RNA handles.
+    let data = R::data()?;
+    let layer = ctx.ptr("view_layer")?.ptr("objects")?;
+    let active = layer.opt("active")?;
+    let selected = layer
+        .items()?
+        .into_iter()
+        .filter(|ob| ob.call_bool("select_get").unwrap_or(false))
+        .collect::<Vec<_>>();
+    let mut existing = vec![];
+    for kind in [
+        "objects",
+        "meshes",
+        "pointclouds",
+        "armatures",
+        "cameras",
+        "lights",
+        "materials",
+        "node_groups",
+        "images",
+        "actions",
+        "collections",
+    ] {
+        let collection = data.ptr(kind)?;
+        let before = collection
+            .items()?
+            .into_iter()
+            .map(|v| v.0.to_bits())
+            .collect::<HashSet<_>>();
+        existing.push((collection, before));
     }
-    for (i, node) in nodes.iter().enumerate() {
-        if joints.contains(&i) {
-            continue;
+    let result = (|| {
+        let mats = materials::read(&input)?;
+        let mut objects = vec![None; nodes.len()];
+        let mut mesh_objects = vec![None; nodes.len()];
+        let mut names = vec![];
+        let mut mesh_cache = HashMap::new();
+        let mut skeletons = vec![];
+        let mut joints = HashSet::new();
+        for (i, skin) in items(&root["skins"]).iter().enumerate() {
+            let skeleton = motion::skeleton(engine, &input, i, skin, &parents)?;
+            for &j in &skeleton.ids {
+                joints.insert(j);
+            }
+            if let Some(id) = skeleton.parent {
+                objects[id] = Some(skeleton.ob);
+            }
+            names.push(skeleton.ob.string("name")?);
+            skeletons.push(skeleton);
         }
-        let fallback = format!("Node_{i}");
-        let mut name = node["name"].as_str().unwrap_or(&fallback);
-        let mut correction = Mat4::IDENTITY;
-        let ob = if let Some(existing) = objects[i] {
-            existing
-        } else if let Some(m) = id(&node["mesh"])? {
-            let mesh = items(&root["meshes"])
-                .get(m)
-                .ok_or("mesh index out of range")?;
-            let points = geometry::is_pointcloud(mesh, options);
-            let default_name = format!("{}_{m}", if points { "PointCloud" } else { "Mesh" });
-            let mesh_name = mesh["name"].as_str().unwrap_or(&default_name);
-            if node["name"].is_null() {
-                name = mesh_name;
+        for (i, node) in nodes.iter().enumerate() {
+            if joints.contains(&i) {
+                continue;
             }
-            let skin = id(&node["skin"])?
-                .map(|s| skeletons.get(s).ok_or("skin index out of range"))
-                .transpose()?;
-            let data = if skin.is_none()
-                && let Some(&data) = mesh_cache.get(&m)
-            {
-                data
-            } else {
-                let collection = if points { "pointclouds" } else { "meshes" };
-                R::data()?
-                    .ptr(collection)?
-                    .make("new", &[Arg::Str(mesh_name)])?
-            };
-            let instance = &node["extensions"]["EXT_mesh_gpu_instancing"]["attributes"];
-            let split = instance.is_object()
-                || skin.is_some()
-                    && (!items(&node["children"]).is_empty()
-                        || items(&root["animations"]).iter().any(|a| {
-                            items(&a["channels"])
-                                .iter()
-                                .any(|c| c["target"]["node"] == i)
-                        }));
-            let holder = if split {
-                Some(new_object(name, None)?)
-            } else {
-                None
-            };
-            let ob = new_object(if split { mesh_name } else { name }, Some(data))?;
-            mesh_objects[i] = Some(ob);
-            if skin.is_some() || !mesh_cache.contains_key(&m) {
-                geometry::populate(engine, &input, mesh, ob, data, &mats, skin, points, options)?;
-                if skin.is_none() {
-                    mesh_cache.insert(m, data);
+            let fallback = format!("Node_{i}");
+            let mut name = node["name"].as_str().unwrap_or(&fallback);
+            let mut correction = Mat4::IDENTITY;
+            let ob = if let Some(existing) = objects[i] {
+                existing
+            } else if let Some(m) = id(&node["mesh"])? {
+                let mesh = items(&root["meshes"])
+                    .get(m)
+                    .ok_or("mesh index out of range")?;
+                let points = geometry::is_pointcloud(mesh, options);
+                let default_name = format!("{}_{m}", if points { "PointCloud" } else { "Mesh" });
+                let mesh_name = mesh["name"].as_str().unwrap_or(&default_name);
+                if node["name"].is_null() {
+                    name = mesh_name;
                 }
-            }
-            if let Some(skin) = skin {
-                let modifier = ob
-                    .ptr("modifiers")?
-                    .make("new", &[Arg::Str("Armature"), Arg::Str("ARMATURE")])?;
-                modifier.set_ptr("object", Some(skin.ob))?;
-                ob.set_ptr("parent", Some(skin.ob))?;
-            }
-            if let Some(holder) = holder {
-                if instance.is_object() {
-                    let values = |key: &str, width: usize| -> Result<Option<Vec<f32>>> {
-                        id(&instance[key])?
-                            .map(|i| input.floats(i, width))
-                            .transpose()
-                    };
-                    let t = values("TRANSLATION", 3)?;
-                    let q = values("ROTATION", 4)?;
-                    let s = values("SCALE", 3)?;
-                    let counts = [
-                        t.as_ref().map(|v| v.len() / 3),
-                        q.as_ref().map(|v| v.len() / 4),
-                        s.as_ref().map(|v| v.len() / 3),
-                    ];
-                    let count = counts
+                let skin = id(&node["skin"])?
+                    .map(|s| skeletons.get(s).ok_or("skin index out of range"))
+                    .transpose()?;
+                // Shape key actions belong to mesh data. Instances with
+                // independent weights need independent key datablocks.
+                let shared = skin.is_none()
+                    && !items(&mesh["primitives"])
                         .iter()
-                        .flatten()
-                        .next()
-                        .copied()
-                        .ok_or("missing instancing transforms")?;
-                    if count == 0
-                        || count > 1_000_000
-                        || counts.iter().flatten().any(|&c| c != count)
-                    {
-                        return Err("invalid instance counts".into());
-                    }
-                    for j in 0..count {
-                        let child = if j == 0 {
-                            ob
-                        } else {
-                            new_object(mesh_name, Some(data))?
-                        };
-                        let pos = t
-                            .as_ref()
-                            .map_or(Vec3::ZERO, |v| Vec3::from_slice(&v[j * 3..]));
-                        let rot = q
-                            .as_ref()
-                            .map_or(Quat::IDENTITY, |v| Quat::from_slice(&v[j * 4..]));
-                        let scale = s
-                            .as_ref()
-                            .map_or(Vec3::ONE, |v| Vec3::from_slice(&v[j * 3..]));
-                        if !rot.is_normalized() {
-                            return Err("invalid instance quaternion".into());
-                        }
-                        set_transform(
-                            child,
-                            AXIS.transpose()
-                                * Mat4::from_scale_rotation_translation(scale, rot, pos)
-                                * AXIS,
-                        )?;
-                        child.set_ptr("parent", Some(holder))?;
-                        if j != 0 {
-                            names.push(child.string("name")?);
-                        }
-                    }
+                        .any(|p| p["targets"].is_array());
+                let data = if shared && let Some(&data) = mesh_cache.get(&m) {
+                    data
                 } else {
-                    set_transform(ob, Mat4::IDENTITY)?;
+                    let collection = if points { "pointclouds" } else { "meshes" };
+                    R::data()?
+                        .ptr(collection)?
+                        .make("new", &[Arg::Str(mesh_name)])?
+                };
+                let instance = &node["extensions"]["EXT_mesh_gpu_instancing"]["attributes"];
+                let split = instance.is_object()
+                    || skin.is_some()
+                        && (!items(&node["children"]).is_empty()
+                            || items(&root["animations"]).iter().any(|a| {
+                                items(&a["channels"])
+                                    .iter()
+                                    .any(|c| c["target"]["node"] == i)
+                            }));
+                let holder = if split {
+                    Some(new_object(name, None)?)
+                } else {
+                    None
+                };
+                let ob = new_object(if split { mesh_name } else { name }, Some(data))?;
+                mesh_objects[i] = Some(ob);
+                if !shared || !mesh_cache.contains_key(&m) {
+                    geometry::populate(
+                        engine, &input, mesh, ob, data, &mats, skin, points, options,
+                    )?;
+                    if skin.is_none() {
+                        mesh_cache.insert(m, data);
+                    }
                 }
-                names.push(ob.string("name")?);
-                holder
+                if let Some(skin) = skin {
+                    let modifier = ob
+                        .ptr("modifiers")?
+                        .make("new", &[Arg::Str("Armature"), Arg::Str("ARMATURE")])?;
+                    modifier.set_ptr("object", Some(skin.ob))?;
+                    ob.set_ptr("parent", Some(skin.ob))?;
+                }
+                if let Some(holder) = holder {
+                    if instance.is_object() {
+                        let values = |key: &str, width: usize| -> Result<Option<Vec<f32>>> {
+                            id(&instance[key])?
+                                .map(|i| input.floats(i, width))
+                                .transpose()
+                        };
+                        let t = values("TRANSLATION", 3)?;
+                        let q = values("ROTATION", 4)?;
+                        let s = values("SCALE", 3)?;
+                        let counts = [
+                            t.as_ref().map(|v| v.len() / 3),
+                            q.as_ref().map(|v| v.len() / 4),
+                            s.as_ref().map(|v| v.len() / 3),
+                        ];
+                        let count = counts
+                            .iter()
+                            .flatten()
+                            .next()
+                            .copied()
+                            .ok_or("missing instancing transforms")?;
+                        if count == 0
+                            || count > 1_000_000
+                            || counts.iter().flatten().any(|&c| c != count)
+                        {
+                            return Err("invalid instance counts".into());
+                        }
+                        for j in 0..count {
+                            let child = if j == 0 {
+                                ob
+                            } else {
+                                new_object(mesh_name, Some(data))?
+                            };
+                            let pos = t
+                                .as_ref()
+                                .map_or(Vec3::ZERO, |v| Vec3::from_slice(&v[j * 3..]));
+                            let rot = q
+                                .as_ref()
+                                .map_or(Quat::IDENTITY, |v| Quat::from_slice(&v[j * 4..]));
+                            let scale = s
+                                .as_ref()
+                                .map_or(Vec3::ONE, |v| Vec3::from_slice(&v[j * 3..]));
+                            if !rot.is_normalized() {
+                                return Err("invalid instance quaternion".into());
+                            }
+                            set_transform(
+                                child,
+                                AXIS.transpose()
+                                    * Mat4::from_scale_rotation_translation(scale, rot, pos)
+                                    * AXIS,
+                            )?;
+                            child.set_ptr("parent", Some(holder))?;
+                            if j != 0 {
+                                names.push(child.string("name")?);
+                            }
+                        }
+                    } else {
+                        set_transform(ob, Mat4::IDENTITY)?;
+                    }
+                    names.push(ob.string("name")?);
+                    holder
+                } else {
+                    ob
+                }
+            } else if let Some(idx) = id(&node["camera"])? {
+                let prop = items(&root["cameras"])
+                    .get(idx)
+                    .ok_or("camera index out of range")?;
+                correction = AXIS.transpose();
+                new_object(
+                    name,
+                    Some(camera(prop, prop["name"].as_str().unwrap_or(name))?),
+                )?
+            } else if let Some(idx) = id(&node["extensions"]["KHR_lights_punctual"]["light"])? {
+                let prop = items(&root["extensions"]["KHR_lights_punctual"]["lights"])
+                    .get(idx)
+                    .ok_or("light index out of range")?;
+                correction = AXIS.transpose();
+                new_object(
+                    name,
+                    Some(light(prop, prop["name"].as_str().unwrap_or(name))?),
+                )?
             } else {
-                ob
+                new_object(name, None)?
+            };
+            let m = if node["skin"].is_number() && ob.string("type")? == "MESH" {
+                Mat4::IDENTITY
+            } else {
+                AXIS.transpose() * transform(node)? * AXIS * correction
+            };
+            if node["matrix"].is_null() && node["skin"].is_null() && correction == Mat4::IDENTITY {
+                let loc = position(&array(&node["translation"], [0.; 3])?);
+                let q = rotation(&array(&node["rotation"], [0., 0., 0., 1.])?);
+                let [x, y, z] = array(&node["scale"], [1.; 3])?;
+                ob.write("rotation_mode", Arg::Str("QUATERNION"))?;
+                ob.write("location", Arg::Array(&loc))?;
+                ob.write("rotation_quaternion", Arg::Array(&q))?;
+                ob.write("scale", Arg::Array(&[x, z, y]))?;
+            } else {
+                set_transform(ob, m)?;
             }
-        } else if let Some(idx) = id(&node["camera"])? {
-            let prop = items(&root["cameras"])
-                .get(idx)
-                .ok_or("camera index out of range")?;
-            correction = AXIS.transpose();
-            new_object(
-                name,
-                Some(camera(prop, prop["name"].as_str().unwrap_or(name))?),
-            )?
-        } else if let Some(idx) = id(&node["extensions"]["KHR_lights_punctual"]["light"])? {
-            let prop = items(&root["extensions"]["KHR_lights_punctual"]["lights"])
-                .get(idx)
-                .ok_or("light index out of range")?;
-            correction = AXIS.transpose();
-            new_object(
-                name,
-                Some(light(prop, prop["name"].as_str().unwrap_or(name))?),
-            )?
-        } else {
-            new_object(name, None)?
-        };
-        let m = if node["skin"].is_number() && ob.string("type")? == "MESH" {
-            Mat4::IDENTITY
-        } else {
-            AXIS.transpose() * transform(node)? * AXIS * correction
-        };
-        set_transform(ob, m)?;
-        extras(ob, &node["extras"])?;
-        if objects[i].is_none() {
-            names.push(ob.string("name")?);
+            extras(ob, &node["extras"])?;
+            if objects[i].is_none() {
+                names.push(ob.string("name")?);
+            }
+            objects[i] = Some(ob);
         }
-        objects[i] = Some(ob);
-    }
-    for (i, &parent) in parents.iter().enumerate() {
-        if let (Some(ob), Some(p)) = (objects[i], parent)
-            && (nodes[i]["skin"].is_null() || ob.string("type")? == "EMPTY")
-        {
-            if let Some(parent) = objects[p] {
-                ob.set_ptr("parent", Some(parent))?;
-            } else if let Some(rig) = skeletons.iter().find(|rig| rig.ids.contains(&p)) {
-                ob.set_ptr("parent", Some(rig.ob))?;
-                ob.write("parent_type", Arg::Str("BONE"))?;
-                ob.write(
-                    "parent_bone",
-                    Arg::Str(&rig.names[rig.ids.iter().position(|&j| j == p).unwrap()]),
-                )?;
+        for (i, &parent) in parents.iter().enumerate() {
+            if let (Some(ob), Some(p)) = (objects[i], parent)
+                && (nodes[i]["skin"].is_null() || ob.string("type")? == "EMPTY")
+            {
+                if let Some(parent) = objects[p] {
+                    ob.set_ptr("parent", Some(parent))?;
+                } else if let Some(rig) = skeletons.iter().find(|rig| rig.ids.contains(&p)) {
+                    ob.set_ptr("parent", Some(rig.ob))?;
+                    ob.write("parent_type", Arg::Str("BONE"))?;
+                    let mut loc =
+                        motion::local_translation(transform(&nodes[i])?.w_axis.truncate(), true);
+                    loc.y -= rig.lengths[rig.ids.iter().position(|&j| j == p).unwrap()];
+                    ob.write("location", Arg::Array(&loc.to_array()))?;
+                    let q = motion::BASIS.conjugate()
+                        * Quat::from_array(
+                            ob.array("rotation_quaternion")?
+                                .try_into()
+                                .map(|[w, x, y, z]: [f32; 4]| [x, y, z, w])
+                                .map_err(|_| "bad rotation")?,
+                        );
+                    ob.write("rotation_quaternion", Arg::Array(&[q.w, q.x, q.y, q.z]))?;
+                    ob.write(
+                        "parent_bone",
+                        Arg::Str(&rig.names[rig.ids.iter().position(|&j| j == p).unwrap()]),
+                    )?;
+                }
             }
         }
+        if options["disable_bone_shape"] != true && !skeletons.is_empty() {
+            motion::display(engine, &skeletons)?;
+        }
+        let anim = motion::animate(&input, &objects, &mesh_objects, &skeletons, scene, &mats);
+        scene.frame_set(frame, sub)?;
+        anim?;
+        let selected = names.iter().collect::<HashSet<_>>();
+        for ob in ctx.ptr("view_layer")?.ptr("objects")?.items()? {
+            ob.exec(
+                "select_set",
+                &[Arg::Bool(selected.contains(&ob.string("name")?))],
+            )?;
+        }
+        if let Some(active) = objects.iter().flatten().next() {
+            ctx.ptr("view_layer")?
+                .ptr("objects")?
+                .set_ptr("active", Some(*active))?;
+        }
+        engine.depsgraph_update().map_err(|e| e.message)?;
+        Ok(
+            json!({"path":path,"link":false,"override":false,"loaded_count":names.len(),"datablocks":{"objects":names},"libraries":[],"shadowed":[]}),
+        )
+    })();
+    if result.is_err() {
+        for (collection, before) in existing {
+            for item in collection.items()? {
+                if !before.contains(&item.0.to_bits()) {
+                    collection.exec("remove", &[Arg::Ptr(item), Arg::Bool(true)])?;
+                }
+            }
+        }
+        scene.frame_set(frame, sub)?;
+        engine.depsgraph_update().map_err(|e| e.message)?;
+        layer.set_ptr("active", active)?;
+        for ob in selected {
+            ob.exec("select_set", &[Arg::Bool(true)])?;
+        }
     }
-    if options["disable_bone_shape"] != true && !skeletons.is_empty() {
-        motion::display(engine, &skeletons)?;
-    }
-    let anim = motion::animate(&input, &objects, &mesh_objects, &skeletons, scene);
-    scene.frame_set(frame, sub)?;
-    anim?;
-    let selected = names.iter().collect::<HashSet<_>>();
-    for ob in ctx.ptr("view_layer")?.ptr("objects")?.items()? {
-        ob.exec(
-            "select_set",
-            &[Arg::Bool(selected.contains(&ob.string("name")?))],
-        )?;
-    }
-    if let Some(active) = objects.iter().flatten().next() {
-        ctx.ptr("view_layer")?
-            .ptr("objects")?
-            .set_ptr("active", Some(*active))?;
-    }
-    engine.depsgraph_update().map_err(|e| e.message)?;
-    Ok(
-        json!({"path":path,"link":false,"override":false,"loaded_count":names.len(),"datablocks":{"objects":names},"libraries":[],"shadowed":[]}),
-    )
+    result
 }

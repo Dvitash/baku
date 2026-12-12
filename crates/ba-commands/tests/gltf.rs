@@ -241,6 +241,27 @@ fn gltf_scenes() {
             }
         }
     }
+    // Fail after creating an object, a material and a mesh. Check the
+    // original IDs directly, outside script.run's own undo mechanism.
+    let inspect = |ctx: &mut CommandContext<'_>| {
+        let code = "return [D.objects.length,D.materials.length,D.meshes.length,C.active_object?.name,C.scene.frame_current];";
+        script::handle_run(ctx, &json!({"code":code})).unwrap()["result"].clone()
+    };
+    let before = inspect(&mut ctx);
+    let bad = dir.join("malformed.gltf");
+    for file in [
+        json!({"asset":{"version":"2.0"},"nodes":[{"name":"Partial"},{"mesh":0}],"materials":[{"name":"Partial"}],"meshes":[{"primitives":[{"attributes":{"POSITION":42}}]}]}),
+        json!({"asset":{"version":"2.0"},"extensionsRequired":["EXT_unknown"],"extensionsUsed":["EXT_unknown"]}),
+        json!({"asset":{"version":"2.0"},"nodes":[{"children":[0]}]}),
+    ] {
+        std::fs::write(&bad, serde_json::to_vec(&file).unwrap()).unwrap();
+        asset::handle_import(&mut ctx, &json!({"path":bad})).unwrap_err();
+        assert_eq!(inspect(&mut ctx), before);
+    }
+    std::fs::remove_file(&bad).unwrap();
+    assert!(
+        asset::handle_import(&mut ctx, &json!({"path":dir.join("hierarchy.native.glb")})).is_ok()
+    );
     if oracle.is_none() {
         std::fs::remove_dir_all(dir).unwrap();
     }

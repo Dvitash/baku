@@ -27,6 +27,8 @@ const IMAGE_EXTENSIONS: [&str; 6] = ["png", "jpg", "jpeg", "webp", "ktx2", "tif"
 /// A glTF 2.0 document under construction.
 pub struct Doc {
     pub material_start: usize,
+    pub material_offsets: HashMap<String, usize>,
+    pub animation_times: HashMap<Vec<u32>, usize>,
     pub material_tree: Option<super::R>,
     pub tile: Option<i32>,
     pub uv_names: Vec<String>,
@@ -63,6 +65,8 @@ impl Doc {
     pub fn new() -> Self {
         Self {
             material_start: 0,
+            animation_times: HashMap::new(),
+            material_offsets: HashMap::new(),
             material_tree: None,
             tile: None,
             uv_names: vec![],
@@ -864,6 +868,11 @@ fn order_resources(root: &mut Value, images: &mut BTreeMap<usize, (String, Vec<u
     for m in root["materials"].as_array().into_iter().flatten() {
         if m["extensions"].get("KHR_materials_unlit").is_some() {
             order.push("KHR_materials_unlit");
+            if m.pointer("/pbrMetallicRoughness/baseColorTexture/extensions/KHR_texture_transform")
+                .is_some()
+            {
+                order.push("KHR_texture_transform");
+            }
             continue;
         }
         for ext in [
@@ -887,7 +896,9 @@ fn order_resources(root: &mut Value, images: &mut BTreeMap<usize, (String, Vec<u
             {
                 order.push("KHR_texture_transform");
             }
-            if !fields.is_null()
+            if ext == "KHR_materials_iridescence"
+                && m["extensions"]["KHR_materials_dispersion"].is_object()
+                || !fields.is_null()
                 || matches!(
                     ext,
                     "KHR_materials_clearcoat"
@@ -901,11 +912,23 @@ fn order_resources(root: &mut Value, images: &mut BTreeMap<usize, (String, Vec<u
                 order.push(ext);
             }
         }
-        if m.to_string().contains("\"KHR_texture_transform\"") {
+        if [
+            "/normalTexture",
+            "/occlusionTexture",
+            "/emissiveTexture",
+            "/pbrMetallicRoughness/baseColorTexture",
+            "/pbrMetallicRoughness/metallicRoughnessTexture",
+        ]
+        .iter()
+        .any(|path| {
+            m.pointer(path)
+                .is_some_and(|v| v["extensions"]["KHR_texture_transform"].is_object())
+        }) {
             order.push("KHR_texture_transform");
         }
     }
     if let Some(used) = root.get_mut("extensionsUsed").and_then(Value::as_array_mut) {
+        used.sort_by_key(|ext| ext == "KHR_animation_pointer");
         let mut found: Vec<_> = used
             .iter()
             .filter(|v| order.iter().any(|&s| s == *v))
@@ -939,10 +962,11 @@ fn order_resources(root: &mut Value, images: &mut BTreeMap<usize, (String, Vec<u
                 "/pbrMetallicRoughness/baseColorTexture",
                 "/pbrMetallicRoughness/metallicRoughnessTexture",
             ] {
-                if let Some(info) = mat.pointer_mut(pointer) {
-                    if let Some(id) = info.get_mut("index") {
-                        remap(id, &mut textures);
-                    }
+                if let Some(id) = mat
+                    .pointer_mut(pointer)
+                    .and_then(|info| info.get_mut("index"))
+                {
+                    remap(id, &mut textures);
                 }
             }
         }

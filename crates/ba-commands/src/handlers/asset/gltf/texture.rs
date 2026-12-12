@@ -274,6 +274,14 @@ fn image_index(doc: &mut Doc, image: &R, channels: Channels) -> Result<usize> {
     doc.image(&key, mime, bytes)
 }
 
+fn packed_source_jpeg(image: &R) -> Result<bool> {
+    Ok(image.opt("packed_file")?.is_some()
+        && image
+            .string("filepath")?
+            .to_ascii_lowercase()
+            .ends_with(".jpg"))
+}
+
 fn gather(image: &R, channels: Channels) -> Result<(&'static str, Vec<u8>)> {
     let name = image.string("name")?;
     let source = image.string("source")?;
@@ -313,6 +321,20 @@ fn gather(image: &R, channels: Channels) -> Result<(&'static str, Vec<u8>)> {
         None => pixel_rgba(image, channels)?,
     };
     let packed = pack(&rgba, channels);
+    if (image.string("file_format")? == "JPEG" || packed_source_jpeg(image)?) && !channels.rewrite()
+    {
+        let rgb = packed
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .flat_map(|p| [p[0], p[1], p[2]])
+            .collect::<Vec<_>>();
+        let mut jpeg = vec![];
+        image::codecs::jpeg::JpegEncoder::new_with_quality(&mut jpeg, 75)
+            .encode(&rgb, width, height, image::ExtendedColorType::Rgb8)
+            .map_err(|e| e.to_string())?;
+        return Ok(("image/jpeg", jpeg));
+    }
     Ok(("image/png", encode_png(width, height, &packed)?))
 }
 
@@ -626,7 +648,7 @@ fn transform(doc: &mut Doc, node: &R) -> Result<Option<Value>> {
     if factors.iter().any(|&value| value != 1.0) {
         transform.insert("scale".into(), json!(factors));
     }
-    if transform.is_empty() {
+    if transform.is_empty() && !doc.opt("export_pointer_animation", false) {
         return Ok(None);
     }
     doc.extension("KHR_texture_transform");

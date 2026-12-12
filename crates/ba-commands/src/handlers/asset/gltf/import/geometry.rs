@@ -208,6 +208,7 @@ fn layer_name(base: &str, i: usize) -> String {
         format!("{base}.{i:03}")
     }
 }
+#[allow(clippy::too_many_arguments)]
 pub(super) fn populate(
     engine: &BlenderEngine,
     input: &Input,
@@ -225,6 +226,57 @@ pub(super) fn populate(
         mesh,
         !has_variants && options["import_merge_material_slots"] != false,
     )?;
+    if let Some(skin) = skin {
+        let mut matrices = vec![glam::Mat4::ZERO; geo.positions.len() / 3];
+        let mut totals = vec![0.; matrices.len()];
+        for set in 0..geo.fields.len() {
+            let Some(j) = geo.fields.get(&format!("JOINTS_{set}")) else {
+                break;
+            };
+            let w = geo
+                .fields
+                .get(&format!("WEIGHTS_{set}"))
+                .ok_or("missing WEIGHTS")?;
+            if j.width != 4
+                || w.width != 4
+                || j.values.len() != matrices.len() * 4
+                || w.values.len() != j.values.len()
+            {
+                return Err("invalid skin attributes".into());
+            }
+            for (i, (&joint, &weight)) in j.values.iter().zip(&w.values).enumerate() {
+                if weight > 0. {
+                    matrices[i / 4] +=
+                        *skin.deform.get(joint as usize).ok_or("invalid joint")? * weight;
+                    totals[i / 4] += weight;
+                }
+            }
+        }
+        for (i, m) in matrices.iter_mut().enumerate() {
+            if totals[i] <= 0. {
+                continue;
+            }
+            *m *= 1. / totals[i];
+            let p = &mut geo.positions[i * 3..i * 3 + 3];
+            p.copy_from_slice(&m.transform_point3(glam::Vec3::from_slice(p)).to_array());
+            if let Some(n) = geo.fields.get_mut("NORMAL")
+                && let Some(row) = n.values.get_mut(i * 3..i * 3 + 3)
+            {
+                row.copy_from_slice(
+                    &m.transform_vector3(glam::Vec3::from_slice(row))
+                        .normalize_or_zero()
+                        .to_array(),
+                );
+            }
+            for target in &mut geo.targets {
+                if let Some(row) = target.get_mut(i * 3..i * 3 + 3) {
+                    row.copy_from_slice(
+                        &m.transform_vector3(glam::Vec3::from_slice(row)).to_array(),
+                    );
+                }
+            }
+        }
+    }
     if has_variants {
         super::super::variants::import(&input.root, mesh, data, materials)?;
     }

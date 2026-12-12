@@ -23,29 +23,53 @@ pub(super) fn read(input: &Input) -> Result<Vec<R>> {
     let Some(materials) = input.root.get("materials").and_then(Value::as_array) else {
         return Ok(vec![]);
     };
+    let mut color_materials = std::collections::HashSet::new();
+    for p in super::items(&input.root["meshes"])
+        .iter()
+        .flat_map(|m| super::items(&m["primitives"]))
+    {
+        if p["attributes"]["COLOR_0"].is_number()
+            && let Some(i) = p["material"].as_u64()
+        {
+            color_materials.insert(i as usize);
+        }
+    }
+    let animated = super::items(&input.root["animations"])
+        .iter()
+        .flat_map(|a| super::items(&a["channels"]))
+        .filter_map(super::pointers::pointer)
+        .collect();
     let mut ctx = Ctx {
+        animated,
         vertex_color: false,
+        material_id: 0,
         input,
         images: HashMap::new(),
     };
     let mut out = Vec::with_capacity(materials.len());
     for (index, material) in materials.iter().enumerate() {
-        ctx.vertex_color = super::items(&input.root["meshes"])
-            .iter()
-            .flat_map(|m| super::items(&m["primitives"]))
-            .any(|p| p["material"] == index && p["attributes"]["COLOR_0"].is_number());
+        ctx.material_id = index;
+        ctx.vertex_color = color_materials.contains(&index);
         out.push(ctx.material(index, material)?);
     }
     Ok(out)
 }
 
 struct Ctx<'a> {
+    animated: std::collections::HashSet<&'a str>,
     vertex_color: bool,
+    material_id: usize,
     input: &'a Input,
     images: HashMap<usize, R>,
 }
 
 impl Ctx<'_> {
+    fn animated(&self, path: &str) -> bool {
+        !self.animated.is_empty()
+            && self
+                .animated
+                .contains(format!("/materials/{}/{path}", self.material_id).as_str())
+    }
     fn material(&mut self, index: usize, m: &Value) -> Result<R> {
         let name = m
             .get("name")
@@ -229,7 +253,7 @@ impl Ctx<'_> {
             "emissiveStrength",
             1.,
         );
-        if factor[0] == factor[1] && factor[1] == factor[2] {
+        if factor[0] == factor[1] && factor[1] == factor[2] && !self.animated("emissiveFactor") {
             value *= factor[0];
             factor = [1., 1., 1.];
         }
@@ -294,7 +318,7 @@ impl Ctx<'_> {
         }
 
         let mut color = color_socket;
-        if factor[..3] != [1., 1., 1.] {
+        if factor[..3] != [1., 1., 1.] || self.animated("pbrMetallicRoughness/baseColorFactor") {
             let mix = mix_node(tree)?;
             link(tree, color, out_at(mix, 2)?)?;
             set_num(inp(mix, "Factor")?, 1.)?;
@@ -401,7 +425,7 @@ impl Ctx<'_> {
             return Ok(());
         };
         let strength = num(info, "strength", 1.);
-        if strength != 1. {
+        if strength != 1. || self.animated("occlusionTexture/strength") {
             let mix = mix_node(tree)?;
             mix.write("blend_type", Arg::Str("MIX"))?;
             link(tree, socket, out_at(mix, 2)?)?;
@@ -614,7 +638,7 @@ impl Ctx<'_> {
         let min_socket = settings.and_then(|s| inp_at(s, 4).ok());
         let max_socket = inp(principled, "Thin Film Thickness")?;
         let factor = num(e, "iridescenceFactor", 0.);
-        let max = num(e, "iridescenceThickness", 400.);
+        let max = num(e, "iridescenceThicknessMaximum", 400.);
         let min = num(e, "iridescenceThicknessMinimum", 100.);
         set_num(
             inp(principled, "Thin Film IOR")?,
@@ -706,7 +730,7 @@ impl Ctx<'_> {
             return set_rgba(target, [factor[0], factor[1], factor[2], 1.]);
         }
         let mut socket = target;
-        if factor != [1., 1., 1.] {
+        if factor != [1., 1., 1.] || label == "Emissive" && self.animated("emissiveFactor") {
             let mix = mix_node(tree)?;
             link(tree, socket, out_at(mix, 2)?)?;
             set_num(inp(mix, "Factor")?, 1.)?;
@@ -758,9 +782,13 @@ impl Ctx<'_> {
             let image = self.image(source as usize)?;
             tex.write("image", Arg::Ptr(image))?;
             if data {
+                let format = image.string("file_format")?;
                 image
                     .ptr("colorspace_settings")?
                     .write("is_data", Arg::Bool(true))?;
+                if format == "JPEG" {
+                    image.write("file_format", Arg::Str("JPEG"))?;
+                }
             }
         }
 
@@ -880,7 +908,7 @@ impl Ctx<'_> {
                 Some(std::path::Path::new(uri).file_stem()?.to_str()?.to_owned())
             })
             .unwrap_or_else(|| format!("Image_{index}"));
-        let bytes = self.input.image(index).unwrap_or_default();
+        let bytes = self.input.image(index)?;
         let (width, height, pixels) = if bytes.starts_with(b"\xABKTX 20\xBB") {
             super::super::ktx::decode(&bytes)?
         } else {
@@ -895,7 +923,7 @@ impl Ctx<'_> {
                     // glTF stores rows top-down, Blender bottom-up.
                     for y in (0..height).rev() {
                         let start = y as usize * row;
-                        for pixel in image.as_raw()[start..start + row].chunks_exact(4) {
+                        for pixel in image.as_raw()[start..start + row].as_chunks::<4>().0 {
                             pixels.extend([
                                 pixel[0] as f32 / 255.,
                                 pixel[1] as f32 / 255.,
@@ -906,7 +934,7 @@ impl Ctx<'_> {
                     }
                     (width, height, pixels)
                 }
-                None => (1, 1, vec![0.5, 0.5, 0.5, 1.]),
+                None => return Err(format!("invalid or unsupported image {index}")),
             }
         };
         let image = R::data()?.ptr("images")?.make(
@@ -921,6 +949,11 @@ impl Ctx<'_> {
         image.write("alpha_mode", Arg::Str("CHANNEL_PACKED"))?;
         image.set_pixels(&pixels)?;
         image.exec("pack", &[])?;
+        if bytes.starts_with(&[0xff, 0xd8]) {
+            image.write("file_format", Arg::Str("JPEG"))?;
+            let filename = format!("//{}.jpg", name.replace(['/', '\\'], "_"));
+            image.write("filepath_raw", Arg::Str(&filename))?;
+        }
         self.images.insert(index, image);
         Ok(image)
     }
@@ -1077,9 +1110,7 @@ fn settings_node(tree: R) -> Option<R> {
                     )
                     .or_else(|_| interface.make("new_socket", &[Arg::Str(name)]))
                     .ok()?;
-                socket
-                    .write("default_value", Arg::Num(default as f64))
-                    .ok()?;
+                socket.write("default_value", Arg::Num(default)).ok()?;
             }
             let nodes = group.ptr("nodes").ok()?;
             nodes.make("new", &[Arg::Str("NodeGroupOutput")]).ok()?;

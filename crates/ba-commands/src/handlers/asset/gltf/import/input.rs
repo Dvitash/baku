@@ -255,6 +255,43 @@ impl Input {
         if root["asset"]["version"] != "2.0" {
             return Err("expected glTF asset.version 2.0".into());
         }
+        if let Some(required) = root.get("extensionsRequired") {
+            for value in required.as_array().ok_or("invalid extensionsRequired")? {
+                if !root["extensionsUsed"]
+                    .as_array()
+                    .is_some_and(|used| used.contains(value))
+                {
+                    return Err(format!("required extension {value} not in extensionsUsed"));
+                }
+                match value.as_str().ok_or("invalid required extension name")? {
+                    "KHR_materials_pbrSpecularGlossiness"
+                    | "KHR_lights_punctual"
+                    | "KHR_materials_unlit"
+                    | "KHR_texture_transform"
+                    | "KHR_materials_clearcoat"
+                    | "KHR_mesh_quantization"
+                    | "EXT_meshopt_compression"
+                    | "KHR_meshopt_compression"
+                    | "EXT_mesh_gpu_instancing"
+                    | "KHR_draco_mesh_compression"
+                    | "KHR_materials_variants"
+                    | "KHR_materials_emissive_strength"
+                    | "KHR_materials_transmission"
+                    | "KHR_materials_specular"
+                    | "KHR_materials_sheen"
+                    | "KHR_materials_ior"
+                    | "KHR_animation_pointer"
+                    | "KHR_materials_volume"
+                    | "EXT_texture_webp"
+                    | "KHR_texture_basisu"
+                    | "KHR_materials_anisotropy"
+                    | "KHR_materials_dispersion"
+                    | "KHR_materials_iridescence"
+                    | "KHR_gaussian_splatting" => (),
+                    other => return Err(format!("unsupported required extension: {other}")),
+                }
+            }
+        }
         let dir = path
             .parent()
             .filter(|parent| !parent.as_os_str().is_empty())
@@ -915,7 +952,7 @@ fn glb(data: &[u8]) -> Result<(Value, Option<(usize, usize)>)> {
     while position < length {
         let chunk_length = u32_at(data, position)? as usize;
         let kind = u32_at(data, position + 4)?;
-        if chunk_length % 4 != 0 {
+        if !chunk_length.is_multiple_of(4) {
             return Err(format!(
                 "the GLB chunk length {chunk_length} is not a multiple of four"
             ));
@@ -1064,7 +1101,7 @@ fn decode_stream(
         } else {
             meshopt::decode_index_sequence(&mut values, count, source, source.len())?;
         }
-        for (chunk, value) in out.chunks_exact_mut(2).zip(values) {
+        for (chunk, value) in out.as_chunks_mut::<2>().0.iter_mut().zip(values) {
             chunk.copy_from_slice(&value.to_le_bytes());
         }
     } else {
@@ -1074,7 +1111,7 @@ fn decode_stream(
         } else {
             meshopt::decode_index_sequence(&mut values, count, source, source.len())?;
         }
-        for (chunk, value) in out.chunks_exact_mut(4).zip(values) {
+        for (chunk, value) in out.as_chunks_mut::<4>().0.iter_mut().zip(values) {
             chunk.copy_from_slice(&value.to_le_bytes());
         }
     }

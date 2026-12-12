@@ -8,8 +8,8 @@
 //! grid, and `export_anim_slide_to_zero` shifts clips as the add-on does. Optimization keeps the
 //! first and last key of a constant channel; channels that an action does not key are dropped for
 //! objects but kept for bones and morphs according to the add-on's keep options. Interpolation is
-//! STEP for constant two-key channels and for curves whose first key is constant. Quaternion
-//! samples are made sign-continuous so linear interpolation never takes the long way round.
+//! STEP for constant two-key channels and for curves whose first key is constant. Sampled
+//! rotations follow Blender’s matrix-to-quaternion sign convention.
 //!
 //! Limitations: the shim cannot write pose bone matrices, so bones that an action does not key
 //! keep the pose left by the previously sampled action (`reset_pose_bones` is not reproduced),
@@ -162,7 +162,10 @@ pub(super) fn write(
     }
 
     let options = Options::read(doc);
-    if !matches!(options.animation_mode.as_str(), "ACTIONS" | "BROADCAST") {
+    if !matches!(
+        options.animation_mode.as_str(),
+        "ACTIONS" | "BROADCAST" | "SCENE" | "NLA_TRACKS"
+    ) {
         doc.warnings.push(format!(
             "animation mode '{}' is not supported; exporting actions instead",
             options.animation_mode
@@ -234,15 +237,25 @@ pub(super) fn write(
             driven,
             bone: bone_parent(object, objects)?,
         };
-        let channels = sample(engine, sampling)?;
+        let mut channels = sample(engine, sampling)?;
+        if options.animation_mode == "SCENE" && object.joints.is_empty() && !options.keep_object {
+            channels.retain(|c| c.path == Path::Weights || !is_constant(&c.values, c.path.width()));
+        }
         if channels.is_empty() {
             continue;
         }
-        let at = match clips.iter().position(|clip| clip.name == plan.name) {
+        let name = if options.animation_mode == "SCENE"
+            && doc.opt("export_anim_scene_split_object", true)
+        {
+            object.name.clone()
+        } else {
+            plan.name.clone()
+        };
+        let at = match clips.iter().position(|clip| clip.name == name) {
             Some(at) => at,
             None => {
                 clips.push(Clip {
-                    name: plan.name.clone(),
+                    name,
                     channels: Vec::new(),
                     seen: HashSet::new(),
                 });
@@ -823,7 +836,12 @@ fn sample(engine: &BlenderEngine, sampling: Sampling<'_>) -> Result<Vec<Channel>
             Target::Object => {
                 let mut matrix = local(object.ob, object.parent)?;
                 if let Some(bone) = &bone_pose {
-                    matrix = (AXIS * bone.matrix("matrix")?).inverse() * matrix;
+                    let rig = object.parent.ok_or("bone parent without armature")?;
+                    let world = product(rig.matrix("matrix_world")?, bone.matrix("matrix")?);
+                    matrix = super::yup(product(
+                        inverse(product(world, AXIS)),
+                        object.ob.matrix("matrix_world")?,
+                    ));
                 }
                 let (translation, mut rotation, scale) = decompose(matrix);
                 // Blender swizzles object quaternions (x,z,-y,w) after
@@ -1246,6 +1264,7 @@ impl Pose {
                 None => (AXIS * joint.rest, product(inverse(joint.rest), *pose)),
             };
             let (t, r, scale) = decompose(delta);
+            let scale = decompose(product(rest, Mat4::from_scale(scale))).2;
             let translation = product(rest, Mat4::from_translation(t)).w_axis.truncate();
             let rotation = decompose(product(rest, Mat4::from_quat(r))).1;
             builder.add(
@@ -1338,7 +1357,13 @@ impl Builder {
                 ));
             }
             if pending.path == Path::Rotation {
-                continuous(&mut pending.values, width);
+                for q in pending.values.as_chunks_mut::<4>().0 {
+                    if q[3] < 0. {
+                        for x in q {
+                            *x = -*x;
+                        }
+                    }
+                }
             }
             let constant = is_constant(&pending.values, width);
             let state = pending.state;
@@ -1402,23 +1427,6 @@ impl Builder {
     }
 }
 
-/// Makes consecutive quaternions take the shorter arc.
-fn continuous(values: &mut [f32], width: usize) {
-    let mut previous = 0;
-    for sample in 1..values.len() / width {
-        let at = sample * width;
-        let dot: f32 = (0..width)
-            .map(|component| values[previous + component] * values[at + component])
-            .sum();
-        if dot < 0.0 {
-            for component in 0..width {
-                values[at + component] = -values[at + component];
-            }
-        }
-        previous = at;
-    }
-}
-
 fn is_constant(values: &[f32], width: usize) -> bool {
     (0..width).all(|component| {
         let mut low = f32::INFINITY;
@@ -1434,13 +1442,12 @@ fn is_constant(values: &[f32], width: usize) -> bool {
 /// Packs a clip's accessors and appends the animation.
 #[derive(Default)]
 struct Accessors {
-    inputs: HashMap<Vec<u32>, usize>,
     outputs: HashMap<(&'static str, Vec<u32>), usize>,
 }
 fn push_animation(doc: &mut Doc, clip: Clip, cache: &mut Accessors) -> Result<()> {
     let mut samplers: Vec<Value> = Vec::with_capacity(clip.channels.len());
     let mut channels: Vec<Value> = Vec::with_capacity(clip.channels.len());
-    let Accessors { inputs, outputs } = cache;
+    let outputs = &mut cache.outputs;
     let mut emitted = HashSet::new();
     for channel in clip.channels {
         let key = channel
@@ -1448,11 +1455,11 @@ fn push_animation(doc: &mut Doc, clip: Clip, cache: &mut Accessors) -> Result<()
             .iter()
             .map(|v| v.to_bits())
             .collect::<Vec<_>>();
-        let input = match inputs.get(&key) {
+        let input = match doc.animation_times.get(&key) {
             Some(&i) => i,
             None => {
                 let i = doc.floats("SCALAR", &channel.times, true, false)?;
-                inputs.insert(key, i);
+                doc.animation_times.insert(key, i);
                 i
             }
         };
@@ -1482,7 +1489,13 @@ fn push_animation(doc: &mut Doc, clip: Clip, cache: &mut Accessors) -> Result<()
         if channel.pointer.is_none() && !emitted.insert((channel.node, channel.path.key())) {
             continue;
         }
-        let target = if let Some(pointer) = channel.pointer {
+        let pointer = channel.pointer.or_else(|| {
+            (doc.opt("export_pointer_animation", false)
+                && doc.opt("export_convert_animation_pointer", false))
+            .then(|| format!("/nodes/{}/{}", channel.node, channel.path.gltf()))
+        });
+        let target = if let Some(pointer) = pointer {
+            doc.extension("KHR_animation_pointer");
             json!({"path":"pointer","extensions":{"KHR_animation_pointer":{"pointer":pointer}}})
         } else {
             json!({"node":channel.node,"path":channel.path.gltf()})

@@ -199,6 +199,26 @@ fn gather(
         .collect::<Result<HashMap<_, _>>>()?;
     candidates
         .sort_by(|a, b| skin::natural(&names_by_id[&a.0.to_bits()], &names_by_id[&b.0.to_bits()]));
+    // Serialize mesh and material resources on first use in the scene
+    // hierarchy. Children follow the same natural order as scene roots.
+    let mut children: HashMap<String, Vec<R>> = HashMap::new();
+    let mut roots = vec![];
+    for ob in candidates.drain(..) {
+        if let Some(parent) = ob.opt("parent")?
+            && names_by_id.contains_key(&parent.0.to_bits())
+        {
+            children.entry(parent.string("name")?).or_default().push(ob);
+        } else {
+            roots.push(ob);
+        }
+    }
+    roots.reverse();
+    while let Some(ob) = roots.pop() {
+        candidates.push(ob);
+        if let Some(ch) = children.remove(&names_by_id[&ob.0.to_bits()]) {
+            roots.extend(ch.into_iter().rev());
+        }
+    }
     let mut bone_shapes = std::collections::HashSet::new();
     for ob in &candidates {
         if ob.string("type")? == "ARMATURE"
@@ -276,7 +296,23 @@ fn gather(
             let bone = ob.string("parent_bone")?;
             if let Some(joint) = objects[p].joints.iter().find(|j| j.name == bone) {
                 parent_node = Some(joint.node);
-                transform = (AXIS * joint.rest).inverse() * transform;
+                let rig = objects[p].ob;
+                let pose = rig
+                    .ptr("pose")?
+                    .ptr("bones")?
+                    .named(&bone)?
+                    .ok_or("missing bone parent")?;
+                let pose_world = skin::product(rig.matrix("matrix_world")?, pose.matrix("matrix")?);
+                let rest_world =
+                    skin::product(skin::product(rig.matrix("matrix_world")?, joint.rest), AXIS);
+                let delta = skin::product(
+                    skin::inverse(skin::product(pose_world, AXIS)),
+                    ob.matrix("matrix_world")?,
+                );
+                transform = yup(skin::product(
+                    skin::inverse(rest_world),
+                    skin::product(rest_world, delta),
+                ));
             }
         }
         match ob.string("type")?.as_str() {
@@ -340,7 +376,20 @@ fn gather(
             "CAMERA" | "LIGHT" => camera::write(&mut doc, ob, node, scene)?,
             _ => {}
         }
-        trs(&mut doc.root["nodes"][node], transform);
+        let n = &mut doc.root["nodes"][node];
+        trs(n, transform);
+        if ob.string("parent_type")? == "BONE" {
+            let (_, _, scale) = decompose(transform);
+            if scale != Vec3::ONE {
+                n["scale"] = json!(scale.to_array());
+            }
+        } else if let Some(q) = n.get_mut("rotation").and_then(Value::as_array_mut) {
+            for v in &mut q[..3] {
+                if v.as_f64().is_some_and(|x| x.abs() <= 2e-6) {
+                    *v = json!(0);
+                }
+            }
+        }
         attach(&mut doc, parent_node, node);
     }
     // Object children precede root bones in Blender's object hierarchy.

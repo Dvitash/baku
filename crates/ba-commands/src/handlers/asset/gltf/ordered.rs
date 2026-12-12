@@ -59,6 +59,12 @@ impl Serialize for Ordered<'_> {
                         "anisotropyRotation",
                         "anisotropyTexture",
                     ],
+                    "KHR_materials_specular" => &[
+                        "specularFactor",
+                        "specularTexture",
+                        "specularColorFactor",
+                        "specularColorTexture",
+                    ],
                     "KHR_materials_iridescence" => &[
                         "iridescenceIor",
                         "iridescenceFactor",
@@ -108,7 +114,8 @@ impl Serialize for Ordered<'_> {
                 out.end()
             }
             Value::Number(number)
-                if number.is_f64()
+                if !matches!(self.1, "specularColorFactor" | "sheenColorFactor")
+                    && number.is_f64()
                     && number
                         .as_f64()
                         .is_some_and(|x| x.fract() == 0. && x.abs() < i64::MAX as f64) =>

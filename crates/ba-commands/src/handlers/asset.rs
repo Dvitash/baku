@@ -581,6 +581,8 @@ pub fn handle_import(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Val
             format!("glTF file not found: {}", path.display()),
         ));
     }
+    bool_param(params, "import_point_as_pointcloud", false)?;
+    bool_param(params, "import_merge_material_slots", true)?;
     let mut result = import_gltf(ctx.engine, &path, params).map_err(|message| {
         CommandError::new(
             ErrorCode::BlenderError,
