@@ -534,22 +534,12 @@ fn a_rolled_back_run_names_the_files_it_saved() {
     });
 }
 
-/// A script error without a line doesn't promise one in its hint; the byte limit (its own
-/// kind) names its value and hints at max_heap_mb.
+/// A script error without a line doesn't promise one in its hint: the byte limit (its own kind,
+/// without a line) names its value and the setting that raises it, and has no hint.
 #[test]
 fn errors_without_a_line_promise_none() {
     shared_engine(|eng| {
         let mut s = Session::new(eng);
-        let keep = "const keep = []; for (let i = 0; i < 2100000; i++) keep.push([i, i + 1, i + 2]); return keep.length;";
-        let err = s
-            .call("script.run", json!({"code": keep, "max_heap_mb": 16000}))
-            .unwrap_err();
-        assert_eq!(err.code, ba_protocol::ErrorCode::ScriptError, "{err:?}");
-        let details = err.details.clone().unwrap_or_default();
-        assert!(details.get("line").is_none(), "{err:?}");
-        let hint = err.to_body().fix_hint.unwrap_or_default();
-        assert!(!hint.contains("line and column"), "{err:?}");
-
         let small =
             "const keep = []; for (let i = 0; i < 500000; i++) keep.push([i]); return keep.length;";
         let err = s
@@ -561,9 +551,12 @@ fn errors_without_a_line_promise_none() {
             "{err:?}"
         );
         assert!(err.message.contains("8388608 bytes"), "{err:?}");
-        let hint = err.to_body().fix_hint.unwrap_or_default();
-        assert!(hint.contains("max_heap_mb"), "{err:?}");
-        assert!(!hint.contains("line and column"), "{err:?}");
+        assert!(err.message.contains("raise max_heap_mb"), "{err:?}");
+        assert!(
+            err.details.as_ref().unwrap().get("line").is_none(),
+            "{err:?}"
+        );
+        assert_eq!(err.fix_hint, None, "{err:?}");
     });
 }
 
@@ -594,8 +587,13 @@ fn max_objects_raises_the_live_object_cap() {
             "{err:?}"
         );
         assert!(err.message.contains("live objects)"), "{err:?}");
+        assert!(err.message.contains("raise max_objects"), "{err:?}");
         let hint = err.to_body().fix_hint.unwrap_or_default();
-        assert!(hint.contains("max_objects"), "{err:?}");
+        assert!(hint.contains("bulk.mesh_upload"), "{err:?}");
+        assert!(
+            !hint.contains("max_objects"),
+            "one remedy names the setting: {err:?}"
+        );
     });
 }
 
@@ -613,13 +611,8 @@ fn max_strings_and_max_array_length_raise_their_caps() {
             "StringLimitExceeded",
             "{err:?}"
         );
-        assert!(
-            err.to_body()
-                .fix_hint
-                .unwrap_or_default()
-                .contains("max_strings"),
-            "{err:?}"
-        );
+        assert!(err.message.contains("raise max_strings"), "{err:?}");
+        assert_eq!(err.fix_hint, None, "{err:?}");
         let out = s.ok(
             "script.run",
             json!({"code": strings, "max_heap_mb": 4096, "max_strings": 6000000}),
@@ -633,5 +626,96 @@ fn max_strings_and_max_array_length_raise_their_caps() {
             json!({"code": typed, "max_array_length": 20000000}),
         );
         assert_eq!(out["result"], json!(16000000), "{out}");
+    });
+}
+
+/// A limit stop's message names the script.run setting that raises it: max_objects, max_strings,
+/// max_heap_mb.
+#[test]
+fn limit_errors_name_the_setting_that_raises_them() {
+    shared_engine(|eng| {
+        let mut s = Session::new(eng);
+        for (code, params, kind, remedy) in [
+            (
+                "const keep = []; for (;;) keep.push([1]);",
+                json!({"max_objects": 10000}),
+                "ObjectLimitExceeded",
+                "raise max_objects.",
+            ),
+            (
+                "const keep = []; for (let i = 0; ; i++) keep.push('s' + i);",
+                json!({"max_strings": 10000}),
+                "StringLimitExceeded",
+                "raise max_strings.",
+            ),
+            (
+                "const keep = []; for (let i = 0; ; i++) keep.push([i, 'x'.repeat(100)]);",
+                json!({"max_heap_mb": 8}),
+                "MemoryLimitExceeded",
+                "raise max_heap_mb.",
+            ),
+        ] {
+            let mut params = params;
+            params["code"] = json!(code);
+            let err = s.call("script.run", params).unwrap_err();
+            assert_eq!(err.details.as_ref().unwrap()["kind"], kind, "{err:?}");
+            assert!(err.message.contains(remedy), "{kind}: {err:?}");
+        }
+    });
+}
+
+/// An object or string limit stop is located: the error names the line and column it happened at.
+#[test]
+fn a_limit_stop_names_its_line_and_column() {
+    shared_engine(|eng| {
+        let mut s = Session::new(eng);
+        let err = s
+            .call(
+                "script.run",
+                json!({"code": "const keep = [];\nfor (;;)\n  keep.push([1]);\n", "max_objects": 10000}),
+            )
+            .unwrap_err();
+        let details = err.details.clone().unwrap_or_default();
+        assert_eq!(details["kind"], "ObjectLimitExceeded", "{err:?}");
+        assert_eq!(
+            (details["line"].clone(), details["column"].clone()),
+            (json!(3), json!(13)),
+            "{err:?}"
+        );
+        assert!(err.message.starts_with("<program>:3:13: "), "{err:?}");
+    });
+}
+
+/// A result over 4 MiB (the old shared output cap) comes back whole in result_file, as a value;
+/// over max_result_mb the run fails, naming it.
+#[test]
+fn a_result_over_4_mib_comes_back_whole_in_its_file() {
+    shared_engine(|eng| {
+        let mut s = Session::new(eng);
+        let code = "return Array.from({length: 1000000}, (_, i) => i);";
+        let out = s.ok("script.run", json!({"code": code}));
+        assert_eq!(out["result"], Value::Null, "{out}");
+        assert_eq!(out["truncated"], json!(false), "{out}");
+        let bytes = out["result_bytes"].as_u64().unwrap();
+        assert!(bytes > 4 << 20, "{out}");
+        let text = std::fs::read_to_string(out["result_file"].as_str().unwrap()).unwrap();
+        let result: Value = serde_json::from_str(&text).unwrap();
+        let items = result
+            .as_array()
+            .expect("the result is an array, not a string");
+        assert_eq!(
+            (items.len(), items[999999].clone()),
+            (1000000, json!(999999))
+        );
+
+        let err = s
+            .call("script.run", json!({"code": code, "max_result_mb": 1}))
+            .unwrap_err();
+        assert_eq!(
+            err.details.as_ref().unwrap()["kind"],
+            "ResultLimitExceeded",
+            "{err:?}"
+        );
+        assert!(err.message.contains("raise max_result_mb."), "{err:?}");
     });
 }

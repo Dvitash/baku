@@ -46,6 +46,13 @@ pub fn specs() -> Vec<CommandSpec> {
                     "default": 1024,
                     "description": "Cap on the program's reachable memory in MiB; the program stops when it is exceeded."
                 },
+                "max_result_mb": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 65536,
+                    "default": 64,
+                    "description": "Cap on the JSON of the program's result in MiB; a result over it fails the run. A result past 32 KiB comes back whole in result_file."
+                },
                 "max_objects": {
                     "type": "integer",
                     "minimum": 1,
@@ -71,7 +78,7 @@ pub fn specs() -> Vec<CommandSpec> {
                     "type": "integer",
                     "minimum": 1,
                     "default": 4194304,
-                    "description": "Cap on the bytes of logs and result kept; the rest is cut and truncated is set."
+                    "description": "Cap on the bytes of logs kept; the rest is cut and truncated is set."
                 },
                 "module_paths": {
                     "type": "array",
@@ -119,7 +126,7 @@ pub fn specs() -> Vec<CommandSpec> {
                 "result": {"description": "The program's return value or last expression as JSON; null when it returns nothing; null past 32 KiB, when result_file holds it."},
                 "result_file": {"type": "string", "description": "The JSON file in the session's scratch dir holding a result past 32 KiB."},
                 "result_bytes": {"type": "integer", "description": "result_file's size."},
-                "truncated": {"type": "boolean", "description": "Whether max_output_bytes cut the logs or result."},
+                "truncated": {"type": "boolean", "description": "Whether max_output_bytes cut the logs."},
                 "warnings": {"type": "array", "items": {"type": "string"}, "description": "Distinct command warnings, prefixed with the command; at most 20."},
                 "files": {"type": "array", "items": {"type": "string"}, "description": "Image, video and .blend paths the commands wrote or returned plus files fs.write wrote; at most 20 from commands."},
                 "previews": {"type": "array", "items": {"type": "string"}, "description": "The preview.path of each image the commands rendered (render.frame, render.contact_sheet), in call order: sized and encoded for a model. MCP attaches each as an image; on the CLI read these to look at the renders."},
