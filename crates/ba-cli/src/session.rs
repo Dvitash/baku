@@ -235,7 +235,9 @@ pub fn ensure_session_slow(paths: &Paths, name: &str) -> Result<Session, CliErro
     // The lock was already held: this call attached to a caller's live or booting worker
     // rather than starting one, so that caller's exit must not close it.
     if starting && let Some(token) = session.token.as_deref() {
-        let _ = mgr.mark_adopted(name, token);
+        // Nothing was sent yet: adoption is what keeps another caller's exit from closing
+        // this attached worker, so its failure is the caller's to see (and retry).
+        mgr.mark_adopted(name, token).map_err(map_sup_err)?;
     }
     Ok(session)
 }
@@ -252,7 +254,7 @@ pub fn ensure_session(paths: &Paths, name: &str, start: Start) -> Result<Session
         if !matches!(start, Start::AttachOnly(AttachReason::Shutdown))
             && let Some(token) = fast.token.as_deref()
         {
-            let _ = mgr.mark_adopted(name, token);
+            mgr.mark_adopted(name, token).map_err(map_sup_err)?;
         }
         return Ok(fast);
     }
@@ -314,22 +316,29 @@ fn stop_json(name: &str, outcome: &StopOutcome, how: StopWait) -> Value {
 }
 
 /// Explicit close tombstones the session's operation keys, so a retried open/reset key can
-/// never replay a scene from the generation that ended.
-pub fn tombstone(paths: &Paths, name: &str) {
-    let _ = receipt::close(&paths.runtime_root(), name);
+/// never replay a scene from the generation that ended. The receipt store locks internally,
+/// so this is called without a session lock held.
+pub fn tombstone(paths: &Paths, name: &str) -> Result<(), CliError> {
+    receipt::close(&paths.runtime_root(), name).map_err(|error| {
+        CliError::internal(format!(
+            "session '{name}' is closed, but its operation keys could not be tombstoned: {error}"
+        ))
+        .with_hint("A retried session.open/session.reset request_key may replay a scene from the closed session; use a new request_key.")
+        .with_details(json!({"session": name}))
+    })
 }
 
 pub fn stop_session(paths: &Paths, name: &str, how: StopWait) -> Result<Value, CliError> {
     let mgr = paths.manager();
     let outcome = mgr.stop_with(name, how.kill).map_err(map_sup_err)?;
-    tombstone(paths, name);
+    tombstone(paths, name)?;
     Ok(stop_json(name, &outcome, how))
 }
 
 pub fn stop_default_or_hint(paths: &Paths, how: StopWait) -> Result<Value, CliError> {
     let mgr = paths.manager();
     let outcome = mgr.stop_with("default", how.kill).map_err(map_sup_err)?;
-    tombstone(paths, "default");
+    tombstone(paths, "default")?;
     if outcome.was_running {
         return Ok(stop_json("default", &outcome, how));
     }
@@ -365,7 +374,7 @@ pub fn stop_all_sessions(paths: &Paths, how: StopWait) -> Result<Value, CliError
         let outcome = mgr
             .stop_with(&rec.session_id, how.kill)
             .map_err(map_sup_err)?;
-        tombstone(paths, &rec.session_id);
+        tombstone(paths, &rec.session_id)?;
         if outcome.stopped {
             stopped_count += 1;
         }
@@ -479,7 +488,7 @@ pub fn generated_error(name: &str) -> CliError {
     CliError::not_found(format!(
         "session '{name}' is not live: a generated id is attach-only and never starts a new scene"
     ))
-    .with_hint("Call session.list for the ids that exist, or open/reset a name of your own (e.g. ba --session shot04 session.reset).")
+    .with_hint("Run ba session.list for the ids that exist, or open/reset a name of your own (e.g. ba --session shot04 session.reset).")
     .with_details(json!({"session": name}))
     .with_retryable(false)
 }
@@ -503,7 +512,7 @@ pub fn attach_error(name: &str, reason: AttachReason) -> CliError {
         AttachReason::Jobs => CliError::not_found(format!(
             "session '{name}' is not live; job.* calls never start a session"
         ))
-        .with_hint("Call session.list; a job's result lives with the session that ran it.")
+        .with_hint("Run ba session.list; a job's result lives with the session that ran it.")
         .with_details(json!({"session": name})),
     };
     error.with_retryable(false)
@@ -572,8 +581,8 @@ fn call_logical(
     ba_mcp::logical_call(options, command, params.clone(), key).map_err(client_error)
 }
 
-/// `ba session.list`: this runtime root's logical view, live and pending, without starting or
-/// pinging any session. `ba daemon list` stays the physical diagnostic view.
+/// `ba session.list`: this runtime root's logical view (running, starting and pending),
+/// without starting or pinging any session. `ba daemon list` stays the physical view.
 pub fn list_logical(globals: &Globals) -> Result<Value, CliError> {
     if let Some(socket) = &globals.socket {
         let options = SessionClientOptions {

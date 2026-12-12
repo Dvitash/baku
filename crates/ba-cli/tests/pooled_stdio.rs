@@ -6,11 +6,18 @@
 //! Every read has a deadline and every wait is ended by the test, so a transport that handles
 //! messages serially fails here instead of hanging the suite. Sessions are created without
 //! names so this test does not also depend on named create/replace.
+//!
+//! Nothing here asserts on a quiet window: a later reply orders what came before it. A queued
+//! save must finish before the shutdown behind it, an id reused right after its reply must
+//! answer as the new request, and a legacy process whose stdout breaks must exit with an error
+//! before running a call written after the reply it could not write.
 
 use serde_json::{Value, json};
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, ExitStatus, Stdio};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, channel};
 use std::time::{Duration, Instant};
 
@@ -97,15 +104,20 @@ struct Mcp {
     /// Frames read while waiting for another id: progress, and any late response (a cancelled
     /// one included). Responses a test asked for are returned to it, not stored here.
     seen: Vec<Value>,
+    /// The reader stops (dropping stdout, and with it the child's pipe) once it has read the
+    /// response to this id, so the child's next write fails as a client that went away does.
+    close_after: Arc<AtomicU64>,
 }
 
 impl Mcp {
-    /// Start `ba mcp` and select modern mode with `tools/list`, which needs no session.
-    fn start(runtime: &Runtime, autostart: bool) -> Self {
+    /// Spawn `ba mcp` with a reader thread; the era is selected by the caller.
+    fn spawn(runtime: &Runtime, autostart: bool) -> Self {
         let mut child = runtime.command(autostart).spawn().expect("spawn ba mcp");
         let stdout = child.stdout.take().unwrap();
         let stdin = child.stdin.take().unwrap();
         let (tx, frames) = channel();
+        let close_after = Arc::new(AtomicU64::new(u64::MAX));
+        let stop_at = close_after.clone();
         std::thread::spawn(move || {
             let mut out = BufReader::new(stdout);
             let mut line = String::new();
@@ -118,19 +130,30 @@ impl Mcp {
                 if line.trim().is_empty() {
                     continue;
                 }
-                let frame =
+                let frame: Value =
                     serde_json::from_str(&line).expect("ba mcp wrote a line that is not JSON");
+                let close = frame.get("method").is_none()
+                    && frame["id"].as_u64() == Some(stop_at.load(Ordering::SeqCst));
                 if tx.send(frame).is_err() {
+                    return;
+                }
+                if close {
                     return;
                 }
             }
         });
-        let mut mcp = Self {
+        Self {
             child,
             stdin: Some(stdin),
             frames,
             seen: Vec::new(),
-        };
+            close_after,
+        }
+    }
+
+    /// Start `ba mcp` and select modern mode with `tools/list`, which needs no session.
+    fn start(runtime: &Runtime, autostart: bool) -> Self {
+        let mut mcp = Self::spawn(runtime, autostart);
         mcp.send(json!({
             "jsonrpc": "2.0", "id": 0, "method": "tools/list", "params": {"_meta": meta()}
         }));
@@ -140,6 +163,26 @@ impl Mcp {
             "tools/list failed in modern mode: {catalog}"
         );
         mcp
+    }
+
+    /// Start `ba mcp` as a legacy client, which initializes once and then calls tools in order.
+    fn start_legacy(runtime: &Runtime, autostart: bool) -> Self {
+        let mut mcp = Self::spawn(runtime, autostart);
+        mcp.send(json!({
+            "jsonrpc": "2.0", "id": 0, "method": "initialize", "params": {
+                "protocolVersion": "2025-06-18", "capabilities": {},
+                "clientInfo": {"name": "pooled-stdio-legacy", "version": "1"},
+            }
+        }));
+        let (hello, _) = mcp.recv_until(0, TIMEOUT);
+        assert_eq!(hello["result"]["protocolVersion"], "2025-06-18", "{hello}");
+        mcp.send(json!({"jsonrpc": "2.0", "method": "notifications/initialized"}));
+        mcp
+    }
+
+    /// Close this process's stdout pipe after the response to `id` has been read.
+    fn close_stdout_after(&self, id: u64) {
+        self.close_after.store(id, Ordering::SeqCst);
     }
 
     fn send(&mut self, message: Value) {
@@ -164,6 +207,25 @@ impl Mcp {
             "tools/call {tool} failed: {response}"
         );
         (response["result"]["structuredContent"].clone(), notes)
+    }
+
+    /// A legacy tools/call (no metadata, ordered on the connection), unanswered.
+    fn send_call_legacy(&mut self, id: u64, tool: &str, arguments: Value) {
+        self.send(json!({
+            "jsonrpc": "2.0", "id": id, "method": "tools/call",
+            "params": {"name": tool, "arguments": arguments}
+        }));
+    }
+
+    /// A legacy tools/call, awaited; panics on a tool error.
+    fn legacy_call(&mut self, id: u64, tool: &str, arguments: Value) -> Value {
+        self.send_call_legacy(id, tool, arguments);
+        let (response, _) = self.recv_until(id, TIMEOUT);
+        assert_eq!(
+            response["result"]["isError"], false,
+            "legacy tools/call {tool} failed: {response}"
+        );
+        response["result"]["structuredContent"].clone()
     }
 
     /// The response to `id`, with the frames that arrived before it.
@@ -250,25 +312,6 @@ impl Mcp {
                 return frame;
             }
             self.seen.push(frame);
-        }
-    }
-
-    /// Every frame received for `window`; EOF counts as the end of the window.
-    fn drain(&mut self, window: Duration) -> Vec<Value> {
-        let until = Instant::now() + window;
-        let mut frames = Vec::new();
-        loop {
-            let left = until.saturating_duration_since(Instant::now());
-            if left.is_zero() {
-                return frames;
-            }
-            match self.frames.recv_timeout(left) {
-                Ok(frame) => {
-                    self.seen.push(frame.clone());
-                    frames.push(frame);
-                }
-                Err(_) => return frames,
-            }
         }
     }
 
@@ -410,7 +453,9 @@ fn a_task_wakes_a_parked_wait_on_one_stdio_pid() {
         seqs.windows(2).all(|pair| pair[0] < pair[1]),
         "wait progress must increase: {seqs:?}"
     );
-    let after = mcp.drain(Duration::from_millis(500));
+    // A later control reply orders every frame before it: the wait's terminal frame is the
+    // last progress on its token, with no quiet window to wait out.
+    let (_, after) = mcp.call(4, "session_list", json!({}), meta());
     assert!(
         progress_seqs(&after, "ink-wait").is_empty(),
         "progress after the wait's terminal frame: {after:?}"
@@ -496,7 +541,6 @@ fn a_job_wait_leaves_one_pid_free_for_a_peer_edit_ping_and_cancel() {
     assert_eq!(details["job_id"], job_id);
 
     // Now cancel the job itself, while another wait for its result is parked.
-    let before = progress_count(&mcp.seen, "job-wait");
     let args = json!({"session":a,"job_id":job_id});
     mcp.send_call(11, "job_wait", args.clone(), progress_meta("again"));
     mcp.expect_progress("again", PROMPT);
@@ -507,10 +551,12 @@ fn a_job_wait_leaves_one_pid_free_for_a_peer_edit_ping_and_cancel() {
     assert_eq!(ended["state"], "cancelled", "{ended}");
     assert!(first["params"]["progress"].as_u64().unwrap() >= 1);
 
-    let late = mcp.drain(Duration::from_millis(1500));
+    // A later control reply orders every frame before it: no progress for the cancelled
+    // wait's token follows its terminal frame.
+    let (_, late) = mcp.call(13, "session_list", json!({}), meta());
     assert_eq!(
-        progress_count(&mcp.seen, "job-wait"),
-        before,
+        progress_count(&late, "job-wait"),
+        0,
         "progress continued after the wait was cancelled: {late:?}"
     );
     assert_no_work_for(&mcp, 5, "the cancelled wait reported the job's end");
@@ -554,4 +600,104 @@ fn stdin_eof_exits_with_a_wait_parked_and_leaves_the_daemon_up() {
         meta(),
     );
     assert_running(&view);
+}
+
+#[test]
+fn a_queued_save_finishes_before_the_shutdown_behind_it() {
+    let runtime = Runtime::new("fifo");
+    let root = std::fs::canonicalize(&runtime.dir).unwrap();
+    let sentinel = root.join("end-fifo");
+    let file = root.join("fifo.blend");
+    let mut mcp = Mcp::start(&runtime, true);
+    let (a, _) = mcp.call(1, "session_reset", json!({"width": 320}), meta());
+    let a = a["session"]
+        .as_str()
+        .expect("session_reset names a session");
+    let (job, _) = mcp.call(
+        2,
+        "script_run",
+        json!({"session": a, "background": true, "root": root.to_str().unwrap(),
+               "code": hold_until_file(&sentinel)}),
+        meta(),
+    );
+    let (view, _) = mcp.call(
+        9,
+        "job_status",
+        json!({"session": a, "job_id": job["job_id"].as_str().unwrap()}),
+        meta(),
+    );
+    assert_running(&view);
+
+    // Both join the session's FIFO behind the running job, in this order.
+    mcp.send_call(
+        3,
+        "session_save",
+        json!({"session": a, "path": file.to_str().unwrap()}),
+        meta(),
+    );
+    mcp.send_call(4, "session_shutdown", json!({"session": a}), meta());
+    // Local state answers while both are in flight, so neither may be answered yet.
+    let (_, pending) = mcp.call(5, "session_list", json!({}), meta());
+    assert!(
+        !pending
+            .iter()
+            .any(|frame| frame["id"] == json!(3) || frame["id"] == json!(4)),
+        "the shutdown overtook the save it follows: {pending:?}"
+    );
+    std::fs::write(&sentinel, "").unwrap();
+
+    // The save is answered first; the shutdown behind it may not overtake it.
+    let (saved, earlier) = mcp.recv_until(3, TIMEOUT);
+    assert!(
+        !earlier.iter().any(|frame| frame["id"] == json!(4)),
+        "the shutdown was answered before the save: {earlier:?}"
+    );
+    assert_eq!(saved["result"]["isError"], false, "{saved}");
+    assert_eq!(
+        saved["result"]["structuredContent"]["path"],
+        file.to_str().unwrap()
+    );
+    assert!(file.exists(), "the save reported a file that is not there");
+
+    // Its id is free at once: reuse it while the shutdown is still in flight.
+    mcp.send_call(3, "session_list", json!({}), meta());
+    let (both, _) = mcp.recv_all(&[3, 4], TIMEOUT);
+    let reused = &response(&both, 3)["result"]["structuredContent"];
+    assert!(
+        reused["sessions"].is_array() && reused.get("path").is_none(),
+        "the reused id was answered with the retired request: {reused}"
+    );
+    let closed = response(&both, 4);
+    assert_eq!(closed["result"]["isError"], false, "{closed}");
+}
+
+#[test]
+fn a_legacy_process_exits_with_an_error_when_stdout_breaks() {
+    let runtime = Runtime::new("legacy-stdout");
+    let root = std::fs::canonicalize(&runtime.dir).unwrap();
+    let mut mcp = Mcp::start_legacy(&runtime, true);
+    // Read the reset's reply, then hang up: every later write meets a closed pipe.
+    mcp.close_stdout_after(1);
+    let reset = mcp.legacy_call(1, "session_reset", json!({"width":320}));
+    assert_eq!(reset["resolution"][0], 320);
+    let write = |name: &str| json!({"root":root.to_str().unwrap(),"code":format!("fs.write('{name}', 'x'); return '{name}';")});
+    mcp.send_call_legacy(2, "script_run", write("two.txt"));
+    mcp.send_call_legacy(3, "script_run", write("three.txt"));
+
+    // The reply to 2 cannot be written: the process must stop with an error, not exit 0.
+    let status = mcp.wait_for_exit(TIMEOUT);
+    assert_eq!(
+        status.code(),
+        Some(1),
+        "a broken stdout must end ba mcp with an error: {status}"
+    );
+    assert!(
+        root.join("two.txt").exists(),
+        "the call whose reply failed did not run"
+    );
+    // Nothing written after that reply ever ran.
+    assert!(
+        !root.join("three.txt").exists(),
+        "ba mcp ran a call after its stdout broke"
+    );
 }

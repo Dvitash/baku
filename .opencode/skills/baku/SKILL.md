@@ -7,7 +7,7 @@ description: Drive Blender 5.3 through Baku (the `ba` CLI) - open a .blend once 
 
 Baku keeps one warm Blender 5.3 per named session. Script it in Psychoscript (bpy-style JavaScript: `D` is `bpy.data`, `C` is `bpy.context`, no Python). Call commands in the same program with `await ba.<group>.<command>({...})`. Commands act on the live scene; the saved `.blend` is only what `session.open` reads and `session.save` writes.
 
-**MCP:** stateless MCP (2026-07-28) has no default session. `session_open({path})` or `session_reset({})` returns a `session` - a name you passed, or a generated id like `s1` - and every later scene, script, job and shutdown tool needs it. An unnamed reset is pending until its first call and expires after 10 minutes unused; a named reset (`session: 'shot04'`) resets that session now, or refuses while it is busy. Pass the same `request_key` when retrying open/reset: its stored result is reused for 24 hours, and other arguments under that key are refused. Config and schema tools also need the ID. A missing ID is a validation error; an unknown or shut-down ID is NOT_FOUND. Reconnect with the id from `session_list`, never by opening again. Legacy MCP keeps `--session`/`BAKU_SESSION`/`default`, and `ba_session_use` switches. Inside a script, ba calls already target its session.
+**MCP:** each server states its own session rules in its tool instructions; on the CLI, `--session <name>` (else `BAKU_SESSION`, else `default`) selects one.
 
 ## The loop
 
@@ -15,7 +15,7 @@ Baku keeps one warm Blender 5.3 per named session. Script it in Psychoscript (bp
 2. **Read once.** `await ba.scene.inspect({})` gives the scene (narrow it with `type_filter`, `name_prefix`, `limit`); `await ba.scene.object_inspect({name})` gives one object. After an edit that succeeded, look at the render instead of reading again.
 3. **One round is one script:** edit, `await ba.session.save({path})`, render a still or a contact sheet, return a small result, then look at the model-sized images listed in `previews` (keep the output files).
 4. **Render the range** with a top-level `render.sequence` that encodes the MP4 in the same call ("Renders").
-5. **Stop** with `ba --session <name> session.shutdown`, or MCP `session_shutdown({session})`. A session left idle shuts down after 10 minutes without work by default, losing unsaved edits, and holds GPU memory until it does.
+5. **Stop** with `session.shutdown` (`ba --session <name> session.shutdown`; MCP: `session_shutdown`). An idle session can hold GPU memory; save first, since a session that ends loses unsaved edits.
 
 A round from Code Mode (in a plain shell, run the same heredoc):
 
@@ -46,14 +46,13 @@ return {result, result_file, truncated, warnings, problems};
 - Operators take their keyword arguments as one object: `bpy.ops.mesh.primitive_uv_sphere_add({radius: 1, location: [0, 0, 1]})`, not `f(k=v)`. `references/js.md` lists the other differences from bpy.
 - Return names, counts and paths. Past 32 KiB of JSON, `result` is `null`: read `result_file` in session scratch (`result_bytes` is its size) before shutdown. If `truncated` is true, logs hit `max_output_bytes` (default 4 MiB); a result over `max_result_mb` (default 64 MiB) fails the run. Return less.
 - Check `warnings` and `problems` for writes that did not hold, scene issues and what a reopen loses.
-- Through the `baku` MCP server (`ba mcp`) send the program as `code`, and the session id, to `script_run`; renders arrive attached. For long calls send `_meta.progressToken` and reset the client timeout on progress.
+- Through the `baku` MCP server (`ba mcp`) send the program as `code` to `script_run`; renders arrive attached. For long calls send `_meta.progressToken` and reset the client timeout on progress.
 
 ## Sessions
 
-- On the CLI and legacy MCP, pass `--session <name>` on every call; the first scene call starts it (`BAKU_SESSION`, else `default`, when omitted). Stateless MCP passes the `session` returned by open/reset. A name is one live scene in one runtime root (`~/.baku`, `BAKU_RUNTIME_DIR` or `--runtime-dir`), and `session_list` sees only that root; names are addresses, not credentials, so use a unique prefix in a shared root and close only sessions you created.
+- On the CLI and legacy MCP, pass `--session <name>` on every call; the first scene call starts it (`BAKU_SESSION`, else `default`, when omitted). A name is one live scene in one runtime root (`~/.baku`, `BAKU_RUNTIME_DIR` or `--runtime-dir`), and `session_list` sees only that root. Names are addresses, not credentials: use a unique prefix in a shared root and close only sessions you created.
 - Check `session.info` → `gpu.enabled`, `gpu.reason` and, after initialization, `gpu.renderer` (it may be software). On Linux `gpu: auto` needs a device it can open. If Vulkan fails to start, the session falls back to CPU (Cycles only; EEVEE and Workbench need a working GPU backend).
-- Commands act on the live scene; `session.save` writes the .blend. A session that ends - explicitly, or after `idle_shutdown_secs` (600 s by default) without work - loses unsaved edits. Jobs in progress keep it alive.
-- Pass absolute paths: a pooled server starts in `~`, `//` is relative to the open .blend, and `~` is home.
+- Pass absolute paths: `//` is relative to the open .blend and `~` is home; an MCP server starts in its working directory.
 - A session runs one command at a time. Do parallel work in a second session with another name.
 - `session.open`, `session.reset` and `snapshot.restore` replace the live scene and its filepath: get `C.scene` and `D.*` again after them (old references throw "stale").
 - After a Baku update, or when a result says `daemon_stale` or a call is refused naming two protocol versions: `session.save`, then `session.shutdown`, and restart the `baku` MCP server if you use one. Open the saved file in a new session to use the new build.

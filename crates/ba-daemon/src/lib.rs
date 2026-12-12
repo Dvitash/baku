@@ -153,6 +153,7 @@ const WATCH_TICK: Duration = Duration::from_millis(200);
 
 /// The lease of a session started eagerly for a caller that has not used it yet, when
 /// `BAKU_UNCLAIMED=1`.
+const MAX_UNCLAIMED_SECS: u64 = 24 * 60 * 60;
 pub const UNCLAIMED_LEASE: Duration = Duration::from_secs(90);
 
 /// The eager-start lease from `BAKU_UNCLAIMED`: unset, empty, `0` or false means none (the
@@ -168,7 +169,7 @@ pub fn unclaimed_lease_from_env() -> Option<Duration> {
         "1" | "true" | "yes" | "on" => Some(UNCLAIMED_LEASE),
         other => match other.parse::<u64>() {
             // At most a day: a typo must not warm a worker forever.
-            Ok(secs) if secs > 0 => Some(Duration::from_secs(secs.min(86_400))),
+            Ok(secs) if secs > 0 => Some(Duration::from_secs(secs.min(MAX_UNCLAIMED_SECS))),
             _ => {
                 eprintln!(
                     "ba-daemon: warning: ignoring BAKU_UNCLAIMED={}; use 1 or a number of seconds",

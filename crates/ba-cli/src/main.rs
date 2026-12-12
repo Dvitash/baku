@@ -224,7 +224,10 @@ fn run_command(globals: &Globals, command: &str, tokens: &[String]) -> i32 {
                     .await_shutdown_exit(&mut value, &resolved.session_id);
                 // The session is gone: tombstone its operation keys, so a retried open/reset
                 // key cannot replay a scene from the generation that just closed.
-                session::tombstone(&paths, &resolved.session_id);
+                if let Err(error) = session::tombstone(&paths, &resolved.session_id) {
+                    out::print_error(&error, globals.pretty);
+                    return error.exit;
+                }
             }
             let mut value = attach_recovery(value, resolved.recovery.take());
             out::attach_daemon_stale(&mut value, build.as_deref(), &resolved.session_id);
@@ -329,7 +332,7 @@ fn run_session_list(globals: &Globals, args: &[String]) -> i32 {
             "--pretty" | "-p" => pretty = true,
             other => {
                 let error = CliError::parse(format!("unknown argument '{other}' for session.list"))
-                    .with_hint("Usage: ba session.list [--json]");
+                    .with_hint("Usage: ba session.list [--pretty]");
                 out::print_error(&error, globals.pretty);
                 return error.exit;
             }

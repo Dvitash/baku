@@ -1,11 +1,10 @@
 Baku (ba): reference
 
 Model
-  One warm Blender 5.3 per named session. Every command has the same params, results and errors
-  as CLI `ba render.frame --frame 12`, MCP tool render_frame (dots become _) and, inside
-  script.run, `await ba.render.frame({frame: 12})`.
-  The live scene in the session is what commands read and change; the session's .blend is only
-  what session.open loads and session.save writes. Open a source once, edit the live session with
+  One warm Blender 5.3 per session. Every command has the
+  same params, results and errors as CLI `ba render.frame --frame 12`, MCP tool render_frame
+  (dots become _) and, inside script.run, `await ba.render.frame({frame: 12})`.
+  Open a .blend once. Edit the live scene with
   bpy-identical JavaScript in script.run (D = bpy.data, C = bpy.context; no Python), save,
   render, look at the images. Never reopen a source .blend twice.
   A round is one script.run: edit, then `await ba.session.save({path})` and
@@ -21,38 +20,15 @@ Model
   import { Vector } from 'mathutils'; import data from './look.json' with { type: 'json' });
   programs also have D, C, bpy and the mathutils names as globals.
   script.run takes the program inline as code; path only for an existing file.
-  After a ba update: session.save, then session.shutdown; open the saved file in a fresh session
-  to continue with the new build. A stale daemon reports daemon_stale.
+  After an update: save, shut down, then open the saved file with the new build.
 
 Sessions
-  A name is one live scene in one runtime root (~/.baku, BAKU_RUNTIME_DIR or --runtime-dir).
-  Names are addresses, not credentials: anyone using the same user's root can open, edit and
-  close them, so use a unique prefix (film7-shot04) in a shared root, and close only what you
-  created.
-  CLI and legacy MCP: --session NAME, else BAKU_SESSION, else "default"; a legacy connection
-  keeps its selected session.
-  Stateless MCP (2026-07-28) has no default session. session_open {path} or session_reset {}
-  without a session returns an id (s1, s2, ...). open loads its file now; reset without a
-  session is pending: its reply says state "pending" with expires_at, nothing runs until its
-  first call, and it expires after 10 minutes unused. Name it (session: "shot04") to create
-  that session now, or to replace its scene; an active job blocks replacement (SESSION_BUSY). Pass the
-  returned session to every Blender tool. Missing session is a validation error; an unknown
-  or closed id is NOT_FOUND. No session for ba_describe, session_list, task, put, wait or status. Reconnect,
-  or use a new MCP process, with the same id from session_list; opening again replaces the
-  scene. session_list lists live and pending sessions in that root, starting nothing.
-  A retried session_open or session_reset sends the same request_key (or
-  _meta["baku.dev/operationId"]) and gets the stored result for 24 hours; the same key with
-  different arguments is refused. A lost reply is looked up, never replayed blindly.
-  open and reset discard the live scene's unsaved edits (snapshot.save first) and keep its
-  snapshots unless reset says clear_snapshots: true. Neither resumes a session that ended.
-  A session ends on session_shutdown {session}, which also cancels its work, or by itself after
-  idle_shutdown_secs (600) without work: unsaved edits go with it, so session.save first.
-  BAKU_MCP_AUTOSTART=0 or a fixed BAKU_SOCKET attaches only: open/reset need an id that exists.
-  Use absolute paths; a pooled server starts in ~, // is relative to the open .blend, ~ is home.
+  Names are shared within a runtime root. Use a unique name like film7-shot04.
+  Save before idle shutdown (default 10 minutes). Close only your own sessions.
 
 The loop
-  open   session.open {path} | session.reset {width, height, fps}; pass the session on MCP, or
-         omit it for a new id (Sessions); references from before session.open are stale (RNA_REMOVED)
+  open   session.open {path} | session.reset {width, height, fps}; references from before
+         session.open are stale (RNA_REMOVED)
   read   scene.inspect (cameras with optics and matrix_world when parented, lights, world,
          view_settings; type_filter, name_prefix, limit, include_bounds narrow it);
          scene.object_inspect {name} for one object
@@ -156,8 +132,6 @@ Errors, jobs, config
   three lines: file:line:col, message, hint.
   background: true on any command but job.* returns a job_id (refused inside script.run);
   job.wait blocks, never sleep or poll. A job holds its session: work in another named one.
-  Stateless MCP passes that session to job_wait and job_list; an unknown job_id is NOT_FOUND
-  in that session only.
   Without a GPU Cycles runs on the CPU and EEVEE/Workbench are refused (session.info says why);
   renders queue for a GPU slot, first come first served, with no deadline (session.ping and
   job.status show gpu_queue). Only cancelling ends a wait or a command: job.cancel, the client
@@ -168,8 +142,7 @@ Errors, jobs, config
   waiting for a GPU is not counted.
   config.set takes each key as a param ({log_level: 'debug'}): this session only; persist: true
   writes the config file, which every running daemon reads.
-  Stop what you started: session_shutdown {session} (CLI: ba --session <name> session.shutdown);
-  a session left idle ends after idle_shutdown_secs, losing unsaved edits.
+  Use session.shutdown when done.
 
 CLI
 ```js
@@ -196,7 +169,7 @@ return out;
   Flags are snake_case as in the schema (--module_paths, --tile_width). After a ba update:
   session.save, then ba daemon restart --session <name>, and session.open the file again.
   Exit statuses: {exit_codes}
-  ba mcp --no-output-schema leaves result schemas out of tools/list, halving it; keep them for
+  ba mcp --no-output-schema drops result schemas from tools/list, halving it; keep them for
   code mode. Key signatures:
 {signatures}
   Commands (34):

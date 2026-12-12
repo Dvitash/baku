@@ -1,9 +1,9 @@
 //! Pure-Rust stdio MCP JSON-RPC 2.0 server.
 
-use crate::client::{Cancellation, ClientError, RpcClient, SessionClient, SessionClientOptions};
+use crate::client::{Cancellation, ClientError, RpcClient, SessionClientOptions};
 use crate::jsonrpc::{
-    INVALID_REQUEST, METHOD_NOT_FOUND, PARSE_ERROR, ProtocolError, error_response, response_id,
-    result_response, valid_request_id,
+    INVALID_REQUEST, METHOD_NOT_FOUND, ProtocolError, error_response, response_id, result_response,
+    valid_request_id,
 };
 use crate::result::{
     attach_daemon_stale_notice, error_catalog, error_value, format_tool_result, tool_error_result,
@@ -18,13 +18,13 @@ use ba_protocol::ErrorCode;
 use ba_spec::{CommandSpec, SpecRegistry};
 use serde_json::{Map, Value, json};
 use std::collections::HashMap;
-use std::io::{self, BufRead, Write};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 pub const SERVER_NAME: &str = "baku";
 pub const SERVER_VERSION: &str = env!("BA_BUILD_VERSION");
 
+const UNSUPPORTED_VERSION: i64 = -32022;
 const STATELESS_VERSION: &str = "2026-07-28";
 
 fn supported_versions() -> Vec<&'static str> {
@@ -40,14 +40,7 @@ pub const SUPPORTED_PROTOCOL_VERSIONS: &[&str] =
 
 /// What is MCP-specific; [`instructions`] adds the guide's every-route part (`ba guide` without
 /// its CLI section).
-pub const MCP_INSTRUCTIONS: &str = "Baku: one tool per command (title = command name). \
-In code mode call them inside execute as await tools.baku.<tool>(args) (use your configured server name). ba_describe \
-{\"command\": \"<name>\"} gives a command's signature and an example (full: true for its full \
-text), {\"errors\": true} every error code. A result is structuredContent and the same JSON as \
-text; renders add each picture as an image block. A failed call has isError true and text \
-starting with the code (\"NOT_FOUND: ...\"), then the error object as JSON (code mode throws it \
-as the Error message). Values are typed JSON: a text that looks like JSON stays a string. \
-Job-capable tools also take job_name with background: true.";
+pub const MCP_INSTRUCTIONS: &str = r#"Baku: titles are commands. In code mode use await tools.baku.<tool>(args) with your configured prefix. ba_describe {"command":"render.frame"} gives types and examples (full:true for details); {"errors":true} lists errors. Results: structuredContent plus JSON text and any images. Errors: isError, code then JSON; code mode throws the text. Use typed JSON. For jobs pass background:true and optional job_name."#;
 
 /// The server's `instructions`: [`MCP_INSTRUCTIONS`], then the guide's every-route part.
 pub fn instructions() -> String {
@@ -56,8 +49,6 @@ pub fn instructions() -> String {
         ba_spec::guide::core().trim_end()
     )
 }
-
-use crate::stdio::pool::{Frame, MAX_FRAME_BYTES as MAX_MESSAGE_BYTES, read_frame};
 
 /// Receives `notifications/progress` messages while a tools/call runs.
 pub type ProgressSink = Box<dyn FnMut(Value) + Send>;
@@ -81,7 +72,7 @@ enum Era {
 }
 
 pub struct McpServer {
-    client: Box<dyn RpcClient>,
+    client: Option<Box<dyn RpcClient>>,
     tools: Arc<ToolIndex>,
     registry: Arc<ToolIndex>,
     era: Era,
@@ -116,7 +107,7 @@ impl McpServer {
     fn with_index(client: Box<dyn RpcClient>, tools: ToolIndex) -> Self {
         let tools = Arc::new(tools);
         Self {
-            client,
+            client: Some(client),
             registry: tools.clone(),
             tools,
             era: Era::Unselected,
@@ -193,7 +184,7 @@ impl McpServer {
     pub(crate) fn fork(&self, cancel: Cancellation) -> Self {
         let options = self.routing.clone().expect("modern routing");
         Self {
-            client: Box::new(SessionClient::new(options.clone())),
+            client: None,
             registry: self.registry.clone(),
             tools: self.tools.clone(),
             era: Era::Modern,
@@ -209,7 +200,9 @@ impl McpServer {
     }
 
     pub fn close(&mut self) {
-        self.client.close();
+        if let Some(client) = &mut self.client {
+            client.close();
+        }
         if let Some(sessions) = self.sessions.as_mut() {
             sessions
                 .parked
@@ -261,68 +254,6 @@ impl McpServer {
         }
     }
 
-    /// Parse one newline-delimited frame and handle it.
-    pub fn handle_line(&mut self, line: &str) -> Option<Value> {
-        let line = line.trim();
-        if line.is_empty() {
-            return None;
-        }
-        match serde_json::from_str::<Value>(line) {
-            Ok(message) => self.handle_message(message),
-            Err(error) => Some(error_response(
-                Value::Null,
-                &ProtocolError::new(PARSE_ERROR, format!("Parse error: {error}")),
-            )),
-        }
-    }
-
-    /// Serve newline-delimited JSON-RPC until EOF. Returns the number of input
-    /// lines handled. Never writes diagnostics to the output stream.
-    pub fn serve<R: BufRead, W: Write>(
-        &mut self,
-        mut input: R,
-        output: &mut W,
-        max_messages: Option<usize>,
-    ) -> io::Result<usize> {
-        let mut handled = 0usize;
-        let mut buffer = Vec::new();
-        loop {
-            if let Some(limit) = max_messages
-                && handled >= limit
-            {
-                break;
-            }
-            let frame = read_frame(&mut input, &mut buffer)?;
-            if matches!(frame, Frame::Eof) {
-                break;
-            }
-            handled += 1;
-            if matches!(frame, Frame::Overlong) {
-                let response = error_response(
-                    Value::Null,
-                    &ProtocolError::new(
-                        PARSE_ERROR,
-                        format!("JSON-RPC message exceeds {MAX_MESSAGE_BYTES} bytes"),
-                    ),
-                );
-                write_response(output, &response)?;
-                continue;
-            }
-
-            let response = match std::str::from_utf8(&buffer) {
-                Ok(line) => self.handle_line(line),
-                Err(error) => Some(error_response(
-                    Value::Null,
-                    &ProtocolError::new(PARSE_ERROR, format!("Invalid UTF-8: {error}")),
-                )),
-            };
-            if let Some(response) = response {
-                write_response(output, &response)?;
-            }
-        }
-        Ok(handled)
-    }
-
     fn handle_object(&mut self, object: Map<String, Value>) -> Option<Value> {
         let id = match object.get("id") {
             None => None,
@@ -339,7 +270,9 @@ impl McpServer {
         };
         let error_id = response_id(&object);
 
-        if object.get("jsonrpc").and_then(Value::as_str) != Some("2.0") {
+        if object.get("jsonrpc").is_some_and(|v| v != "2.0")
+            || (self.stateless() && !object.contains_key("jsonrpc"))
+        {
             return Some(error_response(
                 error_id,
                 &ProtocolError::new(INVALID_REQUEST, "Unsupported JSON-RPC version"),
@@ -397,7 +330,14 @@ impl McpServer {
         }
         let err = |e: ProtocolError| error_response(id.clone(), &e);
         let method = message["method"].as_str().unwrap_or_default();
-        if message["jsonrpc"] != "2.0" || method.is_empty() {
+        let modern = self.stateless()
+            || method == "server/discover"
+            || message["params"]["_meta"]
+                .get("io.modelcontextprotocol/protocolVersion")
+                .is_some();
+        if (modern || object.contains_key("jsonrpc")) && message["jsonrpc"] != "2.0"
+            || method.is_empty()
+        {
             return Err(err(invalid(
                 "Expected jsonrpc: '2.0' and a nonempty method",
             )));
@@ -421,7 +361,7 @@ impl McpServer {
             };
         }
         if !self.stateless() && version.is_none() && method != "server/discover" {
-            if self.era == Era::Legacy || method == "ping" {
+            if self.era == Era::Legacy || matches!(method, "ping" | "tools/list") {
                 return Ok(false);
             }
             return Err(err(ProtocolError::invalid_params(
@@ -438,7 +378,7 @@ impl McpServer {
         };
         if version != STATELESS_VERSION {
             return Err(err(ProtocolError::new(
-                -32022,
+                UNSUPPORTED_VERSION,
                 "Unsupported protocol version",
             )
             .with_data(
@@ -484,7 +424,9 @@ impl McpServer {
 
     fn dispatch(&mut self, method: &str, params: Value) -> Result<Value, ProtocolError> {
         if !self.stateless() {
-            if self.era == Era::Unselected && !matches!(method, "initialize" | "ping") {
+            if self.era == Era::Unselected
+                && !matches!(method, "initialize" | "ping" | "tools/list")
+            {
                 return Err(ProtocolError::invalid_params("Initialize legacy MCP first"));
             }
             return self.dispatch_method(method, params);
@@ -549,7 +491,9 @@ impl McpServer {
         let mut instructions = self.instructions.clone();
         if let Some(sessions) = &self.sessions {
             let current = &sessions.current;
-            instructions.push_str(&format!(" This server drives Baku session '{current}'. {SESSION_TOOL} {{\"name\": \"<session>\"}} switches it, e.g. to keep working while a background job holds it."));
+            instructions.push_str(&format!(
+                r#" Session: '{current}'. Switch with {SESSION_TOOL} {{"name":"film7-shot04"}}."#
+            ));
         }
         Ok(json!({
             "protocolVersion": version,
@@ -572,7 +516,7 @@ impl McpServer {
             tools.push(session_tool_definition());
         }
         if self.routing.is_some() {
-            tools.push(sessions::list_definition());
+            tools.push(sessions::list_definition(self.stateless()));
         }
         if self.tasks.is_some() {
             tools.extend(task_tool_definitions());
@@ -718,7 +662,7 @@ impl McpServer {
                 },
             });
         }
-        let client = self.client.as_mut();
+        let client = self.client.as_mut().expect("legacy client");
         let job_id = arguments
             .get("job_id")
             .and_then(Value::as_str)
@@ -895,7 +839,7 @@ impl McpServer {
                 Some(client) => client,
                 None => (sessions.factory)(name),
             };
-            let parked = std::mem::replace(&mut self.client, next);
+            let parked = self.client.replace(next).expect("legacy client");
             sessions.parked.insert(previous.clone(), parked);
             sessions.current = name.to_string();
         }
@@ -909,7 +853,7 @@ impl McpServer {
             _ if self.tasks.is_some() && TASK_TOOLS.contains(&name) => {
                 crate::tools::task_tool_describe(name)
             }
-            _ => server_tool_describe(name),
+            _ => server_tool_describe(name, self.stateless()),
         }
     }
 
@@ -1035,15 +979,4 @@ fn optional_object(params: Value, label: &str) -> Result<Map<String, Value>, Pro
             "{label} must be an object"
         ))),
     }
-}
-
-fn write_response<W: Write>(output: &mut W, response: &Value) -> io::Result<()> {
-    serde_json::to_writer(&mut *output, response).map_err(|error| {
-        io::Error::new(
-            io::ErrorKind::InvalidData,
-            format!("cannot serialize response: {error}"),
-        )
-    })?;
-    output.write_all(b"\n")?;
-    output.flush()
 }

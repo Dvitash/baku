@@ -61,8 +61,9 @@ pub fn modern_result(spec: &CommandSpec, result: &Value, session: &str) -> Value
 }
 
 /// A background job's acceptance as modern MCP shows it: the target session and a
-/// `job_wait {"session":…, "job_id":…}` hint, which a pooled client needs because
-/// no switched-to session stands in for the routing key.
+/// one-line `job_wait {"session":…, "job_id":…}` hint, which a pooled client needs
+/// because no switched-to session stands in for the routing key; it stays brief
+/// because every background reply pays for it.
 fn modern_acceptance(accepted: &Value, session: &str) -> Value {
     let mut accepted = accepted.clone();
     let Some(object) = accepted.as_object_mut() else {
@@ -82,7 +83,7 @@ fn modern_acceptance(accepted: &Value, session: &str) -> Value {
     object.insert(
         "hint".to_string(),
         json!(format!(
-            "Call job_wait {{\"session\": \"{target}\", \"job_id\": \"{job}\"}} for the result (stream_progress: true adds per-frame progress); job_status is a one-off peek. Pass \"{target}\" to every job call: its scene calls queue behind the job, other sessions keep working."
+            "Call job_wait {{\"session\": \"{target}\", \"job_id\": \"{job}\"}} (stream_progress: true for per-frame progress); that session's scene calls queue behind the job."
         )),
     );
     object.insert("session".to_string(), json!(target));
@@ -630,10 +631,18 @@ mod tests {
         assert_eq!(structured["accepted"], true);
         assert_eq!(structured["session"], "shots");
         assert!(structured.get("cli").is_none());
+        // The hint carries the arguments a script can copy straight into the call; it is
+        // kept short because every background reply is paid for by every session.
+        assert_eq!(
+            structured["job_wait"],
+            json!({"session": "shots", "job_id": "job-000001"})
+        );
         let hint = structured["hint"].as_str().unwrap();
-        assert!(
-            hint.contains("job_wait {\"session\": \"shots\", \"job_id\": \"job-000001\"}"),
-            "{hint}"
+        assert_eq!(
+            hint,
+            "Call job_wait {\"session\": \"shots\", \"job_id\": \"job-000001\"} \
+             (stream_progress: true for per-frame progress); that session's scene calls queue \
+             behind the job."
         );
         assert!(!hint.contains("ba_session_use"), "{hint}");
         assert_eq!(result["content"].as_array().unwrap().len(), 1);

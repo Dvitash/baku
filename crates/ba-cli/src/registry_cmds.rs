@@ -17,7 +17,7 @@ pub fn help(globals: &Globals) -> i32 {
     text.push_str("  ba [GLOBAL FLAGS] <command> [--param value ...]\n");
     text.push_str("  ba [GLOBAL FLAGS] script <FILE | -> [--params OBJ] [--module_paths A:B]\n");
     text.push_str("  ba guide | commands | search <words> | describe <cmd> [--full] [--json] | describe --errors\n");
-    text.push_str("  ba session.list [--json]   live and pending sessions in this runtime root (starts none)\n");
+    text.push_str("  ba session.list [--pretty]  running, starting and pending ids in this runtime root (starts none)\n");
     text.push_str("  ba daemon <start|stop|status|restart|list> [NAME | --all]   stop waits until the processes\n");
     text.push_str(
         "    exited (up to 15 s; --kill then SIGTERMs/SIGKILLs the session's own processes)\n",
@@ -178,6 +178,16 @@ pub fn describe(globals: &Globals, args: &[String]) -> i32 {
     let Some(name) = name else {
         return help(globals);
     };
+    // The CLI's own subcommands are not in the registry; session.list, the README's way to
+    // find ids, included. Describe answers them with their usage.
+    if let Some(text) = crate::args::subcommand_help(&name, None) {
+        if as_json {
+            output::print_json(&json!({"name": name, "usage": text}), globals.pretty);
+        } else {
+            output::print_text(text);
+        }
+        return 0;
+    }
 
     let registry = SpecRegistry::load_all();
     let Some(spec) = registry.describable(&name) else {

@@ -9,15 +9,15 @@
 //! `sessions/logical/.supervisor/`, which no session can name (ids cannot start with a dot);
 //! per-session manifests stay in `sessions/logical/<id>/` as the design specifies.
 
+use crate::durable::{now_secs, write_atomic};
 use crate::liveness::{self, Liveness};
 use crate::paths::{ensure_private_dir, validate_session_id};
 use crate::process::FileLock;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
-use std::io::{self, Write};
-use std::os::unix::fs::OpenOptionsExt;
+use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+#[cfg(test)]
 use std::time::{SystemTime, UNIX_EPOCH};
 
 /// How long a pending reset descriptor may wait before it expires (ten minutes).
@@ -29,8 +29,6 @@ pub const MAX_RESET_PARAMS_BYTES: usize = 64 * 1024;
 
 /// Suffix of the per-id materialization locks, distinct from the supervisor's `locks/<id>.lock`.
 const MATERIALIZE_LOCKS: &str = "locks";
-
-static UNIQUE: AtomicU64 = AtomicU64::new(1);
 
 /// Reserve a generated session id. `None` reserves eagerly (the caller creates the session
 /// itself); `Some(reset)` stores the validated reset params as a pending descriptor until the
@@ -56,7 +54,8 @@ pub fn reserve(root: &Path, reset: Option<&Value>) -> Result<String, String> {
                 "expires_at": now.saturating_add(PENDING_TTL_SECS),
                 "params": params,
             });
-            write_atomic(&pending_path(root, &id), descriptor.to_string().as_bytes())?;
+            write_atomic(&pending_path(root, &id), descriptor.to_string().as_bytes())
+                .map_err(|e| e.to_string())?;
         }
         Ok(id)
     })
@@ -105,7 +104,9 @@ pub fn reserve_name(root: &Path, id: &str) -> Result<bool, String> {
         if generated(root, id)? {
             return Ok(true);
         }
-        write_atomic(&state_dir(root).join(format!("named-{id}")), b"").map(|_| false)
+        write_atomic(&state_dir(root).join(format!("named-{id}")), b"")
+            .map(|_| false)
+            .map_err(|e| e.to_string())
     })
 }
 
@@ -131,18 +132,11 @@ pub fn list(root: &Path) -> Result<Value, String> {
     for (id, entry) in live_entries(root)? {
         entries.insert(id, entry);
     }
-    if state_dir(root).exists() {
-        ensure_state_dirs(root)?;
-        with_reservation_lock(root, || {
-            let now = now_secs();
-            gc_pending(root, now)?;
-            for (id, expires) in pending_entries(root, now)? {
-                entries.entry(id.clone()).or_insert_with(
-                    || json!({ "session": id, "state": "pending", "expires_at": expires }),
-                );
-            }
-            Ok(())
-        })?;
+    // Listing is a read-only projection. Collection runs on allocation.
+    for (id, expires) in pending_entries(root, now_secs())? {
+        entries
+            .entry(id.clone())
+            .or_insert_with(|| json!({"session":id,"state":"pending","expires_at":expires}));
     }
     let sessions: Vec<String> = entries.keys().cloned().collect();
     let entries: Vec<Value> = entries.into_values().collect();
@@ -177,7 +171,8 @@ fn allocate(root: &Path) -> Result<String, String> {
         // History first: a returned id is never reusable even if the counter write is lost.
         generated.insert(id.clone());
         write_generated(root, &generated)?;
-        write_atomic(&counter_path(root), high.to_string().as_bytes())?;
+        write_atomic(&counter_path(root), high.to_string().as_bytes())
+            .map_err(|e| e.to_string())?;
         return Ok(id);
     }
 }
@@ -198,6 +193,16 @@ fn taken(root: &Path, id: &str, generated: &BTreeSet<String>) -> bool {
 }
 
 // -- listing ---------------------------------------------------------------------------------
+
+/// Registered, live processes only. RNA lookup must never wake a parked
+/// document or materialize a pending reset.
+pub fn running(root: &Path) -> Result<Vec<String>, String> {
+    Ok(live_entries(root)?
+        .into_iter()
+        .filter(|(_, row)| row["state"] == "running")
+        .map(|(id, _)| id)
+        .collect())
+}
 
 fn live_entries(root: &Path) -> Result<Vec<(String, Value)>, String> {
     let dir = root.join("sessions");
@@ -306,23 +311,16 @@ fn gc_pending(root: &Path, now: u64) -> Result<(), String> {
             continue;
         }
         let path = entry.path();
-        let expired = match std::fs::read_to_string(&path)
-            .ok()
-            .and_then(|text| serde_json::from_str::<Value>(&text).ok())
-        {
-            Some(descriptor) => expires_at(&descriptor) <= now,
-            // A descriptor we cannot read was never a valid pending reset of ours.
-            None => true,
+        let Some(id) = name.strip_suffix(".json") else {
+            continue;
         };
-        if expired
-            && let Some(id) = name.strip_suffix(".json")
-            && validate_session_id(id).is_ok()
-        {
-            crate::receipt::close(root, id)?;
-            match std::fs::remove_file(&path) {
-                Ok(()) => {}
-                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-                Err(error) => return Err(format!("remove {}: {error}", path.display())),
+        validate_id(id)?;
+        if read_json(&path)?.is_some_and(|v| expires_at(&v) <= now) {
+            let _guard = lock(root, id)?;
+            // Materialization could have claimed it before we took the lock.
+            if read_json(&path)?.is_some_and(|v| expires_at(&v) <= now) {
+                crate::receipt::close_locked(root, id)?;
+                clear(root, id)?;
             }
         }
     }
@@ -425,12 +423,6 @@ fn expires_at(descriptor: &Value) -> u64 {
         .unwrap_or(0)
 }
 
-pub(crate) fn now_secs() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |elapsed| elapsed.as_secs())
-}
-
 fn read_counter(root: &Path) -> Result<u64, String> {
     let path = counter_path(root);
     match std::fs::read_to_string(&path) {
@@ -463,7 +455,7 @@ fn write_generated(root: &Path, generated: &BTreeSet<String>) -> Result<(), Stri
         text.push_str(id);
         text.push('\n');
     }
-    write_atomic(&generated_path(root), text.as_bytes())
+    write_atomic(&generated_path(root), text.as_bytes()).map_err(|e| e.to_string())
 }
 
 pub(crate) fn read_json(path: &Path) -> Result<Option<Value>, String> {
@@ -474,39 +466,6 @@ pub(crate) fn read_json(path: &Path) -> Result<Option<Value>, String> {
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
         Err(error) => Err(format!("read {}: {error}", path.display())),
     }
-}
-
-pub(crate) fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
-    let parent = path
-        .parent()
-        .ok_or_else(|| format!("{} has no parent directory", path.display()))?;
-    ensure_private_dir(parent).map_err(|error| format!("create {}: {error}", parent.display()))?;
-    let name = path
-        .file_name()
-        .and_then(|name| name.to_str())
-        .unwrap_or("state");
-    let tmp = parent.join(format!(
-        ".{name}.{}.{}.tmp",
-        std::process::id(),
-        UNIQUE.fetch_add(1, Ordering::Relaxed)
-    ));
-    let write = (|| -> io::Result<()> {
-        let mut file = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .truncate(true)
-            .mode(0o600)
-            .open(&tmp)?;
-        file.write_all(bytes)?;
-        file.sync_all()?;
-        std::fs::rename(&tmp, path)?;
-        std::fs::File::open(parent)?.sync_all()
-    })();
-    if let Err(error) = write {
-        let _ = std::fs::remove_file(&tmp);
-        return Err(format!("write {}: {error}", path.display()));
-    }
-    Ok(())
 }
 
 pub fn expiry(root: &Path, id: &str) -> Result<u64, String> {
@@ -620,6 +579,8 @@ mod tests {
                 .unwrap()
                 .is_empty()
         );
+        assert!(pending_path(&dir, &id).exists(), "listing must not collect");
+        reserve(&dir, None).unwrap();
         assert!(!pending_path(&dir, &id).exists());
         assert!(generated(&dir, &id).unwrap());
         let _ = std::fs::remove_dir_all(dir);

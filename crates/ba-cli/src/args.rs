@@ -318,7 +318,7 @@ fn misplaced_flag(flag: &str, after: &[String]) -> CliError {
 
 /// Usage of the CLI's own subcommands for --help. Registry commands (including
 /// "ba job list --help") print their describe text instead, so they return None.
-fn subcommand_help(command: &str, first: Option<&String>) -> Option<&'static str> {
+pub fn subcommand_help(command: &str, first: Option<&String>) -> Option<&'static str> {
     let bare = first.is_none_or(|arg| arg.starts_with('-'));
     Some(match command {
         "mcp" => concat!(
@@ -337,9 +337,10 @@ fn subcommand_help(command: &str, first: Option<&String>) -> Option<&'static str
             "--session, default \"default\"), list every session, or stop them all with --all.\n"
         ),
         "session.list" => concat!(
-            "Usage: ba session.list [--json]\n\n",
-            "List this runtime root's sessions, live and pending, without starting or pinging any\n",
-            "of them. 'ba daemon list' stays the physical view: pids, sockets and stale records.\n"
+            "Usage: ba session.list [--pretty]\n\n",
+            "List the running, starting and pending session ids of this runtime root as JSON\n",
+            "(always; --json is accepted for symmetry), without starting Blender or pinging a\n",
+            "session. 'ba daemon list' stays the physical view: pids, sockets and stale records.\n"
         ),
         "script" => concat!(
             "Usage: ba script <FILE | -> [--params OBJ] [--module_paths DIR:DIR] [--root DIR]\n",
@@ -565,17 +566,19 @@ fn non_empty(flag: &str, value: String) -> Result<String, CliError> {
     }
 }
 
-/// Operation keys are 1-128 printable ASCII bytes, the receipt store's rule, so a bad one
-/// fails before any receipt or daemon work.
+/// Operation keys are 1..MAX_KEY_BYTES printable ASCII characters, the receipt store's rule,
+/// so a bad one fails before any receipt or daemon work.
 fn validate_request_key(key: &str) -> Result<(), CliError> {
-    if key.len() <= 128 && key.bytes().all(|byte| byte.is_ascii_graphic()) {
+    let max = ba_supervisor::receipt::MAX_KEY_BYTES;
+    if key.len() <= max && key.bytes().all(|byte| byte.is_ascii_graphic()) {
         return Ok(());
     }
-    Err(
-        CliError::validation("--request-key must be 1-128 printable ASCII characters").with_hint(
-            "Use one stable key per logical open/reset attempt, e.g. --request-key open-shot04-1.",
-        ),
-    )
+    Err(CliError::validation(format!(
+        "--request-key must be 1-{max} printable ASCII characters"
+    ))
+    .with_hint(
+        "Use one stable key per logical open/reset attempt, e.g. --request-key open-shot04-1.",
+    ))
 }
 
 fn parse_bool(raw: &str) -> Option<bool> {

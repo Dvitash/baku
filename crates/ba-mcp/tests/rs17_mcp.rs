@@ -26,7 +26,7 @@ use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
-use std::io::Cursor;
+use std::io::{Cursor, Write};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -124,7 +124,7 @@ impl RpcClient for FakeClient {
 }
 
 const MODERN: &str = "2026-07-28";
-/// A legacy server rejects tools/list and tools/call before initialize (invalid params).
+/// A legacy server rejects a tools/call before initialize (invalid params).
 const LEGACY_NOT_READY: i64 = -32602;
 
 fn raw_server(client: FakeClient, specs: Vec<CommandSpec>) -> McpServer {
@@ -338,7 +338,8 @@ fn required_has_session(schema: &Value) -> bool {
 }
 
 /// Every registry command is one tool; only session.open/reset may omit the target
-/// (unless strict attach), and no modern catalog offers ba_session_use.
+/// (unless strict attach), schema.* take any live worker, and no modern catalog offers
+/// ba_session_use.
 fn check_modern_catalog(
     tools: &[Value],
     specs: &BTreeMap<String, CommandSpec>,
@@ -349,6 +350,7 @@ fn check_modern_catalog(
         tools.len(),
         "tool names are unique"
     );
+    let (mut required, mut optional) = (0usize, 0usize);
     for (mcp_name, spec) in specs {
         let tool = tool(tools, mcp_name);
         assert_eq!(tool["title"], spec.name);
@@ -356,11 +358,26 @@ fn check_modern_catalog(
         let session = &schema["properties"]["session"];
         assert_eq!(session["type"], "string", "{mcp_name}");
         assert_eq!(schema["type"], "object", "{mcp_name}");
+        let must_name = match (is_creator(&spec.name), spec.name.starts_with("schema.")) {
+            (true, _) => !creation_takes_a_name,
+            (false, schema_tool) => !schema_tool,
+        };
         assert_eq!(
             required_has_session(schema),
-            !is_creator(&spec.name) || !creation_takes_a_name,
-            "{mcp_name}: session is required on every addressed tool"
+            must_name,
+            "{mcp_name}: session is required on every addressed tool; a creation or a schema answer may omit it"
         );
+        if must_name {
+            required += 1;
+            if !is_creator(&spec.name) {
+                assert!(
+                    session.get("description").is_none(),
+                    "{mcp_name}: the session description is repeated on 30 tools, which costs about 450 tokens per session"
+                );
+            }
+        } else {
+            optional += 1;
+        }
         assert_eq!(
             schema["properties"].get("request_key").is_some(),
             is_creator(&spec.name),
@@ -375,6 +392,13 @@ fn check_modern_catalog(
             "{name}"
         );
     }
+    assert_eq!(required, if creation_takes_a_name { 30 } else { 32 });
+    let creations_omitted = if creation_takes_a_name { 2 } else { 0 };
+    assert_eq!(
+        optional,
+        2 + creations_omitted,
+        "only schema.search/schema.describe and the two creations may omit a session"
+    );
     for local in [DESCRIBE_TOOL, "session_list"] {
         let tool = tool(tools, local);
         assert!(
@@ -383,31 +407,65 @@ fn check_modern_catalog(
         );
     }
     assert!(
+        !tool(tools, "session_list")["description"]
+            .as_str()
+            .unwrap()
+            .contains("parked"),
+        "stateless MCP parks nothing"
+    );
+    assert!(
         tools.iter().all(|tool| tool["name"] != "ba_session_use"),
         "ba_session_use is legacy-only"
     );
 }
 
-fn roundtrip(server: &mut McpServer, messages: &[Value]) -> Vec<Value> {
-    let mut input = String::new();
-    for message in messages {
-        input.push_str(&message.to_string());
-        input.push('\n');
+/// The stdout of the stdio transport: the writer moves into the pool, the test keeps a
+/// handle to everything it wrote.
+#[derive(Clone, Default)]
+struct SharedWriter(Arc<Mutex<Vec<u8>>>);
+
+impl SharedWriter {
+    fn text(&self) -> String {
+        String::from_utf8(self.0.lock().unwrap().clone()).expect("stdout is UTF-8")
     }
-    serve_text(server, &input)
+}
+
+impl Write for SharedWriter {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Protocol answers in request order, without the stdio transport: hand each message to the
+/// server as the reader would (notifications answer nothing).
+fn roundtrip(server: &mut McpServer, messages: &[Value]) -> Vec<Value> {
+    messages
+        .iter()
+        .filter_map(|message| server.handle_message(message.clone()))
+        .collect()
+}
+
+/// Framing only: the real stdio transport over raw bytes, and the frames it read.
+fn serve_bytes(server: &mut McpServer, input: &[u8]) -> (Vec<Value>, usize) {
+    let output = SharedWriter::default();
+    let handled = ba_mcp::stdio::serve(server, Cursor::new(input.to_vec()), output.clone())
+        .expect("serve over memory never fails");
+    let replies = output
+        .text()
+        .lines()
+        .filter(|line| !line.trim().is_empty())
+        .map(|line| serde_json::from_str(line).expect("a JSON reply frame"))
+        .collect();
+    (replies, handled)
 }
 
 fn serve_text(server: &mut McpServer, input: &str) -> Vec<Value> {
-    let mut output = Vec::new();
-    server
-        .serve(Cursor::new(input.as_bytes().to_vec()), &mut output, None)
-        .unwrap();
-    String::from_utf8(output)
-        .unwrap()
-        .lines()
-        .filter(|line| !line.trim().is_empty())
-        .map(|line| serde_json::from_str(line).unwrap())
-        .collect()
+    serve_bytes(server, input.as_bytes()).0
 }
 
 /// A tool result's structuredContent, checked against its text block: the same
@@ -1021,21 +1079,22 @@ fn modern_fixed_and_no_start_refuse_implicit_creation() {
     let _ = std::fs::remove_dir_all(root);
 }
 
-/// Legacy keeps its own catalog and wire shapes: no routing keys, no session_list,
-/// and the selected-session switch tool.
+/// Legacy keeps its own catalog and wire shapes: no routing keys, the selected-session
+/// switch tool, and a session_list that also names the sessions it parked.
 #[test]
 fn legacy_catalog_has_no_routing_keys() {
     let root = temp_dir("legacy-catalog");
     let specs = registry_names();
     let mut mcp = raw_registry(FakeClient::ok(json!({})));
+    mcp.enable_routing(modern_routing(&root));
     mcp.enable_session_use("main", Box::new(|_| panic!("no switch")));
     mcp.enable_tasks(root.clone(), tasks_config(&root));
     initialize_legacy(&mut mcp);
     let tools = legacy_list(&mut mcp);
     assert_eq!(
         tools.len(),
-        specs.len() + 2 + TASK_TOOLS.len(),
-        "commands + ba_describe + ba_session_use + task tools"
+        specs.len() + 3 + TASK_TOOLS.len(),
+        "commands + ba_describe + session_list + ba_session_use + task tools"
     );
     for (mcp_name, spec) in &specs {
         let tool = tool(&tools, mcp_name);
@@ -1046,17 +1105,33 @@ fn legacy_catalog_has_no_routing_keys() {
         );
     }
     assert!(tools.iter().any(|tool| tool["name"] == "ba_session_use"));
-    assert!(tools.iter().all(|tool| tool["name"] != "session_list"));
+    // Legacy parks the sessions switched away from, so its session_list is not the
+    // stateless one: it lists those too and says that listing starts nothing.
+    let list = tool(&tools, "session_list");
+    let description = list["description"].as_str().unwrap();
+    assert!(
+        description.contains("without starting Blender"),
+        "{description}"
+    );
+    assert!(list["inputSchema"]["properties"].get("session").is_none());
+    let mut stateless = modern_registry(modern_routing(&root));
+    let stateless = modern_list(&mut stateless);
+    let stateless = tool(&stateless, "session_list")["description"]
+        .as_str()
+        .unwrap();
+    assert_ne!(description, stateless, "legacy has its own session_list");
+
     for name in TASK_TOOLS {
         assert!(tools.iter().any(|tool| tool["name"] == name));
     }
     let _ = std::fs::remove_dir_all(root);
 }
 
-/// Legacy is stateful: tools/list and tools/call before initialize are refused,
-/// a stray initialized notification does not count, and answers keep request order.
+/// Legacy is stateful: a call before initialize is refused, while a plain ping, a
+/// tools/list or a frame without "jsonrpc" already answer; a stray initialized
+/// notification does not count, and answers keep request order.
 #[test]
-fn legacy_requires_initialize_before_list_and_call() {
+fn legacy_answers_ping_and_list_but_no_calls_before_initialize() {
     let fake = FakeClient::ok(json!({"pong": true}));
     let mut mcp = raw_server(fake.clone(), vec![test_spec("session.ping", false, false)]);
     let pre = roundtrip(
@@ -1065,22 +1140,30 @@ fn legacy_requires_initialize_before_list_and_call() {
             json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"}),
             json!({"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "session_ping", "arguments": {}}}),
             json!({"jsonrpc": "2.0", "id": 3, "method": "ping"}),
+            json!({"id": 4, "method": "tools/list"}),
         ],
     );
-    assert_eq!(pre[0]["error"]["code"], LEGACY_NOT_READY);
+    assert!(pre[0]["result"]["tools"].is_array(), "{}", pre[0]);
     assert_eq!(pre[1]["error"]["code"], LEGACY_NOT_READY);
     assert_eq!(
         pre[2]["result"],
         json!({}),
         "ping is allowed before initialize"
     );
+    assert!(
+        pre[3]["result"]["tools"].is_array(),
+        "a legacy frame without jsonrpc answers: {}",
+        pre[3]
+    );
     assert!(!mcp.is_initialized());
-    assert!(fake.calls().is_empty());
+    assert!(fake.calls().is_empty(), "nothing mutating runs");
 
     let _ = mcp.handle_message(json!({"jsonrpc": "2.0", "method": "notifications/initialized"}));
     let still = roundtrip(
         &mut mcp,
-        &[json!({"jsonrpc": "2.0", "id": 4, "method": "tools/list"})],
+        &[
+            json!({"jsonrpc": "2.0", "id": 5, "method": "tools/call", "params": {"name": "session_ping", "arguments": {}}}),
+        ],
     );
     assert_eq!(still[0]["error"]["code"], LEGACY_NOT_READY);
 
@@ -1098,6 +1181,39 @@ fn legacy_requires_initialize_before_list_and_call() {
     assert_eq!(ready[1]["id"], 6);
     assert_eq!(ready[2]["id"], 7);
     assert_eq!(fake.calls(), vec![("session.ping".to_string(), json!({}))]);
+}
+
+/// The stateless session guide is the stateless route's: a legacy client pays nothing for
+/// text about retry keys, stateless metadata or the 2026-07-28 revision it cannot use.
+#[test]
+fn legacy_instructions_leave_out_the_stateless_guide() {
+    let root = temp_dir("legacy-instructions");
+    let replies = roundtrip(
+        &mut raw_registry(FakeClient::ok(json!({}))),
+        &[initialize_message(ba_mcp::DEFAULT_PROTOCOL_VERSION)],
+    );
+    let legacy = replies[0]["result"]["instructions"]
+        .as_str()
+        .expect("legacy instructions")
+        .to_string();
+    let lower = legacy.to_lowercase();
+    for marker in ["request_key", "2026-07-28", "stateless"] {
+        assert!(
+            !lower.contains(marker),
+            "legacy instructions mention {marker}: {legacy}"
+        );
+    }
+    let mut modern = modern_registry(modern_routing(&root));
+    let replies = roundtrip(
+        &mut modern,
+        &[modern_request("server/discover", 1, json!({}))],
+    );
+    let modern = replies[0]["result"]["instructions"].as_str().unwrap();
+    assert!(
+        modern.len() > legacy.len(),
+        "the stateless route carries its own session guide: {modern}"
+    );
+    let _ = std::fs::remove_dir_all(root);
 }
 
 /// The epoch is chosen once: modern requests on a legacy server are refused, and
@@ -1190,6 +1306,11 @@ fn tools_list_is_generated_from_registry() {
 
     let fake = FakeClient::ok(json!({}));
     let mut mcp = McpServer::try_new(Box::new(fake), registry).unwrap();
+    mcp.enable_routing(SessionClientOptions {
+        autostart: false,
+        respect_env: false,
+        ..Default::default()
+    });
     initialize_legacy(&mut mcp);
     let responses = roundtrip(
         &mut mcp,
@@ -1199,10 +1320,11 @@ fn tools_list_is_generated_from_registry() {
     let tools = responses[0]["result"]["tools"].as_array().unwrap();
     assert_eq!(
         tools.len(),
-        specs.len() + 1,
-        "one tool per command plus ba_describe"
+        specs.len() + 2,
+        "one tool per command plus ba_describe and session_list"
     );
-    assert_eq!(tools.last().unwrap()["name"], DESCRIBE_TOOL);
+    assert!(tools.iter().any(|tool| tool["name"] == DESCRIBE_TOOL));
+    assert!(tools.iter().any(|tool| tool["name"] == "session_list"));
     let tools = &tools[..specs.len()];
     assert!(
         !tools.is_empty(),
@@ -2235,6 +2357,7 @@ fn protocol_faults_return_jsonrpc_errors() {
             json!({"jsonrpc": "2.0", "id": null, "method": "ping"}),
             json!({"jsonrpc": "2.0", "id": 57}),
             json!({"jsonrpc": "2.0", "id": 58, "method": "ping"}),
+            json!({"id": 59, "method": "ping"}),
         ],
     );
 
@@ -2259,6 +2382,11 @@ fn protocol_faults_return_jsonrpc_errors() {
     assert_eq!(
         responses[8],
         json!({"jsonrpc": "2.0", "id": 58, "result": {}})
+    );
+    assert_eq!(
+        responses[9],
+        json!({"jsonrpc": "2.0", "id": 59, "result": {}}),
+        "a legacy frame may omit jsonrpc"
     );
 
     let parsed = serve_text(&mut mcp, "{this is not json\n");
@@ -2342,23 +2470,30 @@ fn nested_batch_elements_are_invalid_requests_not_batches() {
     );
 }
 
+/// The stdio transport frames bytes: blank lines are no message, invalid UTF-8 is a parse
+/// error, and an empty stream answers nothing.
 #[test]
-fn serve_skips_blank_lines_and_handles_eof() {
+fn framing_skips_blank_lines_and_counts_messages() {
     let fake = FakeClient::ok(json!({}));
     let mut mcp = server(fake, vec![test_spec("session.ping", false, false)]);
     let input = "\n\n{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}\n\n";
-    let responses = serve_text(&mut mcp, input);
+    let (responses, handled) = serve_bytes(&mut mcp, input.as_bytes());
     assert_eq!(
         responses,
         vec![json!({"jsonrpc": "2.0", "id": 1, "result": {}})]
     );
+    assert_eq!(handled, 1, "blank frames are not messages");
 
-    let mut output = Vec::new();
-    let handled = mcp
-        .serve(Cursor::new(Vec::<u8>::new()), &mut output, None)
-        .unwrap();
+    let (invalid, handled) = serve_bytes(&mut mcp, b"\xff\n");
+    assert_eq!(handled, 1);
+    assert_eq!(invalid[0]["error"]["code"], -32700);
+    assert_eq!(invalid[0]["id"], Value::Null);
+
+    let output = SharedWriter::default();
+    let handled = ba_mcp::stdio::serve(&mut mcp, Cursor::new(Vec::<u8>::new()), output.clone())
+        .expect("serve over memory never fails");
     assert_eq!(handled, 0);
-    assert!(output.is_empty());
+    assert_eq!(output.text(), "");
 }
 
 #[test]
@@ -2456,7 +2591,7 @@ fn session_target_reads_supervisor_record() {
 #[test]
 fn autostarted_daemon_honours_baku_gpu() {
     let env = |name: &str| (name == "BAKU_GPU").then(|| "1".to_string());
-    let config = launch_config(true, env);
+    let config = launch_config(true, env).expect("the config loads");
     assert_eq!(
         config.gpu,
         GpuMode::On,
@@ -2472,12 +2607,14 @@ fn autostarted_daemon_honours_baku_gpu() {
     assert_eq!(decision.reason, "env BAKU_GPU=1");
     let _ = std::fs::remove_dir_all(root);
     assert_eq!(
-        launch_config(false, env).gpu,
+        launch_config(false, env).expect("the config loads").gpu,
         GpuMode::Auto,
         "respect_env false ignores the environment"
     );
     assert_eq!(
-        launch_config(true, |_: &str| None).gpu,
+        launch_config(true, |_: &str| None)
+            .expect("the config loads")
+            .gpu,
         GpuMode::Auto,
         "without the environment the config default (auto) decides"
     );

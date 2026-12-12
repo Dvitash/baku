@@ -88,7 +88,7 @@ const SESSION_KEY: &str = "session";
 /// The retry key the modern creation tools take, beside their optional session.
 const REQUEST_KEY: &str = "request_key";
 /// A valid session name for examples (an invalid `<id>` teaches the wrong shape).
-const EXAMPLE_SESSION: &str = "shot04";
+const EXAMPLE_SESSION: &str = "film7-shot04";
 
 /// What a command does to the session it names, whichever spelling arrives.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -101,6 +101,8 @@ pub enum ToolPolicy {
     /// Acts on that exact live or resumable session and never creates one: an unknown or
     /// stale name is an error, not an empty scene.
     Existing,
+    /// Session-independent RNA, served by a live worker without starting one.
+    AnyLive,
 }
 
 /// Tools the MCP server answers itself, as dotted names, so both spellings classify alike.
@@ -115,12 +117,13 @@ const LOCAL_TOOLS: [&str; 7] = [
 ];
 
 /// Commands that may create or replace a document ([ToolPolicy::CreateOrReplace]).
+const SCHEMA_COMMANDS: [&str; 2] = ["schema.search", "schema.describe"];
 const CREATING_COMMANDS: [&str; 2] = ["session.open", "session.reset"];
 
 /// Commands that need an existing session ([ToolPolicy::Existing]): DESIGN.md §3's audit
 /// table, exhaustive for the registry. `asset.import` joins it when `origin/no-python` lands;
 /// until then an unlisted name already fails closed to this policy.
-const EXISTING_COMMANDS: [&str; 32] = [
+const EXISTING_COMMANDS: [&str; 30] = [
     "session.ping",
     "session.info",
     "session.save",
@@ -147,8 +150,6 @@ const EXISTING_COMMANDS: [&str; 32] = [
     "asset.export",
     "config.get",
     "config.set",
-    "schema.search",
-    "schema.describe",
     "job.list",
     "job.status",
     "job.wait",
@@ -163,6 +164,8 @@ pub fn policy(command: &str) -> ToolPolicy {
     let dotted = command.replace('_', ".");
     if LOCAL_TOOLS.contains(&dotted.as_str()) {
         ToolPolicy::Local
+    } else if SCHEMA_COMMANDS.contains(&dotted.as_str()) {
+        ToolPolicy::AnyLive
     } else if CREATING_COMMANDS.contains(&dotted.as_str()) {
         ToolPolicy::CreateOrReplace
     } else {
@@ -175,6 +178,7 @@ pub fn policy(command: &str) -> ToolPolicy {
 pub fn classified(command: &str) -> bool {
     let dotted = command.replace('_', ".");
     LOCAL_TOOLS.contains(&dotted.as_str())
+        || SCHEMA_COMMANDS.contains(&dotted.as_str())
         || CREATING_COMMANDS.contains(&dotted.as_str())
         || EXISTING_COMMANDS
             .iter()
@@ -293,23 +297,25 @@ impl ToolIndex {
 /// session a creation tool returns, and clear creation/replacement wording. The registry
 /// spec itself is never mutated, so the daemon keeps its own schemas.
 fn address(spec: &mut CommandSpec, attach_only: bool) {
-    let creating = match policy(&spec.name) {
-        ToolPolicy::Local => return,
-        ToolPolicy::CreateOrReplace => true,
-        ToolPolicy::Existing => false,
+    let route = policy(&spec.name);
+    if route == ToolPolicy::Local {
+        return;
+    }
+    let creating = route == ToolPolicy::CreateOrReplace;
+    let mut session = json!({"type":"string","minLength":1,"maxLength":64,"pattern":"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$"});
+    let text = match route {
+        ToolPolicy::AnyLive => "Optional; defaults to any running worker.",
+        ToolPolicy::CreateOrReplace if attach_only => "Running session to replace.",
+        ToolPolicy::CreateOrReplace => "Name to create or replace; omit for a new id.",
+        _ => "Existing id from session_open, session_reset or session_list.",
     };
-    let session = if creating && !attach_only {
-        "Name of the scene to create or replace; omit for a new generated id."
-    } else if creating {
-        "Live session whose scene to replace; this server never creates sessions."
-    } else {
-        "Existing ID from session_open, session_reset or session_list."
-    };
-    add_property(
-        &mut spec.params_schema,
-        SESSION_KEY,
-        session_schema(session),
-    );
+    session["description"] = json!(text);
+    // Only titles enter the compact catalog. Required session parameters
+    // share one instruction instead of repeating it on thirty tools.
+    if route != ToolPolicy::Existing {
+        session["title"] = json!(text);
+    }
+    add_property(&mut spec.params_schema, SESSION_KEY, session);
     if creating {
         add_property(
             &mut spec.result_schema,
@@ -325,7 +331,7 @@ fn address(spec: &mut CommandSpec, attach_only: bool) {
             // The untouched examples are creations: no session, a generated id.
             spec.examples.push(replace_example(&spec.name));
         }
-    } else {
+    } else if route == ToolPolicy::Existing {
         require_session(&mut spec.params_schema);
     }
     if creating && !attach_only && spec.name == "session.reset" {
@@ -333,7 +339,7 @@ fn address(spec: &mut CommandSpec, attach_only: bool) {
         add_property(&mut spec.result_schema, "state", pending_state_schema());
         add_property(&mut spec.result_schema, "expires_at", expires_schema());
     }
-    if attach_only || !creating {
+    if route == ToolPolicy::Existing || (creating && attach_only) {
         // Every call must name one; only a creation example stays without a session.
         for example in &mut spec.examples {
             example.params[SESSION_KEY] = json!(EXAMPLE_SESSION);
@@ -347,10 +353,10 @@ fn creation_summary(command: &str, attach_only: bool) -> String {
     let reset = command == "session.reset";
     match (attach_only, reset) {
         (false, false) => {
-            "Open a .blend: session names the scene to create or overwrite; omit for a new ID. Returns session."
+            "Open a .blend in a named or new session; replaces its scene. Returns session. → asset.load: add data-blocks."
         }
         (false, true) => {
-            "Start empty: session names the scene to create or overwrite; omit for a new ID. Returns session. An unnamed foreground reset expires after 10 min unused."
+            "Start empty in a named or new session; replaces its scene. Set resolution, EEVEE samples and FPS. Returns session. → snapshot.restore: undo."
         }
         (true, false) => "Needs session; never creates one. Open that session's .blend, replacing its scene. Returns session.",
         (true, true) => "Needs session; never creates one. Replace that session's scene with an empty one. Returns session.",
@@ -374,22 +380,12 @@ fn replace_example(command: &str) -> CommandExample {
     }
 }
 
-fn session_schema(description: &str) -> Value {
-    json!({
-        "type": "string",
-        "minLength": 1,
-        "maxLength": 64,
-        "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$",
-        "title":description, "description": description
-    })
-}
-
 fn request_key_schema() -> Value {
     json!({
         "type": "string",
         "minLength": 1,
         "title":"Reuse only for retries of this exact call (24 h).",
-        "maxLength": 128,
+        "maxLength": ba_supervisor::receipt::MAX_KEY_BYTES,
         "description": "Stable id for this logical call: a retry with the same key and arguments returns the first receipt (pending or done) instead of opening or resetting again.",
     })
 }
@@ -848,7 +844,7 @@ pub fn task_tool_definitions() -> Vec<Value> {
 }
 /// [`DESCRIBE_TOOL`]'s answer for a tool the MCP server answers itself ([`DESCRIBE_TOOL`],
 /// [`SESSION_TOOL`], `session_list`), in the shape of a command's.
-pub fn server_tool_describe(name: &str) -> Option<Value> {
+pub fn server_tool_describe(name: &str, modern: bool) -> Option<Value> {
     let (tool, examples) = match name {
         DESCRIBE_TOOL => (
             describe_tool_definition(),
@@ -858,7 +854,7 @@ pub fn server_tool_describe(name: &str) -> Option<Value> {
                 {"params": {"errors": true}, "note": "Every error code with its meaning, fix and retryability."}
             ]),
         ),
-        crate::sessions::LIST => (crate::sessions::list_definition(), json!([])),
+        crate::sessions::LIST => (crate::sessions::list_definition(modern), json!([])),
         SESSION_TOOL => (
             session_tool_definition(),
             json!([

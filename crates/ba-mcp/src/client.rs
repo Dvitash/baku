@@ -22,6 +22,9 @@ pub const CODE_CONNECTION_ERROR: &str = "CONNECTION_ERROR";
 pub const CODE_TIMEOUT: &str = "TIMEOUT";
 pub const CODE_DAEMON_ERROR: &str = "DAEMON_ERROR";
 pub const CODE_PROTOCOL_ERROR: &str = "PROTOCOL_ERROR";
+/// The request was written and no answer arrived: it may have run. The one failure a keyed
+/// caller keeps its receipt for (see [`ClientError::may_have_run`]).
+pub const CODE_OUTCOME_UNKNOWN: &str = "OUTCOME_UNKNOWN";
 
 /// A shared "the caller is gone" flag: a server sets it when its input ends or a request is
 /// cancelled, and every clone observes it. A cancelled client sends nothing more and drops its
@@ -74,6 +77,13 @@ impl ClientError {
     pub fn with_details(mut self, details: Value) -> Self {
         self.details = Some(details);
         self
+    }
+
+    /// Whether the request may have reached the daemon without an answer, so its outcome is
+    /// unknown: a keyed caller must keep its receipt (replay it) instead of treating the
+    /// failure as retryable. Every other failure was refused unrun or answered.
+    pub fn may_have_run(&self) -> bool {
+        self.code == CODE_OUTCOME_UNKNOWN
     }
 
     fn connection(message: impl Into<String>) -> Self {
@@ -227,6 +237,17 @@ impl BlenderClient {
         params: Value,
         progress: &mut dyn FnMut(Value),
     ) -> Result<Value, ClientError> {
+        self.exchange(cmd, params, progress).0
+    }
+
+    /// One request, also saying whether its whole frame was written: a failure after that may
+    /// have run the command, one before it did not.
+    fn exchange(
+        &mut self,
+        cmd: &str,
+        params: Value,
+        progress: &mut dyn FnMut(Value),
+    ) -> (Result<Value, ClientError>, bool) {
         self.next_id += 1;
         let id = format!("mcp-{}", self.next_id);
         let request = Request {
@@ -236,25 +257,44 @@ impl BlenderClient {
             token: self.token.clone(),
             protocol: ba_protocol::PROTOCOL_VERSION,
         };
-        write_frame(&mut self.stream, &request)
-            .map_err(|e| ClientError::connection(format!("cannot write request to daemon: {e}")))?;
+        if let Err(e) = write_frame(&mut self.stream, &request) {
+            return (
+                Err(ClientError::connection(format!(
+                    "cannot write request to daemon: {e}"
+                ))),
+                false,
+            );
+        }
 
         let progress = std::cell::RefCell::new(progress);
-        let response = Response::read_heard(
+        let response = match Response::read_heard(
             &mut self.stream,
             &mut |event| (progress.borrow_mut())(event),
             &mut || (progress.borrow_mut())(ba_protocol::keepalive()),
-        )
-        .map_err(|e| match e.kind() {
-            io::ErrorKind::InvalidData => {
-                ClientError::new(CODE_PROTOCOL_ERROR, format!("invalid daemon response: {e}"))
+        ) {
+            Ok(response) => response,
+            Err(e) if e.kind() == io::ErrorKind::InvalidData => {
+                return (
+                    Err(ClientError::new(
+                        CODE_PROTOCOL_ERROR,
+                        format!("invalid daemon response: {e}"),
+                    )),
+                    true,
+                );
             }
-            _ => io_error_to_client(e),
-        })?
-        .ok_or_else(|| ClientError::connection("daemon closed the socket before responding"))?;
+            Err(e) => return (Err(io_error_to_client(e)), true),
+        };
+        let Some(response) = response else {
+            return (
+                Err(ClientError::connection(
+                    "daemon closed the socket before responding",
+                )),
+                true,
+            );
+        };
 
         self.build = response.build.clone();
-        if response.ok {
+        let answer = if response.ok {
             Ok(response.result.unwrap_or(Value::Null))
         } else if let Some(error) = response.error {
             Err(error_body_to_client(error))
@@ -263,7 +303,8 @@ impl BlenderClient {
                 CODE_PROTOCOL_ERROR,
                 "daemon returned ok=false without an error body",
             ))
-        }
+        };
+        (answer, true)
     }
 }
 
@@ -281,6 +322,45 @@ fn io_error_to_client(error: io::Error) -> ClientError {
     } else {
         ClientError::connection(format!("lost connection to daemon: {error}"))
     }
+}
+
+/// Whether a client-side failure can leave a written request unanswered: the daemon may have
+/// run it and its reply never arrived. Daemon error bodies keep their own codes: a TIMEOUT it
+/// reports is an answer, and this client's own read timeout fails as CONNECTION_ERROR.
+fn unanswered(error: &ClientError) -> bool {
+    matches!(
+        error.code.as_str(),
+        CODE_CONNECTION_ERROR | CODE_PROTOCOL_ERROR
+    )
+}
+
+/// The report of a request that was written but never heard: the command may have run.
+fn outcome_unknown(session: &str, error: ClientError) -> ClientError {
+    let details = match error.details {
+        Some(Value::Object(mut details)) => {
+            details.insert("session".into(), json!(session));
+            Value::Object(details)
+        }
+        _ => json!({"session": session}),
+    };
+    ClientError::new(
+        CODE_OUTCOME_UNKNOWN,
+        format!("Session '{session}' may have changed: {}", error.message),
+    )
+    .with_hint("Check session_info or job_list before repeating a change.")
+    .with_details(details)
+}
+
+/// A marker that could not be written makes the starter's EOF close a session another caller
+/// is using, so an attach that cannot record it fails instead of pretending it is shared.
+fn adoption_error(session: &str, error: impl fmt::Display) -> ClientError {
+    ClientError::new(
+        ErrorCode::InvalidState.as_str(),
+        format!("cannot record that session '{session}' was adopted: {error}"),
+    )
+    .with_hint(
+        "Check that the runtime folder is writable, then retry; until then its starter may close it when it exits.",
+    )
 }
 
 fn error_code_name(code: ErrorCode) -> &'static str {
@@ -407,6 +487,28 @@ impl SessionClient {
         self.conn.is_some()
     }
 
+    /// Connect and check the session before a keyed creator's pre-send fence is written, so a
+    /// failed connection, admission or startup leaves no receipt: only the request follows it.
+    pub(crate) fn prepare_creator(&mut self) -> Result<(), ClientError> {
+        self.forget_gone_daemon();
+        if self.conn.is_none() {
+            self.connect(self.options.autostart)?;
+        }
+        self.check_protocol()
+    }
+
+    /// A daemon this client is connected to may have exited meanwhile (idle shutdown removes
+    /// its socket): forget it, so the next call connects or starts a new one.
+    fn forget_gone_daemon(&mut self) {
+        if self
+            .conn
+            .as_ref()
+            .is_some_and(|conn| !conn.socket_path().exists())
+        {
+            self.conn = None;
+        }
+    }
+
     /// The caller received a handle. Its daemon now lives until explicit or idle
     /// shutdown, independently of this request's socket and the MCP process.
     pub(crate) fn detach(&mut self) {
@@ -515,24 +617,27 @@ impl SessionClient {
                 ));
             }
         }
+        self.note_attached(target)?;
         self.conn = Some(conn);
-        self.note_attached(target);
         Ok(())
     }
 
     /// Attaching to a daemon this client did not spawn makes it a session of another caller: its
     /// starter must not close it on EOF. A token this client started with is its own generation.
-    fn note_attached(&self, target: &SessionTarget) {
+    fn note_attached(&self, target: &SessionTarget) -> Result<(), ClientError> {
         if self.explicit_socket() {
-            return;
+            return Ok(());
         }
         let Some(token) = target.token.as_deref() else {
-            return;
+            return Ok(());
         };
         if self.started_token.as_deref() == Some(token) {
-            return;
+            return Ok(());
         }
-        let _ = self.manager().mark_adopted(&self.options.session_id, token);
+        self.manager()
+            .mark_adopted(&self.options.session_id, token)
+            .map_err(|error| adoption_error(&self.options.session_id, error))?;
+        Ok(())
     }
 
     /// No daemon is live for the session and this caller may not start one.
@@ -568,7 +673,7 @@ impl SessionClient {
 
     /// Start or recover the session through the supervisor, the one way ba starts a daemon.
     fn start_daemon(&mut self) -> Result<(), ClientError> {
-        let config = launch_config(self.options.respect_env, |name| std::env::var(name).ok());
+        let config = launch_config(self.options.respect_env, |name| std::env::var(name).ok())?;
         let mut mgr = SessionManager::new(Some(self.runtime_root.clone()), config);
         if self.unclaimed {
             mgr.daemon.env.push(("BAKU_UNCLAIMED".into(), "1".into()));
@@ -596,21 +701,26 @@ impl SessionClient {
             Err(error) => {
                 // The daemon this call spawned is not reachable: close that generation rather
                 // than leaving it behind. One it merely attached to belongs to its starter.
-                if outcome.started {
-                    let _ = mgr.close_if_own(&self.options.session_id, &token);
+                if outcome.started
+                    && let Err(close) = mgr.close_if_own(&self.options.session_id, &token)
+                {
+                    eprintln!(
+                        "[baku-mcp] warning: session '{}' was not closed after a failed connect: {close}",
+                        self.options.session_id
+                    );
                 }
                 return Err(error);
             }
         };
-        self.conn = Some(conn);
-        if outcome.started {
-            self.started_by_us = true;
-            self.started_token = Some(token);
-        } else {
-            self.started_by_us = false;
-            self.started_token = None;
-            let _ = mgr.mark_adopted(&self.options.session_id, &token);
+        if !outcome.started {
+            // It attached to a daemon another caller started: record that before handing it
+            // out, or that caller's exit may close it under this one.
+            mgr.mark_adopted(&self.options.session_id, &token)
+                .map_err(|error| adoption_error(&self.options.session_id, error))?;
         }
+        self.conn = Some(conn);
+        self.started_by_us = outcome.started;
+        self.started_token = outcome.started.then_some(token);
         Ok(())
     }
 }
@@ -640,17 +750,9 @@ impl RpcClient for SessionClient {
                 "the caller disconnected; the command was not sent",
             ));
         }
-        // This client keeps its connection open between calls, so the daemon it
-        // belongs to may have exited meanwhile (idle shutdown releases its VRAM and
-        // removes the socket). Reconnect before sending rather than after a failed
-        // request, so nothing can run twice.
-        if self
-            .conn
-            .as_ref()
-            .is_some_and(|conn| !conn.socket_path().exists())
-        {
-            self.conn = None;
-        }
+        // Reconnect before sending rather than after a failed request, so nothing can run
+        // twice.
+        self.forget_gone_daemon();
         // job.* and shutdown only ever reach a session that is live: they never start or
         // replace a daemon, even for a legacy caller that auto-starts other commands.
         let mut attach_only = is_attach_only(cmd);
@@ -684,9 +786,12 @@ impl RpcClient for SessionClient {
             }
             *socket = Some(conn.stream.try_clone().map_err(io_error_to_client)?);
         }
-        let result = match self.conn.as_mut() {
-            Some(conn) => conn.call_streaming(cmd, params, progress),
-            None => Err(ClientError::connection("daemon connection is not open")),
+        let (result, sent) = match self.conn.as_mut() {
+            Some(conn) => conn.exchange(cmd, params, progress),
+            None => (
+                Err(ClientError::connection("daemon connection is not open")),
+                false,
+            ),
         };
         if let Some(cancel) = &self.cancellation {
             cancel.socket.lock().unwrap().take();
@@ -695,10 +800,19 @@ impl RpcClient for SessionClient {
             self.build = Some(build);
         }
         if let Err(error) = &result
-            && (error.code == CODE_CONNECTION_ERROR || error.code == CODE_TIMEOUT)
+            && unanswered(error)
         {
             self.conn = None;
         }
+        // A request that was written may have run even when its reply never arrived: say so,
+        // so a keyed caller replays that receipt instead of retrying a failure. Anything sent
+        // before the frame was complete, or refused with a body, keeps its own code.
+        let result = match result {
+            Err(error) if sent && unanswered(&error) => {
+                Err(outcome_unknown(&self.options.session_id, error))
+            }
+            other => other,
+        };
         if cmd == "session.shutdown" {
             self.conn = None;
             let manager = self.manager();
@@ -711,20 +825,7 @@ impl RpcClient for SessionClient {
         // command, and a replacement is a new, empty generation. SESSION_STOPPING is refused
         // unrun, so that one alone is safe to repeat after checking.
         result.map_err(|error| {
-            if self.cancellation.is_some()
-                && matches!(
-                    error.code.as_str(),
-                    CODE_CONNECTION_ERROR | CODE_TIMEOUT | CODE_PROTOCOL_ERROR
-                )
-            {
-                let session = &self.options.session_id;
-                ClientError::new(
-                    "OUTCOME_UNKNOWN",
-                    format!("Session '{session}' may have changed: {}", error.message),
-                )
-                .with_hint("Check session_info or job_list before repeating a change.")
-                .with_details(json!({"session":session}))
-            } else if error.code == ErrorCode::SessionStopping.as_str() {
+            if error.code == ErrorCode::SessionStopping.as_str() {
                 error.with_hint(
                     "The session was shutting down and the command did not run; call it again.",
                 )
@@ -738,12 +839,18 @@ impl RpcClient for SessionClient {
         self.conn = None;
         let close = (self.started_by_us, self.started_token.take());
         self.started_by_us = false;
-        if let (true, Some(token)) = close {
+        if let (true, Some(token)) = close
             // Only the generation this client spawned, and only while no other caller has
             // attached to it: an adopted session outlives the caller that started it.
-            let _ = self
+            && let Err(error) = self
                 .manager()
-                .close_if_own(&self.options.session_id, &token);
+                .close_if_own(&self.options.session_id, &token)
+        {
+            // EOF cannot return it: report a daemon that stays up instead of hiding it.
+            eprintln!(
+                "[baku-mcp] warning: session '{}' was not closed at exit: {error}",
+                self.options.session_id
+            );
         }
     }
 }
@@ -756,16 +863,22 @@ impl Drop for SessionClient {
 
 /// Config for an auto-started daemon: the config file (BAKU_CONFIG, else
 /// ~/.config/baku/config.json), then like the ba CLI the BAKU_* overrides when the environment
-/// is respected.
-pub fn launch_config<F>(respect_env: bool, get: F) -> BaConfig
+/// is respected. A config that cannot be read or parsed, or an invalid override, is an error:
+/// a daemon never starts with defaults standing in for what the user asked to be different.
+pub fn launch_config<F>(respect_env: bool, get: F) -> Result<BaConfig, ClientError>
 where
     F: FnMut(&str) -> Option<String>,
 {
-    let mut config = BaConfig::load_file(BaConfig::config_path()).unwrap_or_default();
+    let mut config = BaConfig::load_file(BaConfig::config_path()).map_err(config_error)?;
     if respect_env {
-        let _ = config.apply_env_overrides_with(get);
+        config.apply_env_overrides_with(get).map_err(config_error)?;
     }
-    config
+    Ok(config)
+}
+
+fn config_error(error: ba_protocol::ConfigError) -> ClientError {
+    ClientError::new(CODE_DAEMON_ERROR, format!("cannot start a daemon: {error}"))
+        .with_hint("Fix the config file or the BAKU_* value named above, then retry.")
 }
 
 /// Compute the runtime root exactly like ba-supervisor does.

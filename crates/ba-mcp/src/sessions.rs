@@ -10,13 +10,18 @@ use serde_json::{Value, json};
 use std::path::Path;
 
 pub const LIST: &str = "session_list";
-pub const GUIDE: &str = r#"No current session. Each session is a separate Blender scene, like a browser tab. Start with session_reset({"session":"film7-shot04"}) for an empty scene or session_open({"session":"film7-shot04","path":"/film/04.blend"}). Either creates that name or discards its existing scene; omit session for a new ID. An anonymous foreground reset starts no worker until first use and expires unused after 10 minutes. Pass the returned session to every scene, script, config, schema, job and shutdown call. Inside script_run, ba calls inherit it. Reconnect with session_list({}) and the same ID, never open/reset. Use absolute paths. Keep {session,job_id} for job_wait. Save before session_shutdown; only close your own sessions. For a retry, repeat the same request_key within 24 hours; after a lost unkeyed reply, list first."#;
-pub const ATTACH_GUIDE: &str = "Attach only. Call session_list({}) and pass a running session to every Blender tool, including session_open and session_reset. Those two discard the current scene; never use them to reconnect. Inside script_run, ba calls inherit the session.";
+pub const GUIDE: &str = r#"No current session. Start with session_reset({session:"film7-shot04"}) or session_open({session:"film7-shot04",path:"/film/04.blend"}). Both create that name or discard its current scene; omit session for a new id. An unnamed foreground reset starts Blender on first use and expires after 10 minutes unused. Pass the returned session to every Blender tool (schema tools may use any running worker). Inside script_run, ba calls inherit it. Reconnect with session_list({}) and the same id, never open/reset. Use absolute paths. Keep {session,job_id} for job_wait. Reuse request_key only for retries of the same open/reset within 24 h. Save before session_shutdown; close only your own sessions."#;
+pub const ATTACH_GUIDE: &str = "Attach only. Call session_list({}) and pass a running session to each Blender tool. Schema tools can use any running worker. session_open and session_reset replace the current scene; never use them to reconnect. Inside script_run, ba calls inherit its session.";
 
-pub fn list_definition() -> Value {
+pub fn list_definition(modern: bool) -> Value {
+    let description = if modern {
+        "List session ids in this runtime. Reconnect by id, not open/reset."
+    } else {
+        "List running and pending session ids in this runtime without starting Blender."
+    };
     json!({
         "name": LIST,
-        "description":"List session IDs in this runtime without starting Blender. Reconnect by passing the same ID; open/reset would replace the scene.",
+        "description":description,
         "inputSchema":{"type":"object","properties":{},"additionalProperties":false},
         "outputSchema":{"type":"object","properties":{"sessions":{"type":"array","items":{"type":"string"}},"entries":{"type":"array","items":{"type":"object"}}},"required":["sessions"]},
         "annotations":{"readOnlyHint":true,"openWorldHint":false}
@@ -125,6 +130,16 @@ pub(crate) fn call(
                 "session must be a string matching [A-Za-z0-9][A-Za-z0-9._-]{0,63}",
             ));
         }
+        None if policy(command) == ToolPolicy::AnyLive => {
+            let id = if fixed {
+                fixed_identity(base)?
+            } else {
+                let root = resolve_runtime_root(base.runtime_dir.as_deref());
+                logical::running(&root).map_err(state)?.into_iter().next().ok_or_else(||
+                    ClientError::new("NOT_FOUND","Schema lookup needs a running Blender. Use session_list or start one with session_open or a named session_reset."))?
+            };
+            Some(id)
+        }
         None if !creator => return Err(invalid(format!(
             "{} needs session. Pass the ID from session_open/session_reset or call session_list.",
             spec.mcp_tool_name()
@@ -183,23 +198,39 @@ pub(crate) fn call(
         Some(name) => name,
         None => logical::reserve(&root, lazy.then_some(&canonical)).map_err(state)?,
     };
+    // Lock order is key -> generated-name reservation -> document. Never
+    // enter the allocator while holding a document lock: GC locks documents.
+    let named_start = creator
+        && !strict
+        && !anonymous
+        && !logical::reserve_name(&root, &session).map_err(state)?;
     let _guard = if !fixed
         && (creator
             || command == "session.shutdown"
-            || logical::pending(&root, &session).map_err(state)?.is_some())
+            || (!command.starts_with("job.")
+                && logical::pending(&root, &session).map_err(state)?.is_some()))
     {
         Some(logical::lock(&root, &session).map_err(state)?)
     } else {
         None
     };
-    if let Some(ref mut op) = pending {
-        op.sending(&session).map_err(state)?
+    if cancel.cancelled() {
+        if lazy {
+            logical::clear(&root, &session).map_err(state)?;
+        }
+        return Err(ClientError::new(
+            "JOB_CANCELLED",
+            "Cancelled before dispatch",
+        ));
     }
     let result = if lazy {
         let mut value = ResetSpec::from_params(&canonical).result();
         value["state"] = json!("pending");
         value["session"] = json!(session);
         value["expires_at"] = json!(logical::expiry(&root, &session).map_err(state)?);
+        if let Some(op) = pending.as_mut() {
+            op.sending(&session).map_err(state)?
+        }
         Ok(Reply::local(session, value))
     } else {
         let mut options = base.clone();
@@ -209,11 +240,16 @@ pub(crate) fn call(
             root: &root,
             options,
             anonymous,
+            named_start,
             cancel,
         };
-        route.run(command, args, progress)
+        route.run(command, args, progress, pending.as_mut())
     };
     if let Some(op) = pending {
+        if result.as_ref().is_err_and(|error| !error.may_have_run()) {
+            op.discard().map_err(state)?;
+            return result;
+        }
         let value = serde_json::to_value(&result).map_err(|e| state(e.to_string()))?;
         op.complete(&value).map_err(|e| {
             ClientError::new("OUTCOME_UNKNOWN", e)
@@ -227,6 +263,7 @@ struct Route<'a> {
     root: &'a Path,
     options: SessionClientOptions,
     anonymous: bool,
+    named_start: bool,
     cancel: Cancellation,
 }
 
@@ -236,6 +273,7 @@ impl Route<'_> {
         command: &str,
         args: Value,
         progress: &mut dyn FnMut(Value),
+        receipt: Option<&mut receipt::Pending>,
     ) -> Result<Reply, ClientError> {
         let session = self.options.session_id.clone();
         let fixed = is_fixed_socket(&self.options);
@@ -248,7 +286,7 @@ impl Route<'_> {
         };
         if pending.is_some() && command == "session.shutdown" {
             logical::clear(self.root, &session).map_err(state)?;
-            receipt::close(self.root, &session).map_err(state)?;
+            receipt::close_locked(self.root, &session).map_err(state)?;
             return Ok(Reply::local(
                 session.clone(),
                 json!({"bye":true,"session_id":session,"exited":true}),
@@ -261,11 +299,7 @@ impl Route<'_> {
         }
         // Only a creator or first materialization can bootstrap. Retired generated
         // handles never become a new scene, including when supplied to a creator.
-        self.options.autostart &= pending.is_some()
-            || self.anonymous
-            || (creator
-                && self.options.autostart
-                && !logical::reserve_name(self.root, &session).map_err(state)?);
+        self.options.autostart &= pending.is_some() || self.anonymous || self.named_start;
         let mut client = SessionClient::new(self.options);
         client.set_cancellation(self.cancel);
         client.set_unclaimed(self.anonymous);
@@ -279,6 +313,12 @@ impl Route<'_> {
             client.call("session.reset", reset)?;
             logical::clear(self.root, &session).map_err(state)?;
             client.detach();
+        }
+        // Reserve the operation immediately before sending; a failed
+        // connection, admission or startup must not poison a retry.
+        if let Some(op) = receipt {
+            client.prepare_creator()?;
+            op.sending(&session).map_err(state)?;
         }
         let mut value=client.call_streaming(command,args,progress).map_err(|error| {
             if error.code=="NOT_FOUND" && error.details.as_ref().is_some_and(|d| d.get("socket_path").is_some()) {
@@ -296,7 +336,7 @@ impl Route<'_> {
             value["unclaimed_idle_secs"] = json!(90)
         }
         if command == "session.shutdown" && !fixed {
-            receipt::close(self.root, &session).map_err(state)?;
+            receipt::close_locked(self.root, &session).map_err(state)?;
         }
         Ok(Reply {
             value,

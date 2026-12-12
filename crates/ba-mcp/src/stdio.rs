@@ -42,7 +42,7 @@ pub fn run_mcp_stdio(session_id: &str, output_schema: bool) -> i32 {
         }),
     );
 
-    let result = serve(&mut server, io::stdin().lock(), io::stdout());
+    let result = serve(&mut server, io::BufReader::new(io::stdin()), io::stdout());
     server.close();
 
     match result {
@@ -70,33 +70,65 @@ pub fn run_mcp_stdio(session_id: &str, output_schema: bool) -> i32 {
 /// Modern requests are admitted concurrently (see [`pool`]); legacy stays sequential on
 /// this thread so its session switches keep their order. Returns the number of
 /// non-blank messages handled.
-pub(crate) fn serve(
+pub fn serve(
     server: &mut McpServer,
-    mut input: impl BufRead,
+    mut input: impl BufRead + Send + 'static,
     output: impl Write + Send + 'static,
 ) -> io::Result<usize> {
-    let mut pool = pool::Pool::start(output);
-    // Legacy progress goes out between its call's request and response; modern forks get
-    // their own sink in `Pool::admit`.
-    server.set_progress_sink(Some(pool.progress_sink()));
-    let mut handled = 0usize;
-    let mut buffer = Vec::new();
-    let mut result = Ok(());
-    loop {
-        let frame = match pool::read_frame(&mut input, &mut buffer) {
-            Ok(frame) => frame,
-            Err(error) => {
-                result = Err(error);
-                break;
+    // A worker can lose stdout while the client is idle with stdin still
+    // open. Deliver both events to admission; bound the read-ahead to one.
+    let (tx, rx) = std::sync::mpsc::sync_channel(1);
+    let wake = tx.clone();
+    let mut pool = pool::Pool::with_disconnect(output, move || {
+        let _ = wake.try_send(Ok(None));
+    });
+    std::thread::Builder::new()
+        .name("mcp-stdin".into())
+        .spawn(move || {
+            loop {
+                let mut buffer = Vec::new();
+                match pool::read_frame(&mut input, &mut buffer) {
+                    Ok(pool::Frame::Eof) => {
+                        let _ = tx.send(Ok(None));
+                        break;
+                    }
+                    Ok(frame) => {
+                        if tx.send(Ok(Some((frame, buffer)))).is_err() {
+                            break;
+                        }
+                    }
+                    Err(e) => {
+                        let _ = tx.send(Err(e));
+                        break;
+                    }
+                }
             }
-        };
+        })?;
+    server.set_progress_sink(Some(pool.progress_sink()));
+    let result = read_requests(server, &pool, rx);
+    server.set_progress_sink(None);
+    if result.is_ok() {
+        pool.drain(pool::EOF_GRACE);
+    }
+    pool.shutdown();
+    pool.check()?;
+    result
+}
+
+type Input = std::sync::mpsc::Receiver<io::Result<Option<(pool::Frame, Vec<u8>)>>>;
+
+fn read_requests(server: &mut McpServer, pool: &pool::Pool, input: Input) -> io::Result<usize> {
+    let mut handled = 0;
+    for event in input {
+        pool.check()?;
+        let Some((frame, buffer)) = event? else { break };
         let bytes = match frame {
             pool::Frame::Eof => break,
             pool::Frame::Overlong => {
-                pool.write(overlong());
+                pool.write(overlong())?;
                 continue;
             }
-            pool::Frame::Data(length) => &buffer[..length],
+            pool::Frame::Data(n) => &buffer[..n],
         };
         if bytes.iter().all(u8::is_ascii_whitespace) {
             continue;
@@ -108,7 +140,7 @@ pub(crate) fn serve(
                 pool.write(error_response(
                     Value::Null,
                     &ProtocolError::new(PARSE_ERROR, format!("Invalid UTF-8: {error}")),
-                ));
+                ))?;
                 continue;
             }
         };
@@ -118,7 +150,7 @@ pub(crate) fn serve(
                 pool.write(error_response(
                     Value::Null,
                     &ProtocolError::new(PARSE_ERROR, format!("Parse error: {error}")),
-                ));
+                ))?;
                 continue;
             }
         };
@@ -136,36 +168,31 @@ pub(crate) fn serve(
         // `prepare` validates the envelope and fixes the era; its Err is the response frame
         // to send now, before anything is scheduled.
         match server.prepare(&message) {
-            Err(response) => pool.write(response),
+            Err(response) => pool.write(response)?,
             Ok(false) => {
                 // Legacy: one era, one ordered connection, one request at a time.
                 if let Some(response) = server.handle_message(message) {
-                    pool.write(response);
+                    pool.write(response)?;
                 }
             }
             Ok(true) if notification => {
                 // notifications/initialized and friends: no work, no response.
                 if let Some(response) = server.handle_message(message) {
-                    pool.write(response);
+                    pool.write(response)?;
                 }
             }
             Ok(true) if !identified => pool.write(error_response(
                 Value::Null,
                 &ProtocolError::new(INVALID_REQUEST, "Missing JSON-RPC 'id'"),
-            )),
+            ))?,
             Ok(true) => {
                 if let Err(response) = pool.admit(server, message, bytes.len()) {
-                    pool.write(response);
+                    pool.write(response)?;
                 }
             }
         }
     }
-    // EOF must not hold the process behind a blocked wait: let admitted work finish
-    // briefly, then cancel what is left.
-    pool.drain(pool::EOF_GRACE);
-    pool.shutdown();
-    server.set_progress_sink(None);
-    result.map(|()| handled)
+    Ok(handled)
 }
 
 fn overlong() -> Value {

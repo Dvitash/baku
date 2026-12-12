@@ -4,8 +4,10 @@
 //! model of sessions and operation receipts. Every reset attempt says what the model expects:
 //! a named reset reuses one worker, an anonymous reset without a key is a new pending document,
 //! a repeated key replays its stored session, and the same key with different arguments is
-//! refused before anything starts. After every step the live workers must be exactly the names
-//! the model knows, and a replay or clash must not change one PID.
+//! refused before anything starts. A keyed reset left in flight on one MCP process while a
+//! second process replays its key must answer the first one's session, not start a second
+//! worker. After every step the live workers must be exactly the names the model knows, and a
+//! replay or clash must not change one PID.
 //!
 //! The leak is what the trial is about: repeated reset delivery after a lost reply (including
 //! across a new MCP process) must not start a second Blender for the same logical call, and
@@ -17,13 +19,16 @@ use ba_supervisor::{Liveness, life_lock_path, probe, socket_path_for};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
-use std::io::{BufRead, BufReader, Write};
+use std::io::{self, BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+use std::process::{Child, ChildStdin, Command, Stdio};
+use std::sync::mpsc::{self, RecvTimeoutError};
 use std::time::{Duration, Instant};
 use tear_host::{Failure, GenDesc, TestInfo, g};
 
 const VERSION: &str = "2026-07-28";
+/// How long one reply may take: a silent server fails the step instead of stalling the trial.
+const REPLY_TIMEOUT: Duration = Duration::from_secs(120);
 
 fn fail(name: impl Into<String>, msg: impl Into<String>) -> Failure {
     Failure::assert(name, msg)
@@ -63,11 +68,12 @@ impl Call {
 }
 
 /// A "ba mcp" child in modern mode. Requests carry the stateless metadata every time; responses
-/// are matched by id so a notification cannot be mistaken for one.
+/// are matched by id so a notification cannot be mistaken for one. A reader thread feeds them,
+/// so every wait has a deadline.
 struct Mcp {
     child: Child,
     stdin: Option<ChildStdin>,
-    out: BufReader<ChildStdout>,
+    lines: mpsc::Receiver<io::Result<String>>,
     next: u64,
 }
 
@@ -102,16 +108,34 @@ impl Mcp {
             .stdin
             .take()
             .ok_or_else(|| fail("M-POOL-1@mcp-start", "ba mcp child has no stdin"))?;
-        let out = BufReader::new(
-            child
-                .stdout
-                .take()
-                .ok_or_else(|| fail("M-POOL-1@mcp-start", "ba mcp child has no stdout"))?,
-        );
+        let stdout = child
+            .stdout
+            .take()
+            .ok_or_else(|| fail("M-POOL-1@mcp-start", "ba mcp child has no stdout"))?;
+        let (sender, lines) = mpsc::channel();
+        // Detached: it ends at EOF, and a worker that outlives the child may hold the pipe.
+        let _reader = std::thread::spawn(move || {
+            let mut out = BufReader::new(stdout);
+            loop {
+                let mut line = String::new();
+                match out.read_line(&mut line) {
+                    Ok(0) => break,
+                    Ok(_) => {
+                        if sender.send(Ok(line)).is_err() {
+                            break;
+                        }
+                    }
+                    Err(error) => {
+                        let _ = sender.send(Err(error));
+                        break;
+                    }
+                }
+            }
+        });
         let mut mcp = Self {
             child,
             stdin: Some(stdin),
-            out,
+            lines,
             next: 0,
         };
         // tools/list selects modern mode and needs no session.
@@ -136,7 +160,8 @@ impl Mcp {
         Ok(mcp)
     }
 
-    fn request(&mut self, method: &str, params: Value) -> Result<Value, Failure> {
+    /// Writes one request and returns its id, leaving the reply unread.
+    fn send(&mut self, method: &str, params: Value) -> Result<u64, Failure> {
         self.next += 1;
         let id = self.next;
         let stdin = self
@@ -150,15 +175,36 @@ impl Mcp {
         writeln!(stdin, "{line}")
             .and_then(|()| stdin.flush())
             .map_err(|e| fail("M-POOL-1@mcp", format!("write to ba mcp: {e}")))?;
+        Ok(id)
+    }
+
+    fn request(&mut self, method: &str, params: Value) -> Result<Value, Failure> {
+        let id = self.send(method, params)?;
+        self.wait(id)
+    }
+
+    /// The reply to id, skipping notifications; none within the deadline is a failure.
+    fn wait(&mut self, id: u64) -> Result<Value, Failure> {
         loop {
-            let mut line = String::new();
-            let read = self
-                .out
-                .read_line(&mut line)
-                .map_err(|e| fail("M-POOL-1@mcp", format!("read from ba mcp: {e}")))?;
-            if read == 0 {
-                return Err(fail("M-POOL-1@mcp", "ba mcp closed stdout before replying"));
-            }
+            let line = match self.lines.recv_timeout(REPLY_TIMEOUT) {
+                Ok(Ok(line)) => line,
+                Ok(Err(error)) => {
+                    return Err(fail("M-POOL-1@mcp", format!("read from ba mcp: {error}")));
+                }
+                Err(RecvTimeoutError::Timeout) => {
+                    return Err(fail(
+                        "M-POOL-1@mcp",
+                        format!(
+                            "ba mcp did not answer {id} within {}s",
+                            REPLY_TIMEOUT.as_secs()
+                        ),
+                    ));
+                }
+                // Disconnected: the child closed its stdout.
+                Err(_) => {
+                    return Err(fail("M-POOL-1@mcp", "ba mcp closed stdout before replying"));
+                }
+            };
             let reply: Value = serde_json::from_str(line.trim()).map_err(|e| {
                 fail(
                     "M-POOL-1@mcp",
@@ -183,12 +229,8 @@ impl Mcp {
         arguments: Value,
         operation: Option<&str>,
     ) -> Result<Call, Failure> {
-        let params = json!({
-            "name": tool,
-            "arguments": arguments,
-            "_meta": meta(operation),
-        });
-        let reply = self.request("tools/call", params)?;
+        let id = self.start_call(tool, arguments, operation)?;
+        let reply = self.wait(id)?;
         if reply.get("error").is_some() {
             return Ok(Call {
                 value: reply,
@@ -200,6 +242,21 @@ impl Mcp {
             value: result["structuredContent"].clone(),
             error: result["isError"] == json!(true),
         })
+    }
+
+    /// Sends one tool call and returns its id, leaving the reply unread.
+    fn start_call(
+        &mut self,
+        tool: &str,
+        arguments: Value,
+        operation: Option<&str>,
+    ) -> Result<u64, Failure> {
+        let params = json!({
+            "name": tool,
+            "arguments": arguments,
+            "_meta": meta(operation),
+        });
+        self.send("tools/call", params)
     }
 }
 
@@ -413,10 +470,16 @@ impl App {
         Ok(json!({"session": session}))
     }
 
-    fn reconnect(&mut self) -> Result<(), Failure> {
-        let before = self.live();
+    /// Replaces the MCP process, keeping the workers.
+    fn restart(&mut self) -> Result<(), Failure> {
         self.mcp = None;
         self.mcp = Some(Mcp::start(&self.ba, &self.dir, &self.root)?);
+        Ok(())
+    }
+
+    fn reconnect(&mut self) -> Result<(), Failure> {
+        let before = self.live();
+        self.restart()?;
         let after = self.live();
         if after != before {
             return Err(fail(
@@ -425,6 +488,38 @@ impl App {
             ));
         }
         Ok(())
+    }
+
+    /// Reconnects with a keyed reset in flight: its reply is never read, and the replay in the
+    /// new process must answer that reset's session, not start a second worker.
+    fn reset_in_flight(&mut self, attempt: &Attempt) -> Result<Value, Failure> {
+        let key = attempt
+            .key
+            .clone()
+            .ok_or_else(|| fail("M-POOL-1@inflight", "an in-flight reset has no request key"))?;
+        let before = self.live();
+        let mut old = self
+            .mcp
+            .take()
+            .ok_or_else(|| fail("M-POOL-1@mcp", "the pooled server is not running"))?;
+        old.start_call("session_reset", attempt.arguments(), Some(key.as_str()))?;
+        self.mcp = Some(Mcp::start(&self.ba, &self.dir, &self.root)?);
+        let reply = self.reset(attempt);
+        drop(old);
+        let reply = reply?;
+        if let Some(name) = &attempt.name
+            && let Some(pid) = before.get(name)
+            && self.live().get(name) != Some(pid)
+        {
+            return Err(fail(
+                "M-POOL-1@inflight-worker",
+                format!(
+                    "in-flight reset {name} replaced worker pid {pid} with {:?}",
+                    self.live().get(name)
+                ),
+            ));
+        }
+        Ok(reply)
     }
 
     fn assert_no_leak(&self) -> Result<(), Failure> {
@@ -525,6 +620,14 @@ enum Op {
         #[serde(default)]
         width: Option<i64>,
     },
+    /// A keyed reset whose reply is never read, replayed by a second MCP process.
+    ResetInFlight {
+        #[serde(default)]
+        name: Option<String>,
+        key: String,
+        #[serde(default)]
+        width: Option<i64>,
+    },
     Retry,
     Reconnect,
 }
@@ -540,6 +643,21 @@ fn reset_gen() -> GenDesc {
             "key",
             g::one_of([g::constant(Value::Null), g::element(["k1", "k2", "k3"])]),
         ),
+        (
+            "width",
+            g::one_of([g::constant(Value::Null), g::int(320, 640)]),
+        ),
+    ])
+}
+
+fn inflight_gen() -> GenDesc {
+    g::object([
+        ("op", g::constant("ResetInFlight")),
+        (
+            "name",
+            g::one_of([g::constant(Value::Null), g::element(["pool-a", "pool-b"])]),
+        ),
+        ("key", g::element(["k1", "k2", "k3"])),
         (
             "width",
             g::one_of([g::constant(Value::Null), g::int(320, 640)]),
@@ -595,8 +713,9 @@ impl AppTest for Pooled {
 
     fn choices(&self, _app: &App, _ctx: &Ctx<Value>) -> Vec<Choice<Op>> {
         vec![
-            Choice::generated("reset", reset_gen()).weight(6),
-            Choice::exact(Op::Retry).weight(4),
+            Choice::generated("reset", reset_gen()).weight(5),
+            Choice::exact(Op::Retry).weight(3),
+            Choice::generated("inflight", inflight_gen()).weight(3),
             Choice::exact(Op::Reconnect).weight(1),
         ]
     }
@@ -604,6 +723,11 @@ impl AppTest for Pooled {
     fn act(&self, app: &mut App, action: Op, _ctx: &mut Ctx<Value>) -> Result<Value, Failure> {
         match action {
             Op::Reset { name, key, width } => app.reset(&Attempt { name, key, width }),
+            Op::ResetInFlight { name, key, width } => app.reset_in_flight(&Attempt {
+                name,
+                key: Some(key),
+                width,
+            }),
             Op::Retry => match app.last.clone() {
                 Some(attempt) => app.reset(&attempt),
                 None => Ok(json!("no attempt to retry")),

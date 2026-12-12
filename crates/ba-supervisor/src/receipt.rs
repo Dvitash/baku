@@ -1,12 +1,14 @@
 //! Creator receipts. A per-key lock joins concurrent retries across CLI/MCP
 //! processes; a durable pre-send record fences a crash with an unknown outcome.
 //! Close advances a per-document epoch without taking any operation locks.
-use crate::logical::{now_secs, read_json, write_atomic};
+use crate::durable::{fnv, now_secs, remove_file, write_atomic};
+use crate::logical::{self, read_json};
 use crate::{FileLock, paths::ensure_private_dir, validate_session_id};
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 
-const RETENTION: u64 = 86400;
+pub const MAX_KEY_BYTES: usize = 128;
+const RETENTION: u64 = 24 * 60 * 60;
 
 pub enum Receipt {
     Replay(Value),
@@ -30,8 +32,14 @@ fn epoch(dir: &Path, id: &str) -> Result<u64, String> {
 }
 
 pub fn close(root: &Path, id: &str) -> Result<(), String> {
+    let _guard = logical::lock(root, id)?;
+    close_locked(root, id)
+}
+
+/// Caller holds the logical session lock across removal and tombstoning.
+pub fn close_locked(root: &Path, id: &str) -> Result<(), String> {
     let dir = root.join("receipts");
-    if !dir.exists() {
+    if !dir.try_exists().map_err(|e| e.to_string())? {
         return Ok(());
     }
     let next = epoch(&dir, id)?
@@ -41,6 +49,7 @@ pub fn close(root: &Path, id: &str) -> Result<(), String> {
         &dir.join(format!("closed-{id}")),
         next.to_string().as_bytes(),
     )
+    .map_err(|e| e.to_string())
 }
 
 pub fn begin(
@@ -50,22 +59,19 @@ pub fn begin(
     session: Option<&str>,
     args: &Value,
 ) -> Result<Receipt, String> {
-    if key.is_empty() || key.len() > 128 || !key.bytes().all(|c| c.is_ascii_graphic()) {
-        return Err(
-            "VALIDATION_ERROR: request_key must be 1–128 printable ASCII characters without spaces"
-                .into(),
-        );
+    if key.is_empty() || key.len() > MAX_KEY_BYTES || !key.bytes().all(|c| c.is_ascii_graphic()) {
+        return Err(format!(
+            "VALIDATION_ERROR: request_key must be 1–{MAX_KEY_BYTES} printable ASCII characters without spaces"
+        ));
     }
     let dir = root.join("receipts");
     ensure_private_dir(&dir).map_err(|e| e.to_string())?;
     // Stable filename, not an equality check. Compare the actual key and
     // canonical arguments, so a hash collision can never replay another call.
-    let hash = key.bytes().fold(0xcbf29ce484222325u64, |h, c| {
-        (h ^ u64::from(c)).wrapping_mul(0x100000001b3)
-    });
+    let hash = fnv(key.as_bytes());
     let path = dir.join(format!("{hash:016x}.json"));
-    let lock = FileLock::acquire(&dir.join(format!("key-{:02x}.lock", hash & 255)))
-        .map_err(|e| e.to_string())?;
+    let lock =
+        FileLock::acquire(&dir.join(format!("key-{hash:016x}.lock"))).map_err(|e| e.to_string())?;
     let input = json!([key, command, session, args]);
     let now = now_secs();
     if let Some(record) = read_json(&path)?
@@ -76,6 +82,25 @@ pub fn begin(
     {
         if record["input"] != input {
             return Err("INVALID_STATE: request key already used for different arguments".into());
+        }
+        // Older builds also persisted definite refusals. Migrate those
+        // under the same key lock, never an ambiguous post-send failure.
+        if let Some(code) = record.pointer("/result/Err/code").and_then(Value::as_str)
+            && matches!(
+                code,
+                "SERVER_BUSY"
+                    | "JOB_CANCELLED"
+                    | "SESSION_CAPACITY"
+                    | "DAEMON_ERROR"
+                    | "SESSION_STOPPING"
+            )
+        {
+            remove_file(&path).map_err(|e| e.to_string())?;
+            return Ok(Receipt::Fresh(Pending {
+                _lock: lock,
+                path,
+                record: json!({"input":input,"expires":now+RETENTION}),
+            }));
         }
         let id = record["session"]
             .as_str()
@@ -103,11 +128,17 @@ impl Pending {
     pub fn sending(&mut self, session: &str) -> Result<(), String> {
         self.record["session"] = json!(session);
         self.record["epoch"] = json!(epoch(self.path.parent().unwrap(), session)?);
-        write_atomic(&self.path, self.record.to_string().as_bytes())
+        write_atomic(&self.path, self.record.to_string().as_bytes()).map_err(|e| e.to_string())
     }
+    /// The request was refused without running. Drop the pre-send fence
+    /// before releasing the key lock so an immediate retry can proceed.
+    pub fn discard(self) -> Result<(), String> {
+        remove_file(&self.path).map_err(|e| format!("cannot release unused request key: {e}"))
+    }
+
     pub fn complete(mut self, result: &Value) -> Result<(), String> {
         self.record["result"] = result.clone();
-        write_atomic(&self.path, self.record.to_string().as_bytes())
+        write_atomic(&self.path, self.record.to_string().as_bytes()).map_err(|e| e.to_string())
     }
 }
 

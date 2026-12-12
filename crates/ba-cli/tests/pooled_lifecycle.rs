@@ -2,9 +2,10 @@
 //!
 //! One runtime/config/HOME per test under /tmp, BAKU_GPU=0, no render: named creation and
 //! replacement, generated resets that stay lazy until first use, CLI and modern MCP editing
-//! the same worker both ways, operation keys replayed after a reconnect and edits, gone
-//! handles, legacy adoption across EOF, and fixed-socket/strict-no-start routing. Every
-//! modern request carries protocol metadata; no test exercises simultaneous calls.
+//! the same worker both ways, operation keys replayed after a reconnect and edits, two
+//! processes retrying one key at once, a pre-send failure retried once its cause is fixed,
+//! schema calls without a session, gone handles, legacy adoption across EOF, and
+//! fixed-socket/strict-no-start routing. Every modern request carries protocol metadata.
 
 use serde_json::{Value, json};
 use std::io::{BufRead, BufReader, Write};
@@ -30,8 +31,14 @@ impl Runtime {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(dir.join("home")).unwrap();
         std::fs::create_dir_all(dir.join("tmp")).unwrap();
-        std::fs::write(dir.join("config.json"), "{}").unwrap();
-        Self { dir }
+        let runtime = Self { dir };
+        runtime.config(json!({}));
+        runtime
+    }
+
+    /// Replace the BAKU_CONFIG file; the next autostart reads it.
+    fn config(&self, config: Value) {
+        std::fs::write(self.dir.join("config.json"), config.to_string()).unwrap();
     }
 
     fn command(&self) -> Command {
@@ -43,6 +50,7 @@ impl Runtime {
             "BAKU_TASKS",
             "BAKU_MCP_AUTOSTART",
             "BAKU_CONFIG",
+            "BAKU_CACHE_DIR",
             "BAKU_RUNTIME_DIR",
             "BAKU_GPU",
             "HOME",
@@ -272,17 +280,30 @@ impl Mcp {
         self.until(id)
     }
 
-    fn call(&mut self, tool: &str, arguments: Value, operation: Option<&str>) -> Reply {
-        let response = self.request(
-            "tools/call",
-            json!({"name": tool, "arguments": arguments}),
-            operation,
+    /// Send one modern tool call and return its id, so two processes can have the same
+    /// keyed request in flight before either reads a reply.
+    fn start_call(&mut self, tool: &str, arguments: Value, operation: Option<&str>) -> u64 {
+        let id = self.next;
+        self.next += 1;
+        self.send(
+            json!({"jsonrpc":"2.0","id":id,"method":"tools/call","params":{
+            "name":tool,"arguments":arguments,"_meta":modern_meta(operation)}}),
         );
+        id
+    }
+
+    fn reply(&mut self, id: u64) -> Reply {
+        let response = self.until(id);
         assert!(response["result"].is_object(), "protocol error: {response}");
         Reply {
             error: response["result"]["isError"] == true,
             value: response["result"]["structuredContent"].clone(),
         }
+    }
+
+    fn call(&mut self, tool: &str, arguments: Value, operation: Option<&str>) -> Reply {
+        let id = self.start_call(tool, arguments, operation);
+        self.reply(id)
     }
 
     fn legacy_call(&mut self, tool: &str, arguments: Value) -> Value {
@@ -687,5 +708,138 @@ fn fixed_socket_serves_one_name_and_strict_no_start_spawns_nothing() {
     let denied = runtime.ba("nostart", &["--no-start", "session.ping"]);
     assert!(!denied.status.success());
     assert!(runtime.record("nostart").is_none());
+    runtime.assert_clean();
+}
+
+#[test]
+fn two_processes_retrying_one_key_join_on_one_reset() {
+    let runtime = Runtime::new("race");
+    let mut first = Mcp::modern(&runtime, "race-a", &[]);
+    let mut second = Mcp::modern(&runtime, "race-b", &[]);
+    let arguments = json!({"session": "raced", "width": 320});
+    let a = first.start_call("session_reset", arguments.clone(), Some("race-1"));
+    let b = second.start_call("session_reset", arguments, Some("race-1"));
+    let (a, b) = (first.reply(a), second.reply(b));
+
+    for reply in [&a, &b] {
+        assert_eq!(reply.ok()["session"], "raced");
+        assert_eq!(reply.value["resolution"][0], 320);
+    }
+    // One live claim: a single worker, and the retry replayed instead of resetting again.
+    let pid = runtime.pid("raced").expect("one live worker");
+    assert_eq!(runtime.running(), vec!["raced".to_string()]);
+    let listed = first.call("session_list", json!({}), None);
+    assert_eq!(listed.ok()["sessions"], json!(["raced"]));
+    let seen = first.call("session_info", json!({"session": "raced"}), None);
+    assert_eq!(seen.ok()["pid"].as_u64(), Some(pid));
+    assert_eq!(
+        seen.value["command_count"], 1,
+        "the retry reset the scene again"
+    );
+    let attached = second.call("session_info", json!({"session": "raced"}), None);
+    assert_eq!(
+        attached.ok()["pid"].as_u64(),
+        Some(pid),
+        "the retry attached to another worker"
+    );
+
+    second
+        .call("session_shutdown", json!({"session": "raced"}), None)
+        .ok();
+    wait_pid_gone(pid);
+    runtime.assert_clean();
+}
+
+#[test]
+fn a_keyed_reset_retries_after_its_pre_send_failure_is_fixed() {
+    let runtime = Runtime::new("retry");
+    let blocked = runtime.dir.join("blocked");
+    std::fs::write(&blocked, b"").unwrap();
+    // A cache directory under a regular file fails daemon boot: nothing is sent and no
+    // scene exists, yet the failure was recorded under the key.
+    runtime.config(json!({"cache_dir": blocked.join("cache")}));
+    let mut mcp = Mcp::modern(&runtime, "mcp", &[]);
+    let arguments = json!({"session": "retried", "width": 320});
+    let failed = mcp.call("session_reset", arguments.clone(), Some("boot-1"));
+    assert_code(&failed, "DAEMON_ERROR");
+    assert!(
+        failed.value["message"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("shader cache"),
+        "{failed:?}"
+    );
+    assert!(
+        runtime.record("retried").is_none(),
+        "the boot failure registered a session"
+    );
+
+    // The same key, root and arguments run now that the config is fixed.
+    runtime.config(json!({}));
+    let retried = mcp.call("session_reset", arguments, Some("boot-1"));
+    assert_eq!(retried.ok()["resolution"][0], 320);
+    let pid = runtime
+        .pid("retried")
+        .expect("the retry started the worker");
+    assert_eq!(runtime.running(), vec!["retried".to_string()]);
+    mcp.call("session_shutdown", json!({"session": "retried"}), None)
+        .ok();
+    wait_pid_gone(pid);
+    runtime.assert_clean();
+}
+
+#[test]
+fn schema_without_a_session_uses_a_live_worker_and_never_starts_one() {
+    let runtime = Runtime::new("schema");
+    let mut mcp = Mcp::modern(&runtime, "mcp", &[]);
+    // No live worker to answer from: fail without starting one.
+    let absent = mcp.call("schema_search", json!({"query": "Principled"}), None);
+    assert!(
+        absent.error,
+        "a sessionless schema call answered with no live worker: {absent:?}"
+    );
+    assert!(
+        runtime.running().is_empty(),
+        "a sessionless schema call started a worker: {:?}",
+        runtime.running()
+    );
+
+    let reset = runtime.ba_json("schema-live", &["session.reset", "--width", "320"]);
+    assert_eq!(reset["resolution"][0], 320);
+    let pid = runtime.pid("schema-live").unwrap();
+
+    // The index is the same for every scene, so any live worker answers.
+    let found = mcp.call("schema_search", json!({"query": "Principled"}), None);
+    assert!(
+        !found.ok()["items"].as_array().unwrap().is_empty(),
+        "{found:?}"
+    );
+    let described = mcp.call("schema_describe", json!({"id": "Mesh"}), None);
+    assert_eq!(described.ok()["kind"], "struct");
+    assert_eq!(
+        runtime.pid("schema-live"),
+        Some(pid),
+        "a schema call started another worker"
+    );
+    assert_eq!(runtime.running(), vec!["schema-live".to_string()]);
+
+    runtime.ba_json("schema-live", &["session.shutdown"]);
+    wait_pid_gone(pid);
+    runtime.assert_clean();
+}
+
+#[test]
+fn broken_config_never_starts_a_default_worker_or_poisons_the_key() {
+    let runtime = Runtime::new("bad-config");
+    let mut mcp = Mcp::modern(&runtime, "mcp", &[]);
+    let args = json!({"session":"retry-config"});
+    std::fs::write(runtime.dir.join("config.json"), "{").unwrap();
+    let failure = mcp.call("session_reset", args.clone(), Some("config-retry"));
+    assert_code(&failure, "DAEMON_ERROR");
+    assert!(runtime.record("retry-config").is_none());
+    runtime.config(json!({}));
+    mcp.call("session_reset", args.clone(), Some("config-retry"))
+        .ok();
+    mcp.call("session_shutdown", args, None).ok();
     runtime.assert_clean();
 }

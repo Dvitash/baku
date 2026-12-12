@@ -989,8 +989,10 @@ impl SessionManager {
                 let stopping = pong.as_ref().is_some_and(|pong| pong["stopping"] == true);
                 if pong.is_some() && !stopping {
                     // A caller other than the one that spawned it is attaching: record that
-                    // once, so the starter does not close the session on its own EOF.
-                    let _ = self.adopt(&record.session_id, &record.token);
+                    // once, so the starter does not close the session on its own EOF. A marker
+                    // that cannot be written is reported: the session could vanish at that
+                    // starter's exit, which a caller must not be handed silently.
+                    self.adopt(&record.session_id, &record.token)?;
                     let client = SessionClient::new(record.socket_path, record.token);
                     return Ok(EnsureOutcome {
                         client,
@@ -1264,23 +1266,30 @@ impl SessionManager {
         Ok(self.sessions_dir.join(format!("{session_id}.adopted")))
     }
 
-    fn is_adopted(&self, session_id: &str, token: &str) -> bool {
-        self.adoption_path(session_id)
-            .ok()
-            .and_then(|path| std::fs::read_to_string(path).ok())
-            .is_some_and(|owner| owner.trim() == token)
+    /// Whether `token`'s generation was marked adopted. An unreadable marker is an error, not
+    /// "not adopted": closing on it would end a session another caller is using.
+    fn is_adopted(&self, session_id: &str, token: &str) -> Result<bool> {
+        let path = self.adoption_path(session_id)?;
+        match std::fs::read_to_string(&path) {
+            Ok(owner) => Ok(owner.trim() == token),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+            Err(error) => Err(SupervisorError::io(
+                format!("read {}", path.display()),
+                error,
+            )),
+        }
     }
 
     /// Mark `token`'s generation adopted (caller holds the session lock, or no other process may
-    /// write it). Best effort: a marker that cannot be written only makes EOF close more eager.
+    /// write it). A marker that cannot be written is returned: the starter's EOF may close the
+    /// session instead.
     fn adopt(&self, session_id: &str, token: &str) -> Result<bool> {
-        if token.is_empty() || self.is_adopted(session_id, token) {
+        if token.is_empty() || self.is_adopted(session_id, token)? {
             return Ok(!token.is_empty());
         }
         let path = self.adoption_path(session_id)?;
-        std::fs::write(&path, token)
+        crate::durable::write_atomic(&path, token.as_bytes())
             .map_err(|e| SupervisorError::io(format!("write {}", path.display()), e))?;
-        let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
         Ok(true)
     }
 
@@ -1314,7 +1323,7 @@ impl SessionManager {
         let Some(record) = self.read_record(session_id) else {
             return Ok(false);
         };
-        if record.token != token || self.is_adopted(session_id, token) {
+        if record.token != token || self.is_adopted(session_id, token)? {
             return Ok(false);
         }
         if !self.liveness(session_id).is_ok_and(|l| l.is_alive()) {

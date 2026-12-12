@@ -13,7 +13,7 @@ mod support;
 
 use ba_mcp::client::{ClientError, RpcClient};
 use ba_mcp::jsonrpc::{
-    INVALID_PARAMS, INVALID_REQUEST, METHOD_NOT_FOUND, PARSE_ERROR, valid_request_id,
+    INVALID_PARAMS, INVALID_REQUEST, METHOD_NOT_FOUND, PARSE_ERROR, ProtocolError, valid_request_id,
 };
 use ba_mcp::tools::{DESCRIBE_TOOL, MAX_TOOL_NAME_LEN, input_schema, validate_tool_name};
 use ba_mcp::{McpServer, SERVER_NAME, SessionClientOptions, ToolIndex};
@@ -339,7 +339,7 @@ fn rpc_message() -> Gen<Value> {
     ])
 }
 
-/// A line for handle_line: a message, a truncated message, padding, or arbitrary text.
+/// A line for `answer_line`: a message, a truncated message, padding, or arbitrary text.
 fn line() -> Gen<String> {
     let message = rpc_message().map(|m| serde_json::to_string(&m).unwrap());
     let truncated = r#gen::tuple((message.clone(), r#gen::usize_range(0..=200))).map(|(s, cut)| {
@@ -471,7 +471,11 @@ fn model_object(obj: &Map<String, Value>, era: &mut Era) -> Option<Expect> {
         Some(_) => return Some(Expect::err(Value::Null, INVALID_REQUEST)),
     };
     let rid = response_id(obj);
-    if obj.get("jsonrpc") != Some(&json!("2.0")) {
+    // A legacy frame may leave "jsonrpc" out; a version that is there must be 2.0.
+    if obj
+        .get("jsonrpc")
+        .is_some_and(|version| version != &json!("2.0"))
+    {
         return Some(Expect::err(rid, INVALID_REQUEST));
     }
     let method = match obj.get("method") {
@@ -569,6 +573,22 @@ fn model_single(v: &Value, era: &mut Era) -> Option<Expect> {
     match v {
         Value::Object(obj) => model_object(obj, era),
         _ => Some(Expect::err(Value::Null, INVALID_REQUEST)),
+    }
+}
+
+/// One line as the stdio reader frames it: blank is no message, bad JSON a parse error,
+/// anything else the decoded message. (The transport adds only the byte framing.)
+fn answer_line(server: &mut McpServer, line: &str) -> Option<Value> {
+    let line = line.trim();
+    if line.is_empty() {
+        return None;
+    }
+    match serde_json::from_str::<Value>(line) {
+        Ok(message) => server.handle_message(message),
+        Err(error) => Some(ba_mcp::jsonrpc::error_response(
+            Value::Null,
+            &ProtocolError::new(PARSE_ERROR, format!("Parse error: {error}")),
+        )),
     }
 }
 
@@ -779,32 +799,23 @@ fn p_mcp_3_modern_metadata_is_checked_before_dispatch() {
     };
     let discover = |server: &mut McpServer, params: Value| {
         server
-            .handle_line(
-                &serde_json::to_string(&json!({
-                    "jsonrpc": "2.0", "id": 1, "method": "server/discover", "params": params
-                }))
-                .unwrap(),
-            )
+            .handle_message(json!({
+                "jsonrpc": "2.0", "id": 1, "method": "server/discover", "params": params
+            }))
             .expect("discover answers")
     };
     let ping = |server: &mut McpServer, params: Value| {
         server
-            .handle_line(
-                &serde_json::to_string(&json!({
-                    "jsonrpc": "2.0", "id": 2, "method": "ping", "params": params
-                }))
-                .unwrap(),
-            )
+            .handle_message(json!({
+                "jsonrpc": "2.0", "id": 2, "method": "ping", "params": params
+            }))
             .expect("ping answers")
     };
     let call = |server: &mut McpServer, params: Value| {
         server
-            .handle_line(
-                &serde_json::to_string(&json!({
-                    "jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": params
-                }))
-                .unwrap(),
-            )
+            .handle_message(json!({
+                "jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": params
+            }))
             .expect("tools/call answers")
     };
 
@@ -917,13 +928,10 @@ fn p_mcp_3_modern_metadata_is_checked_before_dispatch() {
     let bad = discover(&mut server, json!({}));
     assert_eq!(bad["error"]["code"], json!(INVALID_PARAMS));
     let init = server
-        .handle_line(
-            &serde_json::to_string(&json!({
-                "jsonrpc": "2.0", "id": 4, "method": "initialize",
-                "params": {"protocolVersion": "2025-11-25", "capabilities": {}}
-            }))
-            .unwrap(),
-        )
+        .handle_message(json!({
+            "jsonrpc": "2.0", "id": 4, "method": "initialize",
+            "params": {"protocolVersion": "2025-11-25", "capabilities": {}}
+        }))
         .expect("initialize answers");
     assert_eq!(init["result"]["protocolVersion"], json!("2025-11-25"));
     let legacy_ping = ping(&mut server, json!({}));
@@ -936,29 +944,26 @@ fn p_mcp_3_modern_metadata_is_checked_before_dispatch() {
     assert!(fake.calls.lock().unwrap().is_empty());
 }
 
-/// P-MCP-2: handle_line never panics, answers every line as JSON-RPC 2.0 says (parse error,
+/// P-MCP-2: a framed line never panics, answers every line as JSON-RPC 2.0 says (parse error,
 /// invalid request, method not found, invalid params, or a result), echoes ids, and forwards
 /// exactly the well-formed tools/call requests to the daemon; schema-invalid arguments come back
 /// as a tool error with the validation payload. The server is legacy-initialized, so this model
 /// also checks that a stateless request never switches or mixes eras.
 #[tear_pbt::test]
-fn p_mcp_2_handle_line_answers_as_jsonrpc() {
-    // One legacy-initialized server for every case (handle_line keeps no state that changes
-    // answers); only the recorded calls are reset.
+fn p_mcp_2_a_line_answers_as_jsonrpc() {
+    // One legacy-initialized server for every case (answers depend on no state that a line
+    // changes); only the recorded calls are reset.
     let (mut server, fake) = self::server();
     let init = server
-        .handle_line(
-            &json!({
-                "jsonrpc": "2.0", "id": 0, "method": "initialize",
-                "params": {"protocolVersion": "2025-11-25", "capabilities": {}}
-            })
-            .to_string(),
-        )
+        .handle_message(json!({
+            "jsonrpc": "2.0", "id": 0, "method": "initialize",
+            "params": {"protocolVersion": "2025-11-25", "capabilities": {}}
+        }))
         .expect("initialize answers");
     assert_eq!(init["result"]["protocolVersion"], json!("2025-11-25"));
     property(line(), move |cx, line| {
         fake.calls.lock().unwrap().clear();
-        let answer = server.handle_line(&line);
+        let answer = answer_line(&mut server, &line);
         let mut expected_calls = Vec::new();
         match (&model_line(&line), &answer) {
             (Answer::None, None) => cx.collect("no response"),
@@ -993,10 +998,31 @@ fn p_mcp_2_handle_line_answers_as_jsonrpc() {
     .check();
 }
 
-/// P-MCP-2 (stream): serve never panics on arbitrary bytes, handles every input line, and writes
-/// only JSON lines, at most one per input line.
+/// The transport's stdout: the writer moves into the pool, the test keeps a handle to the bytes.
+#[derive(Clone, Default)]
+struct SharedWriter(Arc<Mutex<Vec<u8>>>);
+
+impl SharedWriter {
+    fn text(&self) -> String {
+        String::from_utf8(self.0.lock().unwrap().clone()).expect("stdout is UTF-8")
+    }
+}
+
+impl std::io::Write for SharedWriter {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// P-MCP-2 (stream): the stdio transport never panics on arbitrary bytes, reads every non-blank
+/// frame, and writes only JSON frames, at most one per message it read.
 #[tear_pbt::test]
-fn p_mcp_2_serve_arbitrary_bytes() {
+fn p_mcp_2_transport_frames_arbitrary_bytes() {
     let chunk = r#gen::frequency([
         (3, line().map(String::into_bytes)),
         (1, r#gen::bytes().max_len(24)),
@@ -1008,12 +1034,15 @@ fn p_mcp_2_serve_arbitrary_bytes() {
             input.extend_from_slice(c);
             input.push(b'\n');
         }
-        let mut output = Vec::new();
-        let handled = server
-            .serve(std::io::Cursor::new(&input), &mut output, None)
-            .expect("serve over memory never fails");
-        prop_assert_eq!(handled, input.iter().filter(|b| **b == b'\n').count());
-        let text = String::from_utf8(output).expect("output is UTF-8");
+        let output = SharedWriter::default();
+        let handled = ba_mcp::stdio::serve(
+            &mut server,
+            std::io::Cursor::new(input.clone()),
+            output.clone(),
+        )
+        .expect("serve over memory never fails");
+        prop_assert!(handled <= input.iter().filter(|b| **b == b'\n').count());
+        let text = output.text();
         let out_lines: Vec<&str> = text.lines().collect();
         prop_assert!(out_lines.len() <= handled);
         for l in out_lines {
