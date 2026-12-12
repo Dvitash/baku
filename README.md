@@ -26,7 +26,7 @@ Set up Baku, a headless Blender for agents
 (https://github.com/anomalyco/baku):
 1. Install it:
    curl -fsSL https://anoma.ly/release/baku/cli/stable/install | sh
-2. Add the skill: copy ~/.local/share/baku/skills/baku into your
+2. Add the skill: copy ~/.local/share/baku/current/skills/baku into your
    skills folder.
 3. Connect it: use the ba CLI, or add the MCP server "baku" with
    the command: ba mcp --session main
