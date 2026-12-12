@@ -4,7 +4,7 @@
 //! indices paired with per-face vertex counts (the same shape as
 //! ba_mesh_upload). Moving large arrays through JSON would require millions of
 //! numbers, so clients write this compact binary format instead and send only
-//! the path. Files live on tmpfs, are created with mode 0600 and are never
+//! the path. Files live in the scratch dir, are created with mode 0600 and are never
 //! parsed as JSON.
 //!
 //! Binary layout (all integers little-endian):

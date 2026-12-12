@@ -1872,7 +1872,7 @@ fn preview_object(path: &Path, mime: &str, width: u32, height: u32, bytes: u64) 
 }
 
 /// The result's `preview` for the image written at `out`: `bytes`, a `mime` image of `width` x
-/// `height`, in the session's RAM directory, named after its content, so a new render has a new
+/// `height`, in the session's scratch directory, named after its content, so a new render has a new
 /// path and the same pixels the same one. Each output path keeps only its latest preview (the
 /// older ones are removed), so a session holds at most one per path it writes, and they go with
 /// the directory when the session ends.
@@ -1894,8 +1894,8 @@ fn preview_file(
         hash(&|h| std::hash::Hasher::write(h, bytes)),
         ba_imaging::model_image_extension(mime)
     );
-    let path = ctx.state.shm_dir.join(&name);
-    if let Ok(entries) = std::fs::read_dir(&ctx.state.shm_dir) {
+    let path = ctx.state.scratch_dir.join(&name);
+    if let Ok(entries) = std::fs::read_dir(&ctx.state.scratch_dir) {
         for entry in entries.flatten() {
             let file = entry.file_name();
             let file = file.to_string_lossy();
@@ -2050,7 +2050,7 @@ pub fn handle_frame(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Valu
         "frame",
         frame,
         &format,
-        &ctx.state.shm_dir,
+        &ctx.state.scratch_dir,
     );
     ensure_parent(&out)?;
     // Read before rendering, so a bad reference costs no render.
@@ -2097,7 +2097,7 @@ pub fn handle_frame(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Valu
             percentage,
             samples,
             simplify,
-            &ctx.state.shm_dir,
+            &ctx.state.scratch_dir,
         )?;
         // Rendered: the PNG encode, the statistics and the preview need no GPU.
         super::gpu::release_slot();
@@ -2426,7 +2426,7 @@ pub fn handle_contact_sheet(
         None => frames.clone(),
     };
     let plan = plan_tiles(&render_frames);
-    let tile_dir = TempDir(unique_path(&ctx.state.shm_dir, "ba-contact"));
+    let tile_dir = TempDir(unique_path(&ctx.state.scratch_dir, "ba-contact"));
     std::fs::create_dir_all(tile_dir.path()).map_err(|e| {
         io_err(
             format!("Could not create contact-sheet scratch directory: {}", e),
@@ -2883,7 +2883,7 @@ fn check_sheet_pixels(
 /// The sheet's output PNG path (parent directories created).
 fn sheet_out_path(ctx: &CommandContext<'_>, params: &Value) -> Result<PathBuf, CommandError> {
     let out = match get_out_param(params)? {
-        None => unique_path(&ctx.state.shm_dir, "contact").with_extension("png"),
+        None => unique_path(&ctx.state.scratch_dir, "contact").with_extension("png"),
         Some(raw) if raw.ends_with('/') || raw.ends_with('\\') => {
             abs_path(raw).join("contact_sheet.png")
         }
@@ -3599,7 +3599,7 @@ fn shot_tile_keys(
     let mut cameras: Vec<String> = plan.shots.iter().map(|s| s.camera.clone()).collect();
     cameras.sort();
     cameras.dedup();
-    let digest = crate::shots::scene_digest(eng, &ctx.state.shm_dir, &cameras)?;
+    let digest = crate::shots::scene_digest(eng, &ctx.state.scratch_dir, &cameras)?;
     if let Some(why) = &digest.uncacheable {
         return Err(why.clone());
     }

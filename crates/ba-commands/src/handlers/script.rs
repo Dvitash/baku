@@ -829,7 +829,7 @@ export default Object.freeze({ data: __D, context: __C, ops: __ops, path: __path
     fn save_prerun(ctx: &mut CommandContext<'_>, run: &mut RunState) -> Result<(), CommandError> {
         run.touched = true;
         if run.atomic && run.prerun.is_none() {
-            let path = ctx.state.shm_dir.join("script-prerun.blend");
+            let path = ctx.state.scratch_dir.join("script-prerun.blend");
             run.prerun_pixels = keep_unsaved_pixels();
             save_scene_file(ctx, &path)?;
             run.prerun = Some(path);
@@ -1237,7 +1237,7 @@ export default Object.freeze({ data: __D, context: __C, ops: __ops, path: __path
                 .unwrap_or(false),
             result_file: ctx
                 .state
-                .shm_dir
+                .scratch_dir
                 .join(format!("script-result-{}.json", ctx.state.command_count)),
             program: entry
                 .as_ref()
@@ -1521,11 +1521,11 @@ export default Object.freeze({ data: __D, context: __C, ops: __ops, path: __path
         }
     }
 
-    /// The bytes of an exact save of the scene, as it would be at `name` in the session's shm dir,
+    /// The bytes of an exact save of the scene, as it would be at `name` in the session's scratch dir,
     /// kept in memory.
     fn save_scene(ctx: &mut CommandContext<'_>, name: &str) -> Result<Vec<u8>, CommandError> {
         ctx.engine
-            .file_save_exact_bytes(ctx.state.shm_dir.join(name))
+            .file_save_exact_bytes(ctx.state.scratch_dir.join(name))
             .map_err(crate::handlers::scene::shim_err)
     }
 
@@ -1585,7 +1585,7 @@ export default Object.freeze({ data: __D, context: __C, ops: __ops, path: __path
             run.previews.push(path.to_string());
         }
         // A call whose path is an input or internal scratch, not a file it wrote for the
-        // caller: session.open reads a .blend, snapshot.save writes one in the RAM dir.
+        // caller: session.open reads a .blend, snapshot.save writes one in the scratch dir.
         const NOT_WRITTEN: [&str; 6] = [
             "session.open",
             "snapshot.save",

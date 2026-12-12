@@ -20,7 +20,7 @@
 //! - `snapshot.diff` against the current snapshot reports the model's object/material/mesh
 //!   changes and a consistent summary (**M-SNAP-2**; right after a restore or save it must be
 //!   empty, **M-SNAP-1**);
-//! - the session's shm dir holds exactly one .blend per snapshot the model has;
+//! - the session's scratch dir holds exactly one .blend per snapshot the model has;
 //! - undo by steps lands where the model's history says, or fails NOT_FOUND at the root
 //!   (**M-SNAP-3**);
 //! - an edit of a missing object fails with SCRIPT_ERROR and changes nothing.
@@ -1162,12 +1162,12 @@ impl SnapshotsTest {
         Ok(())
     }
 
-    /// One .blend per model snapshot in the session's shm dir, and Blender's session temp dir
+    /// One .blend per model snapshot in the session's scratch dir, and Blender's session temp dir
     /// (`blender_*`, which ba-daemon keeps there), nothing else.
     fn check_files(&self, app: &App, m: &Model) -> Result<(), Failure> {
         let mut obs: BTreeSet<String> = BTreeSet::new();
         let mut blender_tmp = 0;
-        if let Ok(rd) = std::fs::read_dir(app.d.shm_dir()) {
+        if let Ok(rd) = std::fs::read_dir(app.d.scratch_dir()) {
             for e in rd.flatten() {
                 let name = e.file_name().to_string_lossy().into_owned();
                 if name.starts_with("blender_") && e.path().is_dir() {
@@ -1182,7 +1182,7 @@ impl SnapshotsTest {
                 "M-SNAP-2@files",
                 format!(
                     "{} holds {blender_tmp} Blender session temp dirs (blender_*), not one",
-                    app.d.shm_dir().display()
+                    app.d.scratch_dir().display()
                 ),
             ));
         }
@@ -1284,7 +1284,7 @@ impl SnapshotsTest {
                     check_eq(p, "save.parent", json!(parent), &v["parent"])?;
                     let objects = next.live.scene.objects.len();
                     check_eq(p, "save.object_count", json!(objects), &v["object_count"])?;
-                    let path = Model::snapshot_path(&app.d.shm_dir(), &n);
+                    let path = Model::snapshot_path(&app.d.scratch_dir(), &n);
                     check_eq(p, "save.path", json!(path), &v["path"])?;
                     check_eq(p, "save.note", Value::Null, &v["note"])?;
                     if !v["created_at"].is_string() || v["bytes"].as_u64().unwrap_or(0) == 0 {
