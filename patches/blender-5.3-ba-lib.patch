@@ -946,6 +946,20 @@ index 7b547e14..d4a98d72 100644
  
    /**
     * Wrap writing, so we can use ZSTD or
+diff --git a/source/blender/draw/DRW_engine.hh b/source/blender/draw/DRW_engine.hh
+index 4e8e2e38..591dfafd 100644
+--- a/source/blender/draw/DRW_engine.hh
++++ b/source/blender/draw/DRW_engine.hh
+@@ -144,7 +144,8 @@ void DRW_lock_end();
+ void DRW_submission_start();
+ void DRW_submission_end();
+ 
+-void DRW_gpu_context_create();
++/** False when no GPU context could be created (nothing is left created then). */
++bool DRW_gpu_context_create();
+ void DRW_gpu_context_destroy();
+ /**
+  * Binds the draw GPU context to the active thread.
 diff --git a/source/blender/draw/engines/eevee/eevee_instance.cc b/source/blender/draw/engines/eevee/eevee_instance.cc
 index bb009b7e..0ce3f71f 100644
 --- a/source/blender/draw/engines/eevee/eevee_instance.cc
@@ -1096,6 +1110,66 @@ index 6454b670..bc5bc6ff 100644
      }
  
      mat.is_alpha_blend_transparent = use_forward_pipeline &&
+diff --git a/source/blender/draw/intern/draw_gpu_context.cc b/source/blender/draw/intern/draw_gpu_context.cc
+index cb8e2a69..d5f88ad4 100644
+--- a/source/blender/draw/intern/draw_gpu_context.cc
++++ b/source/blender/draw/intern/draw_gpu_context.cc
+@@ -95,17 +95,24 @@ class ContextShared {
+     mutex_ = BLI_ticket_mutex_alloc();
+ 
+     system_gpu_context_ = WM_system_gpu_context_create();
++    /* No context (the GPU backend could not create one, e.g. no device initialises): nothing to
++     * activate; DRW_gpu_context_create reports it. */
++    if (system_gpu_context_ == nullptr) {
++      return;
++    }
+     WM_system_gpu_context_activate(system_gpu_context_);
+     blender_gpu_context_ = GPU_context_create(nullptr, system_gpu_context_);
+   }
+ 
+   ~ContextShared()
+   {
+-    WM_system_gpu_context_activate(system_gpu_context_);
+-    GPU_context_active_set(blender_gpu_context_);
++    if (system_gpu_context_ != nullptr) {
++      WM_system_gpu_context_activate(system_gpu_context_);
++      GPU_context_active_set(blender_gpu_context_);
+ 
+-    GPU_context_discard(blender_gpu_context_);
+-    WM_system_gpu_context_dispose(system_gpu_context_);
++      GPU_context_discard(blender_gpu_context_);
++      WM_system_gpu_context_dispose(system_gpu_context_);
++    }
+ 
+     BLI_ticket_mutex_free(mutex_);
+   }
+@@ -165,7 +172,7 @@ static ContextShared *viewport_context = nullptr;
+ /** Unique context used by Preview jobs. */
+ static ContextShared *preview_context = nullptr;
+ 
+-void DRW_gpu_context_create()
++bool DRW_gpu_context_create()
+ {
+   BLI_assert(viewport_context == nullptr); /* Ensure it's called once */
+ 
+@@ -173,8 +180,17 @@ void DRW_gpu_context_create()
+ 
+   viewport_context = MEM_new<ContextShared>(__func__);
+   preview_context = MEM_new<ContextShared>(__func__);
++  if (viewport_context->system_gpu_context_ == nullptr ||
++      preview_context->system_gpu_context_ == nullptr)
++  {
++    MEM_SAFE_DELETE(viewport_context);
++    MEM_SAFE_DELETE(preview_context);
++    DRW_mutexes_exit();
++    return false;
++  }
+ 
+   viewport_context->enable();
++  return true;
+ }
+ 
+ void DRW_gpu_context_destroy()
 diff --git a/source/blender/gpu/GPU_material.hh b/source/blender/gpu/GPU_material.hh
 index 45088ee4..e4af42ac 100644
 --- a/source/blender/gpu/GPU_material.hh
@@ -2680,6 +2754,24 @@ index 293f1cd3..63f229f2 100644
  void RE_PreviewRender(Render *re, Main *bmain, Scene *sce)
  {
    /* Ensure within GPU render boundary. */
+diff --git a/source/blender/windowmanager/intern/wm_init_exit.cc b/source/blender/windowmanager/intern/wm_init_exit.cc
+index 2c262d52..c636c42e 100644
+--- a/source/blender/windowmanager/intern/wm_init_exit.cc
++++ b/source/blender/windowmanager/intern/wm_init_exit.cc
+@@ -172,8 +172,11 @@ void WM_init_gpu_offscreen()
+     return;
+   }
+ 
+-  /* Needs to be first to have an OpenGL context bound. */
+-  DRW_gpu_context_create();
++  /* Needs to be first to have an OpenGL context bound. Without a context (the backend could not
++   * create one) the GPU stays uninitialised. */
++  if (!DRW_gpu_context_create()) {
++    return;
++  }
+ 
+   GPU_init();
+ 
 diff --git a/source/creator/CMakeLists.txt b/source/creator/CMakeLists.txt
 index 75b66379..69a7d2a3 100644
 --- a/source/creator/CMakeLists.txt
@@ -2924,10 +3016,10 @@ index 75b66379..69a7d2a3 100644
        ${CMAKE_SOURCE_DIR}/release/darwin/scripts/blender-system-info.sh.in
 diff --git a/source/creator/ba_shim.cc b/source/creator/ba_shim.cc
 new file mode 100644
-index 00000000..bdb6db26
+index 00000000..6d08a4ad
 --- /dev/null
 +++ b/source/creator/ba_shim.cc
-@@ -0,0 +1,3135 @@
+@@ -0,0 +1,3139 @@
 +/* SPDX-FileCopyrightText: 2026 Baku contributors
 + * SPDX-License-Identifier: GPL-3.0-or-later
 + */
@@ -3017,6 +3109,7 @@ index 00000000..bdb6db26
 +#include "ED_util.hh"
 +
 +#include "GPU_context.hh"
++#include "GPU_init_exit.hh"
 +#include "GPU_platform.hh"
 +
 +#include "IMB_colormanagement.hh"
@@ -3058,20 +3151,23 @@ index 00000000..bdb6db26
 +static bool g_initialized = false;
 +static bool g_gpu_initialized = false;
 +
-+/* Bring the GPU module up once, when a GPU backend initialises. Blender's detection settles on its
-+ * dummy backend (GPU_BACKEND_NONE) when none does (no Vulkan driver, or a container without the
++static bool g_gpu_tried = false;
++
++/* Bring the GPU module up, tried once. Blender's detection settles on its dummy backend
++ * (GPU_BACKEND_NONE) when no backend initialises (no Vulkan driver, or a container without the
 + * GPU's device nodes) and counts that one as supported, so WM_init_gpu_offscreen would go on to
-+ * activate a GPU context that was never created and crash. Such a process stays GPU-free. */
++ * activate a GPU context that was never created and crash; a backend whose context cannot be
++ * created (no device initialises) leaves it uninitialised. Either way the process stays GPU-free. */
 +static bool ensure_gpu()
 +{
-+  if (!g_gpu_initialized) {
-+    if (!GPU_backend_type_selection_detect()) {
-+      return false;
++  if (!g_gpu_tried) {
++    g_gpu_tried = true;
++    if (GPU_backend_type_selection_detect()) {
++      WM_init_gpu_offscreen();
++      g_gpu_initialized = GPU_is_init();
 +    }
-+    WM_init_gpu_offscreen();
-+    g_gpu_initialized = true;
 +  }
-+  return true;
++  return g_gpu_initialized;
 +}
 +
 +static uint64_t file_size_bytes(const char *path)
