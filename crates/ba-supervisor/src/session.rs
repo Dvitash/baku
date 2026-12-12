@@ -698,6 +698,9 @@ impl SessionManager {
             }
         }
         if let Ok(exe) = std::env::current_exe() {
+            // Beside the binary itself: on macOS current_exe() is the path ba was started by, so a
+            // ~/.local/bin/ba symlink into an install would look in ~/.local/bin.
+            let exe = std::fs::canonicalize(&exe).unwrap_or(exe);
             let mut dirs = Vec::new();
             if let Some(dir) = exe.parent() {
                 dirs.push(dir.to_path_buf());
