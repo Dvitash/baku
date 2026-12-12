@@ -185,6 +185,32 @@ fn run_command(globals: &Globals, command: &str, tokens: &[String]) -> i32 {
         protocol: ba_protocol::PROTOCOL_VERSION,
     };
     let mut result = connection.exchange(&request(&resolved));
+    if globals.socket.is_none()
+        && !globals.no_start
+        && matches!(&result,Ok(response) if response.error.as_ref().is_some_and(|e|
+            e.code==ba_protocol::ErrorCode::InvalidState && ba_supervisor::parking::refused(e.details.as_ref())))
+    {
+        drop(connection);
+        let name = &resolved.session_id;
+        let root = session::runtime_root(globals);
+        let retried = ba_supervisor::parking::after_park(&root, name)
+            .map_err(CliError::internal)
+            .and_then(|_| session::call_logical(globals, name, command, &params, None));
+        return match retried {
+            Ok(value) => {
+                out::print_json(&value, globals.pretty);
+                if value["ok"] == false {
+                    ba_mcp::result::EXIT_CHECK_FAILED
+                } else {
+                    0
+                }
+            }
+            Err(e) => {
+                out::print_error(&e, globals.pretty);
+                e.exit
+            }
+        };
+    }
     // A connection that drops before the first reply means the daemon died (e.g. it was
     // just killed and its exiting threads still held the listener). A request that was
     // never fully written can't have run, so it is retried on the recovered session; one

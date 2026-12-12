@@ -24,7 +24,8 @@ Model
 
 Sessions
   Names are shared within a runtime root. Use a unique name like film7-shot04.
-  Save before idle shutdown (default 10 minutes). Close only your own sessions.
+  GPU workers park safe scenes on idle; otherwise they shut down (default 10 minutes).
+  Save first: temporary checkpoints expire. Close only your own sessions.
 
 The loop
   open   session.open {path} | session.reset {width, height, fps}; references from before

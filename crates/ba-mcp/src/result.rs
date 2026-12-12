@@ -107,8 +107,15 @@ pub(crate) fn format_tool_result(
     if session_switch || spec.name == "scene.validate" {
         drop_cli_lines(&mut structured);
     }
-    let images = if spec.returns_image {
-        let (images, warnings) = take_images(&structured);
+    // job.wait wraps the command's result. Attach that result's images
+    // just as for a foreground render, never on each status poll.
+    let waited = spec.name == "job.wait" && structured["state"] == "succeeded";
+    let images = if spec.returns_image || waited {
+        let (images, warnings) = take_images(if waited {
+            &structured["result"]
+        } else {
+            &structured
+        });
         for warning in warnings {
             add_warning(&mut structured, warning);
         }
@@ -433,6 +440,16 @@ pub fn error_catalog() -> Value {
             "SERVER_BUSY",
             "The pooled startup or lock wait budget is full.",
             "Retry after another startup or wait completes.",
+        ),
+        (
+            "SESSION_CAPACITY",
+            "All GPU resident slots are occupied or the checkpoint budget is exhausted.",
+            "Finish a job or save and close a session you own before trying again.",
+        ),
+        (
+            "SESSION_RESTORE_FAILED",
+            "The parked scene could not be restored safely.",
+            "Check the build and checkpoint files. The checkpoint is retained on restore failure.",
         ),
         (
             "OUTCOME_UNKNOWN",

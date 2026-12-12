@@ -556,13 +556,18 @@ pub fn logical_dispatch(
     // A pending reset materializes on its first worker call; session.shutdown drops one
     // without starting anything. job.* never starts a session, so it stays on the direct path.
     let root = runtime_root(globals);
-    if !is_job(command) && has_pending(&root, &name)? {
+    if (!is_job(command) && has_pending(&root, &name)?)
+        || ba_supervisor::parking::is_parked(&root, &name).map_err(logical_error)?
+        || ba_supervisor::parking::expiry(&root, &name)
+            .map_err(logical_error)?
+            .is_some()
+    {
         return call_logical(globals, &name, command, params, None).map(Some);
     }
     Ok(None)
 }
 
-fn call_logical(
+pub(crate) fn call_logical(
     globals: &Globals,
     name: &str,
     command: &str,

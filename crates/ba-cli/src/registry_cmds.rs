@@ -17,7 +17,7 @@ pub fn help(globals: &Globals) -> i32 {
     text.push_str("  ba [GLOBAL FLAGS] <command> [--param value ...]\n");
     text.push_str("  ba [GLOBAL FLAGS] script <FILE | -> [--params OBJ] [--module_paths A:B]\n");
     text.push_str("  ba guide | commands | search <words> | describe <cmd> [--full] [--json] | describe --errors\n");
-    text.push_str("  ba session.list [--pretty]  running, starting and pending ids in this runtime root (starts none)\n");
+    text.push_str("  ba session.list [--pretty]  running, starting, pending and parked ids in this runtime root (starts none)\n");
     text.push_str("  ba daemon <start|stop|status|restart|list> [NAME | --all]   stop waits until the processes\n");
     text.push_str(
         "    exited (up to 15 s; --kill then SIGTERMs/SIGKILLs the session's own processes)\n",

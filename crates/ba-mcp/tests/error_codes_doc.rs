@@ -47,6 +47,8 @@ fn error_catalog_lists_every_error_code() {
         CODE_DAEMON_ERROR,
         CODE_PROTOCOL_ERROR,
         "SERVER_BUSY",
+        "SESSION_CAPACITY",
+        "SESSION_RESTORE_FAILED",
         "OUTCOME_UNKNOWN",
     ]);
     assert_eq!(unique, expected);

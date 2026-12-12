@@ -338,7 +338,7 @@ pub fn subcommand_help(command: &str, first: Option<&String>) -> Option<&'static
         ),
         "session.list" => concat!(
             "Usage: ba session.list [--pretty]\n\n",
-            "List the running, starting and pending session ids of this runtime root as JSON\n",
+            "List the running, starting, pending and parked session ids of this runtime root as JSON\n",
             "(always; --json is accepted for symmetry), without starting Blender or pinging a\n",
             "session. 'ba daemon list' stays the physical view: pids, sockets and stale records.\n"
         ),
