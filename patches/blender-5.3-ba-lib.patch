@@ -1,5 +1,5 @@
 diff --git a/CMakeLists.txt b/CMakeLists.txt
-index 99491051..4a2a4ef6 100644
+index 99491051..1a8ce8e5 100644
 --- a/CMakeLists.txt
 +++ b/CMakeLists.txt
 @@ -220,6 +220,7 @@ Enable internal API error checking to track invalid data to prevent a crash on a
@@ -10,7 +10,18 @@ index 99491051..4a2a4ef6 100644
  option(WITH_PYTHON_MODULE "\
  Enable building as a Python module which runs without a user interface, \
  like running regular Blender in background mode. \
-@@ -2451,6 +2452,11 @@ if(WITH_ASSERT_ABORT)
+@@ -1354,7 +1355,9 @@ set_and_warn_dependency(WITH_PYTHON WITH_CYCLES        OFF)
+ set_and_warn_dependency(WITH_PYTHON WITH_DRACO         OFF)
+ set_and_warn_dependency(WITH_PYTHON WITH_MESHOPTIMIZER OFF)
+ set_and_warn_dependency(WITH_PYTHON WITH_KTX           OFF)
+-set_and_warn_dependency(WITH_PYTHON WITH_MOD_FLUID     OFF)
++if(NOT WITH_BAKU_LIB)
++  set_and_warn_dependency(WITH_PYTHON WITH_MOD_FLUID     OFF)
++endif()
+ 
+ if(WITH_CYCLES)
+   set_and_warn_dependency(WITH_PUGIXML WITH_CYCLES_OSL          OFF)
+@@ -2451,6 +2454,11 @@ if(WITH_ASSERT_ABORT)
    add_definitions(-DWITH_ASSERT_ABORT)
  endif()
  
@@ -22,6 +33,1766 @@ index 99491051..4a2a4ef6 100644
  # NDEBUG is the standard C define to disable asserts.
  if(WITH_ASSERT_RELEASE)
    # CMake seemingly be setting the NDEBUG flag on its own already on some configurations
+diff --git a/extern/mantaflow/CMakeLists.txt b/extern/mantaflow/CMakeLists.txt
+index 937d3b1f..735c54a5 100644
+--- a/extern/mantaflow/CMakeLists.txt
++++ b/extern/mantaflow/CMakeLists.txt
+@@ -193,13 +193,9 @@ set(SRC
+   ${MANTA_PP}/vortexsheet.h.reg.cpp
+ 
+   ${MANTA_HLP}/pwrapper/manta.h
+-  ${MANTA_HLP}/pwrapper/pclass.cpp
+   ${MANTA_HLP}/pwrapper/pclass.h
+-  ${MANTA_HLP}/pwrapper/pconvert.cpp
+   ${MANTA_HLP}/pwrapper/pconvert.h
+-  ${MANTA_HLP}/pwrapper/pvec3.cpp
+   ${MANTA_HLP}/pwrapper/pythonInclude.h
+-  ${MANTA_HLP}/pwrapper/registry.cpp
+   ${MANTA_HLP}/pwrapper/registry.h
+   ${MANTA_HLP}/util/integrator.h
+   ${MANTA_HLP}/util/interpol.h
+@@ -233,11 +229,30 @@ if(WITH_MANTA_NUMPY AND WITH_PYTHON_NUMPY)
+   )
+ endif()
+ 
+-set(LIB
+-  PRIVATE bf::dependencies::optional::openvdb
+-  PRIVATE bf::dependencies::optional::tbb
+-  PRIVATE bf::dependencies::optional::python
+-  PRIVATE bf::dependencies::zlib
+-)
++if(WITH_BAKU_LIB)
++  add_definitions(-DBA_MANTA_NO_PYTHON=1)
++  list(APPEND SRC
++    ${MANTA_HLP}/pwrapper/pwrapper_baku.h
++    ${MANTA_HLP}/pwrapper/pwrapper_baku.cpp
++  )
++  set(LIB
++    PRIVATE bf::dependencies::optional::openvdb
++    PRIVATE bf::dependencies::optional::tbb
++    PRIVATE bf::dependencies::zlib
++  )
++else()
++  list(APPEND SRC
++    ${MANTA_HLP}/pwrapper/pclass.cpp
++    ${MANTA_HLP}/pwrapper/pconvert.cpp
++    ${MANTA_HLP}/pwrapper/pvec3.cpp
++    ${MANTA_HLP}/pwrapper/registry.cpp
++  )
++  set(LIB
++    PRIVATE bf::dependencies::optional::openvdb
++    PRIVATE bf::dependencies::optional::tbb
++    PRIVATE bf::dependencies::optional::python
++    PRIVATE bf::dependencies::zlib
++  )
++endif()
+ 
+ blender_add_lib(extern_mantaflow "${SRC}" "${INC}" "${INC_SYS}" "${LIB}")
+diff --git a/extern/mantaflow/helper/pwrapper/pwrapper_baku.cpp b/extern/mantaflow/helper/pwrapper/pwrapper_baku.cpp
+new file mode 100644
+index 00000000..b15cae56
+--- /dev/null
++++ b/extern/mantaflow/helper/pwrapper/pwrapper_baku.cpp
+@@ -0,0 +1,1529 @@
++/* SPDX-FileCopyrightText: 2026 Baku contributors
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ *
++ * Python-free implementation of Mantaflow's pwrapper (PbClass, PbArgs, toPy/fromPy,
++ * Pb::WrapperRegistry) so extern/mantaflow/preprocessed/* compiles and runs its TBB/OpenVDB
++ * kernels unmodified with zero CPython headers or runtime dependency.
++ */
++
++#include "pwrapper_baku.h"
++
++#include "manta.h"
++#include "general.h"
++#include "timing.h"
++
++#include <algorithm>
++#include <atomic>
++#include <cmath>
++#include <cstdlib>
++#include <cstring>
++#include <map>
++#include <mutex>
++#include <sstream>
++#include <string>
++#include <unordered_map>
++#include <vector>
++
++using namespace std;
++
++class QMutex {
++ public:
++  void lock() {}
++  void unlock() {}
++  bool tryLock() { return true; }
++};
++
++namespace Pb {
++struct ClassData;
++}
++
++struct _object {
++  enum Kind : uint8_t {
++    NONE = 0,
++    BOOL = 1,
++    INT = 2,
++    FLOAT = 3,
++    STRING = 4,
++    VEC3 = 5,
++    VEC4 = 6,
++    LIST = 7,
++    DICT = 8,
++    INSTANCE = 9,
++    TYPE = 10,
++  };
++
++  std::atomic<int64_t> refcount{1};
++  Kind kind = NONE;
++  bool immortal = false;
++  bool owns_instance = false;
++  bool b = false;
++  int64_t i = 0;
++  double f = 0.0;
++  float vec[4] = {0.0f, 0.0f, 0.0f, 0.0f};
++  std::string s;
++  std::vector<_object *> list;
++  std::map<std::string, _object *> dict;
++  Manta::PbClass *instance = nullptr;
++  Pb::ClassData *classdef = nullptr;
++  uint64_t handle_id = 0;
++};
++
++namespace {
++
++_object *make_immortal(_object::Kind kind, bool b = false)
++{
++  auto *o = new _object();
++  o->kind = kind;
++  o->immortal = true;
++  o->b = b;
++  return o;
++}
++
++_object *singleton_none()
++{
++  static _object *v = make_immortal(_object::NONE);
++  return v;
++}
++_object *singleton_true()
++{
++  static _object *v = make_immortal(_object::BOOL, true);
++  return v;
++}
++_object *singleton_false()
++{
++  static _object *v = make_immortal(_object::BOOL, false);
++  return v;
++}
++
++inline _object *val_incref(_object *o)
++{
++  if (o && !o->immortal) {
++    o->refcount.fetch_add(1, std::memory_order_relaxed);
++  }
++  return o;
++}
++
++inline void val_decref(_object *o)
++{
++  if (!o || o->immortal) {
++    return;
++  }
++  if (o->refcount.fetch_sub(1, std::memory_order_acq_rel) == 1) {
++    for (_object *item : o->list) {
++      val_decref(item);
++    }
++    for (auto &kv : o->dict) {
++      val_decref(kv.second);
++    }
++    if (o->owns_instance && o->instance) {
++      Manta::PbClass *inst = o->instance;
++      o->instance = nullptr;
++      delete inst;
++    }
++    delete o;
++  }
++}
++
++thread_local std::string g_last_pb_error;
++
++std::mutex g_instances_mutex;
++std::mutex g_handles_mutex;
++std::atomic<uint64_t> g_next_handle{1};
++std::unordered_map<uint64_t, _object *> g_handles;
++
++uint64_t register_handle(_object *obj)
++{
++  if (!obj || obj->kind != _object::INSTANCE) {
++    return 0;
++  }
++  std::lock_guard<std::mutex> lock(g_handles_mutex);
++  if (obj->handle_id != 0) {
++    auto it = g_handles.find(obj->handle_id);
++    if (it != g_handles.end() && it->second == obj) {
++      // Returned an already-registered object (e.g. Grid::copyFrom returns *this via toPy<T>
++      // which called incref). Drop that extra reference so the handle table keeps single ownership.
++      if (obj->refcount.load(std::memory_order_acquire) > 1) {
++        obj->refcount.fetch_sub(1, std::memory_order_acq_rel);
++      }
++      return obj->handle_id;
++    }
++  }
++  uint64_t id = g_next_handle.fetch_add(1, std::memory_order_relaxed);
++  obj->handle_id = id;
++  g_handles[id] = obj;
++  return id;
++}
++
++_object *lookup_handle(uint64_t id)
++{
++  if (id == 0) {
++    return nullptr;
++  }
++  std::lock_guard<std::mutex> lock(g_handles_mutex);
++  auto it = g_handles.find(id);
++  return (it != g_handles.end()) ? it->second : nullptr;
++}
++
++}  // namespace
++
++namespace Pb {
++
++struct ClassData {
++  std::string cName;
++  std::string pyName;
++  std::string cPureName;
++  std::string cTemplate;
++  std::string baseclassName;
++  ClassData *baseclass = nullptr;
++  Constructor constructor = nullptr;
++  std::unordered_map<std::string, GenericFunction> methods;
++  std::unordered_map<std::string, std::pair<Getter, Setter>> getset;
++  std::unordered_map<std::string, OperatorFunction> ops;
++};
++
++static int cbDisableConstructor(PyObject *, PyObject *, PyObject *)
++{
++  errMsg("Can't instantiate a class template without template arguments");
++  return -1;
++}
++
++static PyObject *cbGetClass(PyObject *self, void *)
++{
++  return Manta::toPy(self->classdef->cPureName);
++}
++static PyObject *cbGetCName(PyObject *self, void *)
++{
++  return Manta::toPy(self->classdef->cName);
++}
++static PyObject *cbGetTemplate(PyObject *self, void *)
++{
++  return Manta::toPy(self->classdef->cTemplate);
++}
++
++static void replaceAll(std::string &source, const std::string &find, const std::string &replace)
++{
++  for (std::string::size_type i = 0; (i = source.find(find, i)) != std::string::npos;) {
++    source.replace(i, find.length(), replace);
++    i += replace.length();
++  }
++}
++
++class WrapperRegistry {
++ public:
++  static WrapperRegistry &instance()
++  {
++    static WrapperRegistry inst;
++    return inst;
++  }
++
++  ClassData *getOrConstructClass(const std::string &classname)
++  {
++    auto it = mClasses.find(classname);
++    if (it != mClasses.end()) {
++      return it->second;
++    }
++    auto *data = new ClassData();
++    data->cName = classname;
++    data->cPureName = classname;
++    size_t tplIdx = classname.find('<');
++    if (tplIdx != std::string::npos) {
++      data->cPureName = classname.substr(0, tplIdx);
++      size_t endIdx = classname.find('>');
++      if (endIdx != std::string::npos && endIdx > tplIdx) {
++        data->cTemplate = classname.substr(tplIdx + 1, endIdx - tplIdx - 1);
++      }
++    }
++    data->constructor = cbDisableConstructor;
++    mClasses[classname] = data;
++    mClassList.push_back(data);
++    return data;
++  }
++
++  void addClass(const std::string &pyName,
++                const std::string &internalName,
++                const std::string &baseclass)
++  {
++    ClassData *data = getOrConstructClass(internalName);
++    std::string pythonName = pyName;
++    replaceAll(pythonName, "<", "_");
++    replaceAll(pythonName, ">", "");
++    replaceAll(pythonName, ",", "_");
++    if (data->pyName.empty()) {
++      data->pyName = pythonName;
++    }
++    mClasses[pythonName] = data;
++    if (!baseclass.empty()) {
++      data->baseclassName = baseclass;
++    }
++  }
++
++  void addEnumEntry(const std::string &name, int value)
++  {
++    mEnumValues[name] = value;
++  }
++
++  void addMethod(const std::string &classname,
++                 const std::string &methodname,
++                 GenericFunction func)
++  {
++    std::string aclass = classname.empty() ? "__modclass__" : classname;
++    ClassData *cls = getOrConstructClass(aclass);
++    if (cls->methods.find(methodname) == cls->methods.end()) {
++      cls->methods[methodname] = func;
++    }
++  }
++
++  void addOperator(const std::string &classname,
++                   const std::string &methodname,
++                   OperatorFunction func)
++  {
++    if (classname.empty()) {
++      return;
++    }
++    ClassData *cls = getOrConstructClass(classname);
++    cls->ops[methodname.substr(8)] = func;
++  }
++
++  void addConstructor(const std::string &classname, Constructor func)
++  {
++    getOrConstructClass(classname)->constructor = func;
++  }
++
++  void addGetSet(const std::string &classname,
++                 const std::string &property,
++                 Getter getfunc,
++                 Setter setfunc)
++  {
++    ClassData *cls = getOrConstructClass(classname);
++    auto &entry = cls->getset[property];
++    if (getfunc) {
++      entry.first = getfunc;
++    }
++    if (setfunc) {
++      entry.second = setfunc;
++    }
++  }
++
++  ClassData *lookup(const std::string &name)
++  {
++    if (name == "Vec3Grid") {
++      return lookup("VecGrid");
++    }
++    auto it = mClasses.find(name);
++    if (it != mClasses.end()) {
++      return it->second;
++    }
++    for (ClassData *cls : mClassList) {
++      if (cls->cName == name || cls->pyName == name) {
++        return cls;
++      }
++    }
++    return nullptr;
++  }
++
++  bool canConvert(ClassData *from, ClassData *to)
++  {
++    if (!from || !to) {
++      return false;
++    }
++    if (from == to) {
++      return true;
++    }
++    if (from->baseclass) {
++      return canConvert(from->baseclass, to);
++    }
++    return false;
++  }
++
++  void ensureInitialized()
++  {
++    std::call_once(mInitOnce, [this]() {
++      MantaEnsureRegistration();
++      for (ClassData *cls : mClassList) {
++        if (!cls->baseclassName.empty()) {
++          cls->baseclass = lookup(cls->baseclassName);
++        }
++      }
++      for (ClassData *cls : mClassList) {
++        addParentMethods(cls, cls->baseclass);
++        cls->getset["_class"] = {cbGetClass, nullptr};
++        cls->getset["_cname"] = {cbGetCName, nullptr};
++        cls->getset["_T"] = {cbGetTemplate, nullptr};
++      }
++      std::vector<std::string> dummies;
++      for (ClassData *cls : mClassList) {
++        size_t idx = cls->cName.find('<');
++        if (idx != std::string::npos) {
++          dummies.push_back(cls->cName.substr(0, idx));
++        }
++      }
++      for (const auto &d : dummies) {
++        addClass(d, d, "");
++      }
++    });
++  }
++
++  PyObject *createInstance(ClassData *classdef,
++                           const std::string &name,
++                           PyObject *linargs,
++                           PyObject *kwds,
++                           Manta::PbClass *parent)
++  {
++    auto *obj = new _object();
++    obj->kind = _object::INSTANCE;
++    obj->classdef = classdef;
++    obj->owns_instance = true;
++
++    auto *nkw = new _object();
++    nkw->kind = _object::DICT;
++    if (kwds && kwds->kind == _object::DICT) {
++      for (auto &kv : kwds->dict) {
++        nkw->dict[kv.first] = val_incref(kv.second);
++      }
++    }
++    if (parent) {
++      auto *nocheck = new _object();
++      nocheck->kind = _object::STRING;
++      nocheck->s = "yes";
++      nkw->dict["nocheck"] = nocheck;
++      if (parent->getPyObject()) {
++        nkw->dict["parent"] = val_incref(parent->getPyObject());
++      }
++    }
++
++    int rc = classdef->constructor(obj, linargs, nkw);
++    val_decref(nkw);
++    if (rc < 0 || !obj->instance) {
++      val_decref(obj);
++      std::string emsg = g_last_pb_error.empty() ? ("Constructor failed for " + classdef->cName) : g_last_pb_error;
++      errMsg(emsg);
++    }
++    if (!name.empty()) {
++      obj->instance->setName(name);
++    }
++    return obj;
++  }
++
++ private:
++  WrapperRegistry()
++  {
++    addClass("__modclass__", "__modclass__", "");
++    addClass("PbClass", "PbClass", "");
++  }
++
++  void addParentMethods(ClassData *cur, ClassData *base)
++  {
++    if (!base) {
++      return;
++    }
++    for (auto &kv : base->methods) {
++      if (cur->methods.find(kv.first) == cur->methods.end()) {
++        cur->methods[kv.first] = kv.second;
++      }
++    }
++    for (auto &kv : base->getset) {
++      if (cur->getset.find(kv.first) == cur->getset.end()) {
++        cur->getset[kv.first] = kv.second;
++      }
++    }
++    for (auto &kv : base->ops) {
++      if (cur->ops.find(kv.first) == cur->ops.end()) {
++        cur->ops[kv.first] = kv.second;
++      }
++    }
++    addParentMethods(cur, base->baseclass);
++  }
++
++  std::once_flag mInitOnce;
++  std::unordered_map<std::string, ClassData *> mClasses;
++  std::vector<ClassData *> mClassList;
++  std::map<std::string, int> mEnumValues;
++};
++
++Register::Register(const std::string &className, const std::string &funcName, GenericFunction func)
++{
++  WrapperRegistry::instance().addMethod(className, funcName, func);
++}
++Register::Register(const std::string &className, const std::string &funcName, OperatorFunction func)
++{
++  WrapperRegistry::instance().addOperator(className, funcName, func);
++}
++Register::Register(const std::string &className, const std::string &, Constructor func)
++{
++  WrapperRegistry::instance().addConstructor(className, func);
++}
++Register::Register(const std::string &className,
++                   const std::string &property,
++                   Getter getter,
++                   Setter setter)
++{
++  WrapperRegistry::instance().addGetSet(className, property, getter, setter);
++}
++Register::Register(const std::string &className,
++                   const std::string &pyName,
++                   const std::string &baseClass)
++{
++  WrapperRegistry::instance().addClass(pyName, className, baseClass);
++}
++Register::Register(const std::string &name, const int value)
++{
++  WrapperRegistry::instance().addEnumEntry(name, value);
++}
++Register::Register(const std::string &, const std::string &) {}
++Register::Register(InitFunc) {}
++
++void setup(bool, const std::string &, const std::vector<std::string> &, PyObject *)
++{
++  WrapperRegistry::instance().ensureInitialized();
++}
++void finalize(bool) {}
++
++bool canConvert(PyObject *obj, const std::string &to)
++{
++  if (!obj || obj->kind != _object::INSTANCE || !obj->classdef) {
++    return false;
++  }
++  ClassData *target = WrapperRegistry::instance().lookup(to);
++  return WrapperRegistry::instance().canConvert(obj->classdef, target);
++}
++
++Manta::PbClass *objFromPy(PyObject *obj)
++{
++  if (!obj || obj->kind != _object::INSTANCE) {
++    return nullptr;
++  }
++  return obj->instance;
++}
++
++Manta::PbClass *createPy(const std::string &classname,
++                         const std::string &name,
++                         Manta::PbArgs &args,
++                         Manta::PbClass *parent)
++{
++  ClassData *classdef = WrapperRegistry::instance().lookup(classname);
++  if (!classdef) {
++    errMsg("Class " + classname + " doesn't exist.");
++  }
++  PyObject *obj = WrapperRegistry::instance().createInstance(
++      classdef, name, args.linArgs(), args.kwds(), parent);
++  return obj->instance;
++}
++
++void setReference(Manta::PbClass *cls, PyObject *obj)
++{
++  if (obj && obj->kind == _object::INSTANCE) {
++    obj->instance = cls;
++  }
++}
++
++PyObject *copyObject(Manta::PbClass *cls, const std::string &classname)
++{
++  ClassData *classdef = WrapperRegistry::instance().lookup(classname);
++  auto *obj = new _object();
++  obj->kind = _object::INSTANCE;
++  obj->classdef = classdef;
++  obj->instance = cls;
++  obj->owns_instance = true;
++  cls->registerObject(obj, nullptr);
++  return obj;
++}
++
++}  // namespace Pb
++
++namespace Manta {
++
++void pbPreparePlugin(FluidSolver *parent, const string &name, bool doTime)
++{
++  if (doTime) {
++    TimingData::instance().start(parent, name);
++  }
++}
++
++void pbFinalizePlugin(FluidSolver *parent, const string &name, bool doTime)
++{
++  if (doTime) {
++    TimingData::instance().stop(parent, name);
++  }
++  debMsg(name << " done", 3);
++}
++
++void pbSetError(const string &fn, const string &ex)
++{
++  debMsg("Error in " << fn << ": " << ex, 1);
++  g_last_pb_error = ex.empty() ? ("Error in " + fn) : (fn + ": " + ex);
++}
++
++string PbTypeVec::str() const
++{
++  if (T.empty()) {
++    return "";
++  }
++  string s = "<";
++  for (size_t i = 0; i < T.size(); i++) {
++    s += T[i].str();
++    s += (i + 1 != T.size()) ? ',' : '>';
++  }
++  return s;
++}
++
++string PbType::str() const
++{
++  if (S == "float") {
++    return "Real";
++  }
++  if (S == "manta.vec3" || S == "vec3") {
++    return "Vec3";
++  }
++  if (S == "Vec3Grid") {
++    return "VecGrid";
++  }
++  return S;
++}
++
++vector<PbClass *> PbClass::mInstances;
++
++PbClass::PbClass(FluidSolver *parent, const string &name, PyObject *obj)
++    : mMutex(new QMutex()), mParent(parent), mPyObject(obj), mName(name), mHidden(false)
++{
++}
++
++PbClass::PbClass(const PbClass &a)
++    : mMutex(new QMutex()), mParent(a.mParent), mPyObject(nullptr), mName("_unnamed"), mHidden(false)
++{
++}
++
++PbClass::~PbClass()
++{
++  {
++    std::lock_guard<std::mutex> lock(g_instances_mutex);
++    auto it = std::find(mInstances.begin(), mInstances.end(), this);
++    if (it != mInstances.end()) {
++      mInstances.erase(it);
++    }
++  }
++  delete mMutex;
++}
++
++void PbClass::lock() { mMutex->lock(); }
++void PbClass::unlock() { mMutex->unlock(); }
++bool PbClass::tryLock() { return mMutex->tryLock(); }
++
++PbClass *PbClass::getInstance(int idx)
++{
++  std::lock_guard<std::mutex> lock(g_instances_mutex);
++  if (idx < 0 || idx >= (int)mInstances.size()) {
++    errMsg("PbClass::getInstance(): invalid index");
++  }
++  return mInstances[idx];
++}
++
++int PbClass::getNumInstances()
++{
++  std::lock_guard<std::mutex> lock(g_instances_mutex);
++  return (int)mInstances.size();
++}
++
++bool PbClass::isNullRef(PyObject *obj)
++{
++  return obj && obj->kind == _object::INT && obj->i == 0;
++}
++
++bool PbClass::isNoneRef(PyObject *obj)
++{
++  return !obj || obj->kind == _object::NONE;
++}
++
++void PbClass::registerObject(PyObject *obj, PbArgs *args)
++{
++  Pb::setReference(this, obj);
++  mPyObject = obj;
++  {
++    std::lock_guard<std::mutex> lock(g_instances_mutex);
++    mInstances.push_back(this);
++  }
++  if (args) {
++    string _name = args->getOpt<std::string>("name", -1, "");
++    if (!_name.empty()) {
++      setName(_name);
++    }
++  }
++}
++
++PbClass *PbClass::createPyObject(const string &classname,
++                                 const string &name,
++                                 PbArgs &args,
++                                 PbClass *parent)
++{
++  return Pb::createPy(classname, name, args, parent);
++}
++
++void PbClass::checkParent()
++{
++  if (getParent() == nullptr) {
++    errMsg("New class " + mName + ": no parent given -- specify using parent=xxx !");
++  }
++}
++
++void PbClass::renameObjects() {}
++
++PyObject *getPyNone() { return singleton_none(); }
++PyObject *incref(PyObject *obj) { return val_incref(obj); }
++
++template<> PyObject *toPy<int>(const int &v)
++{
++  auto *o = new _object();
++  o->kind = _object::INT;
++  o->i = v;
++  return o;
++}
++template<> PyObject *toPy<string>(const string &val)
++{
++  auto *o = new _object();
++  o->kind = _object::STRING;
++  o->s = val;
++  return o;
++}
++template<> PyObject *toPy<float>(const float &v)
++{
++  auto *o = new _object();
++  o->kind = _object::FLOAT;
++  o->f = v;
++  return o;
++}
++template<> PyObject *toPy<double>(const double &v)
++{
++  auto *o = new _object();
++  o->kind = _object::FLOAT;
++  o->f = v;
++  return o;
++}
++template<> PyObject *toPy<bool>(const bool &v)
++{
++  return v ? singleton_true() : singleton_false();
++}
++template<> PyObject *toPy<Vec3i>(const Vec3i &v)
++{
++  auto *o = new _object();
++  o->kind = _object::VEC3;
++  o->vec[0] = (float)v.x;
++  o->vec[1] = (float)v.y;
++  o->vec[2] = (float)v.z;
++  return o;
++}
++template<> PyObject *toPy<Vec3>(const Vec3 &v)
++{
++  auto *o = new _object();
++  o->kind = _object::VEC3;
++  o->vec[0] = (float)v.x;
++  o->vec[1] = (float)v.y;
++  o->vec[2] = (float)v.z;
++  return o;
++}
++template<> PyObject *toPy<Vec4i>(const Vec4i &v)
++{
++  auto *o = new _object();
++  o->kind = _object::VEC4;
++  o->vec[0] = (float)v.x;
++  o->vec[1] = (float)v.y;
++  o->vec[2] = (float)v.z;
++  o->vec[3] = (float)v.t;
++  return o;
++}
++template<> PyObject *toPy<Vec4>(const Vec4 &v)
++{
++  auto *o = new _object();
++  o->kind = _object::VEC4;
++  o->vec[0] = (float)v.x;
++  o->vec[1] = (float)v.y;
++  o->vec[2] = (float)v.z;
++  o->vec[3] = (float)v.t;
++  return o;
++}
++template<> PyObject *toPy<PbClass *>(const PbClass_Ptr &obj)
++{
++  return obj ? obj->getPyObject() : singleton_none();
++}
++template<> PyObject *toPy<std::vector<PbClass *>>(const std::vector<PbClass *> &vec)
++{
++  auto *o = new _object();
++  o->kind = _object::LIST;
++  o->list.reserve(vec.size());
++  for (PbClass *pb : vec) {
++    o->list.push_back(val_incref(pb ? pb->getPyObject() : singleton_none()));
++  }
++  return o;
++}
++template<> PyObject *toPy<std::vector<float>>(const std::vector<float> &vec)
++{
++  auto *o = new _object();
++  o->kind = _object::LIST;
++  o->list.reserve(vec.size());
++  for (float v : vec) {
++    o->list.push_back(toPy<float>(v));
++  }
++  return o;
++}
++
++template<> float fromPy<float>(PyObject *obj)
++{
++  if (obj && obj->kind == _object::FLOAT) return (float)obj->f;
++  if (obj && obj->kind == _object::INT) return (float)obj->i;
++  if (obj && obj->kind == _object::BOOL) return obj->b ? 1.0f : 0.0f;
++  errMsg("argument is not a float");
++}
++template<> double fromPy<double>(PyObject *obj)
++{
++  if (obj && obj->kind == _object::FLOAT) return obj->f;
++  if (obj && obj->kind == _object::INT) return (double)obj->i;
++  if (obj && obj->kind == _object::BOOL) return obj->b ? 1.0 : 0.0;
++  errMsg("argument is not a double");
++}
++template<> PyObject *fromPy<PyObject *>(PyObject *obj) { return obj; }
++template<> PbClass *fromPy<PbClass *>(PyObject *obj) { return Pb::objFromPy(obj); }
++template<> std::vector<PbClass *> fromPy<std::vector<PbClass *>>(PyObject *obj)
++{
++  std::vector<PbClass *> vec;
++  if (obj && obj->kind == _object::LIST) {
++    vec.reserve(obj->list.size());
++    for (_object *item : obj->list) {
++      vec.push_back(fromPy<PbClass *>(item));
++    }
++  }
++  return vec;
++}
++template<> std::vector<float> fromPy<std::vector<float>>(PyObject *obj)
++{
++  std::vector<float> vec;
++  if (obj && obj->kind == _object::LIST) {
++    vec.reserve(obj->list.size());
++    for (_object *item : obj->list) {
++      vec.push_back(fromPy<float>(item));
++    }
++  }
++  return vec;
++}
++template<> int fromPy<int>(PyObject *obj)
++{
++  if (obj && obj->kind == _object::INT) return (int)obj->i;
++  if (obj && obj->kind == _object::BOOL) return obj->b ? 1 : 0;
++  if (obj && obj->kind == _object::FLOAT) {
++    double a = obj->f;
++    if (fabs(a - floor(a + 0.5)) > 1e-5) {
++      errMsg("argument is not an int");
++    }
++    return (int)floor(a + 0.5);
++  }
++  errMsg("argument is not an int");
++}
++template<> string fromPy<string>(PyObject *obj)
++{
++  if (obj && obj->kind == _object::STRING) return obj->s;
++  errMsg("argument is not a string");
++}
++template<> const char *fromPy<const char *>(PyObject *obj)
++{
++  if (obj && obj->kind == _object::STRING) return obj->s.c_str();
++  errMsg("argument is not a string");
++}
++template<> bool fromPy<bool>(PyObject *obj)
++{
++  if (obj && obj->kind == _object::BOOL) return obj->b;
++  if (obj && obj->kind == _object::INT) return obj->i != 0;
++  errMsg("argument is not a boolean");
++}
++template<> Vec3 fromPy<Vec3>(PyObject *obj)
++{
++  if (obj && obj->kind == _object::VEC3) {
++    return Vec3(obj->vec[0], obj->vec[1], obj->vec[2]);
++  }
++  if (obj && obj->kind == _object::LIST && obj->list.size() == 3) {
++    return Vec3(fromPy<Real>(obj->list[0]), fromPy<Real>(obj->list[1]), fromPy<Real>(obj->list[2]));
++  }
++  errMsg("argument is not a Vec3");
++}
++template<> Vec3i fromPy<Vec3i>(PyObject *obj)
++{
++  if (obj && obj->kind == _object::VEC3) {
++    return toVec3iChecked(obj->vec);
++  }
++  if (obj && obj->kind == _object::LIST && obj->list.size() == 3) {
++    return Vec3i(fromPy<int>(obj->list[0]), fromPy<int>(obj->list[1]), fromPy<int>(obj->list[2]));
++  }
++  errMsg("argument is not a Vec3i");
++}
++template<> Vec4 fromPy<Vec4>(PyObject *obj)
++{
++  if (obj && obj->kind == _object::VEC4) {
++    return Vec4(obj->vec[0], obj->vec[1], obj->vec[2], obj->vec[3]);
++  }
++  if (obj && obj->kind == _object::LIST && obj->list.size() == 4) {
++    return Vec4(fromPy<Real>(obj->list[0]),
++                fromPy<Real>(obj->list[1]),
++                fromPy<Real>(obj->list[2]),
++                fromPy<Real>(obj->list[3]));
++  }
++  errMsg("argument is not a Vec4");
++}
++template<> Vec4i fromPy<Vec4i>(PyObject *obj)
++{
++  if (obj && obj->kind == _object::VEC4) {
++    return toVec4i(obj->vec);
++  }
++  if (obj && obj->kind == _object::LIST && obj->list.size() == 4) {
++    return Vec4i(fromPy<int>(obj->list[0]),
++                 fromPy<int>(obj->list[1]),
++                 fromPy<int>(obj->list[2]),
++                 fromPy<int>(obj->list[3]));
++  }
++  errMsg("argument is not a Vec4i");
++}
++template<> PbType fromPy<PbType>(PyObject *obj)
++{
++  PbType pb = {""};
++  if (obj && obj->kind == _object::TYPE) {
++    pb.S = obj->classdef ? obj->classdef->cName : obj->s;
++  }
++  return pb;
++}
++template<> PbTypeVec fromPy<PbTypeVec>(PyObject *obj)
++{
++  PbTypeVec vec;
++  if (obj && obj->kind == _object::TYPE) {
++    vec.T.push_back(fromPy<PbType>(obj));
++  }
++  else if (obj && obj->kind == _object::LIST) {
++    for (_object *item : obj->list) {
++      vec.T.push_back(fromPy<PbType>(item));
++    }
++  }
++  else {
++    errMsg("argument is not a type tuple");
++  }
++  return vec;
++}
++
++template<class T> static T *tmpAlloc(PyObject *obj, std::vector<TmpCleanupFn> *tmp)
++{
++  if (!tmp) {
++    throw Error("dynamic de-ref not supported for this type");
++  }
++  T *ptr = new T(fromPy<T>(obj));
++  tmp->push_back([ptr]() { delete ptr; });
++  return ptr;
++}
++template<> float *fromPyPtr<float>(PyObject *o, std::vector<TmpCleanupFn> *t) { return tmpAlloc<float>(o, t); }
++template<> double *fromPyPtr<double>(PyObject *o, std::vector<TmpCleanupFn> *t) { return tmpAlloc<double>(o, t); }
++template<> int *fromPyPtr<int>(PyObject *o, std::vector<TmpCleanupFn> *t) { return tmpAlloc<int>(o, t); }
++template<> std::string *fromPyPtr<std::string>(PyObject *o, std::vector<TmpCleanupFn> *t) { return tmpAlloc<std::string>(o, t); }
++template<> bool *fromPyPtr<bool>(PyObject *o, std::vector<TmpCleanupFn> *t) { return tmpAlloc<bool>(o, t); }
++template<> Vec3 *fromPyPtr<Vec3>(PyObject *o, std::vector<TmpCleanupFn> *t) { return tmpAlloc<Vec3>(o, t); }
++template<> Vec3i *fromPyPtr<Vec3i>(PyObject *o, std::vector<TmpCleanupFn> *t) { return tmpAlloc<Vec3i>(o, t); }
++template<> Vec4 *fromPyPtr<Vec4>(PyObject *o, std::vector<TmpCleanupFn> *t) { return tmpAlloc<Vec4>(o, t); }
++template<> Vec4i *fromPyPtr<Vec4i>(PyObject *o, std::vector<TmpCleanupFn> *t) { return tmpAlloc<Vec4i>(o, t); }
++template<> std::vector<PbClass *> *fromPyPtr<std::vector<PbClass *>>(PyObject *o, std::vector<TmpCleanupFn> *t)
++{
++  return tmpAlloc<std::vector<PbClass *>>(o, t);
++}
++template<> std::vector<float> *fromPyPtr<std::vector<float>>(PyObject *o, std::vector<TmpCleanupFn> *t)
++{
++  return tmpAlloc<std::vector<float>>(o, t);
++}
++
++template<> bool isPy<float>(PyObject *o) { return o && (o->kind == _object::FLOAT || o->kind == _object::INT); }
++template<> bool isPy<double>(PyObject *o) { return o && (o->kind == _object::FLOAT || o->kind == _object::INT); }
++template<> bool isPy<PyObject *>(PyObject *) { return true; }
++template<> bool isPy<int>(PyObject *o)
++{
++  if (!o) return false;
++  if (o->kind == _object::INT) return true;
++  if (o->kind == _object::FLOAT) return fabs(o->f - floor(o->f + 0.5)) < 1e-5;
++  return false;
++}
++template<> bool isPy<string>(PyObject *o) { return o && o->kind == _object::STRING; }
++template<> bool isPy<const char *>(PyObject *o) { return o && o->kind == _object::STRING; }
++template<> bool isPy<bool>(PyObject *o) { return o && o->kind == _object::BOOL; }
++template<> bool isPy<Vec3>(PyObject *o)
++{
++  return o && (o->kind == _object::VEC3 || (o->kind == _object::LIST && o->list.size() == 3));
++}
++template<> bool isPy<Vec3i>(PyObject *o) { return isPy<Vec3>(o); }
++template<> bool isPy<Vec4>(PyObject *o)
++{
++  return o && (o->kind == _object::VEC4 || (o->kind == _object::LIST && o->list.size() == 4));
++}
++template<> bool isPy<Vec4i>(PyObject *o) { return isPy<Vec4>(o); }
++template<> bool isPy<PbType>(PyObject *o) { return o && o->kind == _object::TYPE; }
++template<> bool isPy<std::vector<PbClass *>>(PyObject *o) { return o && o->kind == _object::LIST; }
++template<> bool isPy<std::vector<float>>(PyObject *o) { return o && o->kind == _object::LIST; }
++
++PbArgs PbArgs::EMPTY(nullptr, nullptr);
++
++PbArgs::PbArgs(PyObject *linarg, PyObject *dict) : mLinArgs(nullptr), mKwds(nullptr)
++{
++  setup(linarg, dict);
++}
++PbArgs::~PbArgs()
++{
++  for (auto &fn : mTmpStorageCleanup) {
++    fn();
++  }
++  mTmpStorageCleanup.clear();
++}
++void PbArgs::copy(PbArgs &a)
++{
++  mKwds = a.mKwds;
++  mData = a.mData;
++  mLinData = a.mLinData;
++  mLinArgs = a.mLinArgs;
++}
++void PbArgs::clear()
++{
++  mLinArgs = nullptr;
++  mKwds = nullptr;
++  mData.clear();
++  mLinData.clear();
++}
++PbArgs &PbArgs::operator=(const PbArgs &) { return *this; }
++
++void PbArgs::setup(PyObject *linarg, PyObject *dict)
++{
++  if (dict && dict->kind == _object::DICT) {
++    for (auto &kv : dict->dict) {
++      mData[kv.first] = {kv.second, false};
++    }
++    mKwds = dict;
++  }
++  if (linarg && linarg->kind == _object::LIST) {
++    mLinData.reserve(linarg->list.size());
++    for (_object *item : linarg->list) {
++      mLinData.push_back({item, false});
++    }
++    mLinArgs = linarg;
++  }
++}
++
++void PbArgs::addLinArg(PyObject *obj) { mLinData.push_back({obj, false}); }
++
++void PbArgs::check()
++{
++  if (has("nocheck")) {
++    return;
++  }
++  for (auto &kv : mData) {
++    if (!kv.second.visited) {
++      errMsg("Argument '" + kv.first + "' unknown");
++    }
++  }
++  for (size_t i = 0; i < mLinData.size(); i++) {
++    if (!mLinData[i].visited) {
++      errMsg("Function does not read argument number #" + std::to_string(i));
++    }
++  }
++}
++
++FluidSolver *PbArgs::obtainParent()
++{
++  FluidSolver *solver = getPtrOpt<FluidSolver>("solver", -1, nullptr);
++  if (solver) {
++    return solver;
++  }
++  for (auto &kv : mData) {
++    if (PbClass *obj = Pb::objFromPy(kv.second.obj)) {
++      if (!solver) {
++        solver = obj->getParent();
++      }
++    }
++  }
++  for (auto &el : mLinData) {
++    if (PbClass *obj = Pb::objFromPy(el.obj)) {
++      if (!solver) {
++        solver = obj->getParent();
++      }
++    }
++  }
++  return solver;
++}
++
++void PbArgs::visit(int number, const string &key)
++{
++  if (number >= 0 && number < (int)mLinData.size()) {
++    mLinData[number].visited = true;
++  }
++  auto it = mData.find(key);
++  if (it != mData.end()) {
++    it->second.visited = true;
++  }
++}
++
++PyObject *PbArgs::getItem(const std::string &key, bool strict, ArgLocker *lk)
++{
++  auto it = mData.find(key);
++  if (it == mData.end()) {
++    if (strict) {
++      errMsg("Argument '" + key + "' is not defined.");
++    }
++    return nullptr;
++  }
++  if (lk) {
++    if (PbClass *pbo = Pb::objFromPy(it->second.obj)) {
++      lk->add(pbo);
++    }
++  }
++  return it->second.obj;
++}
++
++PyObject *PbArgs::getItem(size_t number, bool strict, ArgLocker *lk)
++{
++  if (number >= mLinData.size()) {
++    if (!strict) {
++      return nullptr;
++    }
++    errMsg("Argument number #" + std::to_string(number) + " not specified.");
++  }
++  if (lk) {
++    if (PbClass *pbo = Pb::objFromPy(mLinData[number].obj)) {
++      lk->add(pbo);
++    }
++  }
++  return mLinData[number].obj;
++}
++
++void ArgLocker::add(PbClass *p)
++{
++  if (std::find(locks.begin(), locks.end(), p) == locks.end()) {
++    locks.push_back(p);
++    p->lock();
++  }
++}
++ArgLocker::~ArgLocker()
++{
++  for (PbClass *p : locks) {
++    p->unlock();
++  }
++  locks.clear();
++}
++
++}  // namespace Manta
++
++namespace Pb {
++
++static _object *to_pb_obj(const BakuVal &v, std::string &err_out)
++{
++  switch (v.tag) {
++    case BakuVal::NONE:
++      return singleton_none();
++    case BakuVal::BOOL:
++      return v.i ? singleton_true() : singleton_false();
++    case BakuVal::INT: {
++      auto *o = new _object();
++      o->kind = _object::INT;
++      o->i = v.i;
++      return o;
++    }
++    case BakuVal::FLOAT: {
++      auto *o = new _object();
++      o->kind = _object::FLOAT;
++      o->f = v.f;
++      return o;
++    }
++    case BakuVal::STRING: {
++      auto *o = new _object();
++      o->kind = _object::STRING;
++      o->s = v.str;
++      return o;
++    }
++    case BakuVal::VEC3: {
++      auto *o = new _object();
++      o->kind = _object::VEC3;
++      std::memcpy(o->vec, v.vec, 3 * sizeof(float));
++      return o;
++    }
++    case BakuVal::VEC4: {
++      auto *o = new _object();
++      o->kind = _object::VEC4;
++      std::memcpy(o->vec, v.vec, 4 * sizeof(float));
++      return o;
++    }
++    case BakuVal::HANDLE: {
++      if (v.handle == 0) {
++        return singleton_none();
++      }
++      _object *inst = lookup_handle(v.handle);
++      if (!inst) {
++        err_out = "Invalid Mantaflow handle " + std::to_string(v.handle);
++        return nullptr;
++      }
++      return val_incref(inst);
++    }
++    case BakuVal::TYPE: {
++      auto *o = new _object();
++      o->kind = _object::TYPE;
++      o->s = v.str;
++      o->classdef = WrapperRegistry::instance().lookup(v.str);
++      return o;
++    }
++    case BakuVal::HANDLE_LIST: {
++      auto *o = new _object();
++      o->kind = _object::LIST;
++      o->list.reserve(v.len);
++      for (uint32_t i = 0; i < v.len; i++) {
++        _object *inst = lookup_handle(v.handles[i]);
++        if (!inst) {
++          val_decref(o);
++          err_out = "Invalid Mantaflow handle in list: " + std::to_string(v.handles[i]);
++          return nullptr;
++        }
++        o->list.push_back(val_incref(inst));
++      }
++      return o;
++    }
++    case BakuVal::FLOAT_LIST: {
++      auto *o = new _object();
++      o->kind = _object::LIST;
++      o->list.reserve(v.len);
++      for (uint32_t i = 0; i < v.len; i++) {
++        auto *f = new _object();
++        f->kind = _object::FLOAT;
++        f->f = v.floats[i];
++        o->list.push_back(f);
++      }
++      return o;
++    }
++    default:
++      err_out = "Unknown BakuVal tag " + std::to_string(v.tag);
++      return nullptr;
++  }
++}
++
++static bool build_args(const BakuVal *pos,
++                       uint32_t n_pos,
++                       const BakuKwArg *kw,
++                       uint32_t n_kw,
++                       _object *&out_pos,
++                       _object *&out_kw,
++                       std::string &err_out)
++{
++  out_pos = new _object();
++  out_pos->kind = _object::LIST;
++  out_pos->list.reserve(n_pos);
++  for (uint32_t i = 0; i < n_pos; i++) {
++    _object *o = to_pb_obj(pos[i], err_out);
++    if (!o) {
++      val_decref(out_pos);
++      out_pos = nullptr;
++      return false;
++    }
++    out_pos->list.push_back(o);
++  }
++  out_kw = new _object();
++  out_kw->kind = _object::DICT;
++  for (uint32_t i = 0; i < n_kw; i++) {
++    _object *o = to_pb_obj(kw[i].val, err_out);
++    if (!o) {
++      val_decref(out_pos);
++      val_decref(out_kw);
++      out_pos = nullptr;
++      out_kw = nullptr;
++      return false;
++    }
++    auto it = out_kw->dict.find(kw[i].name);
++    if (it != out_kw->dict.end()) {
++      val_decref(it->second);
++    }
++    out_kw->dict[kw[i].name] = o;
++  }
++  return true;
++}
++
++static void from_pb_ret(_object *ret, BakuVal &out_ret)
++{
++  out_ret = BakuVal{};
++  if (!ret || ret->kind == _object::NONE) {
++    out_ret.tag = BakuVal::NONE;
++    val_decref(ret);
++    return;
++  }
++  switch (ret->kind) {
++    case _object::BOOL:
++      out_ret.tag = BakuVal::BOOL;
++      out_ret.i = ret->b ? 1 : 0;
++      val_decref(ret);
++      break;
++    case _object::INT:
++      out_ret.tag = BakuVal::INT;
++      out_ret.i = ret->i;
++      val_decref(ret);
++      break;
++    case _object::FLOAT:
++      out_ret.tag = BakuVal::FLOAT;
++      out_ret.f = ret->f;
++      val_decref(ret);
++      break;
++    case _object::STRING:
++      out_ret.tag = BakuVal::STRING;
++      out_ret.str = ret->s;
++      val_decref(ret);
++      break;
++    case _object::VEC3:
++      out_ret.tag = BakuVal::VEC3;
++      std::memcpy(out_ret.vec, ret->vec, 3 * sizeof(float));
++      val_decref(ret);
++      break;
++    case _object::VEC4:
++      out_ret.tag = BakuVal::VEC4;
++      std::memcpy(out_ret.vec, ret->vec, 4 * sizeof(float));
++      val_decref(ret);
++      break;
++    case _object::INSTANCE:
++      out_ret.tag = BakuVal::HANDLE;
++      out_ret.handle = register_handle(ret);
++      break;
++    default:
++      out_ret.tag = BakuVal::NONE;
++      val_decref(ret);
++      break;
++  }
++}
++
++void baku_ensure_init()
++{
++  WrapperRegistry::instance().ensureInitialized();
++}
++
++bool baku_call_fn(const char *fn_name,
++                  const BakuVal *pos,
++                  uint32_t n_pos,
++                  const BakuKwArg *kw,
++                  uint32_t n_kw,
++                  BakuVal &out_ret,
++                  std::string &err_out)
++{
++  baku_ensure_init();
++  ClassData *mod = WrapperRegistry::instance().lookup("__modclass__");
++  auto it = mod ? mod->methods.find(fn_name) : std::unordered_map<std::string, GenericFunction>::iterator{};
++  if (!mod || it == mod->methods.end()) {
++    err_out = std::string("Unknown Mantaflow function: ") + fn_name;
++    return false;
++  }
++  _object *lin = nullptr;
++  _object *kwds = nullptr;
++  if (!build_args(pos, n_pos, kw, n_kw, lin, kwds, err_out)) {
++    return false;
++  }
++  g_last_pb_error.clear();
++  _object *ret = it->second(nullptr, lin, kwds);
++  val_decref(lin);
++  val_decref(kwds);
++  if (!ret) {
++    err_out = g_last_pb_error.empty() ? (std::string("Mantaflow call failed: ") + fn_name) : g_last_pb_error;
++    return false;
++  }
++  from_pb_ret(ret, out_ret);
++  return true;
++}
++
++bool baku_construct(const char *class_name,
++                    const BakuVal *pos,
++                    uint32_t n_pos,
++                    const BakuKwArg *kw,
++                    uint32_t n_kw,
++                    uint64_t &out_handle,
++                    std::string &err_out)
++{
++  baku_ensure_init();
++  ClassData *cls = WrapperRegistry::instance().lookup(class_name);
++  if (!cls) {
++    err_out = std::string("Unknown Mantaflow class: ") + class_name;
++    return false;
++  }
++  _object *lin = nullptr;
++  _object *kwds = nullptr;
++  if (!build_args(pos, n_pos, kw, n_kw, lin, kwds, err_out)) {
++    return false;
++  }
++  g_last_pb_error.clear();
++  try {
++    _object *obj = WrapperRegistry::instance().createInstance(cls, "", lin, kwds, nullptr);
++    val_decref(lin);
++    val_decref(kwds);
++    out_handle = register_handle(obj);
++    return true;
++  }
++  catch (std::exception &e) {
++    val_decref(lin);
++    val_decref(kwds);
++    err_out = e.what();
++    return false;
++  }
++}
++
++bool baku_call_method(uint64_t handle,
++                      const char *method_name,
++                      const BakuVal *pos,
++                      uint32_t n_pos,
++                      const BakuKwArg *kw,
++                      uint32_t n_kw,
++                      BakuVal &out_ret,
++                      std::string &err_out)
++{
++  baku_ensure_init();
++  _object *self = lookup_handle(handle);
++  if (!self || !self->classdef) {
++    err_out = "Invalid Mantaflow handle " + std::to_string(handle);
++    return false;
++  }
++  auto it = self->classdef->methods.find(method_name);
++  if (it == self->classdef->methods.end()) {
++    err_out = "Unknown method '" + std::string(method_name) + "' on " + self->classdef->cName;
++    return false;
++  }
++  _object *lin = nullptr;
++  _object *kwds = nullptr;
++  if (!build_args(pos, n_pos, kw, n_kw, lin, kwds, err_out)) {
++    return false;
++  }
++  g_last_pb_error.clear();
++  _object *ret = it->second(self, lin, kwds);
++  val_decref(lin);
++  val_decref(kwds);
++  if (!ret) {
++    err_out = g_last_pb_error.empty()
++                  ? (self->classdef->cName + "::" + method_name + " failed")
++                  : g_last_pb_error;
++    return false;
++  }
++  from_pb_ret(ret, out_ret);
++  return true;
++}
++
++bool baku_get_prop(uint64_t handle,
++                   const char *prop_name,
++                   BakuVal &out_ret,
++                   std::string &err_out)
++{
++  baku_ensure_init();
++  _object *self = lookup_handle(handle);
++  if (!self || !self->classdef) {
++    err_out = "Invalid Mantaflow handle " + std::to_string(handle);
++    return false;
++  }
++  auto it = self->classdef->getset.find(prop_name);
++  if (it == self->classdef->getset.end() || !it->second.first) {
++    err_out = "Unknown property '" + std::string(prop_name) + "' on " + self->classdef->cName;
++    return false;
++  }
++  g_last_pb_error.clear();
++  try {
++    _object *ret = it->second.first(self, nullptr);
++    if (!ret) {
++      err_out = g_last_pb_error.empty() ? "Getter failed" : g_last_pb_error;
++      return false;
++    }
++    from_pb_ret(ret, out_ret);
++    return true;
++  }
++  catch (std::exception &e) {
++    err_out = e.what();
++    return false;
++  }
++}
++
++bool baku_set_prop(uint64_t handle,
++                   const char *prop_name,
++                   const BakuVal &val,
++                   std::string &err_out)
++{
++  baku_ensure_init();
++  _object *self = lookup_handle(handle);
++  if (!self || !self->classdef) {
++    err_out = "Invalid Mantaflow handle " + std::to_string(handle);
++    return false;
++  }
++  auto it = self->classdef->getset.find(prop_name);
++  if (it == self->classdef->getset.end() || !it->second.second) {
++    err_out = "Unknown writable property '" + std::string(prop_name) + "' on " + self->classdef->cName;
++    return false;
++  }
++  _object *v = to_pb_obj(val, err_out);
++  if (!v) {
++    return false;
++  }
++  g_last_pb_error.clear();
++  try {
++    int rc = it->second.second(self, v, nullptr);
++    val_decref(v);
++    if (rc < 0) {
++      err_out = g_last_pb_error.empty() ? "Setter failed" : g_last_pb_error;
++      return false;
++    }
++    return true;
++  }
++  catch (std::exception &e) {
++    val_decref(v);
++    err_out = e.what();
++    return false;
++  }
++}
++
++bool baku_data_ptr(uint64_t handle, int32_t kind, uint64_t &out_ptr, std::string &err_out)
++{
++  const char *method = (kind == 1) ? "getNodesDataPointer" :
++                       (kind == 2) ? "getTrisDataPointer" :
++                                     "getDataPointer";
++  BakuVal ret;
++  if (!baku_call_method(handle, method, nullptr, 0, nullptr, 0, ret, err_out)) {
++    return false;
++  }
++  if (ret.tag != BakuVal::STRING || ret.str.empty()) {
++    out_ptr = 0;
++    return true;
++  }
++  char *endp = nullptr;
++  unsigned long long addr = std::strtoull(ret.str.c_str(), &endp, 0);
++  if (addr == 0 && ret.str.find("0x") == std::string::npos) {
++    addr = std::strtoull(ret.str.c_str(), &endp, 16);
++  }
++  out_ptr = static_cast<uint64_t>(addr);
++  return true;
++}
++
++void baku_release(uint64_t handle)
++{
++  if (handle == 0) {
++    return;
++  }
++  _object *to_destroy = nullptr;
++  {
++    std::lock_guard<std::mutex> lock(g_handles_mutex);
++    auto it = g_handles.find(handle);
++    if (it == g_handles.end()) {
++      return;
++    }
++    _object *obj = it->second;
++    if (obj->immortal) {
++      return;
++    }
++    int64_t prev = obj->refcount.fetch_sub(1, std::memory_order_acq_rel);
++    if (prev <= 1) {
++      g_handles.erase(it);
++      obj->handle_id = 0;
++      to_destroy = obj;
++    }
++  }
++  if (to_destroy) {
++    for (_object *item : to_destroy->list) {
++      val_decref(item);
++    }
++    for (auto &kv : to_destroy->dict) {
++      val_decref(kv.second);
++    }
++    if (to_destroy->owns_instance && to_destroy->instance) {
++      Manta::PbClass *inst = to_destroy->instance;
++      to_destroy->instance = nullptr;
++      delete inst;
++    }
++    delete to_destroy;
++  }
++}
++
++}  // namespace Pb
+\ No newline at end of file
+diff --git a/extern/mantaflow/helper/pwrapper/pwrapper_baku.h b/extern/mantaflow/helper/pwrapper/pwrapper_baku.h
+new file mode 100644
+index 00000000..e372dec1
+--- /dev/null
++++ b/extern/mantaflow/helper/pwrapper/pwrapper_baku.h
+@@ -0,0 +1,89 @@
++/* SPDX-FileCopyrightText: 2026 Baku contributors
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ *
++ * Zero-CPython value/registry backend for Mantaflow's preprocessed C++ kernels.
++ */
++
++#pragma once
++
++#include <cstdint>
++#include <string>
++
++namespace Pb {
++
++struct BakuVal {
++  enum Tag : int32_t {
++    NONE = 0,
++    BOOL = 1,
++    INT = 2,
++    FLOAT = 3,
++    STRING = 4,
++    VEC3 = 5,
++    VEC4 = 6,
++    HANDLE = 7,
++    TYPE = 8,
++    HANDLE_LIST = 9,
++    FLOAT_LIST = 10,
++  };
++  int32_t tag = NONE;
++  uint32_t len = 0;
++  int64_t i = 0;
++  double f = 0.0;
++  float vec[4] = {0.0f, 0.0f, 0.0f, 0.0f};
++  uint64_t handle = 0;
++  std::string str;
++  const uint64_t *handles = nullptr;
++  const float *floats = nullptr;
++};
++
++struct BakuKwArg {
++  const char *name;
++  BakuVal val;
++};
++
++void baku_ensure_init();
++
++bool baku_call_fn(const char *fn_name,
++                  const BakuVal *pos,
++                  uint32_t n_pos,
++                  const BakuKwArg *kw,
++                  uint32_t n_kw,
++                  BakuVal &out_ret,
++                  std::string &err_out);
++
++bool baku_construct(const char *class_name,
++                    const BakuVal *pos,
++                    uint32_t n_pos,
++                    const BakuKwArg *kw,
++                    uint32_t n_kw,
++                    uint64_t &out_handle,
++                    std::string &err_out);
++
++bool baku_call_method(uint64_t handle,
++                      const char *method_name,
++                      const BakuVal *pos,
++                      uint32_t n_pos,
++                      const BakuKwArg *kw,
++                      uint32_t n_kw,
++                      BakuVal &out_ret,
++                      std::string &err_out);
++
++bool baku_get_prop(uint64_t handle,
++                   const char *prop_name,
++                   BakuVal &out_ret,
++                   std::string &err_out);
++
++bool baku_set_prop(uint64_t handle,
++                   const char *prop_name,
++                   const BakuVal &val,
++                   std::string &err_out);
++
++/* kind: 0 = getDataPointer, 1 = getNodesDataPointer, 2 = getTrisDataPointer */
++bool baku_data_ptr(uint64_t handle,
++                   int32_t kind,
++                   uint64_t &out_ptr,
++                   std::string &err_out);
++
++void baku_release(uint64_t handle);
++
++}  // namespace Pb
+\ No newline at end of file
+diff --git a/extern/mantaflow/helper/pwrapper/pythonInclude.h b/extern/mantaflow/helper/pwrapper/pythonInclude.h
+index 0f78c664..ce187a72 100644
+--- a/extern/mantaflow/helper/pwrapper/pythonInclude.h
++++ b/extern/mantaflow/helper/pwrapper/pythonInclude.h
+@@ -14,35 +14,46 @@
+ #ifndef _PYTHONINCLUDE_H
+ #define _PYTHONINCLUDE_H
+ 
+-#if defined(WIN32) || defined(_WIN32)
++#ifdef BA_MANTA_NO_PYTHON
+ 
+-// note - we have to include these first!
++#  include <cstdint>
++#  include <iostream>
+ #  include <string>
+ #  include <vector>
+-#  include <iostream>
+ 
+-#endif
++#else
++
++#  if defined(WIN32) || defined(_WIN32)
++
++// note - we have to include these first!
++#    include <string>
++#    include <vector>
++#    include <iostream>
++
++#  endif
+ 
+ // the PYTHON_DEBUG_WITH_RELEASE define enables linking with python debug libraries
+-#if (defined(_DEBUG) || (DEBUG == 1)) && defined(DEBUG_PYTHON_WITH_RELEASE)
++#  if (defined(_DEBUG) || (DEBUG == 1)) && defined(DEBUG_PYTHON_WITH_RELEASE)
+ 
+ // special handling, disable linking with debug version of python libs
+-#  undef _DEBUG
+-#  define NDEBUG
+-#  include <Python.h>
+-#  if NUMPY == 1
+-#    define NPY_NO_DEPRECATED_API NPY_1_7_API_VERSION
+-#    include "numpy/arrayobject.h"
++#    undef _DEBUG
++#    define NDEBUG
++#    include <Python.h>
++#    if NUMPY == 1
++#      define NPY_NO_DEPRECATED_API NPY_1_7_API_VERSION
++#      include "numpy/arrayobject.h"
++#    endif
++#    define _DEBUG
++#    undef NDEBUG
++
++#  else
++#    include <Python.h>
++#    if NUMPY == 1
++#      define NPY_NO_DEPRECATED_API NPY_1_7_API_VERSION
++#      include "numpy/arrayobject.h"
++#    endif
+ #  endif
+-#  define _DEBUG
+-#  undef NDEBUG
+ 
+-#else
+-#  include <Python.h>
+-#  if NUMPY == 1
+-#    define NPY_NO_DEPRECATED_API NPY_1_7_API_VERSION
+-#    include "numpy/arrayobject.h"
+-#  endif
+-#endif
++#endif  // BA_MANTA_NO_PYTHON
+ 
+-#endif
++#endif
+\ No newline at end of file
 diff --git a/intern/cycles/blender/CCL_api.h b/intern/cycles/blender/CCL_api.h
 index 8f7b3c44..7d6022c3 100644
 --- a/intern/cycles/blender/CCL_api.h
@@ -419,7 +2190,7 @@ diff --git a/intern/cycles/device/metal/bvh.mm b/intern/cycles/device/metal/bvh.
 index 262e84dc..46b1d202 100644
 --- a/intern/cycles/device/metal/bvh.mm
 +++ b/intern/cycles/device/metal/bvh.mm
-@@ -51,17 +51,6 @@ struct BVHMetalBuildThrottler {
+@@ -51,17 +51,6 @@
    size_t safe_wired_limit = 0;
    int requests_in_flight = 0;
  
@@ -437,7 +2208,7 @@ index 262e84dc..46b1d202 100644
    /* Block until we're safely able to wire the requested resources. */
    void acquire(const size_t bytes_to_be_wired)
    {
-@@ -70,6 +59,18 @@ struct BVHMetalBuildThrottler {
+@@ -70,6 +59,18 @@ void acquire(const size_t bytes_to_be_wired)
        {
          thread_scoped_lock lock(mutex);
  
@@ -517,7 +2288,7 @@ diff --git a/intern/ghost/intern/GHOST_ContextMTL.mm b/intern/ghost/intern/GHOST
 index 3a30c90a..9de5e8af 100644
 --- a/intern/ghost/intern/GHOST_ContextMTL.mm
 +++ b/intern/ghost/intern/GHOST_ContextMTL.mm
-@@ -435,3 +435,8 @@ void GHOST_ContextMTL::metalSwapBuffers()
+@@ -435,3 +435,8 @@ fragment float4 fragment_shader(Vertex v [[stage_in]],
                                drawable);
    }
  }
@@ -560,6 +2331,1280 @@ index 3ea67dc9..d4b75cc6 100644
        default:
          /* Unsupported backend. */
          return nullptr;
+diff --git a/intern/mantaflow/CMakeLists.txt b/intern/mantaflow/CMakeLists.txt
+index 89e940b2..f1949c7a 100644
+--- a/intern/mantaflow/CMakeLists.txt
++++ b/intern/mantaflow/CMakeLists.txt
+@@ -23,37 +23,55 @@ set(INC
+   intern/strings
+ )
+ 
+-# Python is always required
+-add_definitions(-DWITH_PYTHON)
+-
+ set(INC_SYS
+   ../../extern/mantaflow/helper/util
+   ../../extern/mantaflow/helper/pwrapper
+   ../../extern/mantaflow/preprocessed
+ )
+ 
+-set(SRC
+-  intern/manta_python_API.cpp
+-  intern/manta_fluid_API.cpp
+-  intern/MANTA_main.cpp
+-
+-  extern/manta_python_API.h
+-  extern/manta_fluid_API.h
+-  intern/MANTA_main.h
+-  intern/strings/fluid_script.h
+-  intern/strings/smoke_script.h
+-  intern/strings/liquid_script.h
+-)
++if(WITH_BAKU_LIB)
++  add_definitions(-DBA_MANTA_NO_PYTHON=1)
++  set(SRC
++    intern/manta_fluid_API.cpp
++    intern/MANTA_main_baku.cpp
+ 
+-set(LIB
+-  PRIVATE bf::blenlib
+-  PRIVATE bf::dna
+-  PRIVATE bf::intern::guardedalloc
+-  PRIVATE bf::dependencies::optional::openvdb
+-  PRIVATE bf::dependencies::optional::tbb
+-  extern_mantaflow
+-  PRIVATE bf::dependencies::optional::python
+-  PRIVATE bf::dependencies::zlib
+-)
++    extern/manta_fluid_API.h
++    extern/manta_fluid_driver.h
++    intern/MANTA_main.h
++  )
++  set(LIB
++    PRIVATE bf::blenlib
++    PRIVATE bf::dna
++    PRIVATE bf::intern::guardedalloc
++    PRIVATE bf::dependencies::optional::openvdb
++    PRIVATE bf::dependencies::optional::tbb
++    extern_mantaflow
++    PRIVATE bf::dependencies::zlib
++  )
++else()
++  add_definitions(-DWITH_PYTHON)
++  set(SRC
++    intern/manta_python_API.cpp
++    intern/manta_fluid_API.cpp
++    intern/MANTA_main.cpp
++
++    extern/manta_python_API.h
++    extern/manta_fluid_API.h
++    intern/MANTA_main.h
++    intern/strings/fluid_script.h
++    intern/strings/smoke_script.h
++    intern/strings/liquid_script.h
++  )
++  set(LIB
++    PRIVATE bf::blenlib
++    PRIVATE bf::dna
++    PRIVATE bf::intern::guardedalloc
++    PRIVATE bf::dependencies::optional::openvdb
++    PRIVATE bf::dependencies::optional::tbb
++    extern_mantaflow
++    PRIVATE bf::dependencies::optional::python
++    PRIVATE bf::dependencies::zlib
++  )
++endif()
+ 
+ blender_add_lib(bf_intern_mantaflow "${SRC}" "${INC}" "${INC_SYS}" "${LIB}")
+diff --git a/intern/mantaflow/extern/manta_fluid_driver.h b/intern/mantaflow/extern/manta_fluid_driver.h
+new file mode 100644
+index 00000000..fc892d2c
+--- /dev/null
++++ b/intern/mantaflow/extern/manta_fluid_driver.h
+@@ -0,0 +1,170 @@
++/* SPDX-FileCopyrightText: 2026 Baku contributors
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ *
++ * Thin C driver callback ABI between intern/mantaflow and Rust/Psychoscript.
++ */
++
++#ifndef MANTA_FLUID_DRIVER_H
++#define MANTA_FLUID_DRIVER_H
++
++#include <stdint.h>
++
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++typedef enum BaMantaTag {
++  BA_MANTA_NONE = 0,
++  BA_MANTA_BOOL = 1,
++  BA_MANTA_INT = 2,
++  BA_MANTA_FLOAT = 3,
++  BA_MANTA_STRING = 4,
++  BA_MANTA_VEC3 = 5,
++  BA_MANTA_VEC4 = 6,
++  BA_MANTA_HANDLE = 7,
++  BA_MANTA_TYPE = 8,
++  BA_MANTA_HANDLE_LIST = 9,
++  BA_MANTA_FLOAT_LIST = 10,
++} BaMantaTag;
++
++typedef struct BaMantaVal {
++  int32_t tag;
++  uint32_t len;
++  int64_t i;
++  double f;
++  float vec[4];
++  uint64_t handle;
++  const char *str;
++  const uint64_t *handles;
++  const float *floats;
++} BaMantaVal;
++
++typedef struct BaMantaKwArg {
++  const char *name;
++  BaMantaVal val;
++} BaMantaKwArg;
++
++typedef struct BaFluidPointers {
++  /* Fluid base */
++  uint64_t flags;
++  uint64_t phi_in;
++  uint64_t phi_static_in;
++  uint64_t velocity_x, velocity_y, velocity_z;
++  uint64_t force_x, force_y, force_z;
++  uint64_t pressure;
++  /* Outflow */
++  uint64_t phi_out_in, phi_out_static_in;
++  /* Obstacles */
++  uint64_t phi_obs_in, phi_obs_static_in;
++  uint64_t ob_velocity_x, ob_velocity_y, ob_velocity_z;
++  uint64_t num_obstacle;
++  /* Guiding */
++  uint64_t phi_guide_in;
++  uint64_t guide_velocity_x, guide_velocity_y, guide_velocity_z;
++  uint64_t num_guide;
++  /* Initial velocity */
++  uint64_t in_velocity_x, in_velocity_y, in_velocity_z;
++  /* Smoke */
++  uint64_t density, density_in, shadow, emission_in;
++  uint64_t heat, heat_in;
++  uint64_t flame, fuel, react, fuel_in, react_in;
++  uint64_t color_r, color_g, color_b;
++  uint64_t color_r_in, color_g_in, color_b_in;
++  /* Noise */
++  uint64_t density_high;
++  uint64_t texture_u, texture_v, texture_w;
++  uint64_t texture_u2, texture_v2, texture_w2;
++  uint64_t flame_high, fuel_high, react_high;
++  uint64_t color_r_high, color_g_high, color_b_high;
++  /* Liquid */
++  uint64_t phi;
++  uint64_t flip_particle_data, flip_particle_velocity;
++  /* Mesh */
++  uint64_t mesh_nodes, mesh_triangles, mesh_velocities;
++  /* Secondary particles */
++  uint64_t particle_data, particle_velocity, particle_life;
++} BaFluidPointers;
++
++typedef enum BaFluidComponent {
++  BA_FLUID_COMP_DOMAIN = 0,
++  BA_FLUID_COMP_NOISE = 1,
++  BA_FLUID_COMP_SMOKE = 2,
++  BA_FLUID_COMP_SMOKE_NOISE = 3,
++  BA_FLUID_COMP_HEAT = 4,
++  BA_FLUID_COMP_FIRE = 5,
++  BA_FLUID_COMP_FIRE_HIGH = 6,
++  BA_FLUID_COMP_COLORS = 7,
++  BA_FLUID_COMP_COLORS_HIGH = 8,
++  BA_FLUID_COMP_LIQUID = 9,
++  BA_FLUID_COMP_MESH = 10,
++  BA_FLUID_COMP_LIQUID_MESH = 11,
++  BA_FLUID_COMP_LIQUID_VISCOSITY = 12,
++  BA_FLUID_COMP_CURVATURE = 13,
++  BA_FLUID_COMP_OBSTACLE = 14,
++  BA_FLUID_COMP_GUIDING = 15,
++  BA_FLUID_COMP_FRACTIONS = 16,
++  BA_FLUID_COMP_INVEL = 17,
++  BA_FLUID_COMP_OUTFLOW = 18,
++  BA_FLUID_COMP_SNDPARTS = 19,
++  BA_FLUID_COMP_LIQUID_SNDPARTS = 20,
++} BaFluidComponent;
++
++typedef enum BaFluidOpKind {
++  BA_FLUID_OP_DATA = 0,
++  BA_FLUID_OP_NOISE = 1,
++  BA_FLUID_OP_MESH = 2,
++  BA_FLUID_OP_PARTICLES = 3,
++  BA_FLUID_OP_GUIDING = 4,
++} BaFluidOpKind;
++
++typedef struct BaFluidDriver {
++  int32_t (*create_solver)(int32_t solver_id,
++                           const void *manta_opaque,
++                           const void *fmd_opaque,
++                           int32_t debug_level);
++  void (*destroy_solver)(int32_t solver_id);
++  int32_t (*init_component)(int32_t solver_id,
++                            int32_t component,
++                            const void *manta_opaque,
++                            const void *fmd_opaque);
++  int32_t (*update_variables)(int32_t solver_id,
++                              const void *manta_opaque,
++                              const void *fmd_opaque);
++  int32_t (*adapt_timestep)(int32_t solver_id);
++  int32_t (*get_frame)(int32_t solver_id);
++  float (*get_timestep)(int32_t solver_id);
++  int32_t (*bake)(int32_t solver_id,
++                  int32_t op_kind,
++                  const char *dir,
++                  int32_t frame,
++                  const char *vol_fmt,
++                  const char *mesh_fmt,
++                  int32_t resumable);
++  int32_t (*write_cache)(int32_t solver_id,
++                         int32_t op_kind,
++                         const char *dir,
++                         int32_t frame,
++                         const char *vol_fmt,
++                         int32_t resumable);
++  int32_t (*read_cache)(int32_t solver_id,
++                        int32_t op_kind,
++                        const char *dir,
++                        int32_t frame,
++                        const char *vol_fmt,
++                        const char *mesh_fmt,
++                        int32_t resumable,
++                        int32_t source_domain);
++  int32_t (*update_pointers)(int32_t solver_id,
++                             void *manta_opaque,
++                             const void *fmd_opaque,
++                             int32_t flush);
++} BaFluidDriver;
++
++void manta_set_fluid_driver(const BaFluidDriver *driver);
++const BaFluidDriver *manta_get_fluid_driver(void);
++
++#ifdef __cplusplus
++}
++#endif
++
++#endif /* MANTA_FLUID_DRIVER_H */
+\ No newline at end of file
+diff --git a/intern/mantaflow/intern/MANTA_main.h b/intern/mantaflow/intern/MANTA_main.h
+index a70dd2df..3d28b8e1 100644
+--- a/intern/mantaflow/intern/MANTA_main.h
++++ b/intern/mantaflow/intern/MANTA_main.h
+@@ -19,6 +19,8 @@ using std::string;
+ using std::unordered_map;
+ using std::vector;
+ 
++struct BaFluidPointers;
++
+ namespace blender {
+ 
+ struct MANTA {
+@@ -721,6 +723,11 @@ struct MANTA {
+ 
+   bool needsRealloc(FluidModifierData *fmd);
+ 
++  void clearFluidPointers();
++  void applyFluidPointers(const BaFluidPointers *ptrs);
++  int getMaxRes() const { return mMaxRes; }
++  const int *getResGuiding() const { return mResGuiding; }
++
+  private:
+   /* Simulation constants. */
+   size_t mTotalCells = -1;
+diff --git a/intern/mantaflow/intern/MANTA_main_baku.cpp b/intern/mantaflow/intern/MANTA_main_baku.cpp
+new file mode 100644
+index 00000000..1170aebb
+--- /dev/null
++++ b/intern/mantaflow/intern/MANTA_main_baku.cpp
+@@ -0,0 +1,980 @@
++/* SPDX-FileCopyrightText: 2016 Blender Authors
++ * SPDX-FileCopyrightText: 2026 Baku contributors
++ *
++ * SPDX-License-Identifier: GPL-2.0-or-later
++ *
++ * Python-free MANTA orchestration bridge: forwards all solver lifecycle, step,
++ * pointer and cache I/O calls to the registered Rust/Psychoscript BaFluidDriver,
++ * retaining stock zlib config I/O and cache file-existence checks.
++ */
++
++#include <algorithm>
++#include <cstring>
++#include <iostream>
++#include <sstream>
++#include <zlib.h>
++
++#include "MANTA_main.h"
++#include "manta_fluid_driver.h"
++
++#include "BLI_fileops.hh"
++#include "BLI_path_utils.hh"
++#include "BLI_utildefines.hh"
++
++#include "DNA_fluid_types.h"
++#include "DNA_modifier_types.h"
++
++using std::cerr;
++using std::cout;
++using std::endl;
++using std::string;
++
++static BaFluidDriver g_driver = {};
++static bool g_driver_set = false;
++
++extern "C" void manta_set_fluid_driver(const BaFluidDriver *driver)
++{
++  if (driver) {
++    g_driver = *driver;
++    g_driver_set = true;
++  }
++  else {
++    g_driver = {};
++    g_driver_set = false;
++  }
++}
++
++extern "C" const BaFluidDriver *manta_get_fluid_driver(void)
++{
++  return g_driver_set ? &g_driver : nullptr;
++}
++
++namespace blender {
++
++atomic<int> MANTA::solverID(0);
++int MANTA::with_debug(0);
++
++static string getCacheFileEnding(char cache_format)
++{
++  switch (cache_format) {
++    case FLUID_DOMAIN_FILE_UNI:
++      return FLUID_DOMAIN_EXTENSION_UNI;
++    case FLUID_DOMAIN_FILE_OPENVDB:
++      return FLUID_DOMAIN_EXTENSION_OPENVDB;
++    case FLUID_DOMAIN_FILE_RAW:
++      return FLUID_DOMAIN_EXTENSION_RAW;
++    case FLUID_DOMAIN_FILE_BIN_OBJECT:
++      return FLUID_DOMAIN_EXTENSION_BINOBJ;
++    case FLUID_DOMAIN_FILE_OBJECT:
++      return FLUID_DOMAIN_EXTENSION_OBJ;
++    default:
++      cerr << "Fluid Error -- Could not find file extension. Using default file extension." << endl;
++      return FLUID_DOMAIN_EXTENSION_UNI;
++  }
++}
++
++MANTA::MANTA(int *res, FluidModifierData *fmd)
++    : mCurrentID(++solverID), mMaxRes(fmd->domain->maxres)
++{
++  FluidDomainSettings *fds = fmd->domain;
++  fds->fluid = this;
++
++  mUsingLiquid = (fds->type == FLUID_DOMAIN_TYPE_LIQUID);
++  mUsingSmoke = (fds->type == FLUID_DOMAIN_TYPE_GAS);
++  mUsingNoise = (fds->flags & FLUID_DOMAIN_USE_NOISE) && mUsingSmoke;
++  mUsingFractions = (fds->flags & FLUID_DOMAIN_USE_FRACTIONS) && mUsingLiquid;
++  mUsingMesh = (fds->flags & FLUID_DOMAIN_USE_MESH) && mUsingLiquid;
++  mUsingDiffusion = (fds->flags & FLUID_DOMAIN_USE_DIFFUSION) && mUsingLiquid;
++  mUsingViscosity = (fds->flags & FLUID_DOMAIN_USE_VISCOSITY) && mUsingLiquid;
++  mUsingMVel = (fds->flags & FLUID_DOMAIN_USE_SPEED_VECTORS) && mUsingLiquid;
++  mUsingGuiding = (fds->flags & FLUID_DOMAIN_USE_GUIDE);
++  mUsingDrops = (fds->particle_type & FLUID_DOMAIN_PARTICLE_SPRAY) && mUsingLiquid;
++  mUsingBubbles = (fds->particle_type & FLUID_DOMAIN_PARTICLE_BUBBLE) && mUsingLiquid;
++  mUsingFloats = (fds->particle_type & FLUID_DOMAIN_PARTICLE_FOAM) && mUsingLiquid;
++  mUsingTracers = (fds->particle_type & FLUID_DOMAIN_PARTICLE_TRACER) && mUsingLiquid;
++
++  mUsingHeat = (fds->active_fields & FLUID_DOMAIN_ACTIVE_HEAT) && mUsingSmoke;
++  mUsingFire = (fds->active_fields & FLUID_DOMAIN_ACTIVE_FIRE) && mUsingSmoke;
++  mUsingColors = (fds->active_fields & FLUID_DOMAIN_ACTIVE_COLORS) && mUsingSmoke;
++  mUsingObstacle = (fds->active_fields & FLUID_DOMAIN_ACTIVE_OBSTACLE);
++  mUsingInvel = (fds->active_fields & FLUID_DOMAIN_ACTIVE_INVEL);
++  mUsingOutflow = (fds->active_fields & FLUID_DOMAIN_ACTIVE_OUTFLOW);
++
++  mResX = res[0];
++  mResY = res[1];
++  mResZ = res[2];
++  mTotalCells = size_t(mResX) * size_t(mResY) * size_t(mResZ);
++  mResGuiding = fds->res;
++
++  clearFluidPointers();
++  mFlipFromFile = false;
++  mMeshFromFile = false;
++  mParticlesFromFile = false;
++  mSmokeFromFile = false;
++  mNoiseFromFile = false;
++
++  const BaFluidDriver *drv = manta_get_fluid_driver();
++  if (!drv || !drv->create_solver) {
++    cerr << "Fluid Error -- Psychoscript fluid driver is not registered." << endl;
++    return;
++  }
++
++  /* Precompute derived resolutions before create_solver reads config JSON. */
++  if (mUsingLiquid) {
++    if (mUsingDrops || mUsingBubbles || mUsingFloats || mUsingTracers) {
++      mUpresParticle = fds->particle_scale;
++      mResXParticle = mUpresParticle * mResX;
++      mResYParticle = mUpresParticle * mResY;
++      mResZParticle = mUpresParticle * mResZ;
++      mTotalCellsParticles = size_t(mResXParticle) * size_t(mResYParticle) * size_t(mResZParticle);
++    }
++    if (mUsingMesh) {
++      mUpresMesh = fds->mesh_scale;
++      mResXMesh = mUpresMesh * mResX;
++      mResYMesh = mUpresMesh * mResY;
++      mResZMesh = mUpresMesh * mResZ;
++      mTotalCellsMesh = size_t(mResXMesh) * size_t(mResYMesh) * size_t(mResZMesh);
++    }
++    if (mUsingGuiding) {
++      mResGuiding = (fds->guide_parent) ? fds->guide_res : fds->res;
++    }
++  }
++  if (mUsingSmoke) {
++    if (mUsingGuiding) {
++      mResGuiding = (fds->guide_parent) ? fds->guide_res : fds->res;
++    }
++    if (mUsingNoise) {
++      int amplify = fds->noise_scale;
++      mResXNoise = amplify * mResX;
++      mResYNoise = amplify * mResY;
++      mResZNoise = amplify * mResZ;
++      mTotalCellsHigh = size_t(mResXNoise) * size_t(mResYNoise) * size_t(mResZNoise);
++    }
++  }
++
++  bool initSuccess = drv->create_solver(mCurrentID, this, fmd, with_debug) != 0;
++
++  if (initSuccess && mUsingLiquid) {
++    initSuccess &= initDomain(fmd);
++    initSuccess &= initLiquid(fmd);
++    if (mUsingObstacle) {
++      initSuccess &= initObstacle(fmd);
++    }
++    if (mUsingInvel) {
++      initSuccess &= initInVelocity(fmd);
++    }
++    if (mUsingOutflow) {
++      initSuccess &= initOutflow(fmd);
++    }
++    if (mUsingDrops || mUsingBubbles || mUsingFloats || mUsingTracers) {
++      initSuccess &= initSndParts(fmd);
++      initSuccess &= initLiquidSndParts(fmd);
++    }
++    if (mUsingMesh) {
++      initSuccess &= initMesh(fmd);
++      initSuccess &= initLiquidMesh(fmd);
++    }
++    if (mUsingViscosity) {
++      initSuccess &= initLiquidViscosity(fmd);
++    }
++    if (mUsingDiffusion) {
++      initSuccess &= initCurvature(fmd);
++    }
++    if (mUsingGuiding) {
++      initSuccess &= initGuiding(fmd);
++    }
++    if (mUsingFractions) {
++      initSuccess &= initFractions(fmd);
++    }
++  }
++
++  if (initSuccess && mUsingSmoke) {
++    initSuccess &= initDomain(fmd);
++    initSuccess &= initSmoke(fmd);
++    if (mUsingHeat) {
++      initSuccess &= initHeat(fmd);
++    }
++    if (mUsingFire) {
++      initSuccess &= initFire(fmd);
++    }
++    if (mUsingColors) {
++      initSuccess &= initColors(fmd);
++    }
++    if (mUsingObstacle) {
++      initSuccess &= initObstacle(fmd);
++    }
++    if (mUsingInvel) {
++      initSuccess &= initInVelocity(fmd);
++    }
++    if (mUsingOutflow) {
++      initSuccess &= initOutflow(fmd);
++    }
++    if (mUsingGuiding) {
++      initSuccess &= initGuiding(fmd);
++    }
++    if (mUsingNoise) {
++      initSuccess &= initNoise(fmd);
++      initSuccess &= initSmokeNoise(fmd);
++      if (mUsingFire) {
++        initSuccess &= initFireHigh(fmd);
++      }
++      if (mUsingColors) {
++        initSuccess &= initColorsHigh(fmd);
++      }
++    }
++  }
++
++  BLI_assert(initSuccess);
++  (void)initSuccess;
++
++  updatePointers(fmd);
++}
++
++MANTA::~MANTA()
++{
++  const BaFluidDriver *drv = manta_get_fluid_driver();
++  if (drv && drv->destroy_solver) {
++    drv->destroy_solver(mCurrentID);
++  }
++  clearFluidPointers();
++}
++
++static bool call_init_comp(int solver_id, int comp, const MANTA *self, FluidModifierData *fmd)
++{
++  const BaFluidDriver *drv = manta_get_fluid_driver();
++  if (!drv || !drv->init_component) {
++    return false;
++  }
++  return drv->init_component(solver_id, comp, self, fmd) != 0;
++}
++
++bool MANTA::initDomain(FluidModifierData *fmd)
++{
++  return call_init_comp(mCurrentID, BA_FLUID_COMP_DOMAIN, this, fmd);
++}
++bool MANTA::initNoise(FluidModifierData *fmd)
++{
++  return call_init_comp(mCurrentID, BA_FLUID_COMP_NOISE, this, fmd);
++}
++bool MANTA::initSmoke(FluidModifierData *fmd)
++{
++  return call_init_comp(mCurrentID, BA_FLUID_COMP_SMOKE, this, fmd);
++}
++bool MANTA::initSmokeNoise(FluidModifierData *fmd)
++{
++  mUsingNoise = true;
++  return call_init_comp(mCurrentID, BA_FLUID_COMP_SMOKE_NOISE, this, fmd);
++}
++bool MANTA::initHeat(FluidModifierData *fmd)
++{
++  if (!mHeat) {
++    mUsingHeat = true;
++    return call_init_comp(mCurrentID, BA_FLUID_COMP_HEAT, this, fmd);
++  }
++  return false;
++}
++bool MANTA::initFire(FluidModifierData *fmd)
++{
++  if (!mFuel) {
++    mUsingFire = true;
++    return call_init_comp(mCurrentID, BA_FLUID_COMP_FIRE, this, fmd);
++  }
++  return false;
++}
++bool MANTA::initFireHigh(FluidModifierData *fmd)
++{
++  if (!mFuelHigh) {
++    mUsingFire = true;
++    return call_init_comp(mCurrentID, BA_FLUID_COMP_FIRE_HIGH, this, fmd);
++  }
++  return false;
++}
++bool MANTA::initColors(FluidModifierData *fmd)
++{
++  if (!mColorR) {
++    mUsingColors = true;
++    return call_init_comp(mCurrentID, BA_FLUID_COMP_COLORS, this, fmd);
++  }
++  return false;
++}
++bool MANTA::initColorsHigh(FluidModifierData *fmd)
++{
++  if (!mColorRHigh) {
++    mUsingColors = true;
++    return call_init_comp(mCurrentID, BA_FLUID_COMP_COLORS_HIGH, this, fmd);
++  }
++  return false;
++}
++bool MANTA::initLiquid(FluidModifierData *fmd)
++{
++  if (!mPhiIn) {
++    mUsingLiquid = true;
++    return call_init_comp(mCurrentID, BA_FLUID_COMP_LIQUID, this, fmd);
++  }
++  return false;
++}
++bool MANTA::initMesh(FluidModifierData *fmd)
++{
++  mUsingMesh = true;
++  return call_init_comp(mCurrentID, BA_FLUID_COMP_MESH, this, fmd);
++}
++bool MANTA::initLiquidMesh(FluidModifierData *fmd)
++{
++  mUsingMesh = true;
++  return call_init_comp(mCurrentID, BA_FLUID_COMP_LIQUID_MESH, this, fmd);
++}
++bool MANTA::initLiquidViscosity(FluidModifierData *fmd)
++{
++  mUsingViscosity = true;
++  return call_init_comp(mCurrentID, BA_FLUID_COMP_LIQUID_VISCOSITY, this, fmd);
++}
++bool MANTA::initCurvature(FluidModifierData *fmd)
++{
++  mUsingDiffusion = true;
++  return call_init_comp(mCurrentID, BA_FLUID_COMP_CURVATURE, this, fmd);
++}
++bool MANTA::initObstacle(FluidModifierData *fmd)
++{
++  if (!mPhiObsIn) {
++    return (mUsingObstacle = call_init_comp(mCurrentID, BA_FLUID_COMP_OBSTACLE, this, fmd));
++  }
++  return false;
++}
++bool MANTA::initGuiding(FluidModifierData *fmd)
++{
++  if (!mPhiGuideIn) {
++    if (fmd && fmd->domain) {
++      mResGuiding = (fmd->domain->guide_parent) ? fmd->domain->guide_res : fmd->domain->res;
++    }
++    return (mUsingGuiding = call_init_comp(mCurrentID, BA_FLUID_COMP_GUIDING, this, fmd));
++  }
++  return false;
++}
++bool MANTA::initFractions(FluidModifierData *fmd)
++{
++  return (mUsingFractions = call_init_comp(mCurrentID, BA_FLUID_COMP_FRACTIONS, this, fmd));
++}
++bool MANTA::initInVelocity(FluidModifierData *fmd)
++{
++  if (!mInVelocityX) {
++    return (mUsingInvel = call_init_comp(mCurrentID, BA_FLUID_COMP_INVEL, this, fmd));
++  }
++  return false;
++}
++bool MANTA::initOutflow(FluidModifierData *fmd)
++{
++  if (!mPhiOutIn) {
++    return (mUsingOutflow = call_init_comp(mCurrentID, BA_FLUID_COMP_OUTFLOW, this, fmd));
++  }
++  return false;
++}
++bool MANTA::initSndParts(FluidModifierData *fmd)
++{
++  return call_init_comp(mCurrentID, BA_FLUID_COMP_SNDPARTS, this, fmd);
++}
++bool MANTA::initLiquidSndParts(FluidModifierData *fmd)
++{
++  if (!mParticleData) {
++    return call_init_comp(mCurrentID, BA_FLUID_COMP_LIQUID_SNDPARTS, this, fmd);
++  }
++  return false;
++}
++
++bool MANTA::writeConfiguration(FluidModifierData *fmd, int framenr)
++{
++  FluidDomainSettings *fds = fmd->domain;
++  string directory = getDirectory(fmd, FLUID_DOMAIN_DIR_CONFIG);
++  string format = FLUID_DOMAIN_EXTENSION_UNI;
++  string file = getFile(fmd, FLUID_DOMAIN_DIR_CONFIG, FLUID_NAME_CONFIG, format, framenr);
++
++  BLI_dir_create_recursive(directory.c_str());
++
++  gzFile gzf = (gzFile)BLI_gzopen(file.c_str(), "wb1");
++  if (!gzf) {
++    cerr << "Fluid Error -- Cannot open file " << file << endl;
++    return false;
++  }
++
++  gzwrite(gzf, &fds->active_fields, sizeof(int));
++  gzwrite(gzf, &fds->res, 3 * sizeof(int));
++  gzwrite(gzf, &fds->dx, sizeof(float));
++  gzwrite(gzf, &fds->dt, sizeof(float));
++  gzwrite(gzf, &fds->p0, 3 * sizeof(float));
++  gzwrite(gzf, &fds->p1, 3 * sizeof(float));
++  gzwrite(gzf, &fds->dp0, 3 * sizeof(float));
++  gzwrite(gzf, &fds->shift, 3 * sizeof(int));
++  gzwrite(gzf, &fds->obj_shift_f, 3 * sizeof(float));
++  gzwrite(gzf, &fds->obmat, 16 * sizeof(float));
++  gzwrite(gzf, &fds->base_res, 3 * sizeof(int));
++  gzwrite(gzf, &fds->res_min, 3 * sizeof(int));
++  gzwrite(gzf, &fds->res_max, 3 * sizeof(int));
++  gzwrite(gzf, &fds->active_color, 3 * sizeof(float));
++  gzwrite(gzf, &fds->time_total, sizeof(int));
++  gzwrite(gzf, &FLUID_CACHE_VERSION, 4 * sizeof(char));
++
++  return (gzclose(gzf) == Z_OK);
++}
++
++bool MANTA::readConfiguration(FluidModifierData *fmd, int framenr)
++{
++  FluidDomainSettings *fds = fmd->domain;
++  float dummy = 0.0f;
++  string format = FLUID_DOMAIN_EXTENSION_UNI;
++  string file = getFile(fmd, FLUID_DOMAIN_DIR_CONFIG, FLUID_NAME_CONFIG, format, framenr);
++
++  if (!hasConfig(fmd, framenr)) {
++    return false;
++  }
++
++  gzFile gzf = (gzFile)BLI_gzopen(file.c_str(), "rb");
++  if (!gzf) {
++    cerr << "Fluid Error -- Cannot open file " << file << endl;
++    return false;
++  }
++
++  gzread(gzf, &fds->active_fields, sizeof(int));
++  gzread(gzf, &fds->res, 3 * sizeof(int));
++  gzread(gzf, &fds->dx, sizeof(float));
++  gzread(gzf, &dummy, sizeof(float));
++  gzread(gzf, &fds->p0, 3 * sizeof(float));
++  gzread(gzf, &fds->p1, 3 * sizeof(float));
++  gzread(gzf, &fds->dp0, 3 * sizeof(float));
++  gzread(gzf, &fds->shift, 3 * sizeof(int));
++  gzread(gzf, &fds->obj_shift_f, 3 * sizeof(float));
++  gzread(gzf, &fds->obmat, 16 * sizeof(float));
++  gzread(gzf, &fds->base_res, 3 * sizeof(int));
++  gzread(gzf, &fds->res_min, 3 * sizeof(int));
++  gzread(gzf, &fds->res_max, 3 * sizeof(int));
++  gzread(gzf, &fds->active_color, 3 * sizeof(float));
++  gzread(gzf, &fds->time_total, sizeof(int));
++  gzread(gzf, &fds->cache_id, 4 * sizeof(char));
++
++  fds->total_cells = fds->res[0] * fds->res[1] * fds->res[2];
++  return (gzclose(gzf) == Z_OK);
++}
++
++bool MANTA::writeData(FluidModifierData *fmd, int framenr)
++{
++  const BaFluidDriver *drv = manta_get_fluid_driver();
++  if (!drv || !drv->write_cache) {
++    return false;
++  }
++  FluidDomainSettings *fds = fmd->domain;
++  string directory = getDirectory(fmd, FLUID_DOMAIN_DIR_DATA);
++  string volume_format = getCacheFileEnding(fds->cache_data_format);
++  int32_t resumable = (fds->flags & FLUID_DOMAIN_USE_RESUMABLE_CACHE) ? 1 : 0;
++  return drv->write_cache(
++             mCurrentID, BA_FLUID_OP_DATA, directory.c_str(), framenr, volume_format.c_str(), resumable) != 0;
++}
++
++bool MANTA::writeNoise(FluidModifierData *fmd, int framenr)
++{
++  const BaFluidDriver *drv = manta_get_fluid_driver();
++  if (!drv || !drv->write_cache || !mUsingSmoke || !mUsingNoise) {
++    return false;
++  }
++  FluidDomainSettings *fds = fmd->domain;
++  string directory = getDirectory(fmd, FLUID_DOMAIN_DIR_NOISE);
++  string volume_format = getCacheFileEnding(fds->cache_data_format);
++  int32_t resumable = (fds->flags & FLUID_DOMAIN_USE_RESUMABLE_CACHE) ? 1 : 0;
++  return drv->write_cache(
++             mCurrentID, BA_FLUID_OP_NOISE, directory.c_str(), framenr, volume_format.c_str(), resumable) != 0;
++}
++
++bool MANTA::readData(FluidModifierData *fmd, int framenr, bool resumable)
++{
++  const BaFluidDriver *drv = manta_get_fluid_driver();
++  if (!drv || !drv->read_cache || (!mUsingSmoke && !mUsingLiquid)) {
++    return false;
++  }
++  if (!hasData(fmd, framenr)) {
++    return false;
++  }
++  FluidDomainSettings *fds = fmd->domain;
++  string directory = getDirectory(fmd, FLUID_DOMAIN_DIR_DATA);
++  string volume_format = getCacheFileEnding(fds->cache_data_format);
++  bool ok = drv->read_cache(mCurrentID,
++                            BA_FLUID_OP_DATA,
++                            directory.c_str(),
++                            framenr,
++                            volume_format.c_str(),
++                            "",
++                            resumable ? 1 : 0,
++                            0) != 0;
++  if (mUsingSmoke) {
++    mSmokeFromFile = ok;
++  }
++  if (mUsingLiquid) {
++    mFlipFromFile = ok;
++  }
++  return ok;
++}
++
++bool MANTA::readNoise(FluidModifierData *fmd, int framenr, bool resumable)
++{
++  const BaFluidDriver *drv = manta_get_fluid_driver();
++  if (!drv || !drv->read_cache || !mUsingSmoke || !mUsingNoise) {
++    return false;
++  }
++  if (!hasNoise(fmd, framenr)) {
++    return false;
++  }
++  FluidDomainSettings *fds = fmd->domain;
++  string directory = getDirectory(fmd, FLUID_DOMAIN_DIR_NOISE);
++  char format = (!strcmp(fds->cache_id, FLUID_CACHE_VERSION)) ? fds->cache_data_format :
++                                                                fds->cache_noise_format;
++  string volume_format = getCacheFileEnding(format);
++  return (mNoiseFromFile = (drv->read_cache(mCurrentID,
++                                            BA_FLUID_OP_NOISE,
++                                            directory.c_str(),
++                                            framenr,
++                                            volume_format.c_str(),
++                                            "",
++                                            resumable ? 1 : 0,
++                                            0) != 0));
++}
++
++bool MANTA::readMesh(FluidModifierData *fmd, int framenr)
++{
++  const auto clear_mesh = [this]() {
++    if (mMeshNodes) {
++      mMeshNodes->clear();
++    }
++    if (mMeshTriangles) {
++      mMeshTriangles->clear();
++    }
++    if (mMeshVelocities) {
++      mMeshVelocities->clear();
++    }
++    mMeshFromFile = false;
++  };
++
++  if (!mUsingLiquid || !mUsingMesh) {
++    return false;
++  }
++  if (!hasMesh(fmd, framenr)) {
++    clear_mesh();
++    return false;
++  }
++  const BaFluidDriver *drv = manta_get_fluid_driver();
++  if (!drv || !drv->read_cache) {
++    clear_mesh();
++    return false;
++  }
++  FluidDomainSettings *fds = fmd->domain;
++  string directory = getDirectory(fmd, FLUID_DOMAIN_DIR_MESH);
++  string mesh_format = getCacheFileEnding(fds->cache_mesh_format);
++  string volume_format = getCacheFileEnding(fds->cache_data_format);
++  mMeshFromFile = (drv->read_cache(mCurrentID,
++                                   BA_FLUID_OP_MESH,
++                                   directory.c_str(),
++                                   framenr,
++                                   volume_format.c_str(),
++                                   mesh_format.c_str(),
++                                   0,
++                                   0) != 0);
++  if (!mMeshFromFile) {
++    clear_mesh();
++  }
++  return mMeshFromFile;
++}
++
++bool MANTA::readParticles(FluidModifierData *fmd, int framenr, bool resumable)
++{
++  if (!mUsingLiquid || (!mUsingDrops && !mUsingBubbles && !mUsingFloats && !mUsingTracers)) {
++    return false;
++  }
++  if (!hasParticles(fmd, framenr)) {
++    return false;
++  }
++  const BaFluidDriver *drv = manta_get_fluid_driver();
++  if (!drv || !drv->read_cache) {
++    return false;
++  }
++  FluidDomainSettings *fds = fmd->domain;
++  string directory = getDirectory(fmd, FLUID_DOMAIN_DIR_PARTICLES);
++  char format = (!strcmp(fds->cache_id, FLUID_CACHE_VERSION)) ? fds->cache_data_format :
++                                                                fds->cache_particle_format;
++  string volume_format = getCacheFileEnding(format);
++  return (mParticlesFromFile = (drv->read_cache(mCurrentID,
++                                                BA_FLUID_OP_PARTICLES,
++                                                directory.c_str(),
++                                                framenr,
++                                                volume_format.c_str(),
++                                                "",
++                                                resumable ? 1 : 0,
++                                                0) != 0));
++}
++
++bool MANTA::readGuiding(FluidModifierData *fmd, int framenr, bool sourceDomain)
++{
++  if (!mUsingGuiding || !fmd) {
++    return false;
++  }
++  if (!hasGuiding(fmd, framenr, sourceDomain)) {
++    return false;
++  }
++  const BaFluidDriver *drv = manta_get_fluid_driver();
++  if (!drv || !drv->read_cache) {
++    return false;
++  }
++  FluidDomainSettings *fds = fmd->domain;
++  string directory = sourceDomain ? getDirectory(fmd, FLUID_DOMAIN_DIR_DATA) :
++                                    getDirectory(fmd, FLUID_DOMAIN_DIR_GUIDE);
++  string volume_format = getCacheFileEnding(fds->cache_data_format);
++  return drv->read_cache(mCurrentID,
++                         BA_FLUID_OP_GUIDING,
++                         directory.c_str(),
++                         framenr,
++                         volume_format.c_str(),
++                         "",
++                         0,
++                         sourceDomain ? 1 : 0) != 0;
++}
++
++bool MANTA::bakeData(FluidModifierData *fmd, int framenr)
++{
++  const BaFluidDriver *drv = manta_get_fluid_driver();
++  if (!drv || !drv->bake) {
++    return false;
++  }
++  FluidDomainSettings *fds = fmd->domain;
++  string dir = getDirectory(fmd, FLUID_DOMAIN_DIR_DATA);
++  string vol_fmt = getCacheFileEnding(fds->cache_data_format);
++  return drv->bake(mCurrentID, BA_FLUID_OP_DATA, dir.c_str(), framenr, vol_fmt.c_str(), "", 0) != 0;
++}
++
++bool MANTA::bakeNoise(FluidModifierData *fmd, int framenr)
++{
++  const BaFluidDriver *drv = manta_get_fluid_driver();
++  if (!drv || !drv->bake) {
++    return false;
++  }
++  FluidDomainSettings *fds = fmd->domain;
++  string dir = getDirectory(fmd, FLUID_DOMAIN_DIR_NOISE);
++  string vol_fmt = getCacheFileEnding(fds->cache_data_format);
++  return drv->bake(mCurrentID, BA_FLUID_OP_NOISE, dir.c_str(), framenr, vol_fmt.c_str(), "", 0) != 0;
++}
++
++bool MANTA::bakeMesh(FluidModifierData *fmd, int framenr)
++{
++  const BaFluidDriver *drv = manta_get_fluid_driver();
++  if (!drv || !drv->bake) {
++    return false;
++  }
++  FluidDomainSettings *fds = fmd->domain;
++  string dir = getDirectory(fmd, FLUID_DOMAIN_DIR_MESH);
++  string vol_fmt = getCacheFileEnding(fds->cache_data_format);
++  string mesh_fmt = getCacheFileEnding(fds->cache_mesh_format);
++  return drv->bake(
++             mCurrentID, BA_FLUID_OP_MESH, dir.c_str(), framenr, vol_fmt.c_str(), mesh_fmt.c_str(), 0) != 0;
++}
++
++bool MANTA::bakeParticles(FluidModifierData *fmd, int framenr)
++{
++  const BaFluidDriver *drv = manta_get_fluid_driver();
++  if (!drv || !drv->bake) {
++    return false;
++  }
++  FluidDomainSettings *fds = fmd->domain;
++  string dir = getDirectory(fmd, FLUID_DOMAIN_DIR_PARTICLES);
++  string vol_fmt = getCacheFileEnding(fds->cache_data_format);
++  int32_t resumable = (fds->flags & FLUID_DOMAIN_USE_RESUMABLE_CACHE) ? 1 : 0;
++  return drv->bake(
++             mCurrentID, BA_FLUID_OP_PARTICLES, dir.c_str(), framenr, vol_fmt.c_str(), "", resumable) != 0;
++}
++
++bool MANTA::bakeGuiding(FluidModifierData *fmd, int framenr)
++{
++  const BaFluidDriver *drv = manta_get_fluid_driver();
++  if (!drv || !drv->bake) {
++    return false;
++  }
++  FluidDomainSettings *fds = fmd->domain;
++  string dir = getDirectory(fmd, FLUID_DOMAIN_DIR_GUIDE);
++  string vol_fmt = getCacheFileEnding(fds->cache_data_format);
++  int32_t resumable = (fds->flags & FLUID_DOMAIN_USE_RESUMABLE_CACHE) ? 1 : 0;
++  return drv->bake(
++             mCurrentID, BA_FLUID_OP_GUIDING, dir.c_str(), framenr, vol_fmt.c_str(), "", resumable) != 0;
++}
++
++bool MANTA::updateVariables(FluidModifierData *fmd)
++{
++  const BaFluidDriver *drv = manta_get_fluid_driver();
++  if (!drv || !drv->update_variables) {
++    return false;
++  }
++  return drv->update_variables(mCurrentID, this, fmd) != 0;
++}
++
++bool MANTA::exportSmokeScript(FluidModifierData *) { return false; }
++bool MANTA::exportLiquidScript(FluidModifierData *) { return false; }
++
++int MANTA::getFrame()
++{
++  const BaFluidDriver *drv = manta_get_fluid_driver();
++  return (drv && drv->get_frame) ? drv->get_frame(mCurrentID) : 0;
++}
++
++float MANTA::getTimestep()
++{
++  const BaFluidDriver *drv = manta_get_fluid_driver();
++  return (drv && drv->get_timestep) ? drv->get_timestep(mCurrentID) : 0.1f;
++}
++
++bool MANTA::needsRealloc(FluidModifierData *fmd)
++{
++  FluidDomainSettings *fds = fmd->domain;
++  return ((fds->res_max[0] - fds->res_min[0]) != mResX ||
++          (fds->res_max[1] - fds->res_min[1]) != mResY ||
++          (fds->res_max[2] - fds->res_min[2]) != mResZ);
++}
++
++void MANTA::adaptTimestep()
++{
++  const BaFluidDriver *drv = manta_get_fluid_driver();
++  if (drv && drv->adapt_timestep) {
++    drv->adapt_timestep(mCurrentID);
++  }
++}
++
++void MANTA::clearFluidPointers()
++{
++  mFlags = nullptr;
++  mPhiIn = mPhiStaticIn = nullptr;
++  mVelocityX = mVelocityY = mVelocityZ = nullptr;
++  mForceX = mForceY = mForceZ = nullptr;
++  mPressure = nullptr;
++  mPhiOutIn = mPhiOutStaticIn = nullptr;
++  mPhiObsIn = mPhiObsStaticIn = nullptr;
++  mObVelocityX = mObVelocityY = mObVelocityZ = nullptr;
++  mNumObstacle = nullptr;
++  mPhiGuideIn = nullptr;
++  mGuideVelocityX = mGuideVelocityY = mGuideVelocityZ = nullptr;
++  mNumGuide = nullptr;
++  mInVelocityX = mInVelocityY = mInVelocityZ = nullptr;
++  mDensity = mDensityIn = mShadow = mEmissionIn = nullptr;
++  mHeat = mHeatIn = nullptr;
++  mFlame = mFuel = mReact = mFuelIn = mReactIn = nullptr;
++  mColorR = mColorG = mColorB = nullptr;
++  mColorRIn = mColorGIn = mColorBIn = nullptr;
++  mDensityHigh = nullptr;
++  mTextureU = mTextureV = mTextureW = nullptr;
++  mTextureU2 = mTextureV2 = mTextureW2 = nullptr;
++  mFlameHigh = mFuelHigh = mReactHigh = nullptr;
++  mColorRHigh = mColorGHigh = mColorBHigh = nullptr;
++  mPhi = nullptr;
++  mFlipParticleData = nullptr;
++  mFlipParticleVelocity = nullptr;
++  mMeshNodes = nullptr;
++  mMeshTriangles = nullptr;
++  mMeshVelocities = nullptr;
++  mParticleData = nullptr;
++  mParticleVelocity = nullptr;
++  mParticleLife = nullptr;
++}
++
++void MANTA::applyFluidPointers(const BaFluidPointers *p)
++{
++  if (!p) {
++    clearFluidPointers();
++    return;
++  }
++  auto as_f = [](uint64_t a) -> float * { return reinterpret_cast<float *>(static_cast<uintptr_t>(a)); };
++  auto as_i = [](uint64_t a) -> int * { return reinterpret_cast<int *>(static_cast<uintptr_t>(a)); };
++
++  mFlags = as_i(p->flags);
++  mPhiIn = as_f(p->phi_in);
++  mPhiStaticIn = as_f(p->phi_static_in);
++  mVelocityX = as_f(p->velocity_x);
++  mVelocityY = as_f(p->velocity_y);
++  mVelocityZ = as_f(p->velocity_z);
++  mForceX = as_f(p->force_x);
++  mForceY = as_f(p->force_y);
++  mForceZ = as_f(p->force_z);
++  mPressure = as_f(p->pressure);
++
++  mPhiOutIn = as_f(p->phi_out_in);
++  mPhiOutStaticIn = as_f(p->phi_out_static_in);
++
++  mPhiObsIn = as_f(p->phi_obs_in);
++  mPhiObsStaticIn = as_f(p->phi_obs_static_in);
++  mObVelocityX = as_f(p->ob_velocity_x);
++  mObVelocityY = as_f(p->ob_velocity_y);
++  mObVelocityZ = as_f(p->ob_velocity_z);
++  mNumObstacle = as_f(p->num_obstacle);
++
++  mPhiGuideIn = as_f(p->phi_guide_in);
++  mGuideVelocityX = as_f(p->guide_velocity_x);
++  mGuideVelocityY = as_f(p->guide_velocity_y);
++  mGuideVelocityZ = as_f(p->guide_velocity_z);
++  mNumGuide = as_f(p->num_guide);
++
++  mInVelocityX = as_f(p->in_velocity_x);
++  mInVelocityY = as_f(p->in_velocity_y);
++  mInVelocityZ = as_f(p->in_velocity_z);
++
++  mDensity = as_f(p->density);
++  mDensityIn = as_f(p->density_in);
++  mShadow = as_f(p->shadow);
++  mEmissionIn = as_f(p->emission_in);
++  mHeat = as_f(p->heat);
++  mHeatIn = as_f(p->heat_in);
++  mFlame = as_f(p->flame);
++  mFuel = as_f(p->fuel);
++  mReact = as_f(p->react);
++  mFuelIn = as_f(p->fuel_in);
++  mReactIn = as_f(p->react_in);
++  mColorR = as_f(p->color_r);
++  mColorG = as_f(p->color_g);
++  mColorB = as_f(p->color_b);
++  mColorRIn = as_f(p->color_r_in);
++  mColorGIn = as_f(p->color_g_in);
++  mColorBIn = as_f(p->color_b_in);
++
++  mDensityHigh = as_f(p->density_high);
++  mTextureU = as_f(p->texture_u);
++  mTextureV = as_f(p->texture_v);
++  mTextureW = as_f(p->texture_w);
++  mTextureU2 = as_f(p->texture_u2);
++  mTextureV2 = as_f(p->texture_v2);
++  mTextureW2 = as_f(p->texture_w2);
++  mFlameHigh = as_f(p->flame_high);
++  mFuelHigh = as_f(p->fuel_high);
++  mReactHigh = as_f(p->react_high);
++  mColorRHigh = as_f(p->color_r_high);
++  mColorGHigh = as_f(p->color_g_high);
++  mColorBHigh = as_f(p->color_b_high);
++
++  mPhi = as_f(p->phi);
++  mFlipParticleData = reinterpret_cast<vector<pData> *>(static_cast<uintptr_t>(p->flip_particle_data));
++  mFlipParticleVelocity = reinterpret_cast<vector<pVel> *>(static_cast<uintptr_t>(p->flip_particle_velocity));
++  mMeshNodes = reinterpret_cast<vector<Node> *>(static_cast<uintptr_t>(p->mesh_nodes));
++  mMeshTriangles = reinterpret_cast<vector<Triangle> *>(static_cast<uintptr_t>(p->mesh_triangles));
++  mMeshVelocities = reinterpret_cast<vector<pVel> *>(static_cast<uintptr_t>(p->mesh_velocities));
++  mParticleData = reinterpret_cast<vector<pData> *>(static_cast<uintptr_t>(p->particle_data));
++  mParticleVelocity = reinterpret_cast<vector<pVel> *>(static_cast<uintptr_t>(p->particle_velocity));
++  mParticleLife = reinterpret_cast<vector<float> *>(static_cast<uintptr_t>(p->particle_life));
++
++  mFlipFromFile = false;
++  mMeshFromFile = false;
++  mParticlesFromFile = false;
++  mSmokeFromFile = false;
++  mNoiseFromFile = false;
++}
++
++void MANTA::updatePointers(FluidModifierData *fmd, bool flush)
++{
++  if (flush) {
++    clearFluidPointers();
++    mFlipFromFile = false;
++    mMeshFromFile = false;
++    mParticlesFromFile = false;
++    mSmokeFromFile = false;
++    mNoiseFromFile = false;
++    return;
++  }
++  const BaFluidDriver *drv = manta_get_fluid_driver();
++  if (drv && drv->update_pointers) {
++    drv->update_pointers(mCurrentID, this, fmd, 0);
++  }
++}
++
++bool MANTA::hasConfig(FluidModifierData *fmd, int framenr)
++{
++  string extension = FLUID_DOMAIN_EXTENSION_UNI;
++  return BLI_exists(
++      getFile(fmd, FLUID_DOMAIN_DIR_CONFIG, FLUID_NAME_CONFIG, extension, framenr).c_str());
++}
++
++bool MANTA::hasData(FluidModifierData *fmd, int framenr)
++{
++  string extension = getCacheFileEnding(fmd->domain->cache_data_format);
++  bool exists = BLI_exists(
++      getFile(fmd, FLUID_DOMAIN_DIR_DATA, FLUID_NAME_DATA, extension, framenr).c_str());
++  if (!exists) {
++    string filename = (mUsingSmoke) ? FLUID_NAME_DENSITY : FLUID_NAME_PP;
++    exists = BLI_exists(getFile(fmd, FLUID_DOMAIN_DIR_DATA, filename, extension, framenr).c_str());
++  }
++  return exists;
++}
++
++bool MANTA::hasNoise(FluidModifierData *fmd, int framenr)
++{
++  string extension = getCacheFileEnding(fmd->domain->cache_data_format);
++  bool exists = BLI_exists(
++      getFile(fmd, FLUID_DOMAIN_DIR_NOISE, FLUID_NAME_NOISE, extension, framenr).c_str());
++  if (!exists) {
++    exists = BLI_exists(
++        getFile(fmd, FLUID_DOMAIN_DIR_NOISE, FLUID_NAME_DENSITY_NOISE, extension, framenr).c_str());
++  }
++  if (!exists) {
++    extension = getCacheFileEnding(fmd->domain->cache_noise_format);
++    exists = BLI_exists(
++        getFile(fmd, FLUID_DOMAIN_DIR_NOISE, FLUID_NAME_DENSITY_NOISE, extension, framenr).c_str());
++  }
++  return exists;
++}
++
++bool MANTA::hasMesh(FluidModifierData *fmd, int framenr)
++{
++  string extension = getCacheFileEnding(fmd->domain->cache_mesh_format);
++  bool exists = BLI_exists(
++      getFile(fmd, FLUID_DOMAIN_DIR_MESH, FLUID_NAME_MESH, extension, framenr).c_str());
++  if (!exists) {
++    exists = BLI_exists(
++        getFile(fmd, FLUID_DOMAIN_DIR_MESH, FLUID_NAME_LMESH, extension, framenr).c_str());
++  }
++  return exists;
++}
++
++bool MANTA::hasParticles(FluidModifierData *fmd, int framenr)
++{
++  string extension = getCacheFileEnding(fmd->domain->cache_data_format);
++  bool exists = BLI_exists(
++      getFile(fmd, FLUID_DOMAIN_DIR_PARTICLES, FLUID_NAME_PARTICLES, extension, framenr).c_str());
++  if (!exists) {
++    exists = BLI_exists(
++        getFile(fmd, FLUID_DOMAIN_DIR_PARTICLES, FLUID_NAME_PP_PARTICLES, extension, framenr).c_str());
++  }
++  if (!exists) {
++    extension = getCacheFileEnding(fmd->domain->cache_particle_format);
++    exists = BLI_exists(
++        getFile(fmd, FLUID_DOMAIN_DIR_PARTICLES, FLUID_NAME_PP_PARTICLES, extension, framenr).c_str());
++  }
++  return exists;
++}
++
++bool MANTA::hasGuiding(FluidModifierData *fmd, int framenr, bool sourceDomain)
++{
++  string subdirectory = sourceDomain ? FLUID_DOMAIN_DIR_DATA : FLUID_DOMAIN_DIR_GUIDE;
++  string filename = sourceDomain ? FLUID_NAME_DATA : FLUID_NAME_GUIDING;
++  string extension = getCacheFileEnding(fmd->domain->cache_data_format);
++  bool exists = BLI_exists(getFile(fmd, subdirectory, filename, extension, framenr).c_str());
++  if (!exists) {
++    filename = sourceDomain ? FLUID_NAME_VEL : FLUID_NAME_GUIDEVEL;
++    exists = BLI_exists(getFile(fmd, subdirectory, filename, extension, framenr).c_str());
++  }
++  return exists;
++}
++
++string MANTA::getDirectory(FluidModifierData *fmd, string subdirectory)
++{
++  char directory[FILE_MAX];
++  BLI_path_join(directory, sizeof(directory), fmd->domain->cache_directory, subdirectory.c_str());
++  BLI_path_make_safe(directory);
++  return directory;
++}
++
++string MANTA::getFile(
++    FluidModifierData *fmd, string subdirectory, string fname, string extension, int framenr)
++{
++  char targetFile[FILE_MAX];
++  string path = getDirectory(fmd, subdirectory);
++  string filename = fname + "_####" + extension;
++  BLI_path_join(targetFile, sizeof(targetFile), path.c_str(), filename.c_str());
++  BLI_path_frame(targetFile, sizeof(targetFile), framenr, 0);
++  return targetFile;
++}
++
++}  // namespace blender
+\ No newline at end of file
 diff --git a/source/blender/blenkernel/BKE_bpath.hh b/source/blender/blenkernel/BKE_bpath.hh
 index 8f707265..f100c534 100644
 --- a/source/blender/blenkernel/BKE_bpath.hh
@@ -1784,10 +4829,20 @@ index 0ffd942e..eb46801e 100644
  
  #endif /* WITH_FFMPEG */
 diff --git a/source/blender/python/intern/CMakeLists.txt b/source/blender/python/intern/CMakeLists.txt
-index 30ed919d..f5b3fd3c 100644
+index 30ed919d..87c2c34d 100644
 --- a/source/blender/python/intern/CMakeLists.txt
 +++ b/source/blender/python/intern/CMakeLists.txt
-@@ -363,6 +363,14 @@ if(WITH_EXPERIMENTAL_FEATURES)
+@@ -288,6 +288,9 @@ endif()
+ 
+ if(WITH_MOD_FLUID)
+   add_definitions(-DWITH_FLUID)
++  if(WITH_BAKU_LIB)
++    add_definitions(-DBA_MANTA_NO_PYTHON=1)
++  endif()
+ endif()
+ 
+ if(WITH_IO_WAVEFRONT_OBJ)
+@@ -363,6 +366,14 @@ if(WITH_EXPERIMENTAL_FEATURES)
    add_definitions(-DWITH_EXPERIMENTAL_FEATURES)
  endif()
  
@@ -2694,9 +5749,27 @@ index 2f7ef005..b42f98c2 100644
 +
  }  // namespace blender
 diff --git a/source/blender/python/intern/bpy_interface.cc b/source/blender/python/intern/bpy_interface.cc
-index 27f35042..e961e3a0 100644
+index 27f35042..113cec53 100644
 --- a/source/blender/python/intern/bpy_interface.cc
 +++ b/source/blender/python/intern/bpy_interface.cc
+@@ -302,7 +302,7 @@ void BPY_context_set(bContext *C)
+   bpy_context_module->ptr->data = static_cast<void *>(C);
+ }
+ 
+-#ifdef WITH_FLUID
++#if defined(WITH_FLUID) && !defined(BA_MANTA_NO_PYTHON)
+ /* Defined in `manta` module. */
+ extern "C" PyObject *Manta_initPython();
+ #endif
+@@ -337,7 +337,7 @@ static _inittab bpy_internal_modules[] = {
+     {"bmesh.utils", BPyInit_bmesh_utils},
+     {"bmesh.utils", BPyInit_bmesh_geometry},
+ #endif
+-#ifdef WITH_FLUID
++#if defined(WITH_FLUID) && !defined(BA_MANTA_NO_PYTHON)
+     {"manta", Manta_initPython},
+ #endif
+ #ifdef WITH_AUDASPACE_PY
 @@ -525,6 +525,10 @@ void BPY_python_start(bContext *C, int argc, const char **argv)
  
      /* Setting the program name is important so the 'multiprocessing' module
@@ -2716,6 +5789,15 @@ index 27f35042..e961e3a0 100644
  
      /* Allow to use our own included Python. `py_path_bundle` may be nullptr. */
      {
+@@ -595,7 +600,7 @@ void BPY_python_start(bContext *C, int argc, const char **argv)
+     }
+   }
+ 
+-#  ifdef WITH_FLUID
++#  if defined(WITH_FLUID) && !defined(BA_MANTA_NO_PYTHON)
+   /* Required to prevent assertion error, see:
+    * https://stackoverflow.com/questions/27844676 */
+   Py_DECREF(PyImport_ImportModule("threading"));
 diff --git a/source/blender/render/RE_pipeline.h b/source/blender/render/RE_pipeline.h
 index 07a58cb3..8940c94b 100644
 --- a/source/blender/render/RE_pipeline.h
@@ -2949,7 +6031,7 @@ index 2c262d52..c636c42e 100644
    GPU_init();
  
 diff --git a/source/creator/CMakeLists.txt b/source/creator/CMakeLists.txt
-index 75b66379..32c76d55 100644
+index 75b66379..86c9ae8f 100644
 --- a/source/creator/CMakeLists.txt
 +++ b/source/creator/CMakeLists.txt
 @@ -11,10 +11,17 @@ set(INC
@@ -2970,7 +6052,27 @@ index 75b66379..32c76d55 100644
    PRIVATE bf::blenlib
    PRIVATE bf::bmesh
    bf_compositor
-@@ -298,7 +305,40 @@ endif()
+@@ -63,6 +70,19 @@ if(WITH_CYCLES)
+   list(APPEND INC ../../intern/cycles/blender)
+ endif()
+ 
++if(WITH_MOD_FLUID)
++  add_definitions(-DWITH_FLUID)
++  list(APPEND INC
++    ../../intern/mantaflow/extern
++    ../../intern/mantaflow/intern
++    ../../extern/mantaflow/helper/pwrapper
++  )
++  list(APPEND LIB
++    bf_intern_mantaflow
++    extern_mantaflow
++  )
++endif()
++
+ if(WITH_OPENGL_BACKEND)
+   add_definitions(-DWITH_OPENGL_BACKEND)
+ endif()
+@@ -298,7 +318,41 @@ endif()
  add_c_and_cxx_flags_custom_test(blender)
  
  # message(STATUS "Configuring blender")
@@ -2988,6 +6090,7 @@ index 75b66379..32c76d55 100644
 +    ba_shim_rig.cc
 +    ba_shim_rna.cc
 +    ba_shim_movie.cc
++    ba_shim_fluid.cc
 +    ba_shim.h
 +    ba_shim_internal.hh
 +  )
@@ -3012,7 +6115,7 @@ index 75b66379..32c76d55 100644
    add_definitions(-DWITH_PYTHON_MODULE)
  
    # Creates `./bpy/__init__.so` which can be imported as a Python module.
-@@ -439,6 +479,10 @@ elseif(APPLE)
+@@ -439,6 +493,10 @@ elseif(APPLE)
        set(TARGETDIR_VER ${PYTHON_SITE_PACKAGES}/bpy/${BLENDER_VERSION})
        set(TARGETDIR_LIB ${PYTHON_SITE_PACKAGES}/bpy/lib)
      endif()
@@ -3023,18 +6126,22 @@ index 75b66379..32c76d55 100644
    else()
      set(TARGETDIR_VER "Blender.app/Contents/Resources/${BLENDER_VERSION}")
      set(TARGETDIR_LIB "Blender.app/Contents/Resources/lib")
-@@ -854,6 +898,10 @@ if(UNIX AND NOT APPLE)
+@@ -854,6 +912,14 @@ if(UNIX AND NOT APPLE)
        DESTINATION "."
      )
  
 +    if(WITH_BAKU_LIB)
-+      install(FILES ${CMAKE_CURRENT_SOURCE_DIR}/ba_shim.h DESTINATION "include")
++      install(FILES
++        ${CMAKE_CURRENT_SOURCE_DIR}/ba_shim.h
++        ${CMAKE_SOURCE_DIR}/intern/mantaflow/extern/manta_fluid_driver.h
++        DESTINATION "include"
++      )
 +    endif()
 +
      if(WITH_CPU_CHECK)
        install(
          TARGETS blender_cpu_check
-@@ -1830,80 +1878,90 @@ elseif(WIN32)
+@@ -1830,80 +1896,90 @@ elseif(WIN32)
      windows_process_platform_bundled_libraries("${PLATFORM_BUNDLED_LIBRARIES}")
    endif()
  elseif(APPLE)
@@ -3185,7 +6292,7 @@ index 75b66379..32c76d55 100644
    endif()
  
    if(PLATFORM_BUNDLED_LIBRARIES AND TARGETDIR_LIB)
-@@ -1951,7 +2009,7 @@ elseif(APPLE)
+@@ -1951,7 +2027,7 @@ elseif(APPLE)
      )
    endif()
  
@@ -6350,10 +9457,10 @@ index 00000000..7033acfb
 +}  // extern "C"
 diff --git a/source/creator/ba_shim.h b/source/creator/ba_shim.h
 new file mode 100644
-index 00000000..eda311a6
+index 00000000..71a0f324
 --- /dev/null
 +++ b/source/creator/ba_shim.h
-@@ -0,0 +1,396 @@
+@@ -0,0 +1,429 @@
 +/* SPDX-FileCopyrightText: 2026 Baku contributors
 + * SPDX-License-Identifier: GPL-3.0-or-later
 + *
@@ -6744,6 +9851,39 @@ index 00000000..eda311a6
 + * *out_json, NULL when none remain; freed with ba_free_string. Edits that keyframe the property
 + * and evaluations that replace the value clear their entry. Called at script exit. */
 +BA_API int32_t ba_rna_animated_writes(char **out_json);
++
++/* --- Python-free fluid solver bridge (ba_shim_fluid.cc) --- */
++#include "manta_fluid_driver.h"
++
++BA_API int32_t ba_fluid_register_driver(const BaFluidDriver *driver);
++BA_API int32_t ba_manta_call_fn(const char *fn_name,
++                                const BaMantaVal *pos,
++                                uint32_t n_pos,
++                                const BaMantaKwArg *kw,
++                                uint32_t n_kw,
++                                BaMantaVal *out_ret);
++BA_API int32_t ba_manta_construct(const char *class_name,
++                                  const BaMantaVal *pos,
++                                  uint32_t n_pos,
++                                  const BaMantaKwArg *kw,
++                                  uint32_t n_kw,
++                                  uint64_t *out_handle);
++BA_API int32_t ba_manta_call_method(uint64_t handle,
++                                    const char *method_name,
++                                    const BaMantaVal *pos,
++                                    uint32_t n_pos,
++                                    const BaMantaKwArg *kw,
++                                    uint32_t n_kw,
++                                    BaMantaVal *out_ret);
++BA_API int32_t ba_manta_get_prop(uint64_t handle, const char *prop_name, BaMantaVal *out_ret);
++BA_API int32_t ba_manta_set_prop(uint64_t handle, const char *prop_name, const BaMantaVal *val);
++BA_API int32_t ba_manta_data_ptr(uint64_t handle, int32_t kind, uint64_t *out_ptr);
++BA_API void ba_manta_release(uint64_t handle);
++BA_API void ba_manta_val_free(BaMantaVal *val);
++BA_API int32_t ba_manta_read_domain_config(const void *manta_opaque,
++                                           const void *fmd_opaque,
++                                           char **out_json);
++BA_API int32_t ba_manta_apply_pointers(void *manta_opaque, const BaFluidPointers *ptrs);
 +
 +#ifdef __cplusplus
 +}
@@ -9087,6 +12227,490 @@ index 00000000..086adefe
 +}
 +
 +}  // extern "C"
+diff --git a/source/creator/ba_shim_fluid.cc b/source/creator/ba_shim_fluid.cc
+new file mode 100644
+index 00000000..d525d7e7
+--- /dev/null
++++ b/source/creator/ba_shim_fluid.cc
+@@ -0,0 +1,477 @@
++/* SPDX-FileCopyrightText: 2026 Baku contributors
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ *
++ * Thin stateless extern "C" bridge between Baku's Rust/Psychoscript fluid solver
++ * and Mantaflow's compiled C++ kernels + FluidDomainSettings DNA struct.
++ */
++
++#include "ba_shim_internal.hh"
++
++#include "DNA_fluid_types.h"
++#include "DNA_modifier_types.h"
++#include "BKE_global.hh"
++
++#ifdef WITH_FLUID
++#  include "MANTA_main.h"
++#  include "manta_fluid_driver.h"
++#  include "pwrapper_baku.h"
++#endif
++
++#include <algorithm>
++#include <cmath>
++#include <cstring>
++#include <sstream>
++#include <string>
++#include <vector>
++
++using namespace blender;
++using namespace blender::ba_internal;
++
++#ifdef WITH_FLUID
++
++static Pb::BakuVal from_c_val(const BaMantaVal &v)
++{
++  Pb::BakuVal out;
++  out.tag = v.tag;
++  out.len = v.len;
++  out.i = v.i;
++  out.f = v.f;
++  std::memcpy(out.vec, v.vec, sizeof(out.vec));
++  out.handle = v.handle;
++  if (v.str) {
++    out.str = v.str;
++  }
++  out.handles = v.handles;
++  out.floats = v.floats;
++  return out;
++}
++
++static void to_c_val(const Pb::BakuVal &v, BaMantaVal *out)
++{
++  if (!out) {
++    return;
++  }
++  std::memset(out, 0, sizeof(*out));
++  out->tag = v.tag;
++  out->len = v.len;
++  out->i = v.i;
++  out->f = v.f;
++  std::memcpy(out->vec, v.vec, sizeof(out->vec));
++  out->handle = v.handle;
++  if (v.tag == BA_MANTA_STRING || v.tag == BA_MANTA_TYPE) {
++    out->str = dup_cstr(v.str);
++  }
++}
++
++static void convert_args(const BaMantaVal *pos,
++                         uint32_t n_pos,
++                         const BaMantaKwArg *kw,
++                         uint32_t n_kw,
++                         std::vector<Pb::BakuVal> &out_pos,
++                         std::vector<Pb::BakuKwArg> &out_kw)
++{
++  out_pos.reserve(n_pos);
++  for (uint32_t i = 0; i < n_pos; i++) {
++    out_pos.push_back(from_c_val(pos[i]));
++  }
++  out_kw.reserve(n_kw);
++  for (uint32_t i = 0; i < n_kw; i++) {
++    out_kw.push_back({kw[i].name, from_c_val(kw[i].val)});
++  }
++}
++
++static const char *cache_file_ending(char fmt)
++{
++  switch (fmt) {
++    case FLUID_DOMAIN_FILE_UNI:
++      return FLUID_DOMAIN_EXTENSION_UNI;
++    case FLUID_DOMAIN_FILE_OPENVDB:
++      return FLUID_DOMAIN_EXTENSION_OPENVDB;
++    case FLUID_DOMAIN_FILE_RAW:
++      return FLUID_DOMAIN_EXTENSION_RAW;
++    case FLUID_DOMAIN_FILE_BIN_OBJECT:
++      return FLUID_DOMAIN_EXTENSION_BINOBJ;
++    case FLUID_DOMAIN_FILE_OBJECT:
++      return FLUID_DOMAIN_EXTENSION_OBJ;
++    default:
++      return FLUID_DOMAIN_EXTENSION_UNI;
++  }
++}
++
++extern "C" {
++
++BA_API int32_t ba_fluid_register_driver(const BaFluidDriver *driver)
++{
++  manta_set_fluid_driver(driver);
++  return BA_OK;
++}
++
++BA_API int32_t ba_manta_call_fn(const char *fn_name,
++                                const BaMantaVal *pos,
++                                uint32_t n_pos,
++                                const BaMantaKwArg *kw,
++                                uint32_t n_kw,
++                                BaMantaVal *out_ret)
++{
++  if (!fn_name) {
++    set_error("ba_manta_call_fn: null fn_name");
++    return BA_ERR_INVALID_ARG;
++  }
++  std::vector<Pb::BakuVal> p;
++  std::vector<Pb::BakuKwArg> k;
++  convert_args(pos, n_pos, kw, n_kw, p, k);
++  Pb::BakuVal ret;
++  std::string err;
++  if (!Pb::baku_call_fn(fn_name,
++                        p.empty() ? nullptr : p.data(),
++                        static_cast<uint32_t>(p.size()),
++                        k.empty() ? nullptr : k.data(),
++                        static_cast<uint32_t>(k.size()),
++                        ret,
++                        err))
++  {
++    set_error(err);
++    return BA_ERR_BLENDER;
++  }
++  to_c_val(ret, out_ret);
++  return BA_OK;
++}
++
++BA_API int32_t ba_manta_construct(const char *class_name,
++                                  const BaMantaVal *pos,
++                                  uint32_t n_pos,
++                                  const BaMantaKwArg *kw,
++                                  uint32_t n_kw,
++                                  uint64_t *out_handle)
++{
++  if (!class_name || !out_handle) {
++    set_error("ba_manta_construct: null argument");
++    return BA_ERR_INVALID_ARG;
++  }
++  std::vector<Pb::BakuVal> p;
++  std::vector<Pb::BakuKwArg> k;
++  convert_args(pos, n_pos, kw, n_kw, p, k);
++  uint64_t h = 0;
++  std::string err;
++  if (!Pb::baku_construct(class_name,
++                          p.empty() ? nullptr : p.data(),
++                          static_cast<uint32_t>(p.size()),
++                          k.empty() ? nullptr : k.data(),
++                          static_cast<uint32_t>(k.size()),
++                          h,
++                          err))
++  {
++    set_error(err);
++    return BA_ERR_BLENDER;
++  }
++  *out_handle = h;
++  return BA_OK;
++}
++
++BA_API int32_t ba_manta_call_method(uint64_t handle,
++                                    const char *method_name,
++                                    const BaMantaVal *pos,
++                                    uint32_t n_pos,
++                                    const BaMantaKwArg *kw,
++                                    uint32_t n_kw,
++                                    BaMantaVal *out_ret)
++{
++  if (!method_name) {
++    set_error("ba_manta_call_method: null method_name");
++    return BA_ERR_INVALID_ARG;
++  }
++  std::vector<Pb::BakuVal> p;
++  std::vector<Pb::BakuKwArg> k;
++  convert_args(pos, n_pos, kw, n_kw, p, k);
++  Pb::BakuVal ret;
++  std::string err;
++  if (!Pb::baku_call_method(handle,
++                            method_name,
++                            p.empty() ? nullptr : p.data(),
++                            static_cast<uint32_t>(p.size()),
++                            k.empty() ? nullptr : k.data(),
++                            static_cast<uint32_t>(k.size()),
++                            ret,
++                            err))
++  {
++    set_error(err);
++    return BA_ERR_BLENDER;
++  }
++  to_c_val(ret, out_ret);
++  return BA_OK;
++}
++
++BA_API int32_t ba_manta_get_prop(uint64_t handle, const char *prop_name, BaMantaVal *out_ret)
++{
++  if (!prop_name || !out_ret) {
++    set_error("ba_manta_get_prop: null argument");
++    return BA_ERR_INVALID_ARG;
++  }
++  Pb::BakuVal ret;
++  std::string err;
++  if (!Pb::baku_get_prop(handle, prop_name, ret, err)) {
++    set_error(err);
++    return BA_ERR_BLENDER;
++  }
++  to_c_val(ret, out_ret);
++  return BA_OK;
++}
++
++BA_API int32_t ba_manta_set_prop(uint64_t handle, const char *prop_name, const BaMantaVal *val)
++{
++  if (!prop_name || !val) {
++    set_error("ba_manta_set_prop: null argument");
++    return BA_ERR_INVALID_ARG;
++  }
++  std::string err;
++  if (!Pb::baku_set_prop(handle, prop_name, from_c_val(*val), err)) {
++    set_error(err);
++    return BA_ERR_BLENDER;
++  }
++  return BA_OK;
++}
++
++BA_API int32_t ba_manta_data_ptr(uint64_t handle, int32_t kind, uint64_t *out_ptr)
++{
++  if (!out_ptr) {
++    set_error("ba_manta_data_ptr: null out_ptr");
++    return BA_ERR_INVALID_ARG;
++  }
++  uint64_t ptr = 0;
++  std::string err;
++  if (!Pb::baku_data_ptr(handle, kind, ptr, err)) {
++    set_error(err);
++    return BA_ERR_BLENDER;
++  }
++  *out_ptr = ptr;
++  return BA_OK;
++}
++
++BA_API void ba_manta_release(uint64_t handle)
++{
++  Pb::baku_release(handle);
++}
++
++BA_API void ba_manta_val_free(BaMantaVal *val)
++{
++  if (val && val->str && (val->tag == BA_MANTA_STRING || val->tag == BA_MANTA_TYPE)) {
++    ba_free_string(const_cast<char *>(val->str));
++    val->str = nullptr;
++  }
++}
++
++BA_API int32_t ba_manta_read_domain_config(const void *manta_opaque,
++                                           const void *fmd_opaque,
++                                           char **out_json)
++{
++  if (!manta_opaque || !fmd_opaque || !out_json) {
++    set_error("ba_manta_read_domain_config: null argument");
++    return BA_ERR_INVALID_ARG;
++  }
++  auto *m = const_cast<MANTA *>(static_cast<const MANTA *>(manta_opaque));
++  const auto *fmd = static_cast<const FluidModifierData *>(fmd_opaque);
++  const FluidDomainSettings *fds = fmd->domain;
++  if (!fds) {
++    set_error("ba_manta_read_domain_config: null domain settings");
++    return BA_ERR_INVALID_STATE;
++  }
++
++  const bool is2D = (fds->solver_res == 2);
++  std::string border_cond;
++  if ((fds->border_collisions & FLUID_DOMAIN_BORDER_LEFT) == 0) border_cond += "x";
++  if ((fds->border_collisions & FLUID_DOMAIN_BORDER_RIGHT) == 0) border_cond += "X";
++  if ((fds->border_collisions & FLUID_DOMAIN_BORDER_FRONT) == 0) border_cond += "y";
++  if ((fds->border_collisions & FLUID_DOMAIN_BORDER_BACK) == 0) border_cond += "Y";
++  if ((fds->border_collisions & FLUID_DOMAIN_BORDER_BOTTOM) == 0) border_cond += "z";
++  if ((fds->border_collisions & FLUID_DOMAIN_BORDER_TOP) == 0) border_cond += "Z";
++
++  int ptypes = 0;
++  if (fds->particle_type & FLUID_DOMAIN_PARTICLE_SPRAY) ptypes |= 2;
++  if (fds->particle_type & FLUID_DOMAIN_PARTICLE_BUBBLE) ptypes |= 4;
++  if (fds->particle_type & FLUID_DOMAIN_PARTICLE_FOAM) ptypes |= 8;
++  if (fds->particle_type & FLUID_DOMAIN_PARTICLE_TRACER) ptypes |= 16;
++
++  const int particle_mask = (FLUID_DOMAIN_PARTICLE_SPRAY | FLUID_DOMAIN_PARTICLE_BUBBLE |
++                             FLUID_DOMAIN_PARTICLE_FOAM | FLUID_DOMAIN_PARTICLE_TRACER);
++  const float viscosity = fds->viscosity_base * std::pow(10.0f, -float(fds->viscosity_exponent));
++  const float domain_size = std::max({fds->global_size[0], fds->global_size[1], fds->global_size[2]});
++  const int *res_guiding = m->getResGuiding() ? m->getResGuiding() : fds->res;
++
++  int vdb_comp = 0;
++  if (fds->openvdb_compression == VDB_COMPRESSION_ZIP) vdb_comp = 1;
++  else if (fds->openvdb_compression == VDB_COMPRESSION_BLOSC) vdb_comp = 2;
++
++  int vdb_prec = 1;
++  if (fds->openvdb_data_depth == VDB_PRECISION_FULL_FLOAT) vdb_prec = 0;
++  else if (fds->openvdb_data_depth == VDB_PRECISION_HALF_FLOAT) vdb_prec = 1;
++  else if (fds->openvdb_data_depth == VDB_PRECISION_MINI_FLOAT) vdb_prec = 2;
++
++  std::ostringstream ss;
++  ss << "{";
++  auto b = [&](const char *k, bool v) { ss << "\"" << k << "\":" << (v ? "true" : "false") << ","; };
++  auto iv = [&](const char *k, int v) { ss << "\"" << k << "\":" << v << ","; };
++  auto fv = [&](const char *k, float v) { ss << "\"" << k << "\":" << (std::isfinite(v) ? std::to_string(v) : std::string("0")) << ","; };
++  auto sv = [&](const char *k, const char *v) { ss << "\"" << k << "\":" << json_escape(v ? v : "") << ","; };
++
++  b("using_smoke", fds->type == FLUID_DOMAIN_TYPE_GAS);
++  b("using_liquid", fds->type == FLUID_DOMAIN_TYPE_LIQUID);
++  b("using_colors", (fds->active_fields & FLUID_DOMAIN_ACTIVE_COLORS) != 0);
++  b("using_heat", (fds->active_fields & FLUID_DOMAIN_ACTIVE_HEAT) != 0);
++  b("using_fire", (fds->active_fields & FLUID_DOMAIN_ACTIVE_FIRE) != 0);
++  b("using_noise", (fds->flags & FLUID_DOMAIN_USE_NOISE) != 0);
++  b("using_obstacle", (fds->active_fields & FLUID_DOMAIN_ACTIVE_OBSTACLE) != 0);
++  b("using_guiding", (fds->flags & FLUID_DOMAIN_USE_GUIDE) != 0);
++  b("using_invel", (fds->active_fields & FLUID_DOMAIN_ACTIVE_INVEL) != 0);
++  b("using_outflow", (fds->active_fields & FLUID_DOMAIN_ACTIVE_OUTFLOW) != 0);
++  b("using_log_dissolve", (fds->flags & FLUID_DOMAIN_USE_DISSOLVE_LOG) != 0);
++  b("using_dissolve", (fds->flags & FLUID_DOMAIN_USE_DISSOLVE) != 0);
++  b("domain_closed", border_cond.empty());
++  b("cache_resumable", (fds->flags & FLUID_DOMAIN_USE_RESUMABLE_CACHE) != 0);
++  b("using_adaptive_time", (fds->flags & FLUID_DOMAIN_USE_ADAPTIVE_TIME) != 0);
++  b("using_speedvectors", (fds->flags & FLUID_DOMAIN_USE_SPEED_VECTORS) != 0);
++  b("using_fractions", (fds->flags & FLUID_DOMAIN_USE_FRACTIONS) != 0);
++  b("delete_in_obstacle", (fds->flags & FLUID_DOMAIN_DELETE_IN_OBSTACLE) != 0);
++  b("using_diffusion", (fds->flags & FLUID_DOMAIN_USE_DIFFUSION) != 0);
++  b("using_mesh", (fds->flags & FLUID_DOMAIN_USE_MESH) != 0);
++  b("using_improved_mesh", fds->mesh_generator == FLUID_DOMAIN_MESH_IMPROVED);
++  b("using_sndparts", (fds->particle_type & particle_mask) != 0);
++  b("sndparticle_boundary_delete", fds->sndparticle_boundary == SNDPARTICLE_BOUNDARY_DELETE);
++  b("sndparticle_boundary_pushout", fds->sndparticle_boundary == SNDPARTICLE_BOUNDARY_PUSHOUT);
++  b("using_apic", fds->simulation_method == FLUID_DOMAIN_METHOD_APIC);
++  b("using_viscosity", (fds->flags & FLUID_DOMAIN_USE_VISCOSITY) != 0);
++
++  iv("solver_dim", fds->solver_res);
++  sv("bound_conditions", border_cond.c_str());
++  iv("boundary_width", fds->boundary_width);
++  iv("res", m->getMaxRes());
++  iv("res_x", m->getResX());
++  iv("res_y", is2D ? m->getResZ() : m->getResY());
++  iv("res_z", is2D ? 1 : m->getResZ());
++  iv("guiding_res_x", res_guiding[0]);
++  iv("guiding_res_y", is2D ? res_guiding[2] : res_guiding[1]);
++  iv("guiding_res_z", is2D ? 1 : res_guiding[2]);
++  iv("min_res_x", fds->res_min[0]);
++  iv("min_res_y", fds->res_min[1]);
++  iv("min_res_z", fds->res_min[2]);
++  iv("base_res_x", fds->base_res[0]);
++  iv("base_res_y", fds->base_res[1]);
++  iv("base_res_z", fds->base_res[2]);
++
++  fv("time_scale", fds->time_scale);
++  fv("frame_length", fds->frame_length);
++  fv("cfl", fds->cfl_condition);
++  fv("dt", fds->dt);
++  iv("timesteps_min", fds->timesteps_minimum);
++  iv("timesteps_max", fds->timesteps_maximum);
++  fv("time_total", fds->time_total);
++  fv("time_per_frame", fds->time_per_frame);
++
++  fv("vorticity", fds->vorticity);
++  fv("flame_vorticity", fds->flame_vorticity);
++  iv("noise_scale", fds->noise_scale);
++  iv("mesh_scale", fds->mesh_scale);
++  iv("particle_scale", fds->particle_scale);
++  fv("wlt_str", fds->noise_strength);
++  fv("noise_pos_scale", fds->noise_pos_scale);
++  fv("noise_time_anim", fds->noise_time_anim);
++
++  fv("color_r", fds->active_color[0]);
++  fv("color_g", fds->active_color[1]);
++  fv("color_b", fds->active_color[2]);
++  fv("buoyancy_alpha", fds->alpha);
++  fv("buoyancy_beta", fds->beta);
++  iv("dissolve_speed", fds->diss_speed);
++  fv("burning_rate", fds->burning_rate);
++  fv("flame_smoke", fds->flame_smoke);
++  fv("ignition_temp", fds->flame_ignition);
++  fv("max_temp", fds->flame_max_temp);
++  fv("flame_smoke_color_x", fds->flame_smoke_color[0]);
++  fv("flame_smoke_color_y", fds->flame_smoke_color[1]);
++  fv("flame_smoke_color_z", fds->flame_smoke_color[2]);
++
++  iv("current_frame", int(fmd->time));
++  iv("start_frame", fds->cache_frame_start);
++  iv("end_frame", fds->cache_frame_end);
++  sv("cache_data_format", cache_file_ending(fds->cache_data_format));
++  sv("cache_mesh_format", cache_file_ending(fds->cache_mesh_format));
++  sv("cache_noise_format", cache_file_ending(fds->cache_noise_format));
++  sv("cache_particle_format", cache_file_ending(fds->cache_particle_format));
++  sv("cache_dir", fds->cache_directory);
++
++  fv("flip_ratio", fds->flip_ratio);
++  fv("particle_randomness", fds->particle_randomness);
++  iv("particle_number", fds->particle_number);
++  iv("particle_minimum", fds->particle_minimum);
++  iv("particle_maximum", fds->particle_maximum);
++  fv("particle_radius", fds->particle_radius);
++  fv("fractions_threshold", fds->fractions_threshold);
++  fv("fractions_distance", fds->fractions_distance);
++  fv("mesh_concave_upper", fds->mesh_concave_upper);
++  fv("mesh_concave_lower", fds->mesh_concave_lower);
++  fv("mesh_particle_radius", fds->mesh_particle_radius);
++  iv("mesh_smoothen_pos", fds->mesh_smoothen_pos);
++  iv("mesh_smoothen_neg", fds->mesh_smoothen_neg);
++  fv("particle_band_width", fds->particle_band_width);
++
++  fv("sndparticle_tau_min_wc", fds->sndparticle_tau_min_wc);
++  fv("sndparticle_tau_max_wc", fds->sndparticle_tau_max_wc);
++  fv("sndparticle_tau_min_ta", fds->sndparticle_tau_min_ta);
++  fv("sndparticle_tau_max_ta", fds->sndparticle_tau_max_ta);
++  fv("sndparticle_tau_min_k", fds->sndparticle_tau_min_k);
++  fv("sndparticle_tau_max_k", fds->sndparticle_tau_max_k);
++  fv("sndparticle_k_wc", fds->sndparticle_k_wc);
++  fv("sndparticle_k_ta", fds->sndparticle_k_ta);
++  fv("sndparticle_k_b", fds->sndparticle_k_b);
++  fv("sndparticle_k_d", fds->sndparticle_k_d);
++  fv("sndparticle_l_min", fds->sndparticle_l_min);
++  fv("sndparticle_l_max", fds->sndparticle_l_max);
++  iv("sndparticle_potential_radius", fds->sndparticle_potential_radius);
++  iv("sndparticle_update_radius", fds->sndparticle_update_radius);
++  iv("sndparticle_types", ptypes);
++
++  fv("surface_tension", fds->surface_tension);
++  fv("fluid_viscosity", viscosity);
++  fv("domain_size", domain_size);
++  fv("guide_alpha", fds->guide_alpha);
++  iv("guide_beta", fds->guide_beta);
++  fv("guide_factor", fds->guide_vel_factor);
++  fv("gravity_x", fds->gravity_final[0]);
++  fv("gravity_y", fds->gravity_final[1]);
++  fv("gravity_z", fds->gravity_final[2]);
++  iv("vdb_compression", vdb_comp);
++  iv("vdb_precision", vdb_prec);
++  fv("vdb_clip", fds->clipping);
++  iv("pp_particle_maximum", fds->sys_particle_maximum);
++  fv("viscosity_value", fds->viscosity_value);
++
++  /* Active flags snapshot for updatePointers */
++  b("active_drops", (fds->particle_type & FLUID_DOMAIN_PARTICLE_SPRAY) != 0);
++  b("active_bubbles", (fds->particle_type & FLUID_DOMAIN_PARTICLE_BUBBLE) != 0);
++  b("active_floats", (fds->particle_type & FLUID_DOMAIN_PARTICLE_FOAM) != 0);
++  b("active_tracers", (fds->particle_type & FLUID_DOMAIN_PARTICLE_TRACER) != 0);
++  b("is_break", G.is_break);
++
++  /* Cache file names */
++  sv("name_data", FLUID_NAME_DATA);
++  sv("name_noise", FLUID_NAME_NOISE);
++  sv("name_mesh", FLUID_NAME_MESH);
++  sv("name_particles", FLUID_NAME_PARTICLES);
++  ss << "\"name_guiding\":" << json_escape(FLUID_NAME_GUIDING) << "}";
++
++  *out_json = dup_cstr(ss.str());
++  return BA_OK;
++}
++
++BA_API int32_t ba_manta_apply_pointers(void *manta_opaque, const BaFluidPointers *ptrs)
++{
++  if (!manta_opaque) {
++    set_error("ba_manta_apply_pointers: null manta_opaque");
++    return BA_ERR_INVALID_ARG;
++  }
++  static_cast<MANTA *>(manta_opaque)->applyFluidPointers(ptrs);
++  return BA_OK;
++}
++
++}  // extern "C"
++
++#endif  // WITH_FLUID
+\ No newline at end of file
 diff --git a/source/creator/ba_shim_health.cc b/source/creator/ba_shim_health.cc
 new file mode 100644
 index 00000000..952dc5f1
