@@ -204,6 +204,7 @@ impl Default for HandlerRegistry {
 pub const PATH_PARAMS: &[(&str, &str)] = &[
     ("asset.catalog", "path"),
     ("asset.export", "path"),
+    ("asset.import", "path"),
     ("asset.library", "path"),
     ("asset.load", "path"),
     ("camera.fit", "reference"),

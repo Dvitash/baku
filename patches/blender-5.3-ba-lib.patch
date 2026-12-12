@@ -7302,10 +7302,10 @@ index 00000000..31f2d1b2
 +}  // extern "C"
 diff --git a/source/creator/ba_shim_extra.cc b/source/creator/ba_shim_extra.cc
 new file mode 100644
-index 00000000..ead52366
+index 00000000..086adefe
 --- /dev/null
 +++ b/source/creator/ba_shim_extra.cc
-@@ -0,0 +1,1785 @@
+@@ -0,0 +1,1781 @@
 +/* SPDX-FileCopyrightText: 2026 Baku contributors
 + * SPDX-License-Identifier: GPL-3.0-or-later
 + *
@@ -9009,10 +9009,6 @@ index 00000000..ead52366
 +    else if (fmt == "ply") wm_op = "WM_OT_ply_export";
 +    else if (fmt == "usd" || fmt == "usda" || fmt == "usdc" || fmt == "usdz") wm_op = "WM_OT_usd_export";
 +    else if (fmt == "abc" || fmt == "alembic") wm_op = "WM_OT_alembic_export";
-+    else if (fmt == "glb" || fmt == "gltf") {
-+      wm_op = "EXPORT_SCENE_OT_gltf";
-+      if (auto gf = d->lookup_str("gltf_format")) args->append_str("export_format", std::string(*gf));
-+    }
 +    else if (fmt == "fbx") wm_op = "EXPORT_SCENE_OT_fbx";
 +    else {
 +      set_error("Unsupported export format: " + fmt);
