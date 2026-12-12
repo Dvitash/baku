@@ -1,5 +1,8 @@
 # glTF differential tests
 
+Run the [stock Blender and Khronos suites](upstream/README.md) for the full
+parity gate. The local regression scenes below cover a smaller set of cases.
+
 `cargo test -p ba-commands --features script --test gltf` exercises the native
 handler in process, without a GPU or a running daemon. It builds each scene
 with Psychoscript and writes GLB and separate glTF, both plain and compressed.

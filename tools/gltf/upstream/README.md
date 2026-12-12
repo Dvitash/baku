@@ -13,7 +13,8 @@ git -C "$GLTF_BLENDER_IO" checkout 726240f2320052a006d0f2b8736889855b920f8a
 (cd "$GLTF_BLENDER_IO/tests" && yarn install --frozen-lockfile --ignore-scripts)
 cargo build -p ba-commands --release --example gltf_upstream
 export BA_GLTF_WRITER="$PWD/target/release/examples/gltf_upstream"
-python3 tools/gltf/upstream/run.py /absolute/path/to/new-results-dir
+export BA_GLTF_UPSTREAM_OUT=/absolute/path/to/new-results-dir
+cargo test -p ba-commands --features script --test gltf upstream_gltf -- --ignored --nocapture
 ```
 
 `blender` on the suite PATH adds `hook.py` before the upstream scripts. It

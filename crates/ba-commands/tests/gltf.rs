@@ -199,3 +199,26 @@ fn gltf_scenes() {
         std::fs::remove_dir_all(dir).unwrap();
     }
 }
+
+/// This is a separate gate because it needs the pinned, LFS-hydrated
+/// upstream checkouts, stock Blender and the native example binary.
+#[test]
+#[ignore = "see tools/gltf/upstream/README.md for required upstream checkouts"]
+fn upstream_gltf() {
+    let runner = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tools/gltf/upstream/run.py");
+    let out = std::env::var_os("BA_GLTF_UPSTREAM_OUT")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| {
+            std::env::temp_dir().join(format!("ba-upstream-gltf-{}", std::process::id()))
+        });
+    let status = std::process::Command::new("python3")
+        .arg(runner)
+        .arg(&out)
+        .status()
+        .expect("run upstream Blender and Khronos tests");
+    assert!(
+        status.success(),
+        "upstream glTF parity failed; see {}",
+        out.display()
+    );
+}

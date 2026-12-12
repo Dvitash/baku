@@ -617,7 +617,7 @@ fn image_extension(mime: &str) -> Result<&'static str> {
     }
 }
 
-/// Blender's `ImageData.adjusted_name`: drop directories and the image extension, replace dots,
+/// Blender's `ImageData.adjusted_name`: drop directories and the image extension, preserve datablock suffixes,
 /// strip reserved URL and path characters and cap the length so a suffix still fits.
 fn safe_stem(key: &str) -> String {
     // Image keys may carry a channel/colour-space suffix (`path|channels|space`); name the file
@@ -640,7 +640,7 @@ fn safe_stem(key: &str) -> String {
         if name.len() + character.len_utf8() > MAX_STEM {
             break;
         }
-        let character = if character == '.' { '_' } else { character };
+
         if character.is_control()
             || matches!(
                 character,

@@ -187,7 +187,14 @@ fn gather(
     if doc.opt("use_renderable", false) {
         instances::renderable(scene.ptr("collection")?, &mut renderable)?;
     }
-    candidates.sort_by_cached_key(|o| o.string("name").unwrap_or_default().to_lowercase());
+    // Blender uses a natural sort (for example, .959 before .1000). The
+    // order also determines the rows in EXT_mesh_gpu_instancing accessors.
+    let names_by_id = candidates
+        .iter()
+        .map(|ob| Ok((ob.0.to_bits(), ob.string("name")?)))
+        .collect::<Result<HashMap<_, _>>>()?;
+    candidates
+        .sort_by(|a, b| skin::natural(&names_by_id[&a.0.to_bits()], &names_by_id[&b.0.to_bits()]));
     let mut bone_shapes = std::collections::HashSet::new();
     for ob in &candidates {
         if ob.string("type")? == "ARMATURE"

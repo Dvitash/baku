@@ -263,7 +263,7 @@ pub(super) fn inverse(matrix: Mat4) -> Mat4 {
 
 /// Blender's natural name order (`_natural_sort_key`): case-insensitive, numbers compared as
 /// numbers, so `Bone2` sorts before `Bone10`.
-fn natural(left: &str, right: &str) -> Ordering {
+pub(super) fn natural(left: &str, right: &str) -> Ordering {
     let (left, right) = (left.as_bytes(), right.as_bytes());
     let (mut a, mut b) = (0, 0);
     loop {

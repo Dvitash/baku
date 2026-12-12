@@ -107,7 +107,15 @@ fn gather(doc: &mut Doc, mat: R, name: &str) -> Result<Value> {
             out.insert("alphaCutoff".into(), json!(alpha.cutoff));
         }
     }
-    if !mat.boolean("use_backface_culling").unwrap_or(false) {
+    // Sidedness is determined before the final removal of inactive
+    // extensions. An authored volume is single-sided even when the
+    // transmission factor is zero in the exported frame.
+    if tree
+        .and_then(|tree| gltf_socket(tree, "Thickness"))
+        .is_some_and(|socket| is_linked(socket) || scalar_of(socket).unwrap_or_default() > 0.)
+    {
+        out.insert("doubleSided".into(), json!(false));
+    } else if !mat.boolean("use_backface_culling").unwrap_or(false) {
         out.insert("doubleSided".into(), json!(true));
     }
 
@@ -1366,6 +1374,8 @@ pub(super) fn animate(doc: &mut Doc, engine: &blender_sys::BlenderEngine, scene:
         color: Option<R>,
         alpha: Option<R>,
         dispersion: Option<R>,
+        iridescence: Option<R>,
+        iridescence_values: Vec<f32>,
         rgba: Vec<f32>,
         values: Vec<f32>,
     }
@@ -1394,11 +1404,9 @@ pub(super) fn animate(doc: &mut Doc, engine: &blender_sys::BlenderEngine, scene:
             id,
             color: input(p, "Base Color"),
             alpha: input(p, "Alpha"),
-            dispersion: if material["extensions"]["KHR_materials_dispersion"].is_object() {
-                gltf_socket(tree, "Dispersion")
-            } else {
-                None
-            },
+            dispersion: gltf_socket(tree, "Dispersion"),
+            iridescence: gltf_socket(tree, "Iridescence Factor"),
+            iridescence_values: vec![],
             rgba: vec![],
             values: vec![],
         });
@@ -1422,6 +1430,9 @@ pub(super) fn animate(doc: &mut Doc, engine: &blender_sys::BlenderEngine, scene:
             let color = t.color.and_then(color_of).unwrap_or([1.; 3]);
             t.rgba.extend(color);
             t.rgba.push(t.alpha.and_then(scalar_of).unwrap_or(1.));
+            if let Some(socket) = t.iridescence {
+                t.iridescence_values.push(socket.num("default_value")?);
+            }
             if let Some(socket) = t.dispersion {
                 t.values.push(socket.num("default_value")?);
             }
@@ -1433,6 +1444,12 @@ pub(super) fn animate(doc: &mut Doc, engine: &blender_sys::BlenderEngine, scene:
     for t in tracks {
         for (kind, field, width, values) in [
             ("VEC4", "pbrMetallicRoughness/baseColorFactor", 4, t.rgba),
+            (
+                "SCALAR",
+                "extensions/KHR_materials_iridescence/iridescenceFactor",
+                1,
+                t.iridescence_values,
+            ),
             (
                 "SCALAR",
                 "extensions/KHR_materials_dispersion/dispersion",
@@ -1459,12 +1476,27 @@ pub(super) fn animate(doc: &mut Doc, engine: &blender_sys::BlenderEngine, scene:
                 input = Some(doc.floats("SCALAR", &times, true, false)?);
             }
             let output = doc.floats(kind, &values, false, false)?;
+            // Match Blender's final extension cleanup. A zero-thickness film
+            // has no usable channel; dispersion requires a transmissive volume.
+            if field.contains("iridescence")
+                && !doc.root["materials"][t.id]["extensions"]["KHR_materials_iridescence"]
+                    .is_object()
+            {
+                continue;
+            }
+            if field.ends_with("/dispersion")
+                && !doc.root["materials"][t.id]["extensions"]["KHR_materials_dispersion"]
+                    .is_object()
+            {
+                samplers.push(json!({"input":input,"interpolation":"LINEAR","output":output}));
+                continue;
+            }
             let pointer = format!("/materials/{}/{field}", t.id);
             channels.push(json!({"sampler":samplers.len(),"target":{"extensions":{"KHR_animation_pointer":{"pointer":pointer}},"path":"pointer"}}));
             samplers.push(json!({"input":input,"interpolation":"LINEAR","output":output}));
         }
     }
-    if !samplers.is_empty() {
+    if !channels.is_empty() {
         doc.extension("KHR_animation_pointer");
         doc.push(
             "animations",

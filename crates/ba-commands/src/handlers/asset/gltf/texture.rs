@@ -107,7 +107,17 @@ pub(super) fn write(doc: &mut Doc, node: R, channels: &str) -> Result<Value> {
 fn info(doc: &mut Doc, node: R, source: usize) -> Result<Value> {
     let sampler = sampler(doc, &node)?;
     let transform = transform(doc, &node)?;
-    let texture = texture_index(doc, source, sampler);
+    // Different texture sockets can share a source image and sampler
+    // while retaining separate animation targets.
+    let texture = if doc.opt("export_pointer_animation", false) {
+        let mut value = json!({"source":source});
+        if let Some(sampler) = sampler {
+            value["sampler"] = json!(sampler);
+        }
+        doc.push("textures", value)
+    } else {
+        texture_index(doc, source, sampler)
+    };
 
     let mut info = json!({ "index": texture });
     let mut uv = doc.active_uv;

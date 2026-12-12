@@ -28,7 +28,12 @@ pub(super) fn expand(doc: &mut Doc, scene: R, objects: &[Object]) -> Result<()> 
 }
 
 fn sorted(mut items: Vec<R>) -> Vec<R> {
-    items.sort_by_key(|ob| ob.string("name").unwrap_or_default());
+    items.sort_by(|a, b| {
+        super::skin::natural(
+            &a.string("name").unwrap_or_default(),
+            &b.string("name").unwrap_or_default(),
+        )
+    });
     items
 }
 
