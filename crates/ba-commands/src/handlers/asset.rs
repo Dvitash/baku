@@ -1,15 +1,10 @@
 //! Exchange-format export ("asset.export"): geometry for another tool. .blend data comes in
 //! through asset_library.rs (asset.load) and a .blend is written by session.save.
 //!
-//! Blender's glTF/FBX exporters are Python operators and its OBJ/STL/USD/Alembic ones are C
-//! operators. All path/format validation and extension detection is pure Rust; the exporter
-//! runs through ba_asset_io_json, with the generic selection/modifier/animation parameters
-//! mapped to that exporter's own option names here (exporter_options).
-//!
-//! Parameter contract assumed for the RS-05 specs:
-//!   asset.export: {path: string (required), format: enum(auto|...), objects: [string],
-//!                  selected_only: bool, apply_modifiers: bool, export_animations: bool,
-//!                  frame_start/frame_end: int}
+//! glTF and GLB are written in Rust. Other formats go through Blender operators via
+//! ba_asset_io_json, with their specific option names mapped by exporter_options.
+
+mod gltf;
 
 use crate::handlers::session::map_shim_err;
 use crate::{CommandContext, HandlerRegistry};
@@ -77,6 +72,13 @@ impl AssetFormat {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Compression {
+    None,
+    Meshopt,
+    Draco,
+}
+
 struct ExportRequest {
     path: String,
     format: AssetFormat,
@@ -86,7 +88,7 @@ struct ExportRequest {
     /// None keeps the exporter's own default.
     export_animations: Option<bool>,
     frame_range: Option<(i64, i64)>,
-    gltf_format: &'static str,
+    compression: Compression,
 }
 
 /// The exporter's own option names for asset.export's generic parameters. Selection is
@@ -166,16 +168,7 @@ fn exporter_options(
                 None => {}
             }
         }
-        AssetFormat::Glb | AssetFormat::Gltf => {
-            set("use_selection", json!(selection));
-            set("export_apply", json!(request.apply_modifiers));
-            if let Some(animate) = animate {
-                set("export_animations", json!(animate));
-            }
-            if request.frame_range.is_some() {
-                set("export_frame_range", json!(true));
-            }
-        }
+        AssetFormat::Glb | AssetFormat::Gltf => unreachable!("native glTF export"),
         AssetFormat::Fbx => {
             set("use_selection", json!(selection));
             set("use_mesh_modifiers", json!(request.apply_modifiers));
@@ -317,6 +310,11 @@ fn resolve_format(params: &Value, path: &Path) -> Result<AssetFormat, CommandErr
             )
         });
     }
+    if requested.eq_ignore_ascii_case("gltf")
+        && AssetFormat::from_path(path) == Some(AssetFormat::Glb)
+    {
+        return Ok(AssetFormat::Glb);
+    }
     AssetFormat::from_token(&requested).ok_or_else(|| {
         invalid(
             format!("Unsupported asset format '{}'", requested),
@@ -380,10 +378,9 @@ fn export_asset_via_blender(
         "path": request.path,
         "format": request.format.name(),
         "objects": request.objects,
-        "gltf_format": request.gltf_format,
         "options": options,
     });
-    // Exporters without explicit frames (glTF, FBX, USD) export the scene range.
+    // Exporters without explicit frames (FBX, USD) export the scene range.
     let raw = match request.frame_range {
         Some((start, end)) => super::bake::with_scene_range(engine, start, end, || {
             engine.asset_io_json("export", &payload.to_string())
@@ -473,11 +470,23 @@ pub fn handle_export(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Val
         }
     }
 
-    let gltf_format = match format {
-        AssetFormat::Glb => "GLB",
-        AssetFormat::Gltf => "GLTF_SEPARATE",
-        _ => "",
+    let compression = match opt_string(params, "gltf_compression")?.as_deref() {
+        None | Some("none") => Compression::None,
+        Some("meshopt") => Compression::Meshopt,
+        Some("draco") => Compression::Draco,
+        Some(_) => {
+            return Err(invalid(
+                "Invalid gltf_compression",
+                "Use none, meshopt or draco.",
+            ));
+        }
     };
+    if compression != Compression::None && !matches!(format, AssetFormat::Glb | AssetFormat::Gltf) {
+        return Err(invalid(
+            "gltf_compression needs a glTF file",
+            "Export to .glb or .gltf, or omit gltf_compression.",
+        ));
+    }
     let request = ExportRequest {
         path: path_text,
         format,
@@ -486,9 +495,16 @@ pub fn handle_export(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Val
         apply_modifiers,
         export_animations,
         frame_range,
-        gltf_format,
+        compression,
     };
-    let mut result = export_asset_via_blender(ctx.engine, &request)?;
+    let mut result = match format {
+        AssetFormat::Glb | AssetFormat::Gltf => {
+            gltf::export(ctx.engine, &request).map_err(|e| {
+                CommandError::new(ErrorCode::BlenderError, format!("glTF export failed: {e}"))
+            })?
+        }
+        _ => export_asset_via_blender(ctx.engine, &request)?,
+    };
     if let Some(obj) = result.as_object_mut() {
         obj.insert("path".to_string(), json!(request.path));
         obj.insert("format".to_string(), json!(format.name()));
@@ -518,7 +534,7 @@ mod tests {
             apply_modifiers: true,
             export_animations: None,
             frame_range: None,
-            gltf_format: "",
+            compression: Compression::None,
         }
     }
 
@@ -528,15 +544,6 @@ mod tests {
 
     #[test]
     fn generic_parameters_map_to_each_exporters_options() {
-        let mut gltf = request(AssetFormat::Glb);
-        gltf.objects = vec!["Hero".into()];
-        gltf.apply_modifiers = false;
-        gltf.export_animations = Some(true);
-        gltf.frame_range = Some((10, 20));
-        assert_eq!(
-            options(&gltf),
-            json!({"use_selection": true, "export_apply": false, "export_animations": true, "export_frame_range": true})
-        );
         let mut fbx = request(AssetFormat::Fbx);
         fbx.selected_only = true;
         fbx.export_animations = Some(false);

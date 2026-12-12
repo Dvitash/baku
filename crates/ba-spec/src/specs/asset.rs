@@ -295,10 +295,16 @@ pub fn specs() -> Vec<CommandSpec> {
                         "description": "Destination file path; parent directories must exist."
                     },
                     "format": format_description(),
+                    "gltf_compression": {
+                        "type": "string",
+                        "enum": ["none", "meshopt", "draco"],
+                        "default": "none",
+                        "description": "Mesh compression for .glb and .gltf: EXT_meshopt_compression or KHR_draco_mesh_compression. The reader must support the chosen extension."
+                    },
                     "objects": {
                         "type": "array",
                         "items": {"type": "string", "minLength": 1},
-                        "description": "Object names to export; they are selected for the export and the previous selection is restored. Omit to export every renderable object in the scene."
+                        "description": "Object names to export. The previous selection is preserved. Omit to export every renderable object in the scene."
                     },
                     "selected_only": {
                         "type": "boolean",
@@ -308,7 +314,7 @@ pub fn specs() -> Vec<CommandSpec> {
                     "apply_modifiers": {
                         "type": "boolean",
                         "default": true,
-                        "description": "Write modifier results instead of the base meshes, for GLTF, FBX, OBJ and STL; USD and Alembic always write them and reject false."
+                        "description": "Write modifier results instead of the base meshes, for GLTF, FBX, OBJ and STL. Set false to keep glTF shape keys; USD and Alembic always write them and reject false."
                     },
                     "export_animations": {
                         "type": "boolean",
@@ -326,6 +332,7 @@ pub fn specs() -> Vec<CommandSpec> {
                     "path": {"type": "string"},
                     "format": {"type": "string"},
                     "bytes": {"type": "integer"},
+                    "warnings": {"type": "array", "items": {"type": "string"}},
                     "objects": {"type": "array", "items": {"type": "string"}, "description": "Objects written to the file."},
                     "apply_modifiers": {"type": "boolean"},
                     "elapsed_ms": {"type": "number"}

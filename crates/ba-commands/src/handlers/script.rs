@@ -10,6 +10,18 @@ use crate::{CommandContext, HandlerRegistry};
 use ba_protocol::{BaConfig, CommandError, ErrorCode};
 use serde_json::Value;
 
+/// Whether a nested command should reuse the running program's RNA handles.
+pub(super) fn rna_active() -> bool {
+    #[cfg(feature = "script")]
+    {
+        vm::on_session_thread()
+    }
+    #[cfg(not(feature = "script"))]
+    {
+        false
+    }
+}
+
 /// The program's budget: timeout_ms, else config.default_timeout_ms. It bounds the run's own work,
 /// its wall time less what its commands wait for GPU admission.
 pub fn timeout_ms(params: &Value, config: &BaConfig) -> u64 {
@@ -804,7 +816,7 @@ export default Object.freeze({ data: __D, context: __C, ops: __ops, path: __path
     }
 
     /// Whether this thread is running a script: Blender (and the RNA binding) is reachable.
-    fn on_session_thread() -> bool {
+    pub(super) fn on_session_thread() -> bool {
         !ACTIVE.with(Cell::get).is_null()
     }
 

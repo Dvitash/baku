@@ -13,6 +13,10 @@ ba-supervisor = { path = "../ba-supervisor" }
 serde = { workspace = true }
 serde_json = { workspace = true }
 libc = { workspace = true }
+image = { workspace = true }
+glam = "0.30"
+meshopt-pure = "1.3.0"
+draco-gltf = { version = "=0.11.1", default-features = false, features = ["draco-encode"] }
 # Without default features: their serde_json preserve_order would change every crate's JSON maps,
 # and the ICU locale data stays out.
 psychoscript = { version = "=0.8.0", default-features = false, optional = true }
@@ -26,4 +30,3 @@ script = ["dep:psychoscript", "dep:psychoscript-std"]
 [dev-dependencies]
 ba-mcp = { path = "../ba-mcp" }
 base64 = { workspace = true }
-image = { workspace = true }
