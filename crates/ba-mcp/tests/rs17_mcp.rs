@@ -1079,8 +1079,7 @@ fn modern_fixed_and_no_start_refuse_implicit_creation() {
     let _ = std::fs::remove_dir_all(root);
 }
 
-/// Legacy keeps its own catalog and wire shapes: no routing keys, the selected-session
-/// switch tool, and a session_list that also names the sessions it parked.
+/// Legacy keeps connection selection and gains the read-only logical list.
 #[test]
 fn legacy_catalog_has_no_routing_keys() {
     let root = temp_dir("legacy-catalog");
@@ -1105,8 +1104,7 @@ fn legacy_catalog_has_no_routing_keys() {
         );
     }
     assert!(tools.iter().any(|tool| tool["name"] == "ba_session_use"));
-    // Legacy parks the sessions switched away from, so its session_list is not the
-    // stateless one: it lists those too and says that listing starts nothing.
+    // Legacy lists without changing its selected session.
     let list = tool(&tools, "session_list");
     let description = list["description"].as_str().unwrap();
     assert!(

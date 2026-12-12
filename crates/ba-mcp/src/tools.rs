@@ -859,7 +859,7 @@ pub fn server_tool_describe(name: &str, modern: bool) -> Option<Value> {
             session_tool_definition(),
             json!([
                 {"params": {}, "note": "Which session this connection drives."},
-                {"params": {"name": "shot-b"}, "note": "Drive session shot-b from now on."}
+                {"params": {"name": "film7-shot04"}, "note": "Drive session film7-shot04 from now on."}
             ]),
         ),
         _ => return None,
@@ -876,7 +876,7 @@ pub fn task_tool_describe(name: &str) -> Option<Value> {
         .find(|tool| tool["name"] == name)?;
     let examples = match name {
         "task" => json!([
-            {"params": {"op": "add", "as": "director", "title": "Render shot04", "origin": "render shot 4 and save it"}, "note": "Record the user's words verbatim."},
+            {"params": {"op": "add", "as": "director", "title": "Render film7-shot04", "origin": "render shot 4 and save it"}, "note": "Record the user's words verbatim."},
             {"params": {"op": "set", "as": "director", "id": "t-1", "to": "artist", "state": "doing"}, "note": "Assign it."},
             {"params": {"op": "note", "as": "artist", "id": "t-1", "text": "saved /film/04.blend"}, "note": "Wake the assignee with a note."}
         ]),

@@ -126,7 +126,7 @@ pub fn clear(root: &Path, id: &str) -> Result<(), String> {
 
 /// The logical view: live sessions (their life lock is held, with the lock identity) plus
 /// pending descriptors, sorted. Never pings, never starts or stops anything and never prunes a
-/// physical record; only expired pending descriptors are collected.
+/// physical record. Allocation collects expired pending descriptors.
 pub fn list(root: &Path) -> Result<Value, String> {
     let mut entries: BTreeMap<String, Value> = BTreeMap::new();
     for (id, entry) in live_entries(root)? {

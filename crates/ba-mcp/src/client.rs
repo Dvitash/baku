@@ -490,6 +490,12 @@ impl SessionClient {
     /// Connect and check the session before a keyed creator's pre-send fence is written, so a
     /// failed connection, admission or startup leaves no receipt: only the request follows it.
     pub(crate) fn prepare_creator(&mut self) -> Result<(), ClientError> {
+        if self.cancelled() {
+            return Err(ClientError::new(
+                "JOB_CANCELLED",
+                "Cancelled before startup",
+            ));
+        }
         self.forget_gone_daemon();
         if self.conn.is_none() {
             self.connect(self.options.autostart)?;

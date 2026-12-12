@@ -1293,25 +1293,28 @@ impl SessionManager {
         Ok(true)
     }
 
-    /// Record that a caller other than the one that started `token`'s generation has attached:
-    /// that starter must not close the session when its own caller goes away. No-op unless the
-    /// record is still that live generation.
-    pub fn mark_adopted(&self, session_id: &str, token: &str) -> Result<bool> {
+    /// Before sending work, record adoption of the generation we connected
+    /// to. A stale registration is a failed attach, not a successful adoption.
+    pub fn mark_adopted(&self, session_id: &str, token: &str) -> Result<()> {
         validate_session_id(session_id)?;
-        if token.is_empty() {
-            return Ok(false);
+        // Once adopted, this generation can never be closed by its starter's
+        // EOF. Job-control traffic need not queue behind a slow supervisor.
+        if !token.is_empty() && self.is_adopted(session_id, token)? {
+            return Ok(());
         }
         let _lock = self.lock(session_id)?;
-        let Some(record) = self.read_record(session_id) else {
-            return Ok(false);
-        };
-        if record.token != token {
-            return Ok(false);
+        if !token.is_empty()
+            && self
+                .read_record(session_id)
+                .is_some_and(|r| r.token == token)
+            && self.liveness(session_id)?.is_alive()
+        {
+            self.adopt(session_id, token)?;
+            return Ok(());
         }
-        if !self.liveness(session_id).is_ok_and(|l| l.is_alive()) {
-            return Ok(false);
-        }
-        self.adopt(session_id, token)
+        Err(SupervisorError::NotRegistered {
+            session_id: session_id.into(),
+        })
     }
 
     /// Close the daemon a client spawned at EOF, but only if it is still that same live

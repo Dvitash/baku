@@ -488,7 +488,7 @@ pub fn generated_error(name: &str) -> CliError {
     CliError::not_found(format!(
         "session '{name}' is not live: a generated id is attach-only and never starts a new scene"
     ))
-    .with_hint("Run ba session.list for the ids that exist, or open/reset a name of your own (e.g. ba --session shot04 session.reset).")
+    .with_hint("Run ba session.list for the ids that exist, or open/reset a name of your own (e.g. ba --session film7-shot04 session.reset).")
     .with_details(json!({"session": name}))
     .with_retryable(false)
 }

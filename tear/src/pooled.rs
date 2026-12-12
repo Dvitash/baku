@@ -185,8 +185,12 @@ impl Mcp {
 
     /// The reply to id, skipping notifications; none within the deadline is a failure.
     fn wait(&mut self, id: u64) -> Result<Value, Failure> {
+        let deadline = Instant::now() + REPLY_TIMEOUT;
         loop {
-            let line = match self.lines.recv_timeout(REPLY_TIMEOUT) {
+            let line = match self
+                .lines
+                .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+            {
                 Ok(Ok(line)) => line,
                 Ok(Err(error)) => {
                     return Err(fail("M-POOL-1@mcp", format!("read from ba mcp: {error}")));
