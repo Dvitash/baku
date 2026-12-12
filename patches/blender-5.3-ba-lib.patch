@@ -1711,6 +1711,152 @@ index 057011a3..93333843 100644
  
    VKPipelineMap<VKComputeInfo> compute_;
    VKPipelineMap<VKGraphicsInfo> graphics_;
+diff --git a/source/blender/imbuf/intern/oiio/openimageio_support.cc b/source/blender/imbuf/intern/oiio/openimageio_support.cc
+index 97368a65..daba0118 100644
+--- a/source/blender/imbuf/intern/oiio/openimageio_support.cc
++++ b/source/blender/imbuf/intern/oiio/openimageio_support.cc
+@@ -11,9 +11,14 @@
+ #include <OpenImageIO/imagebuf.h>
+ #include <OpenImageIO/imagebufalgo.h>
+ 
++#include <algorithm>
++#include <cerrno>
+ #include <cmath>
+ #include <cstddef>
++#include <cstdio>
++#include <optional>
+ 
++#include "BLI_fileops.hh"
+ #include "BLI_listbase_iterator.hh"
+ #include "BLI_string_utf8.hh"
+ 
+@@ -77,6 +82,85 @@ struct MemoryBufferWriter : public Filesystem::IOProxy {
+   Vector<uint8_t> buffer;
+ };
+ 
++/* An OIIO IOProxy writing a file that keeps the first OS error of its writes, flush and close.
++ * OIIO's own file proxy writes through a buffered FILE and its close() cannot report the flush,
++ * so a write failing there (a full disk, a file size limit) left an empty or truncated file that
++ * reported success. */
++struct CheckedFileWriter : public Filesystem::IOProxy {
++  FILE *file = nullptr;
++  /* Where the next fwrite lands, so a sequential write needs no seek or tell. */
++  int64_t file_pos = 0;
++  int error = 0;
++
++  CheckedFileWriter(const char *filepath) : IOProxy(filepath, Write)
++  {
++    file = BLI_fopen(filepath, "wb");
++    if (!file) {
++      error = errno ? errno : EIO;
++      m_mode = Closed;
++    }
++  }
++
++  ~CheckedFileWriter() override
++  {
++    close();
++  }
++
++  const char *proxytype() const override
++  {
++    return "CheckedFileWriter";
++  }
++
++  void close() override
++  {
++    if (file) {
++      if (fflush(file) != 0 && !error) {
++        error = errno ? errno : EIO;
++      }
++      if (fclose(file) != 0 && !error) {
++        error = errno ? errno : EIO;
++      }
++      file = nullptr;
++    }
++    m_mode = Closed;
++  }
++
++  size_t write(const void *buf, size_t size) override
++  {
++    size = pwrite(buf, size, m_pos);
++    m_pos += size;
++    return size;
++  }
++
++  size_t pwrite(const void *buf, size_t size, int64_t offset) override
++  {
++    if (!file || error) {
++      return 0;
++    }
++    if (offset != file_pos) {
++      if (BLI_fseek(file, offset, SEEK_SET) != 0) {
++        error = errno ? errno : EIO;
++        return 0;
++      }
++      file_pos = offset;
++    }
++    const size_t written = fwrite(buf, 1, size, file);
++    file_pos += int64_t(written);
++    file_size = std::max(file_size, file_pos);
++    if (written != size) {
++      error = errno ? errno : EIO;
++    }
++    return written;
++  }
++
++  size_t size() const override
++  {
++    return size_t(file_size);
++  }
++
++  int64_t file_size = 0;
++};
++
+ /* Utility to in-place expand an n-component pixel buffer into a 4-component buffer. */
+ template<typename T>
+ static void fill_all_channels(T *pixels, int width, int height, int components, T alpha)
+@@ -392,15 +476,36 @@ bool imb_oiio_write(const WriteContext &ctx, const char *filepath, const ImageSp
+ 
+   bool write_ok = false;
+   bool close_ok = false;
+-  if (out->open(filepath, file_spec)) {
++  /* Through a writer that reports what the OS refused, when the format takes one. */
++  std::optional<CheckedFileWriter> file;
++  if (out->supports("ioproxy")) {
++    file.emplace(filepath);
++    if (file->error == 0) {
++      out->set_ioproxy(&*file);
++    }
++  }
++  if ((!file || file->error == 0) && out->open(filepath, file_spec)) {
+     write_ok = final_buf.write(out.get());
+     close_ok = out->close();
+   }
++  int error = 0;
++  if (file) {
++    file->close();
++    error = file->error;
++  }
+ 
+-  const bool all_ok = write_ok && close_ok;
++  const bool all_ok = write_ok && close_ok && error == 0;
+   if (!all_ok) {
+-    CLOG_ERROR(&LOG_WRITE, "OpenImageIO write failed: %s", out->geterror().c_str());
+-    errno = 0; /* Prevent higher level layers from calling `perror` unnecessarily. */
++    if (error) {
++      CLOG_ERROR(&LOG_WRITE, "Could not write \"%s\": %s", filepath, strerror(error));
++      /* No empty or truncated file is left as if written. */
++      BLI_delete(filepath, false, false);
++    }
++    else {
++      CLOG_ERROR(&LOG_WRITE, "OpenImageIO write failed: %s", out->geterror().c_str());
++    }
++    /* The OS error for the caller's report (zero when OIIO failed on its own). */
++    errno = error;
+   }
+ 
+   return all_ok;
 diff --git a/source/blender/imbuf/movie/intern/movie_write.cc b/source/blender/imbuf/movie/intern/movie_write.cc
 index 1619c284..d9e6e642 100644
 --- a/source/blender/imbuf/movie/intern/movie_write.cc
