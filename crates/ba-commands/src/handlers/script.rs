@@ -74,13 +74,6 @@ pub fn max_output_bytes(params: &Value) -> u64 {
 /// one is written to a file in the session's scratch dir instead.
 pub const MAX_RESULT_BYTES: usize = 32 << 10;
 
-/// Whether `op` names a Python-running operator refused inside `script.run`, after
-/// trimming whitespace and normalising case / `_OT_` notation.
-#[cfg(feature = "script")]
-pub fn is_python_operator(op: &str) -> bool {
-    vm::is_python_operator(op)
-}
-
 /// The JavaScript every run carries, by module id: the builtin modules as compiled and the
 /// program's first line ("<program>").
 #[cfg(feature = "script")]
@@ -134,18 +127,6 @@ mod vm {
     const MAX_VALUE_DEPTH: usize = 128;
     /// How long to wait for the program when it is not ready (a timeout or slice wakes it).
     const CANCEL_POLL: Duration = Duration::from_millis(5);
-    /// Operators that run Python, refused inside a script.
-    const PYTHON_OPERATORS: [&str; 8] = [
-        "script.python_file_run",
-        "script.execute_preset",
-        "script.execute_file",
-        "script.reload",
-        "text.run_script",
-        "console.execute",
-        "preferences.addon_install",
-        "extensions.package_install_files",
-    ];
-
     /// The builtin module "bpy", the JavaScript side of the RNA binding: one accessor prototype
     /// per RNA type, built from the type's description on first use, over the __rna host
     /// functions. Evaluated once per run by its first importer (the program's first line imports
@@ -1668,22 +1649,6 @@ export default Object.freeze({ data: __D, context: __C, ops: __ops, path: __path
         result
     }
 
-    /// Canonical lowercase `category.name` form of an operator identifier (handling
-    /// surrounding whitespace, mixed case and Blender's `CATEGORY_OT_name` form).
-    pub(super) fn canonical_operator(raw: &str) -> String {
-        let trimmed = raw.trim();
-        if let Some((cat, name)) = trimmed.split_once("_OT_") {
-            format!("{}.{}", cat.to_ascii_lowercase(), name.to_ascii_lowercase())
-        } else {
-            trimmed.to_ascii_lowercase()
-        }
-    }
-
-    pub(super) fn is_python_operator(raw: &str) -> bool {
-        let op = canonical_operator(raw);
-        PYTHON_OPERATORS.contains(&op.as_str())
-    }
-
     fn cancelled() -> CommandError {
         CommandError::new(ErrorCode::JobCancelled, "script.run cancelled")
     }
@@ -3112,6 +3077,9 @@ export default Object.freeze({ data: __D, context: __C, ops: __ops, path: __path
             .as_object()
             .is_some_and(|object| !object.is_empty());
         let polled = ctx.engine.op_poll(op).map_err(|e| {
+            if e.code == blender_sys::BA_ERR_OP_REFUSED {
+                return crate::handlers::session::map_shim_err(e);
+            }
             let mut mapped = crate::handlers::session::map_shim_err(e);
             mapped.message = format!("Operator '{}': {}", op, mapped.message);
             mapped.with_hint("Use schema.search category=operator to find a valid operator id.")
@@ -3187,6 +3155,18 @@ export default Object.freeze({ data: __D, context: __C, ops: __ops, path: __path
         }))
     }
 
+    /// The error bpy.ops.`shown` throws for `error`, with its code and hint.
+    fn op_thrown<'a>(cx: &mut HostCtx<'a>, shown: &str, error: &CommandError) -> Val<'a> {
+        let thrown = cx.error(&format!("bpy.ops.{shown}: {}", error.message));
+        let code = cx.string(error.code.as_str());
+        let _ = cx.set(thrown, "code", code);
+        if let Some(hint) = &error.fix_hint {
+            let hint = cx.string(hint);
+            let _ = cx.set(thrown, "fix_hint", hint);
+        }
+        thrown
+    }
+
     /// bpy.ops.<module>.<op>(kwargs, override): the operator runs in place; its status as an
     /// array of strings (bpy gives a set); a failed poll throws, as bpy does. kwargs null:
     /// only the poll (op.poll()), whether it can run.
@@ -3195,11 +3175,6 @@ export default Object.freeze({ data: __D, context: __C, ops: __ops, path: __path
         // The spelling is the user's, but a name with surrounding whitespace must not split the
         // message across lines: trim it wherever it is named.
         let shown = op.trim();
-        if is_python_operator(&op) {
-            return Err(cx.error(&format!(
-                "bpy.ops.{shown} runs Python, which script.run does not allow: use commands, D and C"
-            )));
-        }
         let parse = |cx: &mut HostCtx<'a>, index: usize| -> Option<Value> {
             cx.text(args.get(index))
                 .and_then(|t| serde_json::from_str(&t).ok())
@@ -3208,7 +3183,11 @@ export default Object.freeze({ data: __D, context: __C, ops: __ops, path: __path
             let polled = with_session(|ctx, _| ctx.engine.op_poll(&op));
             return match polled {
                 Some(Ok(can_run)) => Ok(Val::bool(can_run)),
-                Some(Err(e)) => Err(cx.error(&format!("bpy.ops.{shown}: {}", e.message))),
+                Some(Err(e)) => Err(op_thrown(
+                    cx,
+                    shown,
+                    &crate::handlers::session::map_shim_err(e),
+                )),
                 None => Err(cx.error("bpy.ops: the session is no longer serving this script")),
             };
         }
@@ -3224,12 +3203,7 @@ export default Object.freeze({ data: __D, context: __C, ops: __ops, path: __path
         });
         let value = match result {
             Some(Ok(value)) => value,
-            Some(Err(error)) => {
-                let thrown = cx.error(&format!("bpy.ops.{shown}: {}", error.message));
-                let code = cx.string(error.code.as_str());
-                let _ = cx.set(thrown, "code", code);
-                return Err(thrown);
-            }
+            Some(Err(error)) => return Err(op_thrown(cx, shown, &error)),
             None => return Err(cx.error("bpy.ops: the session is no longer serving this script")),
         };
         let status: Vec<Val<'a>> = value

@@ -379,9 +379,10 @@ fn core_command_parameter_contracts() {
     );
     assert_err("session.open", json!({"path": ""}), "minLength 1");
     assert_ok("session.open", json!({"path": "/data/scene.blend"}));
-    assert_ok(
+    assert_err(
         "session.open",
         json!({"path": "/data/scene.blend", "allow_scripts": true}),
+        "allow_scripts",
     );
     assert_err("session.reset", json!({"width": 3}), "< minimum 4");
     assert_ok(

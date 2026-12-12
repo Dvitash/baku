@@ -160,7 +160,7 @@ pub fn measure_scene(
     report: &mut Report,
 ) {
     let t = Instant::now();
-    let first_open = eng.file_open(scene, false);
+    let first_open = eng.file_open(scene);
     let first_open_ms = elapsed_ms(t);
     let mut count = match first_open {
         Ok(count) => count,
@@ -178,7 +178,7 @@ pub fn measure_scene(
     let mut open_samples = vec![first_open_ms];
     for _ in 1..repeat.max(2) {
         let t = Instant::now();
-        match eng.file_open(scene, false) {
+        match eng.file_open(scene) {
             Ok(n) => {
                 count = n;
                 open_samples.push(elapsed_ms(t));
