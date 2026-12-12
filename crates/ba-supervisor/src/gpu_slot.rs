@@ -51,9 +51,15 @@
 //! lock, so two requests never spend the same headroom. A request alone (no slot taken, no
 //! reservation) needs only `free >= min_free_mib`, so a peak larger than the card cannot block
 //! it forever. A reservation whose holder died is no longer locked and is removed by the next
-//! decision. While it waits for VRAM a request holds its ticket, not a slot. Readings come from
+//! decision. While it waits for VRAM a request holds its ticket, not a slot, and writes what it
+//! still needs next to it (`<ticket>.vram`: the MiB it would reserve and its `min_free_mib`), so
+//! an idle daemon can tell, by the same test ([`vram_shortfall`], [`vram_pressure`]), that giving
+//! back the render data it keeps would let it in. Readings come from
 //! [`crate::vram`]; where the probe is unknown (no supported backend) the check is skipped and
 //! reported as [`VramCheck::Unknown`].
+//!
+//! A daemon that keeps GPU render data between commands registers in `<prefix>-idle/`
+//! ([`IdleHolder`]), so that under VRAM pressure the one idle longest gives its data back first.
 //!
 //! Unix uses flock(2); other platforms use std's `File::try_lock`.
 
@@ -254,7 +260,7 @@ impl Reservation {
     /// Set what this request still expects to allocate (what it reserved minus what it has
     /// allocated since): the card's free VRAM already shows the rest.
     pub fn update(&self, outstanding_mib: u64) {
-        write_reserved(&self.file, outstanding_mib);
+        write_number(&self.file, outstanding_mib);
     }
 }
 
@@ -269,7 +275,7 @@ impl Drop for Reservation {
 const RESERVE_SUFFIX: &str = ".reserve";
 
 /// One fixed-width write at offset 0, so a reader never sees half a number.
-fn write_reserved(file: &File, mib: u64) {
+fn write_number(file: &File, mib: u64) {
     #[cfg(unix)]
     {
         use std::os::unix::fs::FileExt;
@@ -292,7 +298,7 @@ fn reserve(dir: &Path, ticket: &Ticket, mib: u64) -> io::Result<Reservation> {
         return Err(io::Error::other("a new reservation was already locked"));
     }
     crate::liveness::close_in_forked_children(file.as_raw_fd());
-    write_reserved(&file, mib);
+    write_number(&file, mib);
     Ok(Reservation { file, path })
 }
 
@@ -552,8 +558,38 @@ struct Ticket {
     name: String,
 }
 
+/// Suffix of a waiting request's VRAM need next to its ticket: `<need MiB> <min_free MiB>`.
+const NEED_SUFFIX: &str = ".vram";
+
+impl Ticket {
+    fn need_path(&self) -> PathBuf {
+        let mut name = self.path.as_os_str().to_owned();
+        name.push(NEED_SUFFIX);
+        PathBuf::from(name)
+    }
+
+    /// Publish what this request needs to be admitted ([`vram_shortfall`]'s `need` and
+    /// `min_free`) while it waits for VRAM. Written next to the ticket and renamed into place, so
+    /// a reader sees the old or the new numbers, never half of them.
+    fn publish_need(&self, need: u64, min_free: u64) {
+        let path = self.need_path();
+        let mut tmp = path.as_os_str().to_owned();
+        tmp.push(".tmp");
+        let tmp = PathBuf::from(tmp);
+        if std::fs::write(&tmp, format!("{need} {min_free}")).is_ok() {
+            let _ = std::fs::rename(&tmp, &path);
+        }
+    }
+
+    /// This request no longer waits for VRAM.
+    fn withdraw_need(&self) {
+        let _ = std::fs::remove_file(self.need_path());
+    }
+}
+
 impl Drop for Ticket {
     fn drop(&mut self) {
+        self.withdraw_need();
         let _ = std::fs::remove_file(&self.path);
         crate::liveness::forget_in_forked_children(self.file.as_raw_fd());
         unlock(&self.file);
@@ -673,6 +709,17 @@ fn nap(limit: Duration, step: Duration, stop: &mut impl FnMut() -> bool) -> bool
     }
 }
 
+/// The VRAM admission test: with `others_reserved` MiB reserved by admitted renders, a request
+/// that would reserve `need` MiB is admitted while `free - others_reserved - need >= min_free`.
+/// Returns the MiB it misses (0: admitted). The one definition of "not enough VRAM", for
+/// [`acquire`] and for [`vram_pressure`].
+pub fn vram_shortfall(free: u64, others_reserved: u64, need: u64, min_free: u64) -> u64 {
+    min_free
+        .saturating_add(others_reserved)
+        .saturating_add(need)
+        .saturating_sub(free)
+}
+
 /// Queue for a slot (and, with `min_free_mib`, for VRAM headroom beyond the live reservations),
 /// checking `cancelled` at least every `slot_poll`. There is no deadline: the request waits until it is
 /// admitted or cancelled. `on_wait` runs whenever what it waits for or its queue position
@@ -730,9 +777,10 @@ pub fn acquire(
                 let (others, holders) = reserved(&dir).map_err(AcquireError::Io)?;
                 let alone = holders == 0 && free_slots == slots;
                 let need = if alone { 0 } else { request.expected_mib };
-                if free.saturating_sub(others).saturating_sub(need) >= min_free_mib {
+                if vram_shortfall(free, others, need, min_free_mib) == 0 {
                     Ok((VramCheck::Ok, Some(free), Some(others)))
                 } else {
+                    ticket.publish_need(need, min_free_mib);
                     Err(WaitReason::Vram)
                 }
             } else {
@@ -776,6 +824,9 @@ pub fn acquire(
         } else {
             WaitReason::Slot
         };
+        if reason != WaitReason::Vram {
+            ticket.withdraw_need();
+        }
         drop(admit);
         note(
             Waiting {
@@ -793,6 +844,144 @@ pub fn acquire(
         if cancelled() || nap(limit, request.slot_poll, &mut cancelled) {
             return Err(cancel(waiting_for));
         }
+    }
+}
+
+/// VRAM pressure in `prefix`'s queue: the most a request waiting there for VRAM still misses by
+/// [`vram_shortfall`], against the card's free VRAM now and the live reservations, the same test
+/// that keeps it waiting. None when no request waits for VRAM, or the probe cannot read the card.
+pub fn vram_pressure(prefix: &Path, probe: &mut dyn FreeVram) -> io::Result<Option<u64>> {
+    let dir = queue_dir(prefix);
+    if !dir.is_dir() {
+        return Ok(None);
+    }
+    let _admit = lock_blocking(&dir.join(ADMIT_LOCK))?;
+    let mut needs = Vec::new();
+    for entry in std::fs::read_dir(&dir)?.filter_map(Result::ok) {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let Some(ticket) = name.strip_suffix(NEED_SUFFIX) else {
+            continue;
+        };
+        // A waiter that died left its need behind: not pressure, and removed.
+        let Some(file) = open_existing(&dir.join(ticket)) else {
+            let _ = std::fs::remove_file(entry.path());
+            continue;
+        };
+        if try_lock(&file)? {
+            unlock(&file);
+            let _ = std::fs::remove_file(entry.path());
+            continue;
+        }
+        let text = std::fs::read_to_string(entry.path()).unwrap_or_default();
+        let mut numbers = text.split_whitespace().map(str::parse::<u64>);
+        if let (Some(Ok(need)), Some(Ok(min_free))) = (numbers.next(), numbers.next()) {
+            needs.push((need, min_free));
+        }
+    }
+    if needs.is_empty() {
+        return Ok(None);
+    }
+    let Some(free) = probe.free_mib() else {
+        return Ok(None);
+    };
+    let (others, _) = reserved(&dir)?;
+    let missing = needs
+        .into_iter()
+        .map(|(need, min_free)| vram_shortfall(free, others, need, min_free))
+        .max()
+        .unwrap_or(0);
+    Ok((missing > 0).then_some(missing))
+}
+
+/// The directory where daemons keeping GPU render data register: `<prefix>-idle`.
+pub fn idle_dir(prefix: &Path) -> PathBuf {
+    let mut name = prefix.as_os_str().to_owned();
+    name.push("-idle");
+    PathBuf::from(name)
+}
+
+/// A daemon that keeps GPU render data between commands: `<prefix>-idle/<pid>`, locked while
+/// the daemon keeps the data, holding when its last command ended (ms since the Unix epoch).
+/// Under VRAM pressure the holder idle longest gives its data back first ([`Self::longest_idle`]).
+/// Dropping it unregisters.
+pub struct IdleHolder {
+    file: File,
+    path: PathBuf,
+    last_work_ms: std::cell::Cell<u64>,
+}
+
+impl IdleHolder {
+    pub fn register(prefix: &Path, last_work_ms: u64) -> io::Result<Self> {
+        let dir = idle_dir(prefix);
+        std::fs::create_dir_all(&dir)?;
+        let path = dir.join(std::process::id().to_string());
+        let file = open_lock_file(&path)?;
+        if !try_lock(&file)? {
+            return Err(io::Error::other(
+                "this process's idle record is already locked",
+            ));
+        }
+        crate::liveness::close_in_forked_children(file.as_raw_fd());
+        let holder = Self {
+            file,
+            path,
+            last_work_ms: std::cell::Cell::new(u64::MAX),
+        };
+        holder.set_last_work(last_work_ms);
+        Ok(holder)
+    }
+
+    /// Record when the daemon's last command ended (written only when it changed).
+    pub fn set_last_work(&self, ms: u64) {
+        if self.last_work_ms.replace(ms) != ms {
+            write_number(&self.file, ms);
+        }
+    }
+
+    /// Whether no other live holder has been idle longer than this one (an earlier last
+    /// command; the lower pid on a tie). Records whose daemon died are removed.
+    pub fn longest_idle(&self) -> io::Result<bool> {
+        let me = (self.last_work_ms.get(), std::process::id());
+        for entry in std::fs::read_dir(idle_dir_of(&self.path))?.filter_map(Result::ok) {
+            let path = entry.path();
+            if path == self.path {
+                continue;
+            }
+            let Some(pid) = entry
+                .file_name()
+                .to_str()
+                .and_then(|n| n.parse::<u32>().ok())
+            else {
+                continue;
+            };
+            let Some(file) = open_existing(&path) else {
+                continue;
+            };
+            if try_lock(&file)? {
+                let _ = std::fs::remove_file(&path);
+                unlock(&file);
+                continue;
+            }
+            let text = std::fs::read_to_string(&path).unwrap_or_default();
+            if let Ok(ms) = text.trim().parse::<u64>()
+                && (ms, pid) < me
+            {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+}
+
+fn idle_dir_of(record: &Path) -> &Path {
+    record.parent().unwrap_or(Path::new("."))
+}
+
+impl Drop for IdleHolder {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+        crate::liveness::forget_in_forked_children(self.file.as_raw_fd());
+        unlock(&self.file);
     }
 }
 
@@ -1508,5 +1697,118 @@ mod tests {
         }
         let _ = child.kill();
         let _ = child.wait();
+    }
+
+    /// "Pressure" is the admission test itself, read from outside: with a render admitted and
+    /// reserving 300 MiB, a second one (not alone, so its own 800 MiB reservation counts) waits
+    /// while 1000 MiB are free and 100 must stay free; an idle daemon reading the queue sees the
+    /// same 200 MiB missing, and no pressure once the waiter is in.
+    #[test]
+    fn pressure_is_the_admission_test_read_from_outside() {
+        let prefix = prefix("pressure");
+        let free = Arc::new(AtomicU64::new(1000));
+        let probe = |free: &Arc<AtomicU64>| {
+            let free = free.clone();
+            move || Some(free.load(Ordering::SeqCst))
+        };
+        let first = acquire(
+            &SlotRequest {
+                expected_mib: 300,
+                ..fast(2, 100, &prefix)
+            },
+            &mut probe(&free),
+            || false,
+            |_| {},
+        )
+        .expect("the first render is admitted");
+        assert_eq!(first.vram_check, VramCheck::Ok);
+        assert_eq!(vram_pressure(&prefix, &mut probe(&free)).unwrap(), None);
+
+        let (p, f) = (prefix.to_path_buf(), free.clone());
+        let waiter = std::thread::spawn(move || {
+            let mut reasons = Vec::new();
+            let admission = acquire(
+                &SlotRequest {
+                    expected_mib: 800,
+                    ..fast(2, 100, &p)
+                },
+                &mut move || Some(f.load(Ordering::SeqCst)),
+                || false,
+                |waiting| reasons.push(waiting.reason),
+            );
+            (admission, reasons)
+        });
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let missing = loop {
+            if let Some(missing) = vram_pressure(&prefix, &mut probe(&free)).unwrap() {
+                break missing;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "the waiter never showed as pressure"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        };
+        assert_eq!(missing, vram_shortfall(1000, 300, 800, 100));
+        assert_eq!(missing, 200);
+
+        free.store(1199, Ordering::SeqCst);
+        assert_eq!(vram_pressure(&prefix, &mut probe(&free)).unwrap(), Some(1));
+        free.store(1200, Ordering::SeqCst);
+        let (admission, reasons) = waiter.join().unwrap();
+        let admission = admission.expect("admitted once 200 MiB more are free");
+        assert_eq!(admission.waited_for, Some(WaitReason::Vram));
+        assert_eq!(reasons, vec![WaitReason::Vram]);
+        assert_eq!(vram_pressure(&prefix, &mut probe(&free)).unwrap(), None);
+        drop((first, admission));
+    }
+
+    /// A waiter that died leaves its need with an unlocked ticket: that is no pressure, and the
+    /// leftover is removed.
+    #[test]
+    fn a_dead_waiters_need_is_no_pressure() {
+        let prefix = prefix("deadneed");
+        let dir = queue_dir(&prefix);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("100-00000000000000000001.ticket"), "").unwrap();
+        std::fs::write(dir.join("100-00000000000000000001.ticket.vram"), "500 9000").unwrap();
+        std::fs::write(dir.join("100-00000000000000000002.ticket.vram"), "500 9000").unwrap();
+        assert_eq!(vram_pressure(&prefix, &mut || Some(100)).unwrap(), None);
+        let left: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(Result::ok)
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|name| name.ends_with(NEED_SUFFIX))
+            .collect();
+        assert!(left.is_empty(), "{left:?}");
+    }
+
+    /// Among the daemons keeping render data, the one whose last command ended first gives its
+    /// data back first; a record whose daemon died is removed.
+    #[test]
+    fn the_holder_idle_longest_goes_first() {
+        let prefix = prefix("idle");
+        let me = IdleHolder::register(&prefix, 5000).unwrap();
+        assert!(me.longest_idle().unwrap(), "alone");
+
+        let other = idle_dir(&prefix).join((std::process::id() + 1).to_string());
+        let file = open_lock_file(&other).unwrap();
+        assert!(try_lock(&file).unwrap());
+        write_number(&file, 4000);
+        assert!(
+            !me.longest_idle().unwrap(),
+            "the other has been idle longer"
+        );
+        write_number(&file, 6000);
+        assert!(me.longest_idle().unwrap(), "this one has been idle longer");
+        me.set_last_work(7000);
+        assert!(!me.longest_idle().unwrap(), "this one worked since");
+
+        unlock(&file);
+        drop(file);
+        assert!(me.longest_idle().unwrap(), "the other daemon died");
+        assert!(!other.exists(), "its record is removed");
+        drop(me);
+        assert_eq!(std::fs::read_dir(idle_dir(&prefix)).unwrap().count(), 0);
     }
 }
