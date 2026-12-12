@@ -86,11 +86,16 @@ fn previews_are_model_sized(eng: &BlenderEngine) {
     ok!("session.reset", json!({"width": 64, "height": 36}));
     ok!("script.run", json!({"code": SCENE}));
 
-    // A small PNG or JPEG is its own preview: nothing is re-encoded and nothing upscaled.
+    // A small PNG or JPEG reaches a model as it is: its preview is the written file's bytes,
+    // nothing re-encoded and nothing upscaled.
     for format in ["PNG", "JPEG"] {
         let out = dir.join(format!("small.{}", format.to_lowercase()));
         let result = ok!("render.frame", json!({"file_format": format, "path": out}));
-        assert_eq!(preview_path(&result), out, "{result}");
+        assert_eq!(
+            std::fs::read(preview_path(&result)).unwrap(),
+            std::fs::read(&out).unwrap(),
+            "{result}"
+        );
         let img = check_preview(&result);
         assert_eq!(img.dimensions(), (64, 36), "{result}");
     }

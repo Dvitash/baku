@@ -134,8 +134,12 @@ fn contact_sheet_renders_like_render_frame_and_results_carry_plain_stats() {
         errors.is_empty(),
         "result does not match its schema: {errors:?}\n{sheet}"
     );
-    // A sheet a model can take as it is is its own preview.
-    assert_eq!(sheet["preview"]["path"], sheet["path"], "{sheet}");
+    // A sheet a model can take as it is is its own preview: the written file's bytes.
+    assert_eq!(
+        std::fs::read(sheet["preview"]["path"].as_str().unwrap()).unwrap(),
+        std::fs::read(&sheet_path).unwrap(),
+        "{sheet}"
+    );
     assert_eq!(sheet["preview"]["mime"], "image/png", "{sheet}");
     assert_eq!(sheet["preset"], "scene", "{sheet}");
     assert_eq!(sheet["engine"], "CYCLES", "{sheet}");
