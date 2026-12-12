@@ -30,18 +30,21 @@ Set up Baku, a headless Blender for agents
    skills folder.
 3. Connect it: use the ba CLI, or add the MCP server "baku" with
    the command: ba mcp --session film7-shot04
-   Give each client its own session name: legacy MCP without
-   --session shares "default" with every other client.
+   Replace film7-shot04 with a unique name. Without --session or
+   BAKU_SESSION, legacy clients share "default".
    For OpenCode, use this global mcp.servers.baku entry to share one
    process across folders, with independent Blender sessions:
    {"type":"local","command":["ba","mcp"],"cwd":"~","pool":true}
    Stateless MCP has no default session: create one with
    session_open({session:"film7-shot04",path}) or session_reset({}).
    A supplied name creates or replaces its scene. Omit it for a new id.
-   An anonymous foreground reset expires after 10 minutes unused. Pass the id to every
-   Blender tool, and reconnect with session_list({}), never by opening
-   again. Use absolute paths. Retry a lost open/reset with the same
-   request_key; schema_search/schema_describe take an optional session
+   An anonymous foreground reset expires after 10 minutes unused.
+   Pass the id to Blender tools. Reconnect with session_list({}), never
+   by reopening. Use absolute paths. Set a unique request_key on the
+   original open/reset and reuse it on retries within 24 hours.
+   For direct tools, --no-output-schema reduces catalog size; keep
+   output schemas for code mode. schema_search and schema_describe
+   take an optional session
    (any live one answers). ba session.list is the same local view from
    the CLI, for this runtime root. Save before a session ends, and
    close only your own with session_shutdown({session}).
