@@ -24,6 +24,16 @@ pub const KEEPALIVE_INTERVAL: std::time::Duration = std::time::Duration::from_mi
 pub const SILENCE_LIMIT: std::time::Duration =
     std::time::Duration::from_millis(KEEPALIVE_INTERVAL.as_millis() as u64 * 150);
 
+/// Only debug test children opt into a shorter wait. Keep the real heartbeat cadence:
+/// the tests exercise the same socket timeouts, keepalives and exit probes.
+pub fn silence_limit() -> std::time::Duration {
+    if cfg!(debug_assertions) && std::env::var("BA_TEST_SHORT_SILENCE").as_deref() == Ok("1") {
+        std::time::Duration::from_secs(3)
+    } else {
+        SILENCE_LIMIT
+    }
+}
+
 /// The keepalive frame: `{"keepalive": true}`. [`Response::read`] skips it.
 pub fn keepalive() -> Value {
     serde_json::json!({"keepalive": true})

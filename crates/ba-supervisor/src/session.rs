@@ -76,7 +76,7 @@ pub struct SessionRecord {
 pub enum ExitRule {
     /// For as long as the daemon answers session.ping and says it is stopping (it winds down what
     /// it ran, however long that takes); given up once it answers without stopping, or has said
-    /// nothing for [`SILENCE_LIMIT`].
+    /// nothing for the silence limit in force ([`ba_protocol::silence_limit`]).
     WhileStopping,
     /// Up to this long, whatever the daemon says.
     Within(Duration),
@@ -1280,6 +1280,7 @@ impl SessionManager {
     /// Wait for the session's daemon to exit (its lock to be released), by `rule`.
     pub fn await_exit(&self, session_id: &str, rule: ExitRule) -> Result<ExitWait> {
         let lock = self.life_lock_path(session_id)?;
+        let silence = ba_protocol::silence_limit();
         let started = Instant::now();
         let mut answered = Instant::now();
         let mut pinged: Option<Instant> = None;
@@ -1322,7 +1323,7 @@ impl SessionManager {
                             }
                         }
                     }
-                    if answered.elapsed() >= SILENCE_LIMIT {
+                    if answered.elapsed() >= silence {
                         let what = wait
                             .running
                             .as_ref()
@@ -1331,7 +1332,7 @@ impl SessionManager {
                             .map_or(String::new(), |command| format!(" while ending {command}"));
                         wait.reason = Some(format!(
                             "it stopped answering for {} s{what}",
-                            SILENCE_LIMIT.as_secs()
+                            silence.as_secs()
                         ));
                         return Ok(wait);
                     }

@@ -11,6 +11,9 @@ fn ba(dir: &Path, runtime: &Path, session: &str, args: &[&str]) -> Output {
         .args(args)
         .current_dir(dir)
         .env("BAKU_SESSION", session)
+        .env("HOME", runtime)
+        .env("BAKU_CONFIG", runtime.join("config.json"))
+        .env("BAKU_GPU", "0")
         .env("BAKU_RUNTIME_DIR", runtime)
         .env_remove("BAKU_SCRIPT_MODULE_PATHS")
         .output()
@@ -83,9 +86,11 @@ fn script_file_imports_next_to_it_takes_module_paths_and_names_itself_in_errors(
     let bad = std::fs::canonicalize(prod.join("bad.js")).unwrap();
     assert!(text.contains(&format!("{}:2:", bad.display())), "{text}");
 
-    let _ = Command::new(env!("CARGO_BIN_EXE_ba"))
-        .args(["daemon", "stop", "--session", &session])
-        .env("BAKU_RUNTIME_DIR", &runtime)
-        .output();
+    let _ = ba(
+        &base,
+        &runtime,
+        &session,
+        &["daemon", "stop", "--session", &session],
+    );
     let _ = std::fs::remove_dir_all(&base);
 }

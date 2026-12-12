@@ -161,6 +161,7 @@ name = "blender-sys"
 version = "0.4.30"
 dependencies = [
  "libc",
+ "memchr",
  "serde_json",
 ]
 
