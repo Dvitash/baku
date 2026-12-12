@@ -128,6 +128,10 @@ fi
 
 ninja -C "${BUILD_DIR}" -j "${JOBS}" install
 
+# Blender's Python interpreter goes: WITH_PYTHON_INSTALL installs it beside the standard library,
+# with no option to leave it out, and nothing in Baku runs it (libbaku embeds Python).
+rm -rf "${INSTALL_DIR}/5.3/python/bin"
+
 # Cycles' precompiled CUDA/OptiX kernels (Linux), from the official Blender 5.3.0 at
 # PORTABLE_BLENDER_DIR (tools/fetch-cycles-kernels.sh fetches just them): this build makes none
 # (WITH_CYCLES_CUDA_BINARIES=OFF), and without them Cycles has no NVIDIA GPU, so missing ones fail.

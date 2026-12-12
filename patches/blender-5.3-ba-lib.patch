@@ -2443,6 +2443,29 @@ index 2f7ef005..b42f98c2 100644
 +#endif
 +
  }  // namespace blender
+diff --git a/source/blender/python/intern/bpy_interface.cc b/source/blender/python/intern/bpy_interface.cc
+index 27f35042..e961e3a0 100644
+--- a/source/blender/python/intern/bpy_interface.cc
++++ b/source/blender/python/intern/bpy_interface.cc
+@@ -525,6 +525,10 @@ void BPY_python_start(bContext *C, int argc, const char **argv)
+ 
+     /* Setting the program name is important so the 'multiprocessing' module
+      * can launch new Python instances. */
++#  ifdef WITH_BAKU_LIB
++    /* The Baku library ships no Python binary (nothing it runs starts one): `sys.executable` is
++     * None, as below when the binary is missing, without saying so on every start. */
++#  else
+     {
+       char program_path[FILE_MAX];
+       if (BKE_appdir_program_python_search(
+@@ -541,6 +545,7 @@ void BPY_python_start(bContext *C, int argc, const char **argv)
+                 "the multiprocessing module may not be functional!\n");
+       }
+     }
++#  endif
+ 
+     /* Allow to use our own included Python. `py_path_bundle` may be nullptr. */
+     {
 diff --git a/source/blender/render/RE_pipeline.h b/source/blender/render/RE_pipeline.h
 index 07a58cb3..8940c94b 100644
 --- a/source/blender/render/RE_pipeline.h
