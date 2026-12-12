@@ -9,6 +9,7 @@ pub mod image;
 pub mod jsonrpc;
 pub mod result;
 pub mod server;
+mod sessions;
 pub mod stdio;
 pub mod tools;
 

@@ -1,6 +1,6 @@
 //! Pure-Rust stdio MCP JSON-RPC 2.0 server.
 
-use crate::client::{ClientError, RpcClient};
+use crate::client::{ClientError, RpcClient, SessionClientOptions};
 use crate::jsonrpc::{
     INVALID_REQUEST, METHOD_NOT_FOUND, PARSE_ERROR, ProtocolError, error_response, response_id,
     result_response, valid_request_id,
@@ -9,6 +9,7 @@ use crate::result::{
     attach_daemon_stale_notice, error_catalog, error_value, format_tool_result, tool_error_result,
     tool_text, validation_error,
 };
+use crate::sessions;
 use crate::tools::{
     DESCRIBE_TOOL, MAX_TOOL_NAME_LEN, SESSION_TOOL, TASK_TOOLS, ToolIndex, check_session_name,
     describe_value, server_tool_describe, session_tool_definition, task_tool_definitions,
@@ -80,6 +81,7 @@ pub struct McpServer {
     progress: Option<ProgressSink>,
     output_schema: bool,
     sessions: Option<SessionUse>,
+    pub(crate) routing: Option<SessionClientOptions>,
     /// The task system's runtime root and config, while config `tasks` is on ([`TASK_TOOLS`]).
     tasks: Option<(std::path::PathBuf, ba_protocol::BaConfig)>,
 }
@@ -111,6 +113,7 @@ impl McpServer {
             progress: None,
             output_schema: true,
             sessions: None,
+            routing: None,
             tasks: None,
         }
     }
@@ -127,8 +130,6 @@ impl McpServer {
     /// List and answer [`SESSION_TOOL`]: the client drives session `current`; switching parks it
     /// and drives the named session's client (from `factory` on first use) instead.
     pub fn enable_session_use(&mut self, current: &str, factory: ClientFactory) {
-        self.instructions
-            .push_str(&format!(" This server drives Baku session '{current}'."));
         self.sessions = Some(SessionUse {
             current: current.to_string(),
             factory,
@@ -358,6 +359,10 @@ impl McpServer {
                 ));
             }
             self.protocol_version = STATELESS_VERSION.into();
+            if self.routing.is_some() {
+                self.tools.address_sessions();
+                self.instructions = format!("{}\n\n{}", sessions::GUIDE, self.instructions);
+            }
         }
         if !self.stateless() {
             return self.dispatch_method(method, params);
@@ -425,8 +430,9 @@ impl McpServer {
         self.protocol_version = version.clone();
         self.initialized = true;
         let mut instructions = self.instructions.clone();
-        if self.sessions.is_some() {
-            instructions.push_str(&format!(" {SESSION_TOOL} {{\"name\": \"<session>\"}} switches it, e.g. to keep working while a background job holds it."));
+        if let Some(sessions) = &self.sessions {
+            let current = &sessions.current;
+            instructions.push_str(&format!(" This server drives Baku session '{current}'. {SESSION_TOOL} {{\"name\": \"<session>\"}} switches it, e.g. to keep working while a background job holds it."));
         }
         Ok(json!({
             "protocolVersion": version,
@@ -447,6 +453,8 @@ impl McpServer {
         let mut tools = self.tools.definitions();
         if !self.stateless() && self.sessions.is_some() {
             tools.push(session_tool_definition());
+        } else if self.stateless() && self.routing.is_some() {
+            tools.push(sessions::list_definition());
         }
         if self.tasks.is_some() {
             tools.extend(task_tool_definitions());
@@ -495,6 +503,12 @@ impl McpServer {
             )));
         }
 
+        let routing = self.routing.as_ref().filter(|_| self.stateless());
+        if name == sessions::LIST
+            && let Some(options) = routing
+        {
+            return Ok(tool_text(&sessions::list(options)));
+        }
         if name == DESCRIBE_TOOL {
             return Ok(self.describe(object.get("arguments")));
         }
@@ -517,7 +531,7 @@ impl McpServer {
         let spec = entry.spec.clone();
         let command = spec.name.clone();
 
-        let arguments = match object.get("arguments") {
+        let mut arguments = match object.get("arguments") {
             None | Some(Value::Null) => json!({}),
             Some(Value::Object(arguments)) => Value::Object(arguments.clone()),
             Some(other) => {
@@ -527,6 +541,18 @@ impl McpServer {
             }
         };
 
+        let mut routed = if let Some(options) = routing {
+            match sessions::route(options, &command, &mut arguments) {
+                Ok(target) => Some(target),
+                Err(error) => return Ok(tool_error_result(&error, Some(&command))),
+            }
+        } else {
+            None
+        };
+        let client: &mut dyn RpcClient = match &mut routed {
+            Some((_, client)) => client,
+            None => self.client.as_mut(),
+        };
         let job_id = arguments
             .get("job_id")
             .and_then(Value::as_str)
@@ -543,29 +569,37 @@ impl McpServer {
                 // timeout on progress, so a call lasts as long as the daemon works.
                 let mut sequence = 0u64;
                 let mut last: Option<Instant> = None;
-                self.client
-                    .call_streaming(&command, arguments, &mut |frame| {
-                        if frame.get("keepalive").is_some()
-                            && last.is_some_and(|at| at.elapsed() < PROGRESS_EVERY)
-                        {
-                            return;
-                        }
-                        last = Some(Instant::now());
-                        sequence += 1;
-                        sink(progress_notification(&token, sequence, &frame));
-                    })
+                client.call_streaming(&command, arguments, &mut |frame| {
+                    if frame.get("keepalive").is_some()
+                        && last.is_some_and(|at| at.elapsed() < PROGRESS_EVERY)
+                    {
+                        return;
+                    }
+                    last = Some(Instant::now());
+                    sequence += 1;
+                    sink(progress_notification(&token, sequence, &frame));
+                })
             }
-            _ => self.client.call(&command, arguments),
+            _ => client.call(&command, arguments),
         };
         match outcome {
-            Ok(result) => {
-                let build = self.client.daemon_build();
+            Ok(mut result) => {
+                let build = client.daemon_build();
+                let session = if let Some((name, client)) = &mut routed {
+                    client.detach();
+                    if sessions::opens(&command) {
+                        result["session"] = json!(name);
+                    }
+                    name.as_str()
+                } else {
+                    self.current_session()
+                };
                 let mut tool = format_tool_result(&spec, &result, !self.stateless());
                 attach_daemon_stale_notice(
                     &mut tool,
                     build.as_deref(),
                     env!("BA_BUILD_COMMIT"),
-                    self.current_session(),
+                    session,
                 );
                 Ok(tool)
             }
@@ -729,7 +763,15 @@ impl McpServer {
                         ba_spec::describe::short_value(&entry.spec, &more(&entry.spec.name))
                     }
                 })
-                .or_else(|| server_tool_describe(&name.replace('.', "_")))
+                .or_else(|| {
+                    let tool = name.replace('.', "_");
+                    if (tool == SESSION_TOOL && self.stateless())
+                        || (tool == sessions::LIST && !(self.stateless() && self.routing.is_some()))
+                    {
+                        return None;
+                    }
+                    server_tool_describe(&tool)
+                })
                 .or_else(|| {
                     let spec = ba_spec::specs::script_functions()
                         .into_iter()

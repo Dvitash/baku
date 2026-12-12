@@ -29,10 +29,13 @@ Set up Baku, a headless Blender for agents
 2. Add the skill: copy ~/.local/share/baku/current/skills/baku into your
    skills folder.
 3. Connect it: use the ba CLI, or add the MCP server "baku" with
-   the command: ba mcp --session main
+   the command: ba mcp
    For OpenCode, use this global mcp.servers.baku entry to share one
-   process across folders (all folders edit the same main scene):
-   {"type":"local","command":["ba","mcp","--session","main"],"cwd":"~","pool":true}
+   process across folders, with independent Blender sessions:
+   {"type":"local","command":["ba","mcp"],"cwd":"~","pool":true}
+   With stateless MCP, session_open or session_reset returns a new session
+   when called without one. Pass that session to subsequent commands.
+   Use session_list to find running sessions and session_shutdown to close one.
 4. Check it: ba --session setup session.ping,
    then ba --session setup session.shutdown
 5. Learn it from the tool: ba guide, ba --help, ba describe <command>.

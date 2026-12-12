@@ -7,6 +7,8 @@ description: Drive Blender 5.3 through Baku (the `ba` CLI) - open a .blend once 
 
 Baku keeps one warm Blender 5.3 per named session. Script it in Psychoscript (bpy-style JavaScript: `D` is `bpy.data`, `C` is `bpy.context`, no Python). Call commands in the same program with `await ba.<group>.<command>({...})`. The saved `.blend` is the source of truth.
 
+With stateless MCP, call session_open({path}) or session_reset({}) first, then pass the returned `session` to script_run, renders, jobs and session_shutdown. Omit it on open/reset to create another independent session. session_list lists running sessions, including ones started elsewhere. Inside a script, ba calls already target its session.
+
 ## The loop
 
 1. **Open once.** In the first round, `await ba.session.open({path})` opens an existing file and `await ba.session.reset({width, height, fps})` starts an empty scene: no objects, camera, light or world until you make them, and frames 1–250 until you set the range. Never open the same source file again: later rounds edit the live session.

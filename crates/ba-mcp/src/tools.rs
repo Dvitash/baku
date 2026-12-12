@@ -87,6 +87,14 @@ pub struct ToolIndex {
     by_command_name: BTreeMap<String, usize>,
 }
 
+fn require_session(schema: &mut Value) {
+    if let Some(required) = schema["required"].as_array_mut() {
+        required.push(json!("session"));
+    } else {
+        schema["required"] = json!(["session"]);
+    }
+}
+
 impl ToolIndex {
     pub fn from_specs(specs: &[CommandSpec]) -> Result<Self, String> {
         let mut entries = Vec::with_capacity(specs.len());
@@ -121,6 +129,26 @@ impl ToolIndex {
     pub fn from_registry(registry: &SpecRegistry) -> Result<Self, String> {
         let specs: Vec<CommandSpec> = registry.all().into_iter().cloned().collect();
         Self::from_specs(&specs)
+    }
+
+    /// Adapt only the MCP copy. The daemon and in-script ba calls never see the routing key.
+    pub(crate) fn address_sessions(&mut self) {
+        for entry in &mut self.entries {
+            let spec = &mut entry.spec;
+            let id = json!({"type":"string", "minLength":1, "maxLength":64});
+            spec.params_schema["properties"]["session"] = id.clone();
+            if crate::sessions::opens(&spec.name) {
+                spec.summary
+                    .push_str(" Omit session for a new id; pass one to replace its scene.");
+                spec.result_schema["properties"]["session"] = id;
+                require_session(&mut spec.result_schema);
+            } else {
+                require_session(&mut spec.params_schema);
+                for example in &mut spec.examples {
+                    example.params["session"] = json!("<id>");
+                }
+            }
+        }
     }
 
     pub fn entries(&self) -> &[ToolEntry] {
@@ -246,7 +274,12 @@ pub fn output_schema(spec: &CommandSpec) -> Value {
     let mut schema = slim(&Value::Object(root), 0, &mut BTreeSet::new(), OUTPUT);
     schema["type"] = json!("object");
     if accepts_job_options(&spec.name) {
-        schema = json!({"type": "object", "anyOf": [schema, job_accepted_schema()]});
+        let mut job = job_accepted_schema();
+        if crate::sessions::opens(&spec.name) && schema["properties"]["session"].is_object() {
+            job["properties"]["session"] = json!({"type":"string"});
+            require_session(&mut job);
+        }
+        schema = json!({"type": "object", "anyOf": [schema, job]});
     }
     schema
 }
@@ -562,6 +595,7 @@ pub fn server_tool_describe(name: &str) -> Option<Value> {
                 {"params": {"errors": true}, "note": "Every error code with its meaning, fix and retryability."}
             ]),
         ),
+        crate::sessions::LIST => (crate::sessions::list_definition(), json!([])),
         SESSION_TOOL => (
             session_tool_definition(),
             json!([

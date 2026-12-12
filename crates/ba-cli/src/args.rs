@@ -319,7 +319,9 @@ fn subcommand_help(command: &str, first: Option<&String>) -> Option<&'static str
         "mcp" => concat!(
             "Usage: ba mcp [--session NAME] [--no-output-schema]\n\n",
             "Serve the command registry as MCP tools over stdio (scene.inspect -> scene_inspect,\n",
-            "plus ba_describe and ba_session_use, which switches the session this server drives).\n",
+            "plus ba_describe). Stateless MCP: session_open/session_reset without a session\n",
+            "returns a new id. Pass session on subsequent calls; session_list lists ids.\n",
+            "Legacy MCP: --session selects the initial session, ba_session_use switches it.\n",
             "The session's daemon starts on first use, with the GPU when the machine has one\n",
             "(BAKU_GPU=1/0 forces it). Keep the outputSchemas for code mode;\n",
             "--no-output-schema halves tools/list for direct-MCP clients.\n"

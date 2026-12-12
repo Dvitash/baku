@@ -9,7 +9,7 @@ use std::path::PathBuf;
 ///
 /// The session comes from the argument, then BAKU_SESSION. An explicit
 /// BAKU_SOCKET attaches to an existing daemon; otherwise a daemon may
-/// be started (BAKU_MCP_AUTOSTART=0 disables that). ba_session_use switches this
+/// be started (BAKU_MCP_AUTOSTART=0 disables that). Legacy ba_session_use switches this
 /// process to another session, attached or started the same way.
 /// `output_schema` lists each tool's outputSchema (see [`McpServer::set_output_schema`]).
 pub fn run_mcp_stdio(session_id: &str, output_schema: bool) -> i32 {
@@ -18,6 +18,7 @@ pub fn run_mcp_stdio(session_id: &str, output_schema: bool) -> i32 {
     let options = session_client_options(&session);
     let mut server = McpServer::new(Box::new(SessionClient::new(options.clone())));
     server.set_output_schema(output_schema);
+    server.routing = Some(options.clone());
     // The task system's tools exist only while config `tasks` is on (read once, at start).
     if let Ok(config) = ba_protocol::BaConfig::load()
         && config.tasks

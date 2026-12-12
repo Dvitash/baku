@@ -322,6 +322,12 @@ impl SessionClient {
         self.conn.is_some()
     }
 
+    /// The caller received a handle. Its daemon now lives until explicit or idle
+    /// shutdown, independently of this request's socket and the MCP process.
+    pub(crate) fn detach(&mut self) {
+        self.started_by_us = false;
+    }
+
     /// Whether this client started the daemon it is connected to.
     pub fn started_daemon(&self) -> bool {
         self.started_by_us
