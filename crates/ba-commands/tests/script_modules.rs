@@ -854,3 +854,26 @@ fn a_module_over_the_source_limit_is_refused_statically_and_dynamically() {
         let _ = fs::remove_dir_all(&root);
     });
 }
+
+/// A call of an imported function that starts a line after a line with no semicolon is a statement of its own:
+/// automatic semicolon insertion ends the line before, as in Node (a user's report, no Blender calls). psychoscript-std
+/// before 0.6.1 lowered `b()` to `(0,ns.b)()`, which went on from `a()` and failed with a TypeError at 2:9.
+#[test]
+fn an_imported_call_on_its_own_line_after_no_semicolon_is_its_own_statement() {
+    shared_engine(|eng| {
+        let mut s = Session::new(eng);
+        let root = temp_dir("asi-import-call");
+        fs::write(
+            root.join("m.js"),
+            "export function a() { return 1 }\nexport function b() { return 2 }\n",
+        )
+        .unwrap();
+        let out = s
+            .run(
+                &root,
+                "import {a,b} from './m.js'\nconst x=a()\nb()\nreturn x\n",
+            )
+            .unwrap();
+        assert_eq!(out["result"], json!(1), "{out}");
+    });
+}
