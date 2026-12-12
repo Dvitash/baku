@@ -162,12 +162,13 @@ pub const ENV_GPU_REASON: &str = "BAKU_GPU_REASON";
 pub const ENV_GPU_DEVICE_PROBE: &str = "BAKU_GPU_DEVICE_PROBE";
 
 /// A usable GPU device on this machine, described for gpu.reason, or None. Decides config
-/// `gpu = "auto"`. Cheap (a directory listing or a stat) and side-effect free: it never loads a
+/// `gpu = "auto"`. Cheap (a directory listing and an open) and side-effect free: it never loads a
 /// GPU library, so it cannot take VRAM.
 ///
-/// Linux: a DRM render node (`/dev/dri/renderD*`) or the NVIDIA driver. Windows: the Vulkan
-/// loader that GPU drivers install (`vulkan-1.dll` in System32) or the NVIDIA driver. macOS:
-/// always (Metal).
+/// Linux: a GPU device node this process can open, a DRM render node (`/dev/dri/renderD*`) or the
+/// NVIDIA device (`/dev/nvidia0`): a container sees the host's `/proc/driver/nvidia` without
+/// them, and has no GPU. Windows: the Vulkan loader that GPU drivers install (`vulkan-1.dll` in
+/// System32) or the NVIDIA driver. macOS: always (Metal).
 pub fn usable_gpu_device() -> Option<String> {
     match std::env::var(ENV_GPU_DEVICE_PROBE)
         .ok()
@@ -181,18 +182,8 @@ pub fn usable_gpu_device() -> Option<String> {
     if cfg!(target_os = "macos") {
         return Some("Metal".to_string());
     }
-    if cfg!(target_os = "linux")
-        && let Ok(entries) = std::fs::read_dir("/dev/dri")
-    {
-        let mut nodes: Vec<String> = entries
-            .filter_map(|entry| entry.ok())
-            .map(|entry| entry.file_name().to_string_lossy().into_owned())
-            .filter(|name| name.starts_with("renderD"))
-            .collect();
-        nodes.sort();
-        if let Some(node) = nodes.first() {
-            return Some(format!("GPU render node /dev/dri/{node}"));
-        }
+    if cfg!(target_os = "linux") {
+        return linux_gpu_device(Path::new("/"));
     }
     if cfg!(windows) {
         let root = non_empty(std::env::var_os("SystemRoot"))
@@ -203,6 +194,33 @@ pub fn usable_gpu_device() -> Option<String> {
         }
     }
     nvidia_driver_present().then(|| "NVIDIA driver".to_string())
+}
+
+/// [`usable_gpu_device`] on Linux, below `root`: the first render node in `dev/dri`, else
+/// `dev/nvidia0`, that opens for reading and writing (as a GPU driver opens it).
+fn linux_gpu_device(root: &Path) -> Option<String> {
+    let opens = |path: &Path| {
+        std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(path)
+            .is_ok()
+    };
+    let mut nodes: Vec<String> = std::fs::read_dir(root.join("dev/dri"))
+        .into_iter()
+        .flatten()
+        .filter_map(|entry| entry.ok())
+        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+        .filter(|name| name.starts_with("renderD"))
+        .collect();
+    nodes.sort();
+    if let Some(node) = nodes
+        .iter()
+        .find(|node| opens(&root.join("dev/dri").join(node)))
+    {
+        return Some(format!("GPU render node /dev/dri/{node}"));
+    }
+    opens(&root.join("dev/nvidia0")).then(|| "NVIDIA device /dev/nvidia0".to_string())
 }
 
 /// Whether driver tuning for `vendor` applies on this machine.
@@ -221,6 +239,45 @@ pub fn vendor_of_env(name: &str) -> Option<GpuVendor> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A container on an NVIDIA host sees the host's /proc/driver/nvidia but no device node:
+    /// that is no GPU. A node that opens is one.
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn auto_needs_a_device_node_that_opens() {
+        let root = std::env::temp_dir().join(format!("ba-gpu-root-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("proc/driver/nvidia")).unwrap();
+        std::fs::write(
+            root.join("proc/driver/nvidia/version"),
+            "NVRM version: 620.73.04",
+        )
+        .unwrap();
+        std::fs::create_dir_all(root.join("dev/dri")).unwrap();
+        assert_eq!(linux_gpu_device(&root), None);
+
+        let nvidia = root.join("dev/nvidia0");
+        std::fs::write(&nvidia, "").unwrap();
+        assert_eq!(
+            linux_gpu_device(&root).as_deref(),
+            Some("NVIDIA device /dev/nvidia0")
+        );
+        // A node this process may not open (root opens anything, so only when it is refused).
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&nvidia, std::fs::Permissions::from_mode(0o000)).unwrap();
+            if std::fs::File::open(&nvidia).is_err() {
+                assert_eq!(linux_gpu_device(&root), None);
+            }
+        }
+
+        std::fs::write(root.join("dev/dri/renderD128"), "").unwrap();
+        assert_eq!(
+            linux_gpu_device(&root).as_deref(),
+            Some("GPU render node /dev/dri/renderD128")
+        );
+        std::fs::remove_dir_all(&root).unwrap();
+    }
 
     #[test]
     fn nvidia_env_vars_are_vendor_tagged() {

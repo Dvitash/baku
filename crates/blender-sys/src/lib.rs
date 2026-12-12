@@ -114,6 +114,7 @@ pub type BaFrameRgbaCb = Option<
 
 unsafe extern "C" {
     pub fn ba_init(program_path: *const c_char, init_gpu: i32) -> c_int;
+    pub fn ba_gpu_initialized() -> c_int;
     pub fn ba_shutdown();
     pub fn ba_version() -> *const c_char;
     pub fn ba_last_error() -> *const c_char;
@@ -373,7 +374,7 @@ unsafe fn take_owned_string(ptr: *mut c_char) -> String {
     s
 }
 
-/// Whether `ba_init` was asked to bring up the GPU backend (Vulkan/Cycles GPU devices).
+/// Whether `ba_init` brought up a GPU backend (Vulkan/Metal): asked to, and one initialised.
 static GPU_ENABLED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// Where this process is in Blender's one life: `ba_init` is not reentrant, and Blender
@@ -424,13 +425,17 @@ impl BlenderEngine {
         let c_prog = cstr(&program_path.as_ref().to_string_lossy())?;
         check(unsafe { ba_init(c_prog.as_ptr(), if init_gpu { 1 } else { 0 }) })?;
         *life = EngineLife::Live;
-        GPU_ENABLED.store(init_gpu, std::sync::atomic::Ordering::Relaxed);
+        // Asked for the GPU, a machine without a usable backend (no Vulkan driver or device) still
+        // comes up, GPU-free.
+        let gpu = init_gpu && unsafe { ba_gpu_initialized() } != 0;
+        GPU_ENABLED.store(gpu, std::sync::atomic::Ordering::Relaxed);
         Ok(Self {
             _thread_bound: std::marker::PhantomData,
         })
     }
 
-    /// Whether this process was initialised with the GPU (`init(.., true)`).
+    /// Whether this process has the GPU: initialised with it (`init(.., true)`) and a GPU backend
+    /// came up.
     ///
     /// A GPU-free process (`false`, the daemon default) must never open a GPU device:
     /// the shim would otherwise bring Vulkan/CUDA up lazily on the first EEVEE/Workbench
