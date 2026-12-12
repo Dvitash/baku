@@ -8,7 +8,8 @@
 #
 # BAKU_CHANNEL        stable or dev (the newest dev build); unset, stable, or dev while there is no
 #                     stable release yet
-# BAKU_VERSION        a stable version to install instead, from its GitHub release
+# BAKU_INSTALL_VERSION a stable version to install instead, from its GitHub release (or
+#                     sh -s -- --version <version>)
 # BAKU_PREFIX         where @NAME@ goes (bin/ and lib/): default ${XDG_DATA_HOME:-~/.local/share}/@APP@
 # BAKU_INSTALL        directory for the @CLI@ link: default ~/.local/bin
 # BAKU_RELEASE_URL    a URL (https://, http:// or file://) of a directory holding a release's files
@@ -79,12 +80,17 @@ uninstall() {
 
 action=install
 allow_unverified="${BAKU_ALLOW_UNVERIFIED:-}"
-for arg in "$@"; do
-  case "$arg" in
-    install | uninstall) action="$arg" ;;
+install_version="${BAKU_INSTALL_VERSION:-}"
+usage="usage: install.sh [install|uninstall] [--version <version>] [--allow-unverified]"
+while [ $# -gt 0 ]; do
+  case "$1" in
+    install | uninstall) action="$1" ;;
     --allow-unverified) allow_unverified=1 ;;
-    *) fail "usage: install.sh [install|uninstall] [--allow-unverified]" ;;
+    --version) [ $# -gt 1 ] || fail "$usage"; install_version="$2"; shift ;;
+    --version=*) install_version="${1#--version=}" ;;
+    *) fail "$usage" ;;
   esac
+  shift
 done
 if [ "$action" = uninstall ]; then
   uninstall
@@ -122,9 +128,21 @@ base=""
 if [ -n "${BAKU_RELEASE_URL:-}" ]; then
   base="${BAKU_RELEASE_URL%/}"
   channel="${BAKU_CHANNEL:-local}"
-elif [ -n "${BAKU_VERSION:-}" ]; then
+elif [ -n "$install_version" ]; then
+  # It goes into a URL, so it must be a SemVer version, v?X.Y.Z[-prerelease], and nothing that
+  # could point the download elsewhere (no /, .., % or newline).
+  semver="${install_version#v}"
+  core="${semver%%-*}"
+  pre=""
+  [ "$core" = "$semver" ] || pre="${semver#*-}"
+  bad_version() { fail "--version must be a version like 1.2.3 or 1.2.3-beta.1, not '$install_version'"; }
+  case "$core" in "" | *[!0-9.]* | .* | *. | *..*) bad_version ;; esac
+  [ "$(printf '%s' "$core" | tr -cd . | wc -c | tr -d ' ')" = 2 ] || bad_version
+  if [ "$core" != "$semver" ]; then
+    case "$pre" in "" | *[!0-9A-Za-z.-]* | *..*) bad_version ;; esac
+  fi
   channel="stable"
-  base="https://github.com/$repo/releases/download/v${BAKU_VERSION#v}"
+  base="https://github.com/$repo/releases/download/v${install_version#v}"
 else
   channel="${BAKU_CHANNEL:-}"
   case "$channel" in
