@@ -24,7 +24,14 @@ esac
 temporary=$(mktemp -d)
 trap 'rm -rf "$temporary"' EXIT
 
-tagged=$(gh api "repos/$repo/commits/$tag" --jq .sha 2> /dev/null || true)
+# A missing tag is 200 with [] from matching-refs, so any failure stops here instead of reading as
+# "no tag". The exact select matters: matching-refs is a prefix match.
+refs=$(gh api "repos/$repo/git/matching-refs/tags/$tag" --jq "[.[] | select(.ref == \"refs/tags/$tag\")] | length") ||
+  die "Could not look up $tag."
+tagged=""
+if [ "$refs" != 0 ]; then
+  tagged=$(gh api "repos/$repo/commits/$tag" --jq .sha) || die "Could not read the commit $tag names."
+fi
 [ -z "$tagged" ] || [ "$tagged" = "$commit" ] || die "Tag $tag names $tagged, not $commit."
 if ! gh release view "$tag" -R "$repo" --json isDraft > "$temporary/release.json" 2> /dev/null; then
   args=(--draft --target "$commit" --title "$NAME $version")

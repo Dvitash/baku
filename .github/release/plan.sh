@@ -49,7 +49,14 @@ case "$CHANNEL" in
       version=$base
     fi
     tag="v$version"
-    tagged=$(gh api "repos/$GITHUB_REPOSITORY/commits/$tag" --jq .sha 2>/dev/null || true)
+    # A missing tag is 200 with [] from matching-refs, so any failure stops here instead of reading
+    # as "no tag". The exact select matters: matching-refs is a prefix match.
+    refs=$(gh api "repos/$GITHUB_REPOSITORY/git/matching-refs/tags/$tag" --jq "[.[] | select(.ref == \"refs/tags/$tag\")] | length") ||
+      die "Could not look up $tag."
+    tagged=""
+    if [ "$refs" != 0 ]; then
+      tagged=$(gh api "repos/$GITHUB_REPOSITORY/commits/$tag" --jq .sha) || die "Could not read the commit $tag names."
+    fi
     if [ -n "$tagged" ] && [ "$tagged" != "$SHA" ]; then
       die "$tag is already tagged at $tagged."
     fi
