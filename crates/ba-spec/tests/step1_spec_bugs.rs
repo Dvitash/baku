@@ -80,5 +80,10 @@ fn a_close_spelling_of_a_given_parameter_is_not_suggested_back() {
         vec!["params.pathh: unexpected parameter"]
     );
     let error = ba_spec::check("render.frame", &params, &schema).unwrap_err();
-    assert!(!error.hint.contains("use one of: path,"), "{}", error.hint);
+    assert!(
+        !error.message.contains("did you mean path"),
+        "{}",
+        error.message
+    );
+    assert!(!error.hint.contains("did you mean path"), "{}", error.hint);
 }
