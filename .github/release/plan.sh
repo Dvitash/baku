@@ -49,7 +49,8 @@ case "$CHANNEL" in
       version=$base
     fi
     tag="v$version"
-    tagged=$(gh api "repos/$GITHUB_REPOSITORY/commits/$tag" --jq .sha 2>/dev/null || true)
+    # A missing tag fails the call, and gh prints the error body on stdout: treat that as no tag.
+    tagged=$(gh api "repos/$GITHUB_REPOSITORY/commits/$tag" --jq .sha 2>/dev/null) || tagged=""
     if [ -n "$tagged" ] && [ "$tagged" != "$SHA" ]; then
       die "$tag is already tagged at $tagged."
     fi

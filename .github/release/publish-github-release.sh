@@ -24,7 +24,8 @@ esac
 temporary=$(mktemp -d)
 trap 'rm -rf "$temporary"' EXIT
 
-tagged=$(gh api "repos/$repo/commits/$tag" --jq .sha 2> /dev/null || true)
+# A missing tag fails the call, and gh prints the error body on stdout: treat that as no tag.
+tagged=$(gh api "repos/$repo/commits/$tag" --jq .sha 2> /dev/null) || tagged=""
 [ -z "$tagged" ] || [ "$tagged" = "$commit" ] || die "Tag $tag names $tagged, not $commit."
 if ! gh release view "$tag" -R "$repo" --json isDraft > "$temporary/release.json" 2> /dev/null; then
   args=(--draft --target "$commit" --title "$NAME $version")
