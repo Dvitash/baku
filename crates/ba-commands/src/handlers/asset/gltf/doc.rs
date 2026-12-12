@@ -332,9 +332,7 @@ impl Doc {
         Ok(index)
     }
 
-    /// Serialize to `path`, writing a GLB or a `.gltf` plus its sidecars.
-    ///
-    /// Returns the byte length of the primary file.
+    /// Encode WebP alternatives and declare them required only if there is no fallback.
     fn webp(&mut self) -> Result<()> {
         let force = self.setting("export_image_format", "AUTO") == "WEBP";
         let add = self.opt("export_image_add_compressed_images", false)

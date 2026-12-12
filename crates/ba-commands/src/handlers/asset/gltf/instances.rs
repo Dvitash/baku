@@ -11,7 +11,6 @@ use std::collections::{HashMap, HashSet};
 
 /// Expand collection instances, then apply `EXT_mesh_gpu_instancing` to the node tree.
 pub(super) fn expand(doc: &mut Doc, scene: R, objects: &[Object]) -> Result<()> {
-    let apply = doc.opt("export_apply", false);
     for object in objects {
         if object.ob.string("instance_type")? != "COLLECTION" {
             continue;
@@ -20,7 +19,7 @@ pub(super) fn expand(doc: &mut Doc, scene: R, objects: &[Object]) -> Result<()> 
             continue;
         };
         let mut memo = HashMap::new();
-        walk(doc, scene, collection, object.node, &mut memo, apply, 0)?;
+        walk(doc, scene, collection, object.node, &mut memo, 0)?;
     }
     if doc.opt("export_gpu_instances", false) {
         instancing(doc)?;
@@ -40,7 +39,6 @@ fn walk(
     collection: R,
     root: usize,
     memo: &mut HashMap<String, usize>,
-    apply: bool,
     depth: usize,
 ) -> Result<()> {
     if depth > 32 || (doc.opt("use_renderable", false) && collection.boolean("hide_render")?) {
@@ -53,20 +51,20 @@ fn walk(
         .map(|ob| ob.string("name"))
         .collect::<Result<_>>()?;
     for ob in sorted(collection.ptr("objects")?.items()?) {
-        place(doc, scene, ob, root, memo, &all, apply, depth)?;
+        place(doc, scene, ob, root, memo, &all, depth)?;
     }
     for child in sorted(collection.ptr("children")?.items()?) {
         if doc.opt("use_renderable", false) && child.boolean("hide_render")? {
             continue;
         }
         if !doc.opt("export_hierarchy_full_collections", false) {
-            walk(doc, scene, child, root, memo, apply, depth + 1)?;
+            walk(doc, scene, child, root, memo, depth + 1)?;
             continue;
         }
         let node = doc.push("nodes", json!({"name": child.string("name")?}));
         attach(doc, Some(root), node);
         let mut nested = HashMap::new();
-        walk(doc, scene, child, node, &mut nested, apply, depth + 1)?;
+        walk(doc, scene, child, node, &mut nested, depth + 1)?;
     }
     Ok(())
 }
@@ -79,11 +77,14 @@ fn place(
     root: usize,
     memo: &mut HashMap<String, usize>,
     all: &HashSet<String>,
-    apply: bool,
     depth: usize,
 ) -> Result<usize> {
     let name = ob.string("name")?;
-    if doc.opt("use_renderable", false) && ob.boolean("hide_render")? {
+    let kind = ob.string("type")?;
+    if (doc.opt("use_renderable", false) && ob.boolean("hide_render")?)
+        || (kind == "CAMERA" && !doc.opt("export_cameras", false))
+        || (kind == "LIGHT" && !doc.opt("export_lights", false))
+    {
         return Ok(root);
     }
     if let Some(&node) = memo.get(&name) {
@@ -94,12 +95,12 @@ fn place(
         _ => None,
     };
     let parent_node = parent
-        .map(|parent| place(doc, scene, parent, root, memo, all, apply, depth))
+        .map(|parent| place(doc, scene, parent, root, memo, all, depth))
         .transpose()?;
     let node = doc.push("nodes", json!({"name": name}));
     memo.insert(name, node);
 
-    geometry(doc, scene, ob, node, apply)?;
+    geometry(doc, scene, ob, node, doc.opt("export_apply", false))?;
     trs(&mut doc.root["nodes"][node], local(ob, parent)?);
     attach(doc, Some(parent_node.unwrap_or(root)), node);
 
@@ -107,7 +108,7 @@ fn place(
         && let Some(collection) = ob.opt("instance_collection")?
     {
         let mut nested = HashMap::new();
-        walk(doc, scene, collection, node, &mut nested, apply, depth + 1)?;
+        walk(doc, scene, collection, node, &mut nested, depth + 1)?;
     }
     Ok(node)
 }

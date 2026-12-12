@@ -35,6 +35,14 @@ impl Serialize for Ordered<'_> {
                         "samplers",
                         "buffers",
                     ],
+                    "KHR_materials_iridescence" => &[
+                        "iridescenceIor",
+                        "iridescenceFactor",
+                        "iridescenceTexture",
+                        "iridescenceThicknessMaximum",
+                        "iridescenceThicknessMinimum",
+                        "iridescenceThicknessTexture",
+                    ],
                     "lights" => &[
                         "color",
                         "intensity",

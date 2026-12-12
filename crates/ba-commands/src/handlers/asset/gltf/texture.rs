@@ -465,41 +465,35 @@ fn sampler(doc: &mut Doc, node: &R) -> Result<Option<usize>> {
     let nearest = interpolation == "Closest";
     let mag_filter = if nearest { 9728 } else { 9729 };
     let min_filter = if nearest { 9984 } else { 9987 };
-    let mut wrap = match node.string("extension")?.as_str() {
+    let wrap = match node.string("extension")?.as_str() {
         "EXTEND" | "CLIP" => 33071,
         "MIRROR" => 33648,
         _ => 10497,
     };
+    let mut axes = [wrap; 2];
     if let Some(vector) = node.ptr("inputs")?.named("Vector")?
         && let Some(link) = vector.links()?.first()
         && let Ok(combine) = link.ptr("from_node")
         && combine.string("type")? == "COMBXYZ"
     {
-        let axes = combine.ptr("inputs")?.items()?;
-        if axes.iter().take(2).all(|s| {
-            s.links()
-                .ok()
-                .and_then(|links| {
-                    links
-                        .first()?
-                        .ptr("from_node")
-                        .ok()?
-                        .string("operation")
-                        .ok()
-                })
-                .as_deref()
-                == Some("PINGPONG")
-        }) {
-            wrap = 33648;
+        for (axis, socket) in axes.iter_mut().zip(combine.ptr("inputs")?.items()?) {
+            if let Some(link) = socket.links()?.first()
+                && let Ok(op) = link.ptr("from_node")?.string("operation")
+            {
+                match op.as_str() {
+                    "PINGPONG" => *axis = 33648,
+                    "WRAP" => *axis = 10497,
+                    _ => {}
+                }
+            }
         }
     }
-    let mut value = json!({
-        "magFilter": mag_filter,
-        "minFilter": min_filter,
-    });
-    if wrap != 10497 {
-        value["wrapS"] = json!(wrap);
-        value["wrapT"] = json!(wrap);
+    let mut value = json!({"magFilter":mag_filter,"minFilter":min_filter});
+    if axes[0] != 10497 {
+        value["wrapS"] = json!(axes[0]);
+    }
+    if axes[1] != 10497 {
+        value["wrapT"] = json!(axes[1]);
     }
     if let Some(samplers) = doc.root.get("samplers").and_then(Value::as_array) {
         for (index, sampler) in samplers.iter().enumerate() {

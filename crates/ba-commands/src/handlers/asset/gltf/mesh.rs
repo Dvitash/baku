@@ -119,6 +119,15 @@ fn used_colors(mesh: R) -> Result<Vec<String>> {
             continue;
         };
         for node in tree.ptr("nodes")?.items()? {
+            if !matches!(node.string("type")?.as_str(), "VERTEX_COLOR" | "ATTRIBUTE")
+                || !node
+                    .ptr("outputs")?
+                    .items()?
+                    .iter()
+                    .any(|s| s.boolean("is_linked").unwrap_or(false))
+            {
+                continue;
+            }
             let name = match node.string("type")?.as_str() {
                 "VERTEX_COLOR" => node.string("layer_name")?,
                 "ATTRIBUTE" => node.string("attribute_name")?,
@@ -175,8 +184,13 @@ fn colors(doc: &Doc, mesh: R, slots: usize) -> Result<Vec<Attribute>> {
         }
     }
     if slots == 0 && !doc.opt("export_active_vertex_color_when_no_material", true) {
-        names.clear();
+        return Ok(vec![]);
     }
+    let white = names.is_empty()
+        && mode == "MATERIAL"
+        && slots > 0
+        && layers.len()? > 0
+        && doc.opt("export_all_vertex_colors", true);
     if doc.opt("export_all_vertex_colors", true) {
         for layer in layers.items()? {
             let name = layer.string("name")?;
@@ -186,6 +200,14 @@ fn colors(doc: &Doc, mesh: R, slots: usize) -> Result<Vec<Attribute>> {
         }
     }
     let mut chosen = vec![];
+    if white {
+        chosen.push(Attribute {
+            name: String::new(),
+            width: 4,
+            data: vec![1.; mesh.ptr("vertices")?.len()? * 4],
+            point: true,
+        });
+    }
     for name in names {
         if let Some(layer) = layers.named(&name)? {
             chosen.push(Attribute {

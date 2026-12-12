@@ -33,12 +33,14 @@ def main():
     env.pop('BLENDER_TEST_UPDATE', None)
     env['PYTHONDONTWRITEBYTECODE'] = '1'
     totals = Counter()
+    inventory = {}
 
     def count(name, found, passed, failed):
         if found != passed + failed or found == 0:
             raise SystemExit(f'{name}: incomplete run; see {dest}')
         print(f'{name}: found {found}, passed {passed}, failed {failed}', flush=True)
-        totals.update(found=found, passed=passed, failed=failed)
+        inventory[name] = dict(found=found, ported=found, passed=passed, failed=failed)
+        totals.update(inventory[name])
 
     # Mocha's test.js dynamically enumerates scenes, roundtrips and both output
     # formats. Keep its validator, pixel tests, epsilon and skip rules intact.
@@ -67,10 +69,11 @@ def main():
         if not match or int(match[1]) != expected or bool(result.returncode) != (int(match[2]) != expected):
             raise SystemExit(f'Incomplete Blender suite: {log}')
         count('Blender ' + kind, expected, int(match[2]), expected - int(match[2]))
-        for case in re.findall(r'^FAILED (\S+)$', text, re.M):
+        for case in re.findall(r'^FAILED ([^\s(]+)$', text, re.M):
             print('FAIL', case)
-    (dest / 'summary.json').write_text(json.dumps(totals, indent=2) + '\n')
-    count('Total', **totals)
+    inventory['total'] = totals
+    (dest / 'summary.json').write_text(json.dumps(inventory, indent=2) + '\n')
+    print('Total: {found} found, {ported} ported, {passed} passed, {failed} failed'.format(**totals))
     return int(bool(totals['failed']))
 
 

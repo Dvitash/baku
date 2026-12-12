@@ -329,6 +329,11 @@ fn gather(
     instances::expand(&mut doc, scene, &objects)?;
     if request.export_animations.unwrap_or(true) {
         animation::write(&mut doc, engine, scene, &objects, request.frame_range)?;
+        if doc.opt("export_pointer_animation", false)
+            && doc.setting("export_animation_mode", "ACTIONS") == "SCENE"
+        {
+            material::animate(&mut doc, engine, scene)?;
+        }
     }
     if !request.objects.is_empty() {
         names.clone_from(&request.objects);

@@ -158,14 +158,14 @@ pub(super) fn write(
     }
 
     let options = Options::read(doc);
-    if options.animation_mode != "ACTIONS" {
+    if !matches!(options.animation_mode.as_str(), "ACTIONS" | "BROADCAST") {
         doc.warnings.push(format!(
             "animation mode '{}' is not supported; exporting actions instead",
             options.animation_mode
         ));
     }
 
-    let _restore = Restore(saved);
+    let restore = Restore(saved);
     let fps = frames_per_second(scene);
     let bounds = range.or_else(|| options.frame_range.then(|| scene_bounds(scene)));
     let mut reference = None;
@@ -190,14 +190,31 @@ pub(super) fn write(
             ));
             continue;
         }
-        let skinned = doc
-            .root
-            .get("nodes")
-            .and_then(|nodes| nodes.get(object.node))
-            .and_then(|node| node.get("skin"))
-            .is_some();
-        let bone = bone_parent(object, objects)?;
-        let channels = sample(engine, object, &plan, range, fps, bone, skinned, &options)?;
+        if plan.target == Target::Object && doc.root["nodes"][object.node].get("skin").is_some() {
+            continue;
+        }
+        let reset = plan.target == Target::Shape
+            && doc.opt("export_morph_reset_sk_data", true)
+            && !restore
+                .0
+                .iter()
+                .any(|s| s.data.0 == plan.data.0 && s.action.is_some_and(|a| a.0 == plan.action.0));
+        let driven = if plan.target == Target::Object && !object.joints.is_empty() {
+            driven_shapes(object, objects)?
+        } else {
+            Vec::new()
+        };
+        let sampling = Sampling {
+            object,
+            plan: &plan,
+            range,
+            fps,
+            options: &options,
+            reset,
+            driven,
+            bone: bone_parent(object, objects)?,
+        };
+        let channels = sample(engine, sampling)?;
         if channels.is_empty() {
             continue;
         }
@@ -221,12 +238,6 @@ pub(super) fn write(
     }
 
     clips.retain(|clip| !clip.channels.is_empty());
-    clips.sort_by(|a, b| {
-        a.name
-            .to_lowercase()
-            .cmp(&b.name.to_lowercase())
-            .then_with(|| a.name.cmp(&b.name))
-    });
     for clip in clips {
         push_animation(doc, clip)?;
     }
@@ -251,6 +262,7 @@ struct Channel {
 
 /// The export options that affect sampling, with the add-on's defaults.
 struct Options {
+    force_sampling: bool,
     frame_range: bool,
     step: i64,
     negative: String,
@@ -276,6 +288,7 @@ impl Options {
             "LINEAR"
         };
         Self {
+            force_sampling: doc.opt("export_force_sampling", true),
             frame_range: doc.opt("export_frame_range", false),
             step,
             negative: doc.setting("export_negative_frame", "SLIDE"),
@@ -315,6 +328,9 @@ impl Range {
 /// Collects the actions of every object, remembering state to restore.
 type Plans = Vec<(usize, Plan)>;
 fn collect_plans(doc: &mut Doc, objects: &[Object]) -> Result<(Plans, Vec<Saved>)> {
+    if doc.setting("export_animation_mode", "ACTIONS") == "BROADCAST" {
+        return broadcast(objects);
+    }
     let armatures: Vec<usize> = objects
         .iter()
         .enumerate()
@@ -375,6 +391,64 @@ fn collect_plans(doc: &mut Doc, objects: &[Object]) -> Result<(Plans, Vec<Saved>
                 &mut seen,
                 &mut actions,
             )?;
+        }
+    }
+    Ok((plans, saved))
+}
+
+// Like Blender, a broadcast only targets data blocks which already own
+// animation data. Each additional compatible slot becomes a separate clip.
+fn broadcast(objects: &[Object]) -> Result<(Plans, Vec<Saved>)> {
+    let actions = R::data()?.ptr("actions")?.items()?;
+    let mut plans = vec![];
+    let mut saved = vec![];
+    for (index, object) in objects.iter().enumerate() {
+        let kind = object.ob.string("type")?;
+        if !matches!(kind.as_str(), "MESH" | "ARMATURE") {
+            continue;
+        }
+        let obj = object.ob.opt("animation_data")?;
+        let shape = if object.morphs.is_empty() {
+            None
+        } else {
+            shape_animation(object.ob)?
+        };
+        for owner in [obj, shape].into_iter().flatten() {
+            saved.push(Saved::capture(owner));
+        }
+        for &action in &actions {
+            let mut seen = HashSet::new();
+            for slot in action.ptr("slots")?.items()? {
+                let (data, target) = match slot.string("target_id_type")?.as_str() {
+                    "OBJECT" if obj.is_some() => {
+                        let armature = fcurves(action, Some(slot)).is_some_and(|curves| {
+                            curves.iter().any(|c| c.path.starts_with("pose.bones"))
+                        });
+                        if armature != (kind == "ARMATURE") {
+                            continue;
+                        }
+                        (obj, Target::Object)
+                    }
+                    "KEY" => (shape, Target::Shape),
+                    _ => continue,
+                };
+                let Some(data) = data else { continue };
+                let mut name = format!("{}-{}", object.name, action.string("name")?);
+                if !seen.insert(target.key()) {
+                    name.push('-');
+                    name.push_str(&identifier(Some(slot)));
+                }
+                plans.push((
+                    index,
+                    Plan {
+                        data,
+                        action,
+                        slot: Some(slot),
+                        target,
+                        name,
+                    },
+                ));
+            }
         }
     }
     Ok((plans, saved))
@@ -606,7 +680,7 @@ fn scene_bounds(scene: R) -> (i64, i64) {
     )
 }
 
-fn frames_per_second(scene: R) -> f32 {
+pub(super) fn frames_per_second(scene: R) -> f32 {
     let (fps, base) = match scene.ptr("render") {
         Ok(render) => (
             render.int("fps").unwrap_or(24),
@@ -622,21 +696,51 @@ fn frames_per_second(scene: R) -> f32 {
     (fps.max(1) as f32) / base
 }
 
-/// Samples one action for one object.
-fn sample(
-    engine: &BlenderEngine,
-    object: &Object,
-    plan: &Plan,
+/// Weight drivers tied to an armature belong to its clip. Read their evaluated
+/// values at the same frames so they share the armature's time accessor.
+fn driven_shapes<'a>(armature: &Object, objects: &'a [Object]) -> Result<Vec<&'a Object>> {
+    let mut result = vec![];
+    for mesh in objects.iter().filter(|o| !o.morphs.is_empty()) {
+        let Some(data) = shape_animation(mesh.ob)? else {
+            continue;
+        };
+        let mut driven = false;
+        for fcurve in children(data, "drivers") {
+            for variable in children(fcurve.ptr("driver")?, "variables") {
+                for target in children(variable, "targets") {
+                    driven |= target.opt("id")?.is_some_and(|id| id.0 == armature.ob.0);
+                }
+            }
+        }
+        if driven {
+            result.push(mesh);
+        }
+    }
+    Ok(result)
+}
+
+struct Sampling<'a> {
+    object: &'a Object,
+    plan: &'a Plan,
     range: Range,
     fps: f32,
     bone: Option<(R, String)>,
-    skinned: bool,
-    options: &Options,
-) -> Result<Vec<Channel>> {
-    // A skinned mesh's node transform is ignored by glTF and the exported node is identity.
-    if plan.target == Target::Object && skinned {
-        return Ok(Vec::new());
-    }
+    driven: Vec<&'a Object>,
+    options: &'a Options,
+    reset: bool,
+}
+
+fn sample(engine: &BlenderEngine, sampling: Sampling<'_>) -> Result<Vec<Channel>> {
+    let Sampling {
+        object,
+        plan,
+        range,
+        fps,
+        bone,
+        driven,
+        options,
+        reset,
+    } = sampling;
     // An object bone-parented inside the armature is expressed against the animated pose at
     // every frame, exactly as the add-on's `object_caching` parent matrix does.
     let bone_pose = match bone {
@@ -645,10 +749,16 @@ fn sample(
     };
     let mut builder = Builder::new();
     let curves = fcurves(plan.action, plan.slot).unwrap_or_default();
+    if !options.force_sampling
+        && let Some(channel) = direct_channel(object, plan, &curves, range, fps)?
+    {
+        return Ok(vec![channel]);
+    }
     let flags = match plan.target {
         Target::Object => object_flags(&curves),
         Target::Shape => Flags::default(),
     };
+    let keep_object = options.keep_object && object.joints.is_empty();
     let morph_steps = key_steps(&curves);
     let pose = match plan.target {
         Target::Object if !object.joints.is_empty() => Some(Pose::new(object, &curves)?),
@@ -672,7 +782,11 @@ fn sample(
                     builder.add(
                         object.node,
                         Path::Weights,
-                        &[key.num("value")?],
+                        &[if reset && !morph_steps.contains_key(&name) {
+                            0.
+                        } else {
+                            key.num("value")?
+                        }],
                         Animated::new(true, step, true),
                     );
                 }
@@ -687,23 +801,33 @@ fn sample(
                     object.node,
                     Path::Translation,
                     &translation.to_array(),
-                    flags.translation.keep(options),
+                    flags.translation.keep(keep_object),
                 );
                 builder.add(
                     object.node,
                     Path::Rotation,
                     &rotation.to_array(),
-                    flags.rotation.keep(options),
+                    flags.rotation.keep(keep_object),
                 );
                 builder.add(
                     object.node,
                     Path::Scale,
                     &scale.to_array(),
-                    flags.scale.keep(options),
+                    flags.scale.keep(keep_object),
                 );
                 if let Some(pose) = &pose {
                     pose.sample(object, &mut builder, options)?;
                 }
+            }
+        }
+        for mesh in &driven {
+            for key in &mesh.morphs {
+                builder.add(
+                    mesh.node,
+                    Path::Weights,
+                    &[key.num("value")?],
+                    Animated::new(true, false, true),
+                );
             }
         }
         frame += range.step;
@@ -752,8 +876,8 @@ impl Animated {
     }
 
     /// Objects keep unkeyed channels only with `export_optimize_animation_keep_anim_object`.
-    fn keep(self, options: &Options) -> Self {
-        Self::new(self.animated, self.step, options.keep_object)
+    fn keep(self, keep: bool) -> Self {
+        Self::new(self.animated, self.step, keep)
     }
 
     /// Bones keep unkeyed channels with `export_optimize_animation_keep_anim_armature`.
@@ -799,6 +923,7 @@ fn object_flags(curves: &[Curve]) -> Flags {
 
 /// One fcurve's data path and whether its first key is constant interpolation.
 struct Curve {
+    handle: R,
     path: String,
     step: bool,
 }
@@ -840,19 +965,161 @@ fn fcurves(action: R, slot: Option<R>) -> Option<Vec<Curve>> {
 fn collect_curves(collection: R, curves: &mut Vec<Curve>) -> Option<()> {
     for curve in collection.items().ok()? {
         let path = curve.string("data_path").ok()?;
-        let step = curve
-            .ptr("keyframe_points")
-            .ok()
-            .and_then(|points| points.items().ok())
-            .and_then(|points| {
-                points
-                    .first()
-                    .and_then(|key| key.string("interpolation").ok())
-            })
-            .is_some_and(|interpolation| interpolation == "CONSTANT");
-        curves.push(Curve { path, step });
+        let points = curve.ptr("keyframe_points").ok()?;
+        let times = points
+            .floats("co", 2)
+            .ok()?
+            .into_iter()
+            .step_by(2)
+            .collect::<Vec<_>>();
+        let step = times.len() > 1
+            && points
+                .items()
+                .ok()?
+                .iter()
+                .all(|k| k.string("interpolation").is_ok_and(|s| s == "CONSTANT"));
+        curves.push(Curve {
+            handle: curve,
+            path,
+            step,
+        });
+    }
+    // Inconsistent time grids across the components require baking, even
+    // for constant interpolation. Baked samples use the configured fallback.
+    for i in 0..curves.len() {
+        if !curves[i].step {
+            continue;
+        }
+        let times = |c: &Curve| -> Option<Vec<f32>> {
+            Some(
+                c.handle
+                    .ptr("keyframe_points")
+                    .ok()?
+                    .floats("co", 2)
+                    .ok()?
+                    .into_iter()
+                    .step_by(2)
+                    .collect(),
+            )
+        };
+        if curves
+            .iter()
+            .any(|c| c.path == curves[i].path && (!c.step || times(c) != times(&curves[i])))
+        {
+            curves[i].step = false;
+        }
     }
     Some(())
+}
+
+/// For unparented location curves and shape weights with a common key grid,
+/// glTF can retain the original Bezier keys. Convert handle slopes from
+/// value/frame to value/second and interleave in-tangent, value, out-tangent.
+fn direct_channel(
+    object: &Object,
+    plan: &Plan,
+    curves: &[Curve],
+    range: Range,
+    fps: f32,
+) -> Result<Option<Channel>> {
+    let path = match plan.target {
+        Target::Shape => Path::Weights,
+        Target::Object
+            if object.parent.is_none()
+                && object.ob.ptr("constraints")?.len()? == 0
+                && curves.iter().all(|c| c.path == "location") =>
+        {
+            Path::Translation
+        }
+        _ => return Ok(None),
+    };
+    let width = if path == Path::Weights {
+        object.morphs.len()
+    } else {
+        3
+    };
+    let mut keys = vec![];
+    let mut frames = vec![];
+    for curve in curves {
+        let component = if path == Path::Weights {
+            let Some(index) = object.morphs.iter().position(|k| {
+                k.string("name")
+                    .is_ok_and(|n| curve.path == format!("key_blocks[\"{n}\"].value"))
+            }) else {
+                return Ok(None);
+            };
+            index
+        } else {
+            curve.handle.int("array_index")? as usize
+        };
+        if component >= width || curve.handle.ptr("modifiers")?.len()? != 0 {
+            return Ok(None);
+        }
+        let mut samples = vec![];
+        let mut times = vec![];
+        for key in curve.handle.ptr("keyframe_points")?.items()? {
+            let co = key.array("co")?;
+            if co[0] < range.start as f32 || co[0] > range.end as f32 {
+                continue;
+            }
+            if key.string("interpolation")? != "BEZIER" {
+                return Ok(None);
+            }
+            let slope = |v: Vec<f32>| {
+                if v[0] == co[0] {
+                    0.
+                } else {
+                    fps * (v[1] - co[1]) / (v[0] - co[0])
+                }
+            };
+            times.push((co[0] - range.offset as f32) / fps);
+            samples.push([
+                slope(key.array("handle_left")?),
+                co[1],
+                slope(key.array("handle_right")?),
+            ]);
+        }
+        if times.len() < 2 || (!frames.is_empty() && frames != times) {
+            return Ok(None);
+        }
+        frames = times;
+        keys.push((component, samples));
+    }
+    if frames.is_empty() {
+        return Ok(None);
+    }
+    let mut values = Vec::new();
+    for time in 0..frames.len() {
+        for part in 0..3 {
+            let mut row = if part == 1 {
+                match path {
+                    Path::Translation => object.ob.array("location")?,
+                    _ => object
+                        .morphs
+                        .iter()
+                        .map(|k| k.num("value"))
+                        .collect::<Result<Vec<_>>>()?,
+                }
+            } else {
+                vec![0.; width]
+            };
+            for (component, samples) in &keys {
+                row[*component] = samples[time][part];
+            }
+            if path == Path::Translation {
+                row.swap(1, 2);
+                row[2] = -row[2];
+            }
+            values.extend(row);
+        }
+    }
+    Ok(Some(Channel {
+        node: object.node,
+        path,
+        times: frames,
+        values,
+        interpolation: "CUBICSPLINE",
+    }))
 }
 
 /// First-key STEP state per shape key, from `key_blocks["Name"].value` curves.

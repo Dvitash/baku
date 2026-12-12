@@ -65,7 +65,7 @@ fn gather(doc: &mut Doc, mat: R, name: &str) -> Result<Value> {
     let mut pbr = Map::new();
     let metallic_roughness = match principled {
         Some(p) => {
-            base_color(doc, p, &alpha, &mut pbr)?;
+            base_color(doc, p, tree, &alpha, &mut pbr)?;
             metal_rough(doc, p, tree, &mut pbr)?
         }
         None => {
@@ -442,13 +442,29 @@ fn alpha_info(socket: Option<R>) -> Alpha {
         return Alpha {
             mode: AlphaMode::Mask,
             cutoff,
-            factor: scalar_of(socket).unwrap_or(1.0),
+            factor: scalar_of(socket)
+                .or_else(|| {
+                    let compare = trace_back(input_at(trace_back(socket)?.node, 1)?)?.node;
+                    scalar_of(input_at(compare, 0)?)
+                })
+                .unwrap_or(1.0),
         };
     }
+    let factor = scalar_of(socket);
+    let mode = match factor {
+        Some(0.) => AlphaMode::Mask,
+        Some(1.)
+            if find_texture(socket).is_some()
+                && trace_back(socket).is_some_and(|f| node_kind(f.node) == "ShaderNodeMath") =>
+        {
+            AlphaMode::Opaque
+        }
+        _ => AlphaMode::Blend,
+    };
     Alpha {
-        mode: AlphaMode::Blend,
+        mode,
         cutoff: 0.5,
-        factor: scalar_of(socket).unwrap_or(1.0),
+        factor: factor.unwrap_or(1.),
     }
 }
 
@@ -485,11 +501,58 @@ fn alpha_cutoff(socket: R) -> Option<f32> {
 fn base_color(
     doc: &mut Doc,
     principled: R,
+    tree: Option<R>,
     alpha: &Alpha,
     pbr: &mut Map<String, Value>,
 ) -> Result<()> {
     let base = input(principled, "Base Color").or_else(|| input(principled, "BaseColor"));
     let alpha_socket = input(principled, "Alpha");
+    // A shader inside a node group can take its color from the group's
+    // outside input, not from the Group Input node's output default.
+    let base = base.map(|s| {
+        let Some(tree) = tree else { return s };
+        let mut pending = vec![s];
+        let mut external = false;
+        let mut seen = HashSet::new();
+        while let Some(socket) = pending.pop() {
+            if !seen.insert(socket.0.to_bits()) {
+                continue;
+            }
+            let Some(node) = socket
+                .links()
+                .ok()
+                .and_then(|links| links.first()?.ptr("from_node").ok())
+            else {
+                continue;
+            };
+            if node_kind(node) == "NodeGroupInput" {
+                external = socket
+                    .links()
+                    .ok()
+                    .and_then(|links| links.first()?.ptr("from_socket").ok()?.string("name").ok())
+                    .as_deref()
+                    == Some("Base Color");
+                if external {
+                    break;
+                }
+            } else {
+                pending.extend(
+                    sockets(node, "inputs")
+                        .into_iter()
+                        .filter(|s| is_linked(*s)),
+                );
+            }
+        }
+        if !external {
+            return s;
+        }
+        active_output(tree)
+            .and_then(|out| input(out, "Surface"))
+            .and_then(|surface| surface.links().ok())
+            .and_then(|links| links.first()?.ptr("from_node").ok())
+            .and_then(|group| input(group, "Base Color"))
+            .unwrap_or(s)
+    });
     let base_texture = base.and_then(find_texture);
     let alpha_texture = alpha_socket.and_then(find_texture);
     let texture = match (base_texture, alpha_texture) {
@@ -753,7 +816,9 @@ fn material_extensions(
         return Ok(());
     };
     transmission(doc, principled, extensions)?;
-    volume(doc, tree, extensions)?;
+    if extensions.contains_key("KHR_materials_transmission") {
+        volume(doc, tree, extensions)?;
+    }
     clearcoat(doc, principled, extensions)?;
     sheen(doc, principled, extensions)?;
     specular(doc, principled, extensions)?;
@@ -772,7 +837,9 @@ fn unlit_surface(tree: R) -> Option<R> {
         return input(feed.node, "Color");
     }
     if node_kind(feed.node) == "ShaderNodeMixShader"
-        && find_back(surface, "ShaderNodeLightPath").is_some()
+        && sockets(tree, "nodes")
+            .iter()
+            .any(|n| node_kind(*n) == "ShaderNodeLightPath")
         && let Some(emission) = find_shader(surface, "ShaderNodeEmission")
     {
         return input(emission, "Color");
@@ -795,10 +862,24 @@ fn unlit(doc: &mut Doc, mat: R, name: &str, surface: R) -> Result<Value> {
     let color = color_of(surface)
         .unwrap_or([1.0, 1.0, 1.0])
         .map(|channel| channel.clamp(0.0, 1.0));
-    if color != [1.0, 1.0, 1.0] {
+    let alpha = mat
+        .opt("node_tree")?
+        .and_then(active_output)
+        .and_then(|n| input(n, "Surface"))
+        .and_then(trace_back)
+        .and_then(|f| {
+            (node_kind(f.node) == "ShaderNodeMixShader")
+                .then(|| const_input(f.node, 0))
+                .flatten()
+        })
+        .unwrap_or(1.);
+    if alpha < 1. {
+        out.insert("alphaMode".into(), json!("BLEND"));
+    }
+    if color != [1., 1., 1.] || alpha != 1. {
         pbr.insert(
             "baseColorFactor".into(),
-            json!([color[0], color[1], color[2], 1.0]),
+            json!([color[0], color[1], color[2], alpha]),
         );
     }
     out.insert("pbrMetallicRoughness".into(), Value::Object(pbr));
@@ -923,7 +1004,22 @@ fn anisotropy(doc: &mut Doc, principled: R, extensions: &mut Map<String, Value>)
     {
         extension.insert("anisotropyStrength".into(), json!(value));
     }
-    if let Some(value) = scalar_of(rotation) {
+    let turns = scalar_of(rotation).or_else(|| {
+        let divide = trace_back(rotation)?.node;
+        if divide.string("operation").ok()? != "DIVIDE" {
+            return None;
+        }
+        let divisor = const_input(divide, 1)?;
+        if divisor == 0. {
+            return None;
+        }
+        let add = trace_back(input_at(divide, 0)?)?.node;
+        if add.string("operation").ok()? != "ADD" {
+            return None;
+        }
+        Some(const_input(add, 0).or_else(|| const_input(add, 1))? / divisor)
+    });
+    if let Some(value) = turns {
         let angle = value * std::f32::consts::TAU;
         if angle != 0.0 {
             extension.insert("anisotropyRotation".into(), json!(angle));
@@ -982,7 +1078,17 @@ fn iridescence(
             extension.insert("iridescenceTexture".into(), info);
         }
     }
-    let maximum = scalar_of(thickness).unwrap_or(400.0);
+    let maximum = scalar_of(thickness)
+        .or_else(|| {
+            let mix = trace_back(thickness)?.node;
+            if node_kind(mix) != "ShaderNodeMix" {
+                return None;
+            }
+            input_id(mix, "B_Float")
+                .or_else(|| input_at(mix, 3))
+                .and_then(scalar_of)
+        })
+        .unwrap_or(400.0);
     if (maximum - 400.0).abs() > 0.0001 {
         extension.insert("iridescenceThicknessMaximum".into(), json!(maximum));
     }
@@ -1134,7 +1240,7 @@ fn sheen(doc: &mut Doc, principled: R, extensions: &mut Map<String, Value>) -> R
     let mut extension = Map::new();
     if let Some(tint) = input(principled, "Sheen Tint") {
         let color = color_of(tint).unwrap_or([1.0, 1.0, 1.0]);
-        if color != [1.0, 1.0, 1.0] {
+        if color != [0.0; 3] {
             extension.insert(
                 "sheenColorFactor".into(),
                 json!([color[0], color[1], color[2]]),
@@ -1153,7 +1259,9 @@ fn sheen(doc: &mut Doc, principled: R, extensions: &mut Map<String, Value>) -> R
         {
             extension.insert("sheenRoughnessFactor".into(), json!(value));
         }
-        if let Some(node) = find_texture(roughness) {
+        if scalar_of(roughness) != Some(0.)
+            && let Some(node) = find_texture(roughness)
+        {
             let info = texture::write(doc, node, "orm")?;
             if !info.is_null() {
                 extension.insert("sheenRoughnessTexture".into(), info);
@@ -1248,4 +1356,120 @@ fn ior(doc: &mut Doc, principled: R, name: &str, extensions: &mut Map<String, Va
 fn add_extension(doc: &mut Doc, extensions: &mut Map<String, Value>, name: &str, value: Value) {
     doc.extension(name);
     extensions.insert(name.to_string(), value);
+}
+
+/// Scene-mode keying of material factors is data animation, not a transform
+/// of the mesh object. Sample the evaluated inputs and omit constant tracks.
+pub(super) fn animate(doc: &mut Doc, engine: &blender_sys::BlenderEngine, scene: R) -> Result<()> {
+    struct Data {
+        id: usize,
+        color: Option<R>,
+        alpha: Option<R>,
+        dispersion: Option<R>,
+        rgba: Vec<f32>,
+        values: Vec<f32>,
+    }
+    let Some(materials) = doc.root.get("materials").and_then(Value::as_array) else {
+        return Ok(());
+    };
+    let mut tracks = vec![];
+    let data = R::data()?.ptr("materials")?;
+    for (id, material) in materials.iter().enumerate() {
+        let Some(name) = material["name"].as_str() else {
+            continue;
+        };
+        let Some(mat) = data.named(name)? else {
+            continue;
+        };
+        let Some(tree) = mat.opt("node_tree")? else {
+            continue;
+        };
+        if tree.opt("animation_data")?.is_none() {
+            continue;
+        }
+        let Some(p) = surface_shaders(tree).0 else {
+            continue;
+        };
+        tracks.push(Data {
+            id,
+            color: input(p, "Base Color"),
+            alpha: input(p, "Alpha"),
+            dispersion: if material["extensions"]["KHR_materials_dispersion"].is_object() {
+                gltf_socket(tree, "Dispersion")
+            } else {
+                None
+            },
+            rgba: vec![],
+            values: vec![],
+        });
+    }
+    if tracks.is_empty() {
+        return Ok(());
+    }
+    let start = scene.int("frame_start")?;
+    let end = scene.int("frame_end")?;
+    let step = doc
+        .setting("export_frame_step", "1")
+        .parse()
+        .unwrap_or(1usize)
+        .clamp(1, 120);
+    let fps = super::animation::frames_per_second(scene);
+    let mut times = vec![];
+    for frame in (start..=end).step_by(step) {
+        engine.scene_set_frame(frame).map_err(|e| e.message)?;
+        times.push((frame - start.min(0)) as f32 / fps);
+        for t in &mut tracks {
+            let color = t.color.and_then(color_of).unwrap_or([1.; 3]);
+            t.rgba.extend(color);
+            t.rgba.push(t.alpha.and_then(scalar_of).unwrap_or(1.));
+            if let Some(socket) = t.dispersion {
+                t.values.push(socket.num("default_value")?);
+            }
+        }
+    }
+    let mut samplers = vec![];
+    let mut channels = vec![];
+    let mut input = None;
+    for t in tracks {
+        for (kind, field, width, values) in [
+            ("VEC4", "pbrMetallicRoughness/baseColorFactor", 4, t.rgba),
+            (
+                "SCALAR",
+                "extensions/KHR_materials_dispersion/dispersion",
+                1,
+                t.values,
+            ),
+        ] {
+            if values.is_empty()
+                || values
+                    .chunks_exact(width)
+                    .all(|row| row == &values[..width])
+            {
+                continue;
+            }
+            if width == 4 {
+                let material = &mut doc.root["materials"][t.id];
+                if values.as_chunks::<4>().0.iter().any(|v| v[3] != values[3]) {
+                    material["alphaMode"] = json!("BLEND");
+                    material.as_object_mut().unwrap().remove("alphaCutoff");
+                }
+                material["pbrMetallicRoughness"]["baseColorFactor"] = json!(&values[..4]);
+            }
+            if input.is_none() {
+                input = Some(doc.floats("SCALAR", &times, true, false)?);
+            }
+            let output = doc.floats(kind, &values, false, false)?;
+            let pointer = format!("/materials/{}/{field}", t.id);
+            channels.push(json!({"sampler":samplers.len(),"target":{"extensions":{"KHR_animation_pointer":{"pointer":pointer}},"path":"pointer"}}));
+            samplers.push(json!({"input":input,"interpolation":"LINEAR","output":output}));
+        }
+    }
+    if !samplers.is_empty() {
+        doc.extension("KHR_animation_pointer");
+        doc.push(
+            "animations",
+            json!({"name":"Material","channels":channels,"samplers":samplers}),
+        );
+    }
+    Ok(())
 }
