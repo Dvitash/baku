@@ -32,7 +32,18 @@ pub(super) fn read(mesh: R) -> Result<Vec<Morph>> {
         return Ok(vec![]);
     };
     let base = basis.ptr("points")?.floats("co", 3)?;
-    let normals = basis.split_normals()?;
+    let round_normals = |key: R, normalize: bool| -> Result<Vec<f32>> {
+        let mut data = key.split_normals()?;
+        for v in data.as_chunks_mut::<3>().0 {
+            *v = v.map(|x| (x * 10000.).round_ties_even() / 10000.);
+            let n = glam::Vec3::from_array(*v);
+            if normalize {
+                *v = n.try_normalize().unwrap_or(glam::Vec3::Z).to_array();
+            }
+        }
+        Ok(data)
+    };
+    let normals = round_normals(*basis, true)?;
     let mut morphs = vec![];
     for &key in &blocks[1..] {
         let name = key.string("name")?;
@@ -44,7 +55,7 @@ pub(super) fn read(mesh: R) -> Result<Vec<Morph>> {
             name,
             weight: key.num("value")?,
             delta: deltas(key.ptr("points")?.floats("co", 3)?, &base)?,
-            normals: deltas(key.split_normals()?, &normals)?,
+            normals: deltas(round_normals(key, false)?, &normals)?,
         });
     }
     Ok(morphs)

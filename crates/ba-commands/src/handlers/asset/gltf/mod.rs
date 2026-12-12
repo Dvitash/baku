@@ -4,10 +4,13 @@ mod animation;
 mod camera;
 mod doc;
 mod draco;
+mod extras;
+mod instances;
 mod material;
 mod mesh;
 mod meshopt;
 mod morph;
+mod ordered;
 mod rna;
 mod skin;
 mod texture;
@@ -87,10 +90,11 @@ fn trs(node: &mut Value, m: Mat4) {
     if translation != Vec3::ZERO {
         node["translation"] = json!(translation.to_array());
     }
-    if scale != Vec3::ONE {
+    if !scale.abs_diff_eq(Vec3::ONE, 1e-6) {
         node["scale"] = json!(scale.to_array());
     }
-    if rotation != Quat::IDENTITY {
+    let rotation = if rotation.w < 0. { -rotation } else { rotation };
+    if !rotation.abs_diff_eq(Quat::IDENTITY, 1e-6) {
         node["rotation"] = json!(rotation.to_array());
     }
 }
@@ -106,7 +110,11 @@ impl Drop for Handles {
     }
 }
 
-pub(super) fn export(engine: &BlenderEngine, request: &ExportRequest) -> Result<Value> {
+pub(super) fn export(
+    engine: &BlenderEngine,
+    request: &ExportRequest,
+    settings: &Value,
+) -> Result<Value> {
     let own = !crate::handlers::script::rna_active();
     if own {
         blender_sys::rna::begin().map_err(|e| e.message)?;
@@ -116,7 +124,7 @@ pub(super) fn export(engine: &BlenderEngine, request: &ExportRequest) -> Result<
     let frame = scene.int("frame_current")?;
     let subframe = scene.num("frame_subframe")?;
     engine.scene_set_frame(0).map_err(|e| e.message)?;
-    let gathered = gather(engine, scene, request);
+    let gathered = gather(engine, scene, request, settings);
     scene.frame_set(frame, subframe)?;
     let (mut doc, names) = gathered?;
     let warnings = std::mem::take(&mut doc.warnings);
@@ -141,20 +149,82 @@ fn attach(doc: &mut Doc, parent: Option<usize>, node: usize) {
     list.as_array_mut().unwrap().push(json!(node));
 }
 
-fn gather(engine: &BlenderEngine, scene: R, request: &ExportRequest) -> Result<(Doc, Vec<String>)> {
+fn gather(
+    engine: &BlenderEngine,
+    scene: R,
+    request: &ExportRequest,
+    settings: &Value,
+) -> Result<(Doc, Vec<String>)> {
     let mut doc = Doc::new();
+    doc.settings = settings.clone();
+    doc.settings["export_apply"] = json!(request.apply_modifiers);
+    doc.settings["export_draco_mesh_compression_enable"] =
+        json!(request.compression == Compression::Draco);
     doc.root["scenes"][0]["name"] = json!(scene.string("name")?);
+    if doc.opt("export_extras", false)
+        && let Some(extras) = extras::extras(&mut doc, scene)?
+    {
+        doc.root["scenes"][0]["extras"] = extras;
+    }
     let mut objects = vec![];
     let mut names = vec![];
     let mut by_name = HashMap::new();
-    for ob in scene.ptr("objects")?.items()? {
+    let mut candidates = if doc.opt("use_active_collection", false) {
+        let c = R::context()?
+            .ptr("view_layer")?
+            .ptr("active_layer_collection")?
+            .ptr("collection")?;
+        c.ptr(if doc.opt("use_active_collection_with_nested", true) {
+            "all_objects"
+        } else {
+            "objects"
+        })?
+        .items()?
+    } else {
+        scene.ptr("objects")?.items()?
+    };
+    let mut renderable = std::collections::HashSet::new();
+    if doc.opt("use_renderable", false) {
+        instances::renderable(scene.ptr("collection")?, &mut renderable)?;
+    }
+    candidates.sort_by_cached_key(|o| o.string("name").unwrap_or_default().to_lowercase());
+    let mut bone_shapes = std::collections::HashSet::new();
+    for ob in &candidates {
+        if ob.string("type")? == "ARMATURE"
+            && let Some(pose) = ob.opt("pose")?
+        {
+            for bone in pose.ptr("bones")?.items()? {
+                if let Some(shape) = bone.opt("custom_shape")? {
+                    bone_shapes.insert(shape.0.to_bits());
+                }
+            }
+        }
+    }
+    for ob in candidates {
+        if bone_shapes.contains(&ob.0.to_bits()) && request.objects.is_empty() {
+            continue;
+        }
         let name = ob.string("name")?;
         if (!request.objects.is_empty() && !request.objects.contains(&name))
             || (request.selected_only && !ob.call_bool("select_get")?)
         {
             continue;
         }
+        let kind = ob.string("type")?;
+        if (kind == "CAMERA" && !doc.opt("export_cameras", false))
+            || (kind == "LIGHT" && !doc.opt("export_lights", false))
+            || (doc.opt("use_renderable", false)
+                && (ob.boolean("hide_render")? || !renderable.contains(&name)))
+            || (doc.opt("use_visible", false) && !ob.call_bool("visible_get")?)
+        {
+            continue;
+        }
         let node = doc.push("nodes", json!({"name":name}));
+        if doc.opt("export_extras", false)
+            && let Some(extras) = extras::extras(&mut doc, ob)?
+        {
+            doc.root["nodes"][node]["extras"] = extras;
+        }
         by_name.insert(name.clone(), objects.len());
         names.push(name.clone());
         objects.push(Object {
@@ -215,8 +285,9 @@ fn gather(engine: &BlenderEngine, scene: R, request: &ExportRequest) -> Result<(
                         }
                     }
                 }
-                let base = !request.apply_modifiers && ob.string("type")? == "MESH";
-                let keys = if base {
+                let base = (!request.apply_modifiers || modifiers.is_empty())
+                    && ob.string("type")? == "MESH";
+                let keys = if base && doc.opt("export_morph", true) {
                     morph::read(ob.ptr("data")?)?
                 } else {
                     vec![]
@@ -237,7 +308,14 @@ fn gather(engine: &BlenderEngine, scene: R, request: &ExportRequest) -> Result<(
                 } else {
                     with_mesh(ob, &modifiers, request.apply_modifiers, write)?;
                 }
-                objects[i].morphs = keys.iter().map(|k| k.key).collect();
+                if doc.opt("export_morph_animation", true) {
+                    objects[i].morphs = keys.iter().map(|k| k.key).collect();
+                }
+            }
+            "POINTCLOUD" if doc.opt("export_pointclouds", true) => {
+                if let Some(index) = mesh::pointcloud(&mut doc, ob.ptr("data")?)? {
+                    doc.root["nodes"][node]["mesh"] = json!(index);
+                }
             }
             "CAMERA" | "LIGHT" => camera::write(&mut doc, ob, node, scene)?,
             _ => {}
@@ -245,12 +323,20 @@ fn gather(engine: &BlenderEngine, scene: R, request: &ExportRequest) -> Result<(
         trs(&mut doc.root["nodes"][node], transform);
         attach(&mut doc, parent_node, node);
     }
+    if doc.opt("export_hierarchy_full_collections", false) {
+        instances::collections(&mut doc, scene, &objects)?;
+    }
+    instances::expand(&mut doc, scene, &objects)?;
     if request.export_animations.unwrap_or(true) {
         animation::write(&mut doc, engine, scene, &objects, request.frame_range)?;
     }
     if !request.objects.is_empty() {
         names.clone_from(&request.objects);
     }
+    if doc.opt("export_unused_images", false) {
+        texture::unused_images(&mut doc)?;
+    }
+    instances::postorder(&mut doc)?;
     Ok((doc, names))
 }
 

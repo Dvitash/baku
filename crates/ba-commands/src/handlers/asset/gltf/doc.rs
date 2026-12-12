@@ -12,6 +12,7 @@ use std::path::Path;
 
 use serde_json::{Map, Value, json};
 
+use super::ordered::Ordered;
 use super::{Compression, Result};
 
 const TARGET_ARRAY_BUFFER: u32 = 34_962;
@@ -25,6 +26,10 @@ const IMAGE_EXTENSIONS: [&str; 6] = ["png", "jpg", "jpeg", "webp", "ktx2", "tif"
 
 /// A glTF 2.0 document under construction.
 pub struct Doc {
+    pub uv_names: Vec<String>,
+    pub active_uv: usize,
+    pub meshes: HashMap<(u64, Vec<u64>), usize>,
+    pub settings: Value,
     /// The glTF JSON tree. `asset`, `scene` and the default scene exist from [`Doc::new`].
     pub root: Value,
     /// Human-readable problems collected by the gatherers.
@@ -33,21 +38,40 @@ pub struct Doc {
     pub materials: HashMap<String, usize>,
     /// Image key to `images` index.
     pub images: HashMap<String, usize>,
+    index_cache: HashMap<Vec<u32>, usize>,
     bin: Vec<u8>,
     image_data: BTreeMap<usize, (String, Vec<u8>)>,
 }
 
 impl Doc {
+    pub fn opt(&self, key: &str, default: bool) -> bool {
+        self.settings[key]
+            .as_bool()
+            .or_else(|| self.settings[key].as_i64().map(|i| i != 0))
+            .unwrap_or(default)
+    }
+    pub fn setting(&self, key: &str, default: &str) -> String {
+        match &self.settings[key] {
+            Value::String(s) => s.clone(),
+            Value::Number(n) => n.to_string(),
+            _ => default.into(),
+        }
+    }
     pub fn new() -> Self {
         Self {
+            uv_names: vec![],
+            active_uv: 0,
+            settings: json!({}),
             root: json!({
                 "asset": {"version": "2.0", "generator": "Baku native glTF exporter"},
                 "scene": 0,
                 "scenes": [{"nodes": []}]
             }),
             warnings: Vec::new(),
+            meshes: HashMap::new(),
             materials: HashMap::new(),
             images: HashMap::new(),
+            index_cache: HashMap::new(),
             bin: Vec::new(),
             image_data: BTreeMap::new(),
         }
@@ -148,12 +172,75 @@ impl Doc {
         self.accessor(view, COMPONENT_FLOAT, count, kind, extrema)
     }
 
+    // Match the stock shape-key writer's size decision: 170 bytes of extra
+    // JSON and a 64-byte margin. Some readers need an explicit zero sample.
+    pub fn deltas(&mut self, values: &[f32], position: bool) -> Result<usize> {
+        if !self.opt("export_try_sparse_sk", true) {
+            return self.floats("VEC3", values, position, true);
+        }
+        let rows = values.as_chunks::<3>().0;
+        let mut indices: Vec<_> = rows
+            .iter()
+            .enumerate()
+            .filter_map(|(i, v)| (*v != [0.; 3]).then_some(i))
+            .collect();
+        let zero = indices.is_empty();
+        if zero {
+            indices.push(0);
+        }
+        let (component, width) = match *indices.last().unwrap() {
+            0..=255 => (5121, 1),
+            256..=65535 => (5123, 2),
+            _ => (5125, 4),
+        };
+        let omit = zero && self.opt("export_try_omit_sparse_sk", false);
+        let sparse = indices.len() * (width + 12) + 234 < values.len() * 4;
+        if !sparse && !zero {
+            return self.floats("VEC3", values, position, true);
+        }
+        let mut accessor = json!({"componentType":5126,"count":rows.len(),"type":"VEC3"});
+        if position {
+            let mut min = [f32::INFINITY; 3];
+            let mut max = [f32::NEG_INFINITY; 3];
+            for v in rows {
+                for i in 0..3 {
+                    min[i] = min[i].min(v[i]);
+                    max[i] = max[i].max(v[i]);
+                }
+            }
+            accessor["min"] = json!(min);
+            accessor["max"] = json!(max);
+        }
+        if sparse && !omit {
+            align4(&mut self.bin);
+            let start = self.bin.len();
+            for &i in &indices {
+                self.bin
+                    .extend_from_slice(&(i as u32).to_le_bytes()[..width]);
+            }
+            let iv = append_view(&mut self.root, start, indices.len() * width, None)?;
+            align4(&mut self.bin);
+            let start = self.bin.len();
+            for &i in &indices {
+                for v in rows[i] {
+                    self.bin.extend_from_slice(&v.to_le_bytes());
+                }
+            }
+            let vv = append_view(&mut self.root, start, indices.len() * 12, None)?;
+            accessor["sparse"] = json!({"count":indices.len(),"indices":{"bufferView":iv,"componentType":component},"values":{"bufferView":vv}});
+        }
+        Ok(self.push("accessors", accessor))
+    }
+
     /// Pack triangle indices, narrowing to `UNSIGNED_SHORT` when every value fits.
     pub fn indices(&mut self, values: &[u32]) -> Result<usize> {
         if values.is_empty() {
             return Err("index accessor has no elements".to_string());
         }
         u32::try_from(values.len()).map_err(|_| "index count exceeds 2^32-1".to_string())?;
+        if let Some(&accessor) = self.index_cache.get(values) {
+            return Ok(accessor);
+        }
         let wide = values.iter().any(|&value| value >= u16::MAX as u32);
         let stride = if wide { 4 } else { 2 };
         let bytes = values
@@ -186,7 +273,11 @@ impl Doc {
         } else {
             COMPONENT_UNSIGNED_SHORT
         };
-        self.accessor(view, component, values.len(), "SCALAR", None)
+        let index = self.accessor(view, component, values.len(), "SCALAR", None)?;
+        if !self.opt("export_draco_mesh_compression_enable", false) {
+            self.index_cache.insert(values.to_vec(), index);
+        }
+        Ok(index)
     }
 
     /// Pack four joint indices per vertex as an unsigned-short `VEC4`.
@@ -244,7 +335,71 @@ impl Doc {
     /// Serialize to `path`, writing a GLB or a `.gltf` plus its sidecars.
     ///
     /// Returns the byte length of the primary file.
-    pub fn write(self, path: &Path, glb: bool, compression: Compression) -> Result<u64> {
+    fn webp(&mut self) -> Result<()> {
+        let force = self.setting("export_image_format", "AUTO") == "WEBP";
+        let add = self.opt("export_image_add_compressed_images", false)
+            && self.setting("export_compressed_images_type", "WEBP") == "WEBP";
+        let fallback = self.opt("export_compressed_images_fallback", false);
+        let mut replacements = HashMap::new();
+        let mut inputs: Vec<_> = self.images.iter().map(|(k, &i)| (i, k.clone())).collect();
+        inputs.sort_by_key(|(id, _)| *id);
+        for (id, key) in inputs {
+            let original = key
+                .split('|')
+                .nth(1)
+                .is_some_and(|p| p.to_lowercase().ends_with(".webp"));
+            if !force && !original && !add {
+                continue;
+            }
+            let rgba = image::load_from_memory(&self.image_data[&id].1)
+                .map_err(|e| e.to_string())?
+                .to_rgba8();
+            let mut data = vec![];
+            image::codecs::webp::WebPEncoder::new_lossless(&mut data)
+                .encode(
+                    &rgba,
+                    rgba.width(),
+                    rgba.height(),
+                    image::ExtendedColorType::Rgba8,
+                )
+                .map_err(|e| e.to_string())?;
+            let exclusive = force || (original && !fallback);
+            let target = if exclusive {
+                self.image_data.insert(id, ("image/webp".into(), data));
+                self.root["images"][id]["mimeType"] = json!("image/webp");
+                id
+            } else {
+                self.image(&format!("{key}|webp"), "image/webp", data)?
+            };
+            replacements.insert(id, (target, exclusive));
+        }
+        if replacements.is_empty() {
+            return Ok(());
+        }
+        self.extension("EXT_texture_webp");
+        if replacements.values().any(|v| v.1) {
+            self.push("extensionsRequired", json!("EXT_texture_webp"));
+        }
+        if let Some(textures) = self.root.get_mut("textures").and_then(Value::as_array_mut) {
+            for texture in textures {
+                if let Some(source) = texture["source"].as_u64()
+                    && let Some(&(target, exclusive)) = replacements.get(&(source as usize))
+                {
+                    texture["extensions"]["EXT_texture_webp"] = json!({"source":target});
+                    if exclusive {
+                        texture.as_object_mut().unwrap().remove("source");
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub fn write(mut self, path: &Path, glb: bool, compression: Compression) -> Result<u64> {
+        self.webp()?;
+        let khr = !glb
+            && self.setting("export_meshopt_extension", "EXT_meshopt_compression")
+                == "KHR_meshopt_compression";
         let Self {
             mut root,
             image_data,
@@ -268,12 +423,7 @@ impl Doc {
                     .as_str()
                     .unwrap_or("Image")
                     .to_owned();
-                let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("scene");
-                let file = unique_name(
-                    &format!("{}-{base}", safe_stem(stem)),
-                    image_extension(&mime)?,
-                    &mut used,
-                );
+                let file = unique_name(&base, image_extension(&mime)?, &mut used);
                 let target = path.with_file_name(&file);
                 std::fs::write(&target, &bytes)
                     .map_err(|error| format!("write {}: {error}", target.display()))?;
@@ -286,12 +436,24 @@ impl Doc {
             match compression {
                 Compression::None => {}
                 Compression::Draco => super::draco::compress(&mut root, &mut bin)?,
-                Compression::Meshopt => super::meshopt::compress(&mut root, &mut bin)?,
+                Compression::Meshopt => super::meshopt::compress(&mut root, &mut bin, khr)?,
             }
             root["buffers"][0]["byteLength"] =
                 json!(u32::try_from(bin.len()).map_err(|_| "glTF buffer exceeds 4 GiB")?);
             if !glb {
                 root["buffers"][0]["uri"] = json!(uri_escape(&bin_name(path)));
+                if khr && compression == Compression::Meshopt && root["buffers"][1].is_object() {
+                    root["buffers"].as_array_mut().unwrap().swap(0, 1);
+                    for view in root["bufferViews"].as_array_mut().unwrap() {
+                        view["buffer"] = json!(1 - view["buffer"].as_u64().unwrap());
+                        if let Some(ext) = view
+                            .get_mut("extensions")
+                            .and_then(|v| v.get_mut("KHR_meshopt_compression"))
+                        {
+                            ext["buffer"] = json!(1);
+                        }
+                    }
+                }
             }
         }
         let bin_len = bin.len();
@@ -303,7 +465,7 @@ impl Doc {
                 std::fs::write(&target, &bin)
                     .map_err(|error| format!("write {}: {error}", target.display()))?;
             }
-            let mut json = serde_json::to_vec_pretty(&root)
+            let mut json = serde_json::to_vec_pretty(&Ordered(&root, ""))
                 .map_err(|error| format!("encode glTF JSON: {error}"))?;
             json.push(b'\n');
             std::fs::write(path, &json)
@@ -375,9 +537,7 @@ fn append_view(
     let mut view = Map::new();
     view.insert("buffer".into(), Value::from(0u32));
     view.insert("byteLength".into(), Value::from(length));
-    if offset > 0 {
-        view.insert("byteOffset".into(), Value::from(offset));
-    }
+    view.insert("byteOffset".into(), Value::from(offset));
     if let Some(target) = target {
         view.insert("target".into(), Value::from(target));
     }
@@ -399,7 +559,8 @@ fn write_glb(path: &Path, root: &Value, bin: &[u8]) -> Result<u64> {
     const SPACES: [u8; 3] = [b' '; 3];
     const ZEROS: [u8; 3] = [0; 3];
 
-    let json = serde_json::to_vec(root).map_err(|error| format!("encode glTF JSON: {error}"))?;
+    let json = serde_json::to_vec(&Ordered(root, ""))
+        .map_err(|error| format!("encode glTF JSON: {error}"))?;
     let json_padding = pad4(json.len());
     let bin_padding = pad4(bin.len());
     let json_length = json.len() + json_padding;

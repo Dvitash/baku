@@ -18,17 +18,39 @@ const MAX_DEPTH: usize = 16;
 /// Writes one material into the document, cached by material name.
 pub(super) fn write(doc: &mut Doc, mat: R) -> Result<usize> {
     let name = mat.string("name")?;
-    if let Some(&index) = doc.materials.get(&name) {
+    let key = format!("{name}|{:?}|{}", doc.uv_names, doc.active_uv);
+    if let Some(&index) = doc.materials.get(&key) {
         return Ok(index);
     }
-    let value = gather(doc, mat, &name)?;
+    let mut value = gather(doc, mat, &name)?;
+    if doc.opt("export_extras", false)
+        && let Some(extras) = super::extras::extras(doc, mat)?
+    {
+        value["extras"] = extras;
+    }
     let index = doc.push("materials", value);
-    doc.materials.insert(name, index);
+    doc.materials.insert(key, index);
     Ok(index)
 }
 
 fn gather(doc: &mut Doc, mat: R, name: &str) -> Result<Value> {
+    if doc.setting("export_materials", "EXPORT") == "VIEWPORT" {
+        let rgba = mat.array("diffuse_color")?;
+        let mut material = json!({"name":name,"pbrMetallicRoughness":{"baseColorFactor":rgba,"metallicFactor":mat.num("metallic")?,"roughnessFactor":mat.num("roughness")?}});
+        if rgba[3] < 1. {
+            material["alphaMode"] = json!("BLEND");
+        }
+        if !mat.boolean("use_backface_culling")? {
+            material["doubleSided"] = json!(true);
+        }
+        return Ok(material);
+    }
     let tree = mat.opt("node_tree")?;
+    if let Some(tree) = tree
+        && let Some(surface) = unlit_surface(tree)
+    {
+        return unlit(doc, mat, name, surface);
+    }
     let (principled, emission) = match tree {
         Some(tree) => surface_shaders(tree),
         None => (None, None),
@@ -44,7 +66,7 @@ fn gather(doc: &mut Doc, mat: R, name: &str) -> Result<Value> {
     let metallic_roughness = match principled {
         Some(p) => {
             base_color(doc, p, &alpha, &mut pbr)?;
-            metal_rough(doc, p, &mut pbr)?
+            metal_rough(doc, p, tree, &mut pbr)?
         }
         None => {
             if emission.is_some() {
@@ -74,7 +96,7 @@ fn gather(doc: &mut Doc, mat: R, name: &str) -> Result<Value> {
             json!({ "emissiveStrength": strength }),
         );
     }
-    material_extensions(doc, principled, name, &mut extensions)?;
+    material_extensions(doc, principled, tree, name, &mut extensions)?;
     if !extensions.is_empty() {
         out.insert("extensions".into(), Value::Object(extensions));
     }
@@ -92,26 +114,24 @@ fn gather(doc: &mut Doc, mat: R, name: &str) -> Result<Value> {
     Ok(Value::Object(out))
 }
 
-fn surface_shaders(tree: R) -> (Option<R>, Option<R>) {
+fn active_output(tree: R) -> Option<R> {
     let nodes = sockets(tree, "nodes");
-    let mut output = None;
-    let mut first_output = None;
-    for node in &nodes {
-        if node_kind(*node) != "ShaderNodeOutputMaterial" {
+    let mut first = None;
+    for node in nodes {
+        if node_kind(node) != "ShaderNodeOutputMaterial" {
             continue;
         }
         if node.boolean("is_active_output").unwrap_or(false) {
-            output = Some(*node);
-            break;
+            return Some(node);
         }
-        if first_output.is_none() {
-            first_output = Some(*node);
-        }
+        first.get_or_insert(node);
     }
+    first
+}
 
-    let surface = output
-        .or(first_output)
-        .and_then(|node| input(node, "Surface"));
+fn surface_shaders(tree: R) -> (Option<R>, Option<R>) {
+    let nodes = sockets(tree, "nodes");
+    let surface = active_output(tree).and_then(|node| input(node, "Surface"));
     let principled = surface.and_then(|socket| find_shader(socket, "ShaderNodeBsdfPrincipled"));
     let emission = surface.and_then(|socket| find_shader(socket, "ShaderNodeEmission"));
     if principled.is_some() || emission.is_some() || surface.is_some() {
@@ -344,6 +364,7 @@ fn color_at(socket: R, depth: usize) -> Option<[f32; 3]> {
     let feed = trace_back(socket)?;
     match node_kind(feed.node).as_str() {
         "ShaderNodeRGB" => default_color(feed.socket),
+        "ShaderNodeAmbientOcclusion" => color_at(input(feed.node, "Color")?, depth + 1),
         "ShaderNodeValue" => feed
             .socket
             .num("default_value")
@@ -355,8 +376,8 @@ fn color_at(socket: R, depth: usize) -> Option<[f32; 3]> {
             {
                 return None;
             }
-            let a = input_id(feed.node, "A_Color")?;
-            let b = input_id(feed.node, "B_Color")?;
+            let a = input_id(feed.node, "A_Color").or_else(|| input_at(feed.node, 6))?;
+            let b = input_id(feed.node, "B_Color").or_else(|| input_at(feed.node, 7))?;
             color_at(a, depth + 1).or_else(|| color_at(b, depth + 1))
         }
         "ShaderNodeMixRGB" => {
@@ -452,8 +473,8 @@ fn alpha_cutoff(socket: R) -> Option<f32> {
                 return None;
             }
             match inner.node.string("operation").ok()?.as_str() {
-                "LESS_THAN" => const_input(inner.node, 0),
-                "GREATER_THAN" => const_input(inner.node, 1),
+                "LESS_THAN" => const_input(inner.node, 1),
+                "GREATER_THAN" => const_input(inner.node, 0),
                 _ => None,
             }
         }
@@ -500,6 +521,7 @@ fn base_color(
 fn metal_rough(
     doc: &mut Doc,
     principled: R,
+    tree: Option<R>,
     pbr: &mut Map<String, Value>,
 ) -> Result<Option<(R, Value)>> {
     let metallic_socket = input(principled, "Metallic");
@@ -509,16 +531,43 @@ fn metal_rough(
     let metallic_texture = metallic_socket.and_then(find_texture);
     let roughness_texture = roughness_socket.and_then(find_texture);
 
-    let texture = match (metallic_texture, roughness_texture) {
-        (Some(metal), Some(rough)) if !same_image(metal, rough) => {
-            Some((rough, texture::combine(doc, rough, metal, false)?))
+    let occlusion = tree
+        .and_then(|tree| gltf_socket(tree, "Occlusion"))
+        .and_then(find_texture);
+    let mut combined = None;
+    if let Some(occlusion) = occlusion
+        && (metallic_texture.is_some() || roughness_texture.is_some())
+        && [metallic_texture, roughness_texture]
+            .into_iter()
+            .flatten()
+            .all(|t| !same_image(t, occlusion))
+    {
+        let mut slots = vec![(occlusion, 0, 0)];
+        if let Some(rough) = roughness_texture {
+            slots.push((rough, 1, 1));
         }
-        (Some(metal), Some(_)) => Some((metal, texture::write(doc, metal, "orm")?)),
-        (Some(metal), None) => Some((metal, texture::write(doc, metal, "metallic")?)),
-        (None, Some(rough)) => Some((rough, texture::write(doc, rough, "roughness")?)),
-        _ => None,
+        if let Some(metal) = metallic_texture {
+            slots.push((metal, 0, 2));
+        }
+        let value = texture::maps(doc, &slots)?;
+        if !value.is_null() {
+            combined = Some((occlusion, value));
+        }
     }
-    .filter(|(_, info)| !info.is_null());
+    let texture = if combined.is_some() {
+        combined
+    } else {
+        match (metallic_texture, roughness_texture) {
+            (Some(metal), Some(rough)) if !same_image(metal, rough) => {
+                Some((rough, texture::combine(doc, rough, metal, false)?))
+            }
+            (Some(metal), Some(_)) => Some((metal, texture::write(doc, metal, "orm")?)),
+            (Some(metal), None) => Some((metal, texture::write(doc, metal, "metallic")?)),
+            (None, Some(rough)) => Some((rough, texture::write(doc, rough, "roughness")?)),
+            _ => None,
+        }
+        .filter(|(_, info)| !info.is_null())
+    };
     if let Some((_, value)) = &texture {
         pbr.insert("metallicRoughnessTexture".into(), value.clone());
     }
@@ -598,24 +647,32 @@ fn occlusion_texture(
     metallic_roughness: Option<&(R, Value)>,
     out: &mut Map<String, Value>,
 ) -> Result<()> {
-    let Some(socket) = gltf_occlusion(tree) else {
+    let Some(socket) = gltf_socket(tree, "Occlusion") else {
         return Ok(());
     };
     let Some(node) = find_texture(socket) else {
         return Ok(());
     };
-    let info = match metallic_roughness {
-        Some((used, info)) if same_image(*used, node) => info.clone(),
+    let mut info = match metallic_roughness {
+        Some((used, info)) if used.0 == node.0 => info.clone(),
         _ => texture::write(doc, node, "orm")?,
     };
     if !info.is_null() {
+        if let Some(feed) = trace_back(socket)
+            && node_kind(feed.node) == "ShaderNodeMix"
+            && let Some(factor) = input_at(feed.node, 0).and_then(scalar_of)
+            && factor != 1.
+        {
+            info["strength"] = json!(factor);
+        }
         out.insert("occlusionTexture".into(), info);
     }
     Ok(())
 }
 
-/// The Occlusion input of the glTF Material Output settings node group.
-fn gltf_occlusion(tree: R) -> Option<R> {
+/// An input of the glTF Material Output settings node group (Occlusion, Thickness,
+/// Dispersion, iridescence sockets).
+fn gltf_socket(tree: R, socket: &str) -> Option<R> {
     for node in sockets(tree, "nodes") {
         if node_kind(node) != "ShaderNodeGroup" {
             continue;
@@ -625,9 +682,9 @@ fn gltf_occlusion(tree: R) -> Option<R> {
         };
         let name = subtree.string("name").unwrap_or_default();
         if (name == "glTF Settings" || name.starts_with("glTF Material Output"))
-            && let Some(socket) = input(node, "Occlusion")
+            && let Some(found) = input(node, socket)
         {
-            return Some(socket);
+            return Some(found);
         }
     }
     None
@@ -688,6 +745,7 @@ fn emission_factor(
 fn material_extensions(
     doc: &mut Doc,
     principled: Option<R>,
+    tree: Option<R>,
     name: &str,
     extensions: &mut Map<String, Value>,
 ) -> Result<()> {
@@ -695,10 +753,256 @@ fn material_extensions(
         return Ok(());
     };
     transmission(doc, principled, extensions)?;
+    volume(doc, tree, extensions)?;
     clearcoat(doc, principled, extensions)?;
     sheen(doc, principled, extensions)?;
-    specular(doc, principled, extensions);
+    specular(doc, principled, extensions)?;
+    anisotropy(doc, principled, extensions)?;
+    iridescence(doc, principled, tree, extensions)?;
+    dispersion(doc, tree, extensions);
     ior(doc, principled, name, extensions);
+    Ok(())
+}
+
+/// KHR_materials_unlit: a background shader, or a color fed straight to the output.
+fn unlit_surface(tree: R) -> Option<R> {
+    let surface = active_output(tree).and_then(|node| input(node, "Surface"))?;
+    let feed = trace_back(surface)?;
+    if node_kind(feed.node) == "ShaderNodeBackground" {
+        return input(feed.node, "Color");
+    }
+    if node_kind(feed.node) == "ShaderNodeMixShader"
+        && find_back(surface, "ShaderNodeLightPath").is_some()
+        && let Some(emission) = find_shader(surface, "ShaderNodeEmission")
+    {
+        return input(emission, "Color");
+    }
+    (sock_type(feed.socket) == "RGBA").then_some(feed.socket)
+}
+
+fn unlit(doc: &mut Doc, mat: R, name: &str, surface: R) -> Result<Value> {
+    let mut out = Map::new();
+    if !name.is_empty() {
+        out.insert("name".into(), json!(name));
+    }
+    let mut pbr = Map::new();
+    if let Some(node) = find_texture(surface) {
+        let info = texture::write(doc, node, "rgb")?;
+        if !info.is_null() {
+            pbr.insert("baseColorTexture".into(), info);
+        }
+    }
+    let color = color_of(surface)
+        .unwrap_or([1.0, 1.0, 1.0])
+        .map(|channel| channel.clamp(0.0, 1.0));
+    if color != [1.0, 1.0, 1.0] {
+        pbr.insert(
+            "baseColorFactor".into(),
+            json!([color[0], color[1], color[2], 1.0]),
+        );
+    }
+    out.insert("pbrMetallicRoughness".into(), Value::Object(pbr));
+    let mut extensions = Map::new();
+    add_extension(doc, &mut extensions, "KHR_materials_unlit", json!({}));
+    out.insert("extensions".into(), Value::Object(extensions));
+    if !mat.boolean("use_backface_culling").unwrap_or(false) {
+        out.insert("doubleSided".into(), json!(true));
+    }
+    Ok(Value::Object(out))
+}
+
+/// KHR_materials_volume, driven by the glTF settings Thickness socket and a Volume
+/// Absorption node for density and attenuation color.
+fn volume(doc: &mut Doc, tree: Option<R>, extensions: &mut Map<String, Value>) -> Result<()> {
+    let Some(tree) = tree else { return Ok(()) };
+    let Some(thickness) = gltf_socket(tree, "Thickness") else {
+        return Ok(());
+    };
+    let linked = is_linked(thickness);
+    let factor = scalar_of(thickness);
+    let texture = find_texture(thickness);
+    if !linked && factor.unwrap_or(0.0) == 0.0 {
+        return Ok(());
+    }
+    let mut extension = Map::new();
+    extension.insert(
+        "thicknessFactor".into(),
+        json!(factor.unwrap_or(if texture.is_some() { 1.0 } else { 0.0 })),
+    );
+    if let Some(node) = texture {
+        let info = texture::write(doc, node, "orm")?;
+        if !info.is_null() {
+            extension.insert("thicknessTexture".into(), info);
+        }
+    }
+    if let Some(node) = sockets(tree, "nodes")
+        .into_iter()
+        .find(|node| node_kind(*node) == "ShaderNodeVolumeAbsorption")
+    {
+        if let Some(color) = input(node, "Color").and_then(color_of) {
+            extension.insert(
+                "attenuationColor".into(),
+                json!([color[0], color[1], color[2]]),
+            );
+        }
+        if let Some(density) = input(node, "Density").and_then(scalar_of)
+            && density != 0.0
+        {
+            extension.insert("attenuationDistance".into(), json!(1.0 / density));
+        }
+    }
+    add_extension(
+        doc,
+        extensions,
+        "KHR_materials_volume",
+        Value::Object(extension),
+    );
+    Ok(())
+}
+
+/// KHR_materials_dispersion exists only alongside volume, and keeps its empty object.
+fn dispersion(doc: &mut Doc, tree: Option<R>, extensions: &mut Map<String, Value>) {
+    if !extensions.contains_key("KHR_materials_volume") {
+        return;
+    }
+    let Some(tree) = tree else { return };
+    let Some(socket) = gltf_socket(tree, "Dispersion") else {
+        return;
+    };
+    let mut extension = Map::new();
+    if let Some(value) = scalar_of(socket)
+        && value != 0.0
+    {
+        extension.insert("dispersion".into(), json!(value));
+    }
+    if !extension.is_empty() || doc.opt("export_pointer_animation", false) {
+        add_extension(
+            doc,
+            extensions,
+            "KHR_materials_dispersion",
+            Value::Object(extension),
+        );
+    }
+}
+
+/// KHR_materials_anisotropy. Blender's rotation turn is glTF radians.
+fn anisotropy(doc: &mut Doc, principled: R, extensions: &mut Map<String, Value>) -> Result<()> {
+    let (Some(strength), Some(rotation), Some(_tangent)) = (
+        input(principled, "Anisotropic"),
+        input(principled, "Anisotropic Rotation"),
+        input(principled, "Tangent"),
+    ) else {
+        return Ok(());
+    };
+    if !is_linked(strength) && !is_linked(rotation) {
+        let value = unlinked_num(strength).unwrap_or(0.0);
+        if value == 0.0 {
+            return Ok(());
+        }
+        let mut extension = Map::new();
+        extension.insert("anisotropyStrength".into(), json!(value));
+        let angle = unlinked_num(rotation).unwrap_or(0.0) * std::f32::consts::TAU;
+        if angle != 0.0 {
+            extension.insert("anisotropyRotation".into(), json!(angle));
+        }
+        add_extension(
+            doc,
+            extensions,
+            "KHR_materials_anisotropy",
+            Value::Object(extension),
+        );
+        return Ok(());
+    }
+
+    let Some(texture) = find_texture(strength).or_else(|| find_texture(rotation)) else {
+        return Ok(());
+    };
+    let mut extension = Map::new();
+    if let Some(value) = scalar_of(strength)
+        && value != 0.0
+    {
+        extension.insert("anisotropyStrength".into(), json!(value));
+    }
+    if let Some(value) = scalar_of(rotation) {
+        let angle = value * std::f32::consts::TAU;
+        if angle != 0.0 {
+            extension.insert("anisotropyRotation".into(), json!(angle));
+        }
+    }
+    let info = texture::write(doc, texture, "orm")?;
+    if !info.is_null() {
+        extension.insert("anisotropyTexture".into(), info);
+    }
+    add_extension(
+        doc,
+        extensions,
+        "KHR_materials_anisotropy",
+        Value::Object(extension),
+    );
+    Ok(())
+}
+
+/// KHR_materials_iridescence from the Principled thin film sockets and the glTF
+/// settings factor and minimum-thickness sockets.
+fn iridescence(
+    doc: &mut Doc,
+    principled: R,
+    tree: Option<R>,
+    extensions: &mut Map<String, Value>,
+) -> Result<()> {
+    let Some(tree) = tree else { return Ok(()) };
+    let (Some(factor), Some(minimum)) = (
+        gltf_socket(tree, "Iridescence Factor"),
+        gltf_socket(tree, "Iridescence Thickness Minimum"),
+    ) else {
+        return Ok(());
+    };
+    let Some(thickness) = input(principled, "Thin Film Thickness") else {
+        return Ok(());
+    };
+
+    if !is_linked(thickness) && unlinked_num(thickness).unwrap_or_default() <= 0. {
+        return Ok(());
+    }
+    let mut extension = Map::new();
+    if let Some(socket) = input(principled, "Thin Film IOR") {
+        let ior = unlinked_num(socket).unwrap_or(1.3);
+        if (ior - 1.3).abs() > 0.0001 {
+            extension.insert("iridescenceIor".into(), json!(ior));
+        }
+    }
+    if let Some(value) = scalar_of(factor)
+        && value != 0.0
+    {
+        extension.insert("iridescenceFactor".into(), json!(value));
+    }
+    if let Some(node) = find_texture(factor) {
+        let info = texture::write(doc, node, "orm")?;
+        if !info.is_null() {
+            extension.insert("iridescenceTexture".into(), info);
+        }
+    }
+    let maximum = scalar_of(thickness).unwrap_or(400.0);
+    if (maximum - 400.0).abs() > 0.0001 {
+        extension.insert("iridescenceThicknessMaximum".into(), json!(maximum));
+    }
+    if let Some(node) = find_texture(thickness) {
+        if let Some(value) = scalar_of(minimum)
+            && (value - 100.0).abs() > 0.0001
+        {
+            extension.insert("iridescenceThicknessMinimum".into(), json!(value));
+        }
+        let info = texture::write(doc, node, "orm")?;
+        if !info.is_null() {
+            extension.insert("iridescenceThicknessTexture".into(), info);
+        }
+    }
+    add_extension(
+        doc,
+        extensions,
+        "KHR_materials_iridescence",
+        Value::Object(extension),
+    );
     Ok(())
 }
 
@@ -759,23 +1063,39 @@ fn clearcoat(doc: &mut Doc, principled: R, extensions: &mut Map<String, Value>) 
     if value != 0.0 || texture.is_some() {
         extension.insert("clearcoatFactor".into(), json!(value));
     }
+    let roughness = input(principled, "Coat Roughness");
+    let rough_tex = roughness.and_then(find_texture);
+    let packed = match (texture, rough_tex) {
+        (Some(a), Some(b)) if !same_image(a, b) => {
+            Some(texture::maps(doc, &[(a, 0, 0), (b, 1, 1)])?).filter(|v| !v.is_null())
+        }
+        _ => None,
+    };
     if let Some(node) = texture {
-        let info = texture::write(doc, node, "orm")?;
+        let info = if let Some(info) = &packed {
+            info.clone()
+        } else {
+            texture::write(doc, node, "orm")?
+        };
         if !info.is_null() {
             extension.insert("clearcoatTexture".into(), info);
         }
     }
-    if let Some(roughness) = input(principled, "Coat Roughness") {
-        let value = scalar_of(roughness).unwrap_or(0.03);
-        if (value - 0.03).abs() > 1e-6 {
-            extension.insert("clearcoatRoughnessFactor".into(), json!(value));
+    if let Some(node) = rough_tex {
+        let info = if let Some(info) = packed {
+            info
+        } else {
+            texture::write(doc, node, "orm")?
+        };
+        if !info.is_null() {
+            extension.insert("clearcoatRoughnessTexture".into(), info);
         }
-        if let Some(node) = find_texture(roughness) {
-            let info = texture::write(doc, node, "orm")?;
-            if !info.is_null() {
-                extension.insert("clearcoatRoughnessTexture".into(), info);
-            }
-        }
+    }
+    let rough = roughness
+        .and_then(scalar_of)
+        .unwrap_or(if rough_tex.is_some() { 1.0 } else { 0. });
+    if rough != 0. {
+        extension.insert("clearcoatRoughnessFactor".into(), json!(rough));
     }
     if let Some(normal) = input(principled, "Coat Normal") {
         let (texture, scale, bump) = normal_of(normal);
@@ -814,7 +1134,7 @@ fn sheen(doc: &mut Doc, principled: R, extensions: &mut Map<String, Value>) -> R
     let mut extension = Map::new();
     if let Some(tint) = input(principled, "Sheen Tint") {
         let color = color_of(tint).unwrap_or([1.0, 1.0, 1.0]);
-        if color.iter().any(|channel| *channel > 0.0) {
+        if color != [1.0, 1.0, 1.0] {
             extension.insert(
                 "sheenColorFactor".into(),
                 json!([color[0], color[1], color[2]]),
@@ -828,9 +1148,16 @@ fn sheen(doc: &mut Doc, principled: R, extensions: &mut Map<String, Value>) -> R
         }
     }
     if let Some(roughness) = input(principled, "Sheen Roughness") {
-        let value = scalar_of(roughness).unwrap_or(0.5);
-        if value != 0.0 {
+        if let Some(value) = scalar_of(roughness)
+            && value != 0.0
+        {
             extension.insert("sheenRoughnessFactor".into(), json!(value));
+        }
+        if let Some(node) = find_texture(roughness) {
+            let info = texture::write(doc, node, "orm")?;
+            if !info.is_null() {
+                extension.insert("sheenRoughnessTexture".into(), info);
+            }
         }
     }
     if !extension.is_empty() {
@@ -845,26 +1172,40 @@ fn sheen(doc: &mut Doc, principled: R, extensions: &mut Map<String, Value>) -> R
 }
 
 /// Specular level 0.5 in Blender is the glTF default of 1.0.
-fn specular(doc: &mut Doc, principled: R, extensions: &mut Map<String, Value>) {
+fn specular(doc: &mut Doc, principled: R, extensions: &mut Map<String, Value>) -> Result<()> {
     let (Some(level), Some(tint)) = (
         input(principled, "Specular IOR Level"),
         input(principled, "Specular Tint"),
     ) else {
-        return;
+        return Ok(());
     };
     let factor = scalar_of(level).unwrap_or(0.5) * 2.0;
     let mut color = color_of(tint).unwrap_or([1.0, 1.0, 1.0]);
     let mut extension = Map::new();
-    if factor < 1.0 {
-        extension.insert("specularFactor".into(), json!(factor.max(0.0)));
-    } else if factor > 1.0 {
-        color = color.map(|channel| channel * factor);
+    if !is_linked(level) || find_texture(level).is_some() {
+        if factor < 1.0 {
+            extension.insert("specularFactor".into(), json!(factor.max(0.0)));
+        } else if factor > 1.0 {
+            color = color.map(|channel| channel * factor);
+        }
+    }
+    if let Some(node) = find_texture(level) {
+        let info = texture::write(doc, node, "orm")?;
+        if !info.is_null() {
+            extension.insert("specularTexture".into(), info);
+        }
     }
     if color != [1.0, 1.0, 1.0] {
         extension.insert(
             "specularColorFactor".into(),
             json!([color[0], color[1], color[2]]),
         );
+    }
+    if let Some(node) = find_texture(tint) {
+        let info = texture::write(doc, node, "rgb")?;
+        if !info.is_null() {
+            extension.insert("specularColorTexture".into(), info);
+        }
     }
     if !extension.is_empty() {
         add_extension(
@@ -874,6 +1215,7 @@ fn specular(doc: &mut Doc, principled: R, extensions: &mut Map<String, Value>) {
             Value::Object(extension),
         );
     }
+    Ok(())
 }
 
 fn ior(doc: &mut Doc, principled: R, name: &str, extensions: &mut Map<String, Value>) {

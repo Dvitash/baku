@@ -15,6 +15,9 @@ pub(super) fn compress(root: &mut Value, bin: &mut Vec<u8>) -> Result<()> {
     for mesh in 0..len(&root["meshes"]) {
         for primitive in 0..len(&root["meshes"][mesh]["primitives"]) {
             let value = root["meshes"][mesh]["primitives"][primitive].clone();
+            if value["mode"].as_u64().unwrap_or(4) != 4 {
+                continue;
+            }
             let encoded = encode(&value, root, bin)
                 .map_err(|e| format!("Draco mesh {mesh}, primitive {primitive}: {e}"))?;
             let bytes = encoded.bytes();

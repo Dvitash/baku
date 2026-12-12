@@ -110,6 +110,28 @@ fn info(doc: &mut Doc, node: R, source: usize) -> Result<Value> {
     let texture = texture_index(doc, source, sampler);
 
     let mut info = json!({ "index": texture });
+    let mut uv = doc.active_uv;
+    let mut upstream = node;
+    for _ in 0..8 {
+        let Some(socket) = upstream.ptr("inputs")?.named("Vector")? else {
+            break;
+        };
+        let Some(link) = socket.links()?.first().copied() else {
+            break;
+        };
+        upstream = link.ptr("from_node")?;
+        let name = match upstream.string("type")?.as_str() {
+            "UVMAP" => upstream.string("uv_map")?,
+            "ATTRIBUTE" => upstream.string("attribute_name")?,
+            "MAPPING" => continue,
+            _ => break,
+        };
+        uv = doc.uv_names.iter().position(|v| *v == name).unwrap_or(uv);
+        break;
+    }
+    if uv != 0 {
+        info["texCoord"] = json!(uv);
+    }
     if let Some(transform) = transform {
         info["extensions"] = json!({ "KHR_texture_transform": transform });
     }
@@ -122,7 +144,14 @@ fn info(doc: &mut Doc, node: R, source: usize) -> Result<Value> {
 pub(super) fn combine(doc: &mut Doc, first: R, second: R, alpha: bool) -> Result<Value> {
     let left = first.ptr("image")?;
     let right = second.ptr("image")?;
-    let key = format!("{}|{}|{alpha}", left.string("name")?, right.string("name")?);
+    // Stock names a combined image after its sources in socket order, joined by a hyphen:
+    // metallic before roughness, base color before alpha.
+    let (first_name, second_name) = (left.string("name")?, right.string("name")?);
+    let key = if alpha {
+        format!("{first_name}-{second_name}|{alpha}")
+    } else {
+        format!("{second_name}-{first_name}|{alpha}")
+    };
     if let Some(&index) = doc.images.get(&key) {
         return info(doc, first, index);
     }
@@ -153,23 +182,69 @@ pub(super) fn combine(doc: &mut Doc, first: R, second: R, alpha: bool) -> Result
         if alpha {
             dst[3] = src[0];
         } else {
-            *dst = image::Rgba([255, dst[0], src[0], 255]);
+            *dst = image::Rgba([255, dst[1], src[0], 255]);
         }
     }
     let index = doc.image(&key, "image/png", encode_png(width, height, &output)?)?;
     info(doc, first, index)
 }
 
+/// Pack maps in destination channel order. Blender takes red for a plain
+/// Color output, or the selected component for Separate Color/RGB outputs.
+pub(super) fn maps(doc: &mut Doc, slots: &[(R, usize, usize)]) -> Result<Value> {
+    let mut images = vec![];
+    let mut names = vec![];
+    let mut size = (0, 0);
+    for &(node, src, dst) in slots {
+        let image = node.ptr("image")?;
+        let name = image.string("name")?;
+        if !names.contains(&name) {
+            names.push(name);
+        }
+        let (w, h, data) = pixel_rgba(&image, Channels::Orm)?;
+        if size != (0, 0) && size != (w, h) {
+            return Ok(Value::Null);
+        }
+        size = (w, h);
+        images.push((data, src, dst));
+    }
+    let key = format!(
+        "{}|{:?}",
+        names.join("-"),
+        slots.iter().map(|v| (v.1, v.2)).collect::<Vec<_>>()
+    );
+    let mut pixels = vec![255; size.0 as usize * size.1 as usize * 4];
+    for (data, src, dst) in images {
+        for (out, input) in pixels
+            .as_chunks_mut::<4>()
+            .0
+            .iter_mut()
+            .zip(data.as_chunks::<4>().0)
+        {
+            out[dst] = input[src];
+        }
+    }
+    let source = doc.image(&key, "image/png", encode_png(size.0, size.1, &pixels)?)?;
+    info(doc, slots[0].0, source)
+}
+
 /// The image index for these channels, encoded at most once per image and channel set.
 fn image_index(doc: &mut Doc, image: &R, channels: Channels) -> Result<usize> {
+    // The datablock name comes first: it becomes the glTF image name and the sidecar's stem.
+    let name = image.string("name")?;
     let filepath = image.string("filepath")?;
-    let ident = if filepath.is_empty() {
-        image.string("name")?
-    } else {
-        filepath
-    };
     let colorspace = colorspace_name(image)?;
-    let key = format!("{ident}|{}|{colorspace}", channels.label());
+    let source = Path::new(&filepath);
+    let name = if source
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| matches!(e.to_lowercase().as_str(), "png" | "jpg" | "jpeg"))
+    {
+        source.file_name().and_then(|e| e.to_str()).unwrap_or(&name)
+    } else {
+        &name
+    };
+    let key = format!("{name}|{filepath}|{}|{colorspace}", channels.label());
     if let Some(&index) = doc.images.get(&key) {
         return Ok(index);
     }
@@ -357,7 +432,7 @@ fn pack(src: &[u8], channels: Channels) -> Vec<u8> {
         Channels::Rgba => out.copy_from_slice(&src[..count * 4]),
         Channels::Roughness => {
             for index in 0..count {
-                out[index * 4 + 1] = src[index * 4];
+                out[index * 4 + 1] = src[index * 4 + 1];
             }
         }
         Channels::Metallic => {
@@ -390,11 +465,34 @@ fn sampler(doc: &mut Doc, node: &R) -> Result<Option<usize>> {
     let nearest = interpolation == "Closest";
     let mag_filter = if nearest { 9728 } else { 9729 };
     let min_filter = if nearest { 9984 } else { 9987 };
-    let wrap = match node.string("extension")?.as_str() {
+    let mut wrap = match node.string("extension")?.as_str() {
         "EXTEND" | "CLIP" => 33071,
         "MIRROR" => 33648,
         _ => 10497,
     };
+    if let Some(vector) = node.ptr("inputs")?.named("Vector")?
+        && let Some(link) = vector.links()?.first()
+        && let Ok(combine) = link.ptr("from_node")
+        && combine.string("type")? == "COMBXYZ"
+    {
+        let axes = combine.ptr("inputs")?.items()?;
+        if axes.iter().take(2).all(|s| {
+            s.links()
+                .ok()
+                .and_then(|links| {
+                    links
+                        .first()?
+                        .ptr("from_node")
+                        .ok()?
+                        .string("operation")
+                        .ok()
+                })
+                .as_deref()
+                == Some("PINGPONG")
+        }) {
+            wrap = 33648;
+        }
+    }
     let mut value = json!({
         "magFilter": mag_filter,
         "minFilter": min_filter,
@@ -460,13 +558,17 @@ fn transform(doc: &mut Doc, node: &R) -> Result<Option<Value>> {
     }
 
     let mapping_inputs = mapping.ptr("inputs")?;
-    let location = socket_defaults(&mapping_inputs, "Location")?;
+    let location = if vector_type == "VECTOR" {
+        vec![0., 0., 0.]
+    } else {
+        socket_defaults(&mapping_inputs, "Location")?
+    };
     let rotation = socket_defaults(&mapping_inputs, "Rotation")?;
     let scale = socket_defaults(&mapping_inputs, "Scale")?;
     if location.len() < 2 || rotation.len() < 3 || scale.len() < 2 {
         return Ok(None);
     }
-    if rotation[0].abs() > 1e-6 || rotation[1].abs() > 1e-6 {
+    if rotation[0] != 0.0 || rotation[1] != 0.0 {
         doc.warnings.push(format!(
             "image texture node '{name}': only Z rotation can be exported as a texture transform"
         ));
@@ -508,13 +610,14 @@ fn transform(doc: &mut Doc, node: &R) -> Result<Option<Value>> {
         1.0 - offset[1] - factors[1] * cos,
     ];
     let mut transform = Map::new();
-    if gltf_offset.iter().any(|value| value.abs() > 1e-6) {
+    // Stock omits a component only when it is exactly its identity value.
+    if gltf_offset.iter().any(|&value| value != 0.0) {
         transform.insert("offset".into(), json!(gltf_offset));
     }
-    if angle.abs() > 1e-6 {
+    if angle != 0.0 {
         transform.insert("rotation".into(), json!(angle));
     }
-    if factors.iter().any(|value| (value - 1.0).abs() > 1e-6) {
+    if factors.iter().any(|&value| value != 1.0) {
         transform.insert("scale".into(), json!(factors));
     }
     if transform.is_empty() {
@@ -529,4 +632,24 @@ fn socket_defaults(inputs: &R, name: &str) -> Result<Vec<f32>> {
         Some(socket) => socket.array("default_value"),
         None => Ok(Vec::new()),
     }
+}
+
+pub(super) fn unused_images(doc: &mut Doc) -> Result<()> {
+    for image in R::data()?.ptr("images")?.items()? {
+        if !matches!(image.string("source")?.as_str(), "FILE" | "GENERATED") {
+            continue;
+        }
+        let filepath = image.string("filepath")?;
+        let name = image.string("name")?;
+        if doc.images.keys().any(|k| {
+            k.split('|').next() == Some(&name)
+                || (!filepath.is_empty() && k.split('|').nth(1) == Some(&filepath))
+        }) {
+            continue;
+        }
+        if let Err(error) = image_index(doc, &image, Channels::Rgb) {
+            doc.warnings.push(error);
+        }
+    }
+    Ok(())
 }

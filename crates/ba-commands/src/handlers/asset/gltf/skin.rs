@@ -16,8 +16,6 @@ use super::{Doc, Object, R, Result, trs};
 
 /// Blender's exporter drops influences at or below this weight (`min_influence`).
 const MIN_INFLUENCE: f32 = 0.0001;
-/// glTF's default bone-influence count per vertex.
-const INFLUENCES: usize = 4;
 
 /// A joint: its bone name, its glTF node and its rest transform in Blender armature space.
 pub(super) struct Joint {
@@ -30,8 +28,8 @@ pub(super) struct Joint {
 /// A mesh's skin, with one joint set per mesh vertex (not per split loop vertex).
 pub(super) struct Weights {
     pub skin: usize,
-    pub joints: Vec<[u16; INFLUENCES]>,
-    pub weights: Vec<[f32; INFLUENCES]>,
+    pub influences: Vec<Vec<(u16, f32)>>,
+    pub sets: usize,
 }
 
 /// Creates the rest-pose joint nodes under the armature's node `node` and returns them.
@@ -52,6 +50,7 @@ pub(super) fn skeleton(doc: &mut Doc, ob: R, node: usize) -> Result<Vec<Joint>> 
         name: String,
         parent: Option<String>,
         rest: Mat4,
+        pose: Mat4,
     }
     let mut bones = Vec::with_capacity(count);
     for pose_bone in pose_bones.items()? {
@@ -63,6 +62,7 @@ pub(super) fn skeleton(doc: &mut Doc, ob: R, node: usize) -> Result<Vec<Joint>> 
             name: pose_bone.string("name")?,
             parent,
             rest: pose_bone.ptr("bone")?.matrix("matrix_local")?,
+            pose: pose_bone.matrix("matrix")?,
         });
     }
 
@@ -115,6 +115,13 @@ pub(super) fn skeleton(doc: &mut Doc, ob: R, node: usize) -> Result<Vec<Joint>> 
             Some(parent) => inverse(joints[parent].rest) * bone.rest,
             None => super::AXIS * bone.rest,
         };
+        let local = if doc.opt("export_rest_position_armature", true) {
+            local
+        } else if let Some(p) = parent {
+            inverse(bones[p].pose) * bone.pose
+        } else {
+            super::AXIS * bone.pose
+        };
         let mut value = json!({ "name": bone.name.as_str() });
         trs(&mut value, local);
         let joint_node = doc.push("nodes", value);
@@ -158,54 +165,39 @@ pub(super) fn bind(doc: &mut Doc, ob: R, mesh: R, arm: &Object) -> Result<Weight
     }
 
     let vertices = mesh.ptr("vertices")?.items()?;
-    let mut joint_sets = vec![[0u16; INFLUENCES]; vertices.len()];
-    let mut weight_sets = vec![[0f32; INFLUENCES]; vertices.len()];
-    let mut unbound = Vec::new();
-    let mut truncated = false;
-    // Without a vertex group naming a bone nothing can bind: skip the per-vertex walk.
-    if group_to_joint.iter().any(Option::is_some) {
-        for (vertex, element) in vertices.iter().enumerate() {
-            let mut joints = [0u16; INFLUENCES];
-            let mut weights = [0f32; INFLUENCES];
-            let mut used = 0;
-            let mut accepted = 0;
-            for group in element.ptr("groups")?.items()? {
-                let weight = group.num("weight")?;
-                if !weight.is_finite() || weight <= MIN_INFLUENCE {
-                    continue;
-                }
-                let Some(joint) = group_to_joint
-                    .get(group.int("group")?.max(0) as usize)
-                    .copied()
-                    .flatten()
-                else {
-                    continue;
-                };
-                accepted += 1;
-                insert(&mut joints, &mut weights, &mut used, joint, weight);
-            }
-            if accepted > INFLUENCES {
-                truncated = true;
-            }
-            let total: f32 = weights.iter().sum();
-            if used == 0 || total <= 0.0 {
-                unbound.push(vertex);
-            } else {
-                for weight in &mut weights {
-                    *weight /= total;
-                }
-            }
-            joint_sets[vertex] = joints;
-            weight_sets[vertex] = weights;
-        }
+    let limit = if doc.opt("export_all_influences", false) {
+        usize::MAX
     } else {
-        unbound.extend(0..vertices.len());
-    }
-    if truncated {
-        doc.warnings.push(format!(
-            "There are more than {INFLUENCES} joint vertex influences; the {INFLUENCES} with \
-             highest weight are used and normalized."
-        ));
+        doc.setting("export_influence_nb", "4")
+            .parse()
+            .unwrap_or(4usize)
+            .max(1)
+    };
+    let mut influences = Vec::with_capacity(vertices.len());
+    let mut sets = 1;
+    let mut unbound = vec![];
+    for (vertex, element) in vertices.iter().enumerate() {
+        let mut row = vec![];
+        for group in element.ptr("groups")?.items()? {
+            let weight = group.num("weight")?;
+            if weight > MIN_INFLUENCE
+                && let Some(Some(joint)) = group_to_joint.get(group.int("group")? as usize)
+            {
+                row.push((*joint, weight));
+            }
+        }
+        row.sort_by(|a, b| b.1.total_cmp(&a.1));
+        row.truncate(limit);
+        let total: f32 = row.iter().map(|v| v.1).sum();
+        if row.is_empty() {
+            unbound.push(vertex);
+        } else {
+            for pair in &mut row {
+                pair.1 /= total;
+            }
+        }
+        sets = sets.max(row.len().div_ceil(4));
+        influences.push(row);
     }
 
     let mut skin_joints: Vec<Value> = arm.joints.iter().map(|joint| json!(joint.node)).collect();
@@ -221,8 +213,7 @@ pub(super) fn bind(doc: &mut Doc, ob: R, mesh: R, arm: &Object) -> Result<Weight
         let index = u16::try_from(arm.joints.len()).map_err(|_| too_many_bones(&arm.name))?;
         skin_joints.push(json!(neutral_node));
         for &vertex in &unbound {
-            joint_sets[vertex] = [index, 0, 0, 0];
-            weight_sets[vertex] = [1.0, 0.0, 0.0, 0.0];
+            influences[vertex].push((index, 1.0));
         }
         Some(index)
     };
@@ -233,6 +224,13 @@ pub(super) fn bind(doc: &mut Doc, ob: R, mesh: R, arm: &Object) -> Result<Weight
     }
     if neutral.is_some() {
         matrices.extend_from_slice(&to_joint_space.to_cols_array());
+    }
+    // glTF requires the homogeneous row to be exactly [0,0,0,1].
+    for m in matrices.as_chunks_mut::<16>().0 {
+        m[3] = 0.;
+        m[7] = 0.;
+        m[11] = 0.;
+        m[15] = 1.;
     }
     let inverse_bind_matrices = doc.floats("MAT4", &matrices, false, false)?;
     let skin = doc.push(
@@ -245,41 +243,9 @@ pub(super) fn bind(doc: &mut Doc, ob: R, mesh: R, arm: &Object) -> Result<Weight
     );
     Ok(Weights {
         skin,
-        joints: joint_sets,
-        weights: weight_sets,
+        influences,
+        sets,
     })
-}
-
-/// Insert one influence, strongest first; ties keep vertex group order and only the strongest
-/// [`INFLUENCES`] survive.
-fn insert(
-    joints: &mut [u16; INFLUENCES],
-    weights: &mut [f32; INFLUENCES],
-    used: &mut usize,
-    joint: u16,
-    weight: f32,
-) {
-    let mut at = 0;
-    while at < *used && weights[at] >= weight {
-        at += 1;
-    }
-    if at == INFLUENCES {
-        return;
-    }
-    let last = if *used < INFLUENCES {
-        *used
-    } else {
-        INFLUENCES - 1
-    };
-    for index in (at..last).rev() {
-        joints[index + 1] = joints[index];
-        weights[index + 1] = weights[index];
-    }
-    joints[at] = joint;
-    weights[at] = weight;
-    if *used < INFLUENCES {
-        *used += 1;
-    }
 }
 
 fn too_many_bones(name: &str) -> String {

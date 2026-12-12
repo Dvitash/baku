@@ -26,11 +26,12 @@ fn array<'a>(value: &'a Value, key: &str) -> &'a [Value] {
     value[key].as_array().map_or(&[], Vec::as_slice)
 }
 
-fn vertex_stream(raw: &[u8], count: usize, stride: usize) -> Result<Vec<u8>> {
+fn vertex_stream(raw: &[u8], count: usize, stride: usize, version: i32) -> Result<Vec<u8>> {
     let bound = meshopt::encode_vertex_buffer_bound(count, stride).map_err(|e| e.to_string())?;
     let mut stream = vec![0u8; bound];
-    let length = meshopt::encode_vertex_buffer_level(&mut stream, bound, raw, count, stride, 2, 0)
-        .map_err(|e| e.to_string())?;
+    let length =
+        meshopt::encode_vertex_buffer_level(&mut stream, bound, raw, count, stride, 2, version)
+            .map_err(|e| e.to_string())?;
     stream.truncate(length);
     Ok(stream)
 }
@@ -57,9 +58,14 @@ fn index_stream(raw: &[u8], count: usize, wide: bool) -> Result<Vec<u8>> {
 ///
 /// `root.buffers[0]` holds `bin`; the uncompressed layout is described by a placeholder
 /// buffer appended after the last buffer when at least one view compresses.
-pub(super) fn compress(root: &mut Value, bin: &mut Vec<u8>) -> Result<()> {
+pub(super) fn compress(root: &mut Value, bin: &mut Vec<u8>, khr: bool) -> Result<()> {
+    let extension = if khr {
+        "KHR_meshopt_compression"
+    } else {
+        EXTENSION
+    };
     let used = root.get("extensionsUsed").and_then(Value::as_array);
-    if used.is_some_and(|used| used.iter().any(|name| name.as_str() == Some(EXTENSION))) {
+    if used.is_some_and(|used| used.iter().any(|name| name.as_str() == Some(extension))) {
         return Ok(());
     }
     let views = array(root, "bufferViews");
@@ -126,7 +132,7 @@ pub(super) fn compress(root: &mut Value, bin: &mut Vec<u8>) -> Result<()> {
             _ => continue,
         };
         let stream = if vertex {
-            vertex_stream(raw, count, stride)?
+            vertex_stream(raw, count, stride, i32::from(khr))?
         } else {
             index_stream(raw, count, stride == 4)?
         };
@@ -157,7 +163,7 @@ pub(super) fn compress(root: &mut Value, bin: &mut Vec<u8>) -> Result<()> {
     for (index, view) in list.iter_mut().enumerate() {
         match &encoded[index] {
             Some((stream, mode, stride, count)) => {
-                view["extensions"][EXTENSION] = json!({
+                view["extensions"][extension] = json!({
                     "buffer": 0,
                     "byteOffset": positions[index],
                     "byteLength": stream.len(),
@@ -182,12 +188,12 @@ pub(super) fn compress(root: &mut Value, bin: &mut Vec<u8>) -> Result<()> {
     }
     buffers[0]["byteLength"] = json!(length);
     buffers.push(json!({"byteLength": original}));
-    buffers.last_mut().unwrap()["extensions"][EXTENSION] = json!({"fallback": true});
+    buffers.last_mut().unwrap()["extensions"][extension] = json!({"fallback": true});
     for key in ["extensionsUsed", "extensionsRequired"] {
         if !root[key].is_array() {
             root[key] = json!([]);
         }
-        root[key].as_array_mut().unwrap().push(json!(EXTENSION));
+        root[key].as_array_mut().unwrap().push(json!(extension));
     }
     *bin = packed;
     Ok(())
@@ -231,7 +237,7 @@ mod tests {
             "accessors": [{"bufferView": 0, "componentType": 5126, "count": positions.len() / 3, "type": "VEC3"}, {"bufferView": 1, "componentType": 5123, "count": indices.len(), "type": "SCALAR"}],
             "meshes": [{"primitives": [{"attributes": {"POSITION": 0}, "indices": 1}]}]
         });
-        compress(&mut root, &mut bin).unwrap();
+        compress(&mut root, &mut bin, false).unwrap();
         assert!(bin.len() < original.len());
         assert_eq!(root["extensionsRequired"][0].as_str(), Some(EXTENSION));
         let mut decoded = vec![0u8; positions.len() * 4];

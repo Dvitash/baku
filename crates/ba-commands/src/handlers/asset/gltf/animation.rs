@@ -4,13 +4,16 @@
 //! exported object (active, on a single-strip NLA track, or, for a lone armature, anywhere in
 //! `bpy.data.actions`) becomes one glTF animation named after the action. Each action is sampled
 //! on its own frame range, clipped to the requested playback range, with the scene frame stepping
-//! through Blender's own evaluation. Constant channels keep only their first and last key; channels
-//! that an action does not key are dropped for objects but kept for bones and morphs, as the
-//! add-on's `optimize_animation_keep_anim_armature` and shape key defaults do. Quaternion samples
-//! are made sign-continuous so linear interpolation never takes the long way round.
+//! through Blender's own evaluation. Negative frames slide or crop, ranges align to the frame-step
+//! grid, and `export_anim_slide_to_zero` shifts clips as the add-on does. Optimization keeps the
+//! first and last key of a constant channel; channels that an action does not key are dropped for
+//! objects but kept for bones and morphs according to the add-on's keep options. Interpolation is
+//! STEP for constant two-key channels and for curves whose first key is constant. Quaternion
+//! samples are made sign-continuous so linear interpolation never takes the long way round.
 //!
-//! Limitation: the shim cannot write pose bone matrices, so bones that an action does not key
-//! keep the pose left by the previously sampled action (`reset_pose_bones` is not reproduced).
+//! Limitations: the shim cannot write pose bone matrices, so bones that an action does not key
+//! keep the pose left by the previously sampled action (`reset_pose_bones` is not reproduced),
+//! nor can it reset shape key values (`export_morph_reset_sk_data`).
 
 use std::collections::{HashMap, HashSet};
 
@@ -154,17 +157,32 @@ pub(super) fn write(
         return Ok(());
     }
 
+    let options = Options::read(doc);
+    if options.animation_mode != "ACTIONS" {
+        doc.warnings.push(format!(
+            "animation mode '{}' is not supported; exporting actions instead",
+            options.animation_mode
+        ));
+    }
+
     let _restore = Restore(saved);
     let fps = frames_per_second(scene);
+    let bounds = range.or_else(|| options.frame_range.then(|| scene_bounds(scene)));
+    let mut reference = None;
     let mut clips: Vec<Clip> = Vec::new();
 
     for (index, plan) in plans {
         let Some(object) = objects.get(index) else {
             continue;
         };
-        let Some(range) = action_range(plan.action, range)? else {
+        let Some(range) =
+            action_range(plan.action, bounds, &options)?.map(|range| range.aligned(&mut reference))
+        else {
             continue;
         };
+        if range.start > range.end {
+            continue;
+        }
         if let Err(error) = activate(&plan) {
             doc.warnings.push(format!(
                 "animation '{}' could not be made active: {error}",
@@ -179,7 +197,7 @@ pub(super) fn write(
             .and_then(|node| node.get("skin"))
             .is_some();
         let bone = bone_parent(object, objects)?;
-        let channels = sample(engine, object, &plan, range, fps, bone, skinned)?;
+        let channels = sample(engine, object, &plan, range, fps, bone, skinned, &options)?;
         if channels.is_empty() {
             continue;
         }
@@ -231,17 +249,66 @@ struct Channel {
     interpolation: &'static str,
 }
 
+/// The export options that affect sampling, with the add-on's defaults.
+struct Options {
+    frame_range: bool,
+    step: i64,
+    negative: String,
+    slide_to_zero: bool,
+    optimize: bool,
+    keep_armature: bool,
+    keep_object: bool,
+    fallback: &'static str,
+    animation_mode: String,
+}
+
+impl Options {
+    fn read(doc: &Doc) -> Self {
+        let step = doc
+            .setting("export_frame_step", "1")
+            .parse::<i64>()
+            .unwrap_or(1)
+            .clamp(1, 120);
+        let fallback = if doc.setting("export_sampling_interpolation_fallback", "LINEAR") == "STEP"
+        {
+            "STEP"
+        } else {
+            "LINEAR"
+        };
+        Self {
+            frame_range: doc.opt("export_frame_range", false),
+            step,
+            negative: doc.setting("export_negative_frame", "SLIDE"),
+            slide_to_zero: doc.opt("export_anim_slide_to_zero", false),
+            optimize: doc.opt("export_optimize_animation_size", true),
+            keep_armature: doc.opt("export_optimize_animation_keep_anim_armature", true),
+            keep_object: doc.opt("export_optimize_animation_keep_anim_object", false),
+            fallback,
+            animation_mode: doc.setting("export_animation_mode", "ACTIONS"),
+        }
+    }
+}
+
 /// A frame range to sample, inclusive.
 #[derive(Clone, Copy)]
 struct Range {
     start: i64,
     end: i64,
+    step: i64,
+    /// Frames subtracted from the sample times.
+    offset: i64,
 }
 
 impl Range {
-    /// Negative frames slide to zero by default (`export_negative_frame = SLIDE`).
-    fn slide(self) -> i64 {
-        self.start.min(0)
+    /// Aligns the start to the same frame-step grid as the first exported action, as
+    /// `_align_frame_start` does for multi-frame sampling rates.
+    fn aligned(self, reference: &mut Option<i64>) -> Self {
+        let reference = *reference.get_or_insert(self.start);
+        if self.step == 1 {
+            return self;
+        }
+        let start = reference - (reference - self.start).div_euclid(self.step) * self.step;
+        Self { start, ..self }
     }
 }
 
@@ -440,7 +507,10 @@ fn add_armature_actions(
             let Some(paths) = fcurves(action, Some(slot)) else {
                 continue;
             };
-            if !paths.iter().any(|path| path.starts_with("pose.bones")) {
+            if !paths
+                .iter()
+                .any(|curve| curve.path.starts_with("pose.bones"))
+            {
                 continue;
             }
             let name = action.string("name")?;
@@ -495,8 +565,8 @@ fn activate(plan: &Plan) -> Result<()> {
     Ok(())
 }
 
-/// An action's frame range, clipped to the requested range.
-fn action_range(action: R, limit: Option<(i64, i64)>) -> Result<Option<Range>> {
+/// An action's frame range, cropped and clipped like `prepare_actions_range`.
+fn action_range(action: R, limit: Option<(i64, i64)>, options: &Options) -> Result<Option<Range>> {
     let bounds = action.array("frame_range")?;
     if bounds.len() < 2 {
         return Ok(None);
@@ -507,7 +577,33 @@ fn action_range(action: R, limit: Option<(i64, i64)>) -> Result<Option<Range>> {
         start = start.max(first);
         end = end.min(last);
     }
-    Ok((start <= end).then_some(Range { start, end }))
+    if options.negative == "CROP" && start < 0 {
+        start = 0;
+    }
+    if start > end {
+        return Ok(None);
+    }
+    let offset = if options.slide_to_zero && start > 0 {
+        start
+    } else if options.negative == "SLIDE" {
+        start.min(0)
+    } else {
+        0
+    };
+    Ok(Some(Range {
+        start,
+        end,
+        step: options.step,
+        offset,
+    }))
+}
+
+/// The scene's playback range, used when `export_frame_range` is on.
+fn scene_bounds(scene: R) -> (i64, i64) {
+    (
+        scene.int("frame_start").unwrap_or(1) as i64,
+        scene.int("frame_end").unwrap_or(250) as i64,
+    )
 }
 
 fn frames_per_second(scene: R) -> f32 {
@@ -535,6 +631,7 @@ fn sample(
     fps: f32,
     bone: Option<(R, String)>,
     skinned: bool,
+    options: &Options,
 ) -> Result<Vec<Channel>> {
     // A skinned mesh's node transform is ignored by glTF and the exported node is identity.
     if plan.target == Target::Object && skinned {
@@ -547,12 +644,14 @@ fn sample(
         None => None,
     };
     let mut builder = Builder::new();
+    let curves = fcurves(plan.action, plan.slot).unwrap_or_default();
     let flags = match plan.target {
-        Target::Object => object_flags(plan.action, plan.slot),
+        Target::Object => object_flags(&curves),
         Target::Shape => Flags::default(),
     };
+    let morph_steps = key_steps(&curves);
     let pose = match plan.target {
-        Target::Object if !object.joints.is_empty() => Some(Pose::new(object)?),
+        Target::Object if !object.joints.is_empty() => Some(Pose::new(object, &curves)?),
         _ => None,
     };
 
@@ -563,12 +662,19 @@ fn sample(
         engine
             .scene_set_frame(current)
             .map_err(|error| error.message)?;
-        builder.tick((frame - range.slide()) as f32 / fps);
+        builder.tick((frame - range.offset) as f32 / fps);
 
         match plan.target {
             Target::Shape => {
                 for key in &object.morphs {
-                    builder.add(object.node, Path::Weights, &[key.num("value")?], true);
+                    let name = key.string("name").unwrap_or_default();
+                    let step = morph_steps.get(&name).copied().unwrap_or(false);
+                    builder.add(
+                        object.node,
+                        Path::Weights,
+                        &[key.num("value")?],
+                        Animated::new(true, step, true),
+                    );
                 }
             }
             Target::Object => {
@@ -581,23 +687,28 @@ fn sample(
                     object.node,
                     Path::Translation,
                     &translation.to_array(),
-                    flags.translation,
+                    flags.translation.keep(options),
                 );
                 builder.add(
                     object.node,
                     Path::Rotation,
                     &rotation.to_array(),
-                    flags.rotation,
+                    flags.rotation.keep(options),
                 );
-                builder.add(object.node, Path::Scale, &scale.to_array(), flags.scale);
+                builder.add(
+                    object.node,
+                    Path::Scale,
+                    &scale.to_array(),
+                    flags.scale.keep(options),
+                );
                 if let Some(pose) = &pose {
-                    pose.sample(object, &mut builder)?;
+                    pose.sample(object, &mut builder, options)?;
                 }
             }
         }
-        frame += 1;
+        frame += range.step;
     }
-    builder.finish()
+    builder.finish(options)
 }
 
 /// The armature object and bone name an object is parented to, when that bone is one of the
@@ -623,50 +734,83 @@ fn bone_parent(object: &Object, objects: &[Object]) -> Result<Option<(R, String)
         .then_some((armature.ob, name)))
 }
 
-/// Which object TRS channels the action keys, so constant unkeyed ones can be dropped.
+/// A channel's keying state, matching `node_channel_is_animated` and interpolation.
 #[derive(Clone, Copy)]
-struct Flags {
-    translation: bool,
-    rotation: bool,
-    scale: bool,
+struct Animated {
+    animated: bool,
+    step: bool,
+    keep: bool,
 }
 
-impl Default for Flags {
-    fn default() -> Self {
+impl Animated {
+    fn new(animated: bool, step: bool, keep: bool) -> Self {
         Self {
-            translation: true,
-            rotation: true,
-            scale: true,
+            animated,
+            step: animated && step,
+            keep: animated || keep,
         }
+    }
+
+    /// Objects keep unkeyed channels only with `export_optimize_animation_keep_anim_object`.
+    fn keep(self, options: &Options) -> Self {
+        Self::new(self.animated, self.step, options.keep_object)
+    }
+
+    /// Bones keep unkeyed channels with `export_optimize_animation_keep_anim_armature`.
+    fn bone(self, options: &Options) -> Self {
+        Self::new(self.animated, self.step, options.keep_armature)
     }
 }
 
-fn object_flags(action: R, slot: Option<R>) -> Flags {
-    let Some(paths) = fcurves(action, slot) else {
-        // Without fcurve data, keep every channel rather than lose animation.
-        return Flags::default();
+impl Default for Animated {
+    fn default() -> Self {
+        Self::new(false, false, false)
+    }
+}
+
+/// Which object TRS channels the action keys and how their curves interpolate.
+#[derive(Clone, Copy, Default)]
+struct Flags {
+    translation: Animated,
+    rotation: Animated,
+    scale: Animated,
+}
+
+fn object_flags(curves: &[Curve]) -> Flags {
+    let find = |names: &[&str]| {
+        curves
+            .iter()
+            .find(|curve| names.contains(&curve.path.as_str()))
+            .map_or(Animated::new(false, false, false), |curve| {
+                Animated::new(true, curve.step, false)
+            })
     };
-    let animated = |names: &[&str]| paths.iter().any(|path| names.contains(&path.as_str()));
     Flags {
-        translation: animated(&["location", "delta_location"]),
-        rotation: animated(&[
+        translation: find(&["location", "delta_location"]),
+        rotation: find(&[
             "rotation_quaternion",
             "rotation_euler",
             "delta_rotation_quaternion",
             "delta_rotation_euler",
         ]),
-        scale: animated(&["scale", "delta_scale"]),
+        scale: find(&["scale", "delta_scale"]),
     }
 }
 
-/// The `data_path` of every fcurve in an action's channelbag for `slot`.
+/// One fcurve's data path and whether its first key is constant interpolation.
+struct Curve {
+    path: String,
+    step: bool,
+}
+
+/// The fcurves of an action's channelbag for `slot`.
 ///
 /// `None` means the layout could not be read; an empty vector means the action really has no
 /// fcurves. Blender 5 stores curves under layers and strips; the legacy `Action.fcurves` is a
 /// fallback.
-fn fcurves(action: R, slot: Option<R>) -> Option<Vec<String>> {
+fn fcurves(action: R, slot: Option<R>) -> Option<Vec<Curve>> {
     let layers = action.ptr("layers").ok()?;
-    let mut paths = Vec::new();
+    let mut curves = Vec::new();
     let mut found = false;
     for layer in layers.items().ok()? {
         let strips = layer.ptr("strips").ok()?.items().ok()?;
@@ -678,60 +822,140 @@ fn fcurves(action: R, slot: Option<R>) -> Option<Vec<String>> {
                         _ => {}
                     }
                 }
-                let Ok(curves) = bag.ptr("fcurves") else {
+                let Ok(fcurves) = bag.ptr("fcurves") else {
                     continue;
                 };
                 found = true;
-                for curve in curves.items().ok()? {
-                    paths.push(curve.string("data_path").ok()?);
-                }
+                collect_curves(fcurves, &mut curves)?;
             }
         }
     }
     if found {
-        return Some(paths);
+        return Some(curves);
     }
-    let curves = action.ptr("fcurves").ok()?;
-    for curve in curves.items().ok()? {
-        paths.push(curve.string("data_path").ok()?);
+    collect_curves(action.ptr("fcurves").ok()?, &mut curves)?;
+    Some(curves)
+}
+
+fn collect_curves(collection: R, curves: &mut Vec<Curve>) -> Option<()> {
+    for curve in collection.items().ok()? {
+        let path = curve.string("data_path").ok()?;
+        let step = curve
+            .ptr("keyframe_points")
+            .ok()
+            .and_then(|points| points.items().ok())
+            .and_then(|points| {
+                points
+                    .first()
+                    .and_then(|key| key.string("interpolation").ok())
+            })
+            .is_some_and(|interpolation| interpolation == "CONSTANT");
+        curves.push(Curve { path, step });
     }
-    Some(paths)
+    Some(())
+}
+
+/// First-key STEP state per shape key, from `key_blocks["Name"].value` curves.
+fn key_steps(curves: &[Curve]) -> HashMap<String, bool> {
+    let mut steps = HashMap::new();
+    for curve in curves {
+        let Some(rest) = curve.path.strip_prefix("key_blocks[\"") else {
+            continue;
+        };
+        let Some((name, property)) = rest.split_once("\"].") else {
+            continue;
+        };
+        if property == "value" {
+            steps.entry(name.to_string()).or_insert(curve.step);
+        }
+    }
+    steps
+}
+
+/// Bone channel state keyed by bone name, from `pose.bones["Name"].property`.
+fn bone_flags(curves: &[Curve]) -> HashMap<String, Flags> {
+    let mut bones: HashMap<String, Flags> = HashMap::new();
+    for curve in curves {
+        let Some(rest) = curve.path.strip_prefix("pose.bones[\"") else {
+            continue;
+        };
+        let Some((name, property)) = rest.split_once("\"].") else {
+            continue;
+        };
+        let flags = bones.entry(name.to_string()).or_default();
+        let slot = match property {
+            "location" | "delta_location" => &mut flags.translation,
+            "rotation_quaternion"
+            | "rotation_euler"
+            | "delta_rotation_quaternion"
+            | "delta_rotation_euler" => &mut flags.rotation,
+            "scale" | "delta_scale" => &mut flags.scale,
+            _ => continue,
+        };
+        if !slot.animated {
+            *slot = Animated::new(true, curve.step, false);
+        }
+    }
+    bones
 }
 
 /// Bone order is fixed at bind time. Sample in that same order even if
 /// Blender stores the pose channels in a different order.
-struct Pose(Vec<R>);
+struct Pose {
+    bones: Vec<R>,
+    flags: Vec<Flags>,
+}
 
 impl Pose {
-    fn new(object: &Object) -> Result<Self> {
+    fn new(object: &Object, curves: &[Curve]) -> Result<Self> {
         let bones = object.ob.ptr("pose")?.ptr("bones")?;
-        let handles = object
-            .joints
-            .iter()
-            .map(|joint| {
+        let by_name = bone_flags(curves);
+        let mut handles = Vec::with_capacity(object.joints.len());
+        let mut flags = Vec::with_capacity(object.joints.len());
+        for joint in &object.joints {
+            handles.push(
                 bones
                     .named(&joint.name)?
-                    .ok_or_else(|| format!("missing pose bone '{}'", joint.name))
-            })
-            .collect::<Result<_>>()?;
-        Ok(Self(handles))
+                    .ok_or_else(|| format!("missing pose bone '{}'", joint.name))?,
+            );
+            flags.push(by_name.get(&joint.name).copied().unwrap_or_default());
+        }
+        Ok(Self {
+            bones: handles,
+            flags,
+        })
     }
 
-    fn sample(&self, object: &Object, builder: &mut Builder) -> Result<()> {
+    fn sample(&self, object: &Object, builder: &mut Builder, options: &Options) -> Result<()> {
         let poses = self
-            .0
+            .bones
             .iter()
             .map(|bone| bone.matrix("matrix"))
             .collect::<Result<Vec<Mat4>>>()?;
-        for (joint, pose) in object.joints.iter().zip(&poses) {
+        for ((joint, pose), flags) in object.joints.iter().zip(&poses).zip(&self.flags) {
             let local = match joint.parent {
                 Some(parent) => inverse(poses[parent]) * *pose,
                 None => AXIS * *pose,
             };
             let (translation, rotation, scale) = decompose(local);
-            builder.add(joint.node, Path::Translation, &translation.to_array(), true);
-            builder.add(joint.node, Path::Rotation, &rotation.to_array(), true);
-            builder.add(joint.node, Path::Scale, &scale.to_array(), true);
+            builder.add(
+                joint.node,
+                Path::Translation,
+                &translation.to_array(),
+                flags.translation.bone(options),
+            );
+            builder.add(
+                joint.node,
+                Path::Rotation,
+                &rotation.to_array(),
+                flags.rotation.bone(options),
+            );
+            builder.add(
+                joint.node,
+                Path::Scale,
+                &scale.to_array(),
+                flags.scale.bone(options),
+            );
         }
         Ok(())
     }
@@ -747,7 +971,7 @@ struct Builder {
 struct Pending {
     node: usize,
     path: Path,
-    keep_constant: bool,
+    state: Animated,
     values: Vec<f32>,
 }
 
@@ -764,7 +988,7 @@ impl Builder {
         self.times.push(seconds);
     }
 
-    fn add(&mut self, node: usize, path: Path, value: &[f32], keep_constant: bool) {
+    fn add(&mut self, node: usize, path: Path, value: &[f32], state: Animated) {
         let position = match self.lookup.get(&(node, path.key())) {
             Some(&position) => position,
             None => {
@@ -772,7 +996,7 @@ impl Builder {
                 self.pending.push(Pending {
                     node,
                     path,
-                    keep_constant,
+                    state,
                     values: Vec::new(),
                 });
                 self.lookup.insert((node, path.key()), position);
@@ -783,8 +1007,11 @@ impl Builder {
     }
 
     /// Reduces constant channels and turns frames into accessor-ready channels.
-    fn finish(self) -> Result<Vec<Channel>> {
+    fn finish(self, options: &Options) -> Result<Vec<Channel>> {
         let count = self.times.len();
+        if count == 0 {
+            return Ok(Vec::new());
+        }
         let mut channels = Vec::with_capacity(self.pending.len());
         for mut pending in self.pending {
             let width = if pending.path == Path::Weights {
@@ -804,10 +1031,17 @@ impl Builder {
                 continuous(&mut pending.values, width);
             }
             let constant = is_constant(&pending.values, width);
-            if constant && !pending.keep_constant {
+            let state = pending.state;
+            if constant && count >= 2 && !state.keep {
                 continue;
             }
-            let indices: Vec<usize> = if constant && count >= 2 {
+            if count == 1 && !state.animated && !state.keep {
+                continue;
+            }
+            // Optimization keeps only the first and last key of a constant channel; without it
+            // every sample is kept. Keyed constant channels become a STEP channel.
+            let reduce = constant && count >= 2 && options.optimize;
+            let indices: Vec<usize> = if reduce {
                 vec![0, count - 1]
             } else {
                 (0..count).collect()
@@ -818,12 +1052,30 @@ impl Builder {
                 times.push(self.times[index]);
                 values.extend_from_slice(&pending.values[index * width..(index + 1) * width]);
             }
-            // A reduced constant transform is a step, as the add-on's two-key channels are;
-            // morph weights always use the linear fallback.
-            let interpolation = if constant && count >= 2 && pending.path != Path::Weights {
-                "STEP"
-            } else {
-                "LINEAR"
+            // Matches the add-on's `__gather_interpolation` on the final key count: STEP is kept,
+            // two equal or unkeyed keys are a step, and longer sampled channels use the fallback.
+            let interpolation = match indices.len() {
+                0 | 1 => {
+                    if state.animated && !state.step {
+                        options.fallback
+                    } else {
+                        "STEP"
+                    }
+                }
+                2 => {
+                    if constant || !state.animated || state.step {
+                        "STEP"
+                    } else {
+                        options.fallback
+                    }
+                }
+                _ => {
+                    if state.step {
+                        "STEP"
+                    } else {
+                        options.fallback
+                    }
+                }
             };
             channels.push(Channel {
                 node: pending.node,

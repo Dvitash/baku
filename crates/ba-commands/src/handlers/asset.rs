@@ -498,11 +498,14 @@ pub fn handle_export(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Val
         compression,
     };
     let mut result = match format {
-        AssetFormat::Glb | AssetFormat::Gltf => {
-            gltf::export(ctx.engine, &request).map_err(|e| {
-                CommandError::new(ErrorCode::BlenderError, format!("glTF export failed: {e}"))
-            })?
-        }
+        AssetFormat::Glb | AssetFormat::Gltf => gltf::export(
+            ctx.engine,
+            &request,
+            &json!({"export_cameras":true,"export_lights":true,"export_tangents":true}),
+        )
+        .map_err(|e| {
+            CommandError::new(ErrorCode::BlenderError, format!("glTF export failed: {e}"))
+        })?,
         _ => export_asset_via_blender(ctx.engine, &request)?,
     };
     if let Some(obj) = result.as_object_mut() {
@@ -515,6 +518,48 @@ pub fn handle_export(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Val
         );
     }
     Ok(result)
+}
+
+/// Native implementation of Blender's export_scene.gltf keyword interface.
+pub fn export_gltf(engine: &BlenderEngine, options: &Value) -> Result<Value, String> {
+    let path = options["filepath"]
+        .as_str()
+        .ok_or("missing glTF filepath")?;
+    let flag = |key: &str| {
+        options[key]
+            .as_bool()
+            .or_else(|| options[key].as_i64().map(|i| i != 0))
+            .unwrap_or(false)
+    };
+    let range = flag("export_frame_range").then(|| {
+        (
+            super::bake::scene_frame(engine, "scene.frame_start", 1),
+            super::bake::scene_frame(engine, "scene.frame_end", 250),
+        )
+    });
+    let request = ExportRequest {
+        path: path.to_string(),
+        format: if options["export_format"] == "GLTF_SEPARATE" {
+            AssetFormat::Gltf
+        } else {
+            AssetFormat::Glb
+        },
+        objects: vec![],
+        selected_only: flag("use_selection"),
+        apply_modifiers: flag("export_apply"),
+        export_animations: options
+            .get("export_animations")
+            .map(|_| flag("export_animations")),
+        frame_range: range,
+        compression: if flag("export_draco_mesh_compression_enable") {
+            Compression::Draco
+        } else if flag("export_meshopt_compression_enable") {
+            Compression::Meshopt
+        } else {
+            Compression::None
+        },
+    };
+    gltf::export(engine, &request, options)
 }
 
 pub fn register(reg: &mut HandlerRegistry) {
