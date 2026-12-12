@@ -48,7 +48,7 @@ return {result, result_file, truncated, warnings, problems};
 
 ## Sessions
 
-- Pass `--session <name>` on every call. The first scene call starts it. Check `session.info` → `gpu.enabled` and `gpu.reason`. On Linux `gpu: auto` needs a device it can open. If Vulkan fails to start, the session falls back to CPU (Cycles only; EEVEE and Workbench need a working GPU backend).
+- Pass `--session <name>` on every call. The first scene call starts it. Check `session.info` → `gpu.enabled`, `gpu.reason` and, after initialization, `gpu.renderer` (it may be software). On Linux `gpu: auto` needs a device it can open. If Vulkan fails to start, the session falls back to CPU (Cycles only; EEVEE and Workbench need a working GPU backend).
 - A session runs one command at a time. Do parallel work in a second session with another name.
 - `session.open`, `session.reset` and `snapshot.restore` replace the file: get `C.scene` and `D.*` again after them (old references throw "stale").
 - After a Baku update, or when a result says `daemon_stale` or a call is refused naming two protocol versions: `session.save`, then `session.shutdown`, and restart the `baku` MCP server if you use one. The next call starts the new build.
@@ -58,11 +58,11 @@ return {result, result_file, truncated, warnings, problems};
 
 - **Budget:** `--timeout_ms` (default 600000, ten minutes) counts the run's own time, its renders included and GPU queue time left out. A run past it stops with `TIMEOUT` and is rolled back, so give a long build its budget up front.
 - **Save last:** put `session.save` after the round's edits (renders may follow it). A run that fails after its save leaves a file holding edits the session no longer has.
-- **Rollback:** failed scripts roll back by default. Check `error.details.rolled_back`. `details.scene` describes the restored scene only after an open, reset or snapshot restore, or when the run started empty. Files saved during the run keep its edits (`details.saved`). Fix the error and rerun the round.
+- **Rollback:** by default a failed script undoes the whole round, including an open or reset. Check `error.details.rolled_back`. `details.scene` describes the restored scene only after an open, reset or snapshot restore, or when the run started empty. Files saved during the run keep its edits (`details.saved`). Fix the error and rerun the round.
 - **Probe without changing:** a read-only program leaves the scene and the file untouched, so return what you measured; never throw to probe. For a temporary change: `ba.snapshot.save({name})`, then `ba.snapshot.restore({name})`.
 - **Helpers:** keep reusable functions in an ES module in the work directory. Run with `--root DIR --module_paths DIR`, write the module once with `fs.write('h.js', src)`, and from then on `import { f } from './h.js'` (a rewritten file is read again). A module imports what it uses: `import bpy from 'bpy'`, `import { Vector } from 'mathutils'`. For several directories, use `--module_paths "A:B"`.
 - **fs** has `read`, `write`, `list`, `exists` and `stat`, and reads and writes text only under `--root` (and reads the module paths). To append: `fs.write(p, (fs.exists(p) ? fs.read(p) : '') + row)`.
-- **Memory defaults:** `--max_objects` 2M live JS objects, `--max_strings` 4M live strings, `--max_array_length` 10M elements per array (typed too; exceeding it throws `RangeError`). Raise the limit you hit separately from `--max_heap_mb` (1024 MiB). For dense meshes use `bulk.mesh_upload({object, positions: Float32Array, face_vertices: Int32Array, face_sizes: Int32Array})`.
+- **Memory defaults:** `--max_objects` 2M live JS objects, `--max_strings` 4M live strings, `--max_array_length` 10M elements per array (typed too; exceeding it throws `RangeError`). Raise the limit you hit separately from `--max_heap_mb` (1024 MiB). For dense meshes use `await bulk.mesh_upload({object: ob.name, positions, face_vertices, face_sizes})`: the mesh object's name, a `Float32Array` and two `Int32Array`s.
 
 ## Renders
 
@@ -100,7 +100,7 @@ return {result, result_file, truncated, warnings, problems};
 
 ## Look up, don't guess
 
-`ba describe <command>` with the command's full name (`ba describe script.run`, `ba describe render.sequence`) prints its parameters (`--full` adds the result schema), `ba search <words>` finds a command, `ba schema.describe <RNA type>` lists a Blender type's properties and sockets (`Scene`, `SceneEEVEE`, `CompositorNodeGlare`; scripts have no `bl_rna`), and `ba guide` is the full reference. On the CLI, array and object parameters take JSON (`--frames '[1, 24]'`). An enum property takes its identifier string (`'1'`, `'BLENDER_EEVEE'`), even where `schema.describe` prints a number. `ba.scene.validate({})` lists the scene's health problems (drivers, missing images or materials) before a final save. Load a reference file when the task needs it:
+`ba describe <command>` with the command's full name (`ba describe script.run`, `ba describe render.sequence`) prints its parameters (`--full` adds the result schema), `ba search <words>` finds a command, `ba --session <name> schema.describe <RNA type>` uses a live session to list a Blender type's properties and sockets (`Scene`, `SceneEEVEE`, `CompositorNodeGlare`; scripts have no `bl_rna`), and `ba guide` is the full reference. On the CLI, array and object parameters take JSON (`--frames '[1, 24]'`). An enum property takes its identifier string (`'1'`, `'BLENDER_EEVEE'`), even where `schema.describe` prints a number. `ba.scene.validate({})` lists the scene's health problems (drivers, missing images or materials) before a final save. Load a reference file when the task needs it:
 
 - `references/js.md`: JavaScript for bpy users (collections, mathutils, operators, ID properties) and Blender 5.3 changes (sockets, the compositor, drivers).
 - `references/animation.md`: actions, slots and keys, bulk keyframes, per-frame shader values, hiding over time.

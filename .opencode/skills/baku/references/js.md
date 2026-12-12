@@ -40,6 +40,6 @@ Everything not listed here is spelled as in bpy: `coll['name']`, `coll[0]`, `ob[
   // ... nodes between rl.outputs.get('Image') and out.inputs.get('Image')
   C.scene.compositing_node_group = t;
   ```
-  Compositor node settings are input sockets: `glare.inputs.get('Size').default_value`. A menu socket takes the name shown in Blender's UI: `glare.inputs.get('Type').default_value = 'Bloom'` (not `'BLOOM'`). EEVEE has no bloom setting: bloom is this Glare node.
+  Compositor node settings are input sockets: `glare.inputs.get('Size').default_value = 0.5` (a 0–1 factor). A menu socket takes the name shown in Blender's UI: `glare.inputs.get('Type').default_value = 'Bloom'` (not `'BLOOM'`). EEVEE has no bloom setting: bloom is this Glare node.
 - The compositor's Image Coordinates and Image Info nodes give constant defaults unless their Image input is linked.
 - `Object.field` is `null` until the object has a force field: `bpy.ops.object.forcefield_toggle()` on the active object first.
