@@ -18,6 +18,13 @@ pub fn run_mcp_stdio(session_id: &str, output_schema: bool) -> i32 {
     let options = session_client_options(&session);
     let mut server = McpServer::new(Box::new(SessionClient::new(options.clone())));
     server.set_output_schema(output_schema);
+    // The task system's tools exist only while config `tasks` is on (read once, at start).
+    if let Ok(config) = ba_protocol::BaConfig::load()
+        && config.tasks
+    {
+        let root = ba_supervisor::resolve_runtime_root(options.runtime_dir.as_deref());
+        server.enable_tasks(root, config);
+    }
     server.enable_session_use(
         &session,
         Box::new(move |name| {

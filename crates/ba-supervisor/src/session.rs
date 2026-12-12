@@ -166,6 +166,10 @@ pub struct SessionStatus {
     /// flock there, which a network filesystem only emulates).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub runtime_fs: Option<String>,
+    /// What the daemon runs right now, from its `session.ping` `running` (a job's
+    /// {command, job_id, stage}, or a request's {command, ms}): for `ba status`; not listed.
+    #[serde(skip)]
+    pub work: Option<Value>,
 }
 
 /// How to launch ba-daemon. Defaults are resolved from BAKU_DAEMON_BIN, the
@@ -1115,6 +1119,7 @@ impl SessionManager {
             idle_seconds: None,
             gpu: None,
             runtime_fs: runtime_fs_network(&self.runtime_root),
+            work: None,
         }
     }
 
@@ -1159,6 +1164,7 @@ impl SessionManager {
             idle_seconds: None,
             gpu: None,
             runtime_fs: runtime_fs_network(&self.runtime_root),
+            work: None,
         };
         if alive && let Some(info) = self.probe(&record, probe_timeout, Some(session_id)) {
             status.running = true;
@@ -1173,6 +1179,7 @@ impl SessionManager {
             status.objects_count = info.get("objects_count").and_then(Value::as_i64);
             status.idle_seconds = info.get("idle_seconds").and_then(Value::as_f64);
             status.gpu = info.get("gpu").cloned();
+            status.work = info.get("running").filter(|r| !r.is_null()).cloned();
         }
         Ok(status)
     }

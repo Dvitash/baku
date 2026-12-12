@@ -204,6 +204,7 @@ fn config_json_roundtrip_defaults_and_env_overrides() {
         gpu_priority: [("film-*".to_string(), 10)].into_iter().collect(),
         script_max_source_bytes: 2 << 20,
         script_module_paths: vec![dir.join("kit")],
+        tasks: false,
     };
     custom.save_to(&path).unwrap();
 
@@ -344,7 +345,7 @@ fn config_json_roundtrip_defaults_and_env_overrides() {
     );
     assert!(config.gpu_slots_for_cpu_renders);
 
-    assert_eq!(ENV_OVERRIDES.len(), 14);
+    assert_eq!(ENV_OVERRIDES.len(), 15);
     assert!(BaConfig::config_path().ends_with("config.json"));
 
     let _ = fs::remove_dir_all(&dir);

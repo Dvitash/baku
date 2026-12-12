@@ -11,6 +11,7 @@ mod client;
 mod output;
 mod registry_cmds;
 mod session;
+mod tasks_cmd;
 
 use ba_cli::args::{self, Globals, Invocation, McpArgs};
 use ba_cli::{error, params};
@@ -57,6 +58,17 @@ fn run() -> i32 {
         Invocation::Search(list) => registry_cmds::search(&globals, &list),
         Invocation::Daemon(list) => run_daemon(&globals, &list),
         Invocation::Mcp(args) => run_mcp(&globals, args),
+        // The task system's words exist only while config `tasks` is on; read for them alone.
+        Invocation::Run { cmd, args } if tasks_cmd::is_tasks_word(&cmd) => {
+            match tasks_cmd::enabled() {
+                Ok(true) => tasks_cmd::run(&globals, &cmd, &args),
+                Ok(false) => run_command(&globals, &cmd, &args),
+                Err(error) => {
+                    out::print_error(&error, globals.pretty);
+                    error.exit
+                }
+            }
+        }
         Invocation::Run { cmd, args } => run_command(&globals, &cmd, &args),
     }
 }

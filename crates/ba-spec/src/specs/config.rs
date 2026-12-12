@@ -1,7 +1,7 @@
 use crate::schema::{CommandExample, CommandPlane, CommandSpec};
 use serde_json::{Value, json};
 
-const CONFIG_KEYS: [&str; 15] = [
+const CONFIG_KEYS: [&str; 16] = [
     "gpu",
     "default_engine",
     "cycles_device",
@@ -17,6 +17,7 @@ const CONFIG_KEYS: [&str; 15] = [
     "gpu_priority",
     "script_max_source_bytes",
     "script_module_paths",
+    "tasks",
 ];
 
 fn config_properties() -> Value {
@@ -88,6 +89,11 @@ fn config_properties() -> Value {
             "type": "boolean",
             "default": false,
             "description": "Renders in GPU-free daemons (Cycles on the CPU) take GPU slots too. Env BAKU_GPU_SLOTS_FOR_CPU_RENDERS."
+        },
+        "tasks": {
+            "type": "boolean",
+            "default": true,
+            "description": "Tasks shared by agents: ba task, put, wait, status (MCP tools too). false: none of them exists. Read at start. Env BAKU_TASKS."
         },
         "gpu_priority": {
             "type": "object",
