@@ -9,6 +9,15 @@
 //! monitoring calls, not work: they leave the idle clock alone (`session::work_finished`
 //! runs when a command or job has finished), so polling them cannot keep an unused
 //! session alive (see `actor`'s idle shutdown).
+//!
+//! [`Shared::begin_park`] closes admission for a park. Every request that may run is
+//! registered ([`InFlight`]) before any dispatch, queue or reply path and holds that
+//! registration until its reply is written, so the gate closes only when nothing can still
+//! run. A
+//! request that races a closed gate is refused unrun (`INVALID_STATE`, `details.reason
+//! "PARKING"`) and never reaches the actor; [`Shared::abort_park`] reopens it after a
+//! failed park. A `session.ping` that asks for no engine is a probe, not work: it stays
+//! answerable during the park and reports it.
 
 use crate::ServerOptions;
 use crate::jobs::{JobKind, NewJob};
@@ -55,6 +64,13 @@ pub(crate) struct Shared {
     /// Requests being handled on connection threads. An open but silent connection
     /// does not hold the session up; one waiting for a reply does.
     pub in_flight: AtomicUsize,
+    /// Closed while a park holds admission (see [`Shared::begin_park`]). It is changed
+    /// only under this lock, in the same critical section that checks [`Self::in_flight`],
+    /// so a request admitted before the close keeps the park waiting instead of running
+    /// beside it.
+    park_closed: Mutex<bool>,
+    /// Monotone count of admitted work (see [`Shared::work_sequence`]).
+    work_seq: AtomicU64,
     pub streams: Mutex<BTreeMap<u64, Stream>>,
     pub next_conn: AtomicU64,
     pub session_id: String,
@@ -99,6 +115,8 @@ impl Shared {
             shutdown: AtomicBool::new(false),
             connections: AtomicUsize::new(0),
             in_flight: AtomicUsize::new(0),
+            park_closed: Mutex::new(false),
+            work_seq: AtomicU64::new(0),
             streams: Mutex::new(BTreeMap::new()),
             next_conn: AtomicU64::new(0),
             session_id,
@@ -180,6 +198,49 @@ impl Shared {
             .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| {
                 Some(n.saturating_sub(1))
             });
+    }
+
+    /// Close admission for a park: true only when no request is in flight (no call awaiting
+    /// its reply, no dispatch queued on the actor) and no job is queued or running. The
+    /// check and the close share one lock, so a request that races this either was admitted
+    /// first (and this returns false) or is refused unrun with `PARKING` until
+    /// [`Self::abort_park`]. A successful park leaves the gate closed: the caller commits
+    /// the checkpoint and the actor exits.
+    pub fn begin_park(&self) -> bool {
+        let mut closed = self.park_closed.lock().unwrap_or_else(|e| e.into_inner());
+        if *closed || self.in_flight.load(Ordering::SeqCst) != 0 {
+            return false;
+        }
+        // Only an admitted request queues or starts a job, so with nothing in flight this
+        // answer cannot change except for work already accepted settling; it must be idle
+        // now, and the actor rechecks the same predicate at its quiescent point.
+        if !self.queue.can_park() {
+            return false;
+        }
+        *closed = true;
+        true
+    }
+
+    /// Reopen admission after a park that did not complete (nothing was published, so the
+    /// daemon keeps serving). Safe when the gate is already open.
+    pub fn abort_park(&self) {
+        *self.park_closed.lock().unwrap_or_else(|e| e.into_inner()) = false;
+    }
+
+    /// Whether a park has admission closed; `session.ping` reports it so a supervisor can
+    /// tell a parking daemon from a hung one.
+    pub fn parking(&self) -> bool {
+        *self.park_closed.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Monotone count of admissions: it advances as each request passes the gate, before its
+    /// validation or dispatch, so a queued job counts once and a later refusal of that request
+    /// does not undo it. Read it right after [`Self::begin_park`] returned true; the actor
+    /// then compares that value at its quiescent point, and any change means work slipped
+    /// past the gate, so the park must call [`Self::abort_park`]. (Reading it before the
+    /// close would race requests that finished in between.)
+    pub fn work_sequence(&self) -> u64 {
+        self.work_seq.load(Ordering::SeqCst)
     }
 
     /// What the daemon is working on, for session.ping: {command, ms} for a request, plus job_id
@@ -500,9 +561,6 @@ fn connection_loop(
             }
             Err(_) => break,
         };
-        // Held until this request has been answered, so the actor cannot idle-shut
-        // down under a client that is waiting for a reply.
-        let _in_flight = InFlight::new(&shared);
         let started = Instant::now();
         let request_id = req.id.clone();
 
@@ -556,6 +614,24 @@ fn connection_loop(
             }
         };
 
+        // Pure, and needed before admission declares whether this is a real `session.ping`
+        // (a background job is work whatever the command).
+        let (job_options, cleaned_params) = cmd_jobs::extract_job_options(&req.params);
+        // Admission for a park. The guard is taken before every dispatch, queue and reply
+        // path and lives until this request's reply has been written, so a park that closes
+        // the gate first guarantees this request never runs.
+        let _in_flight = match admission(&shared, &req, &job_options) {
+            Ok(guard) => guard,
+            Err(error) => {
+                let resp =
+                    Response::err(request_id, error.to_body(), ms(started)).with_build(build());
+                if write_frame(&mut writer, &resp).is_err() {
+                    break;
+                }
+                continue;
+            }
+        };
+
         if req.cmd.starts_with("job.") || req.cmd == "config.get" {
             shared.claim(&req.cmd);
         }
@@ -574,7 +650,6 @@ fn connection_loop(
             continue;
         }
 
-        let (job_options, cleaned_params) = cmd_jobs::extract_job_options(&req.params);
         if !job_options.background
             && let Some(resp) = control_plane(&shared, &tx, &req, started)
         {
@@ -710,20 +785,75 @@ fn connection_loop(
     shared.connections.fetch_sub(1, Ordering::SeqCst);
 }
 
-/// One request being handled on a connection thread (see [`Shared::in_flight`]).
-struct InFlight<'a>(&'a Shared);
+/// One admitted request (see [`Shared::in_flight`] and [`Shared::begin_park`]): the guard
+/// lives from admission until its reply has been written.
+pub(crate) struct InFlight<'a> {
+    shared: &'a Shared,
+    registered: bool,
+}
 
 impl<'a> InFlight<'a> {
-    fn new(shared: &'a Shared) -> Self {
+    /// Register one request or queued job, or refuse it with `PARKING` while a park holds
+    /// admission. A refused request did not run, is not counted and must not be retried here.
+    fn new(shared: &'a Shared) -> Result<Self, CommandError> {
+        let closed = shared.park_closed.lock().unwrap_or_else(|e| e.into_inner());
+        if *closed {
+            return Err(parking_error());
+        }
         shared.in_flight.fetch_add(1, Ordering::SeqCst);
-        Self(shared)
+        drop(closed);
+        shared.work_seq.fetch_add(1, Ordering::SeqCst);
+        Ok(Self {
+            shared,
+            registered: true,
+        })
+    }
+
+    /// A read-only control probe (`session.ping` without `init_gpu`): it runs no Blender work
+    /// and must stay answerable while a park completes, so it neither blocks nor counts.
+    fn probe(shared: &'a Shared) -> Self {
+        Self {
+            shared,
+            registered: false,
+        }
     }
 }
 
 impl Drop for InFlight<'_> {
     fn drop(&mut self) {
-        self.0.in_flight.fetch_sub(1, Ordering::SeqCst);
+        if self.registered {
+            self.shared.in_flight.fetch_sub(1, Ordering::SeqCst);
+        }
     }
+}
+
+/// The answer to a request that raced a park: it was never run and never will be, so it is
+/// distinct from `SESSION_STOPPING` and safe to send again once the session is back.
+fn parking_error() -> CommandError {
+    CommandError::new(
+        ErrorCode::InvalidState,
+        "the session is parking (saving a checkpoint) and refused this request before it ran",
+    )
+    .with_hint(
+        "Wait until the session is live again (session_list shows it), then send the command again: this error guarantees it did not run.",
+    )
+    .with_details(json!({"reason": "PARKING"}))
+}
+
+/// Admit one request, or refuse it with `PARKING` while a park holds the gate. Only a
+/// `session.ping` that asks for no engine and is not a background job is a probe.
+fn admission<'a>(
+    shared: &'a Shared,
+    req: &Request,
+    options: &cmd_jobs::JobOptions,
+) -> Result<InFlight<'a>, CommandError> {
+    let probe = req.cmd == "session.ping"
+        && !options.background
+        && request_params(req).get("init_gpu").and_then(Value::as_bool) != Some(true);
+    if probe {
+        return Ok(InFlight::probe(shared));
+    }
+    InFlight::new(shared)
 }
 
 fn specs() -> &'static SpecRegistry {
@@ -823,6 +953,7 @@ fn control_plane(
             "gpu": handlers::gpu::state(shared.gpu, false),
             "gpu_queue": handlers::gpu::waiting(),
             "stopping": shared.stopping(),
+            "parking": shared.parking(),
             "running": shared.running_view(),
             "protocol": PROTOCOL_VERSION,
             "unclaimed": unclaimed,
@@ -1074,5 +1205,182 @@ pub(crate) fn shutdown_streams(shared: &Shared) {
     for stream in streams.values() {
         // Reads only: a reply being written still reaches its client.
         let _ = stream.shutdown(Shutdown::Read);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+    use std::sync::Barrier;
+
+    fn shared() -> Arc<Shared> {
+        Arc::new(Shared::new(
+            "test".to_string(),
+            Arc::new(crate::jobs::JobQueue::new(32)),
+            "4.2.0".to_string(),
+            false,
+            None,
+        ))
+    }
+
+    fn options() -> Arc<ServerOptions> {
+        Arc::new(ServerOptions {
+            socket_path: PathBuf::from("/nonexistent/baku-parking-test.sock"),
+            session_id: "test".to_string(),
+            token: None,
+            gpu: false,
+            idle_shutdown: Some(Duration::ZERO),
+            config_path: None,
+            max_jobs_retained: 8,
+            runtime_root: PathBuf::from("/nonexistent/baku-parking-test"),
+            log_level: None,
+        })
+    }
+
+    /// Serve one in-process connection; the receiver shows whether anything reached the actor.
+    fn connect(shared: &Arc<Shared>) -> (Stream, mpsc::Receiver<ActorMsg>, JoinHandle<()>) {
+        let (client, server) = ba_protocol::transport::pair().expect("an in-process pair");
+        let (tx, rx) = mpsc::channel();
+        let shared = Arc::clone(shared);
+        let handle = thread::spawn(move || connection_loop(server, shared, tx, options()));
+        (client, rx, handle)
+    }
+
+    fn reply(client: &mut Stream, req: Request) -> Response {
+        write_frame(client, &req).expect("write the request");
+        read_frame(client)
+            .expect("read the reply")
+            .expect("a reply frame")
+    }
+
+    #[test]
+    fn a_racing_request_is_refused_unrun_with_parking() {
+        let shared = shared();
+        assert!(shared.begin_park(), "an idle daemon parks");
+        let (mut client, rx, handle) = connect(&shared);
+        let resp = reply(
+            &mut client,
+            Request::new("scene.inspect", json!({})).with_id("race"),
+        );
+        assert!(!resp.ok);
+        let error = resp.error.expect("an error body");
+        assert_eq!(error.code, ErrorCode::InvalidState);
+        let reason = error
+            .details
+            .as_ref()
+            .and_then(|details| details.get("reason"))
+            .and_then(Value::as_str);
+        assert_eq!(reason, Some("PARKING"));
+        assert!(
+            rx.try_recv().is_err(),
+            "a request refused for a park reached the actor"
+        );
+        drop(client);
+        handle.join().expect("the connection thread ends");
+    }
+
+    #[test]
+    fn a_park_still_answers_pings_and_reports_itself() {
+        let shared = shared();
+        assert!(shared.begin_park());
+        let (mut client, rx, handle) = connect(&shared);
+        let resp = reply(
+            &mut client,
+            Request::new("session.ping", json!({})).with_id("ping"),
+        );
+        assert!(resp.ok, "{:?}", resp.error);
+        let result = resp.result.expect("a result");
+        assert_eq!(result["pong"], json!(true));
+        assert_eq!(result["parking"], json!(true));
+        assert!(rx.try_recv().is_err());
+        drop(client);
+        handle.join().expect("the connection thread ends");
+    }
+
+    #[test]
+    fn begin_park_waits_for_an_admitted_request_and_abort_reopens() {
+        let shared = shared();
+        let (held_tx, held_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel::<()>();
+        let holder = {
+            let shared = Arc::clone(&shared);
+            thread::spawn(move || {
+                let guard = InFlight::new(&shared).expect("admission is open");
+                held_tx.send(()).expect("report the guard");
+                release_rx.recv().expect("wait for the park attempt");
+                drop(guard);
+            })
+        };
+        held_rx.recv().expect("the guard is held");
+        assert!(!shared.begin_park(), "a reply is still owed to a client");
+        assert!(!shared.parking(), "a refused park leaves admission open");
+        release_tx.send(()).expect("release the guard");
+        holder.join().expect("the holder ends");
+        assert!(shared.begin_park(), "nothing is in flight any more");
+        assert!(
+            InFlight::new(&shared).is_err(),
+            "a request that races the park is refused"
+        );
+        shared.abort_park();
+        assert!(InFlight::new(&shared).is_ok());
+    }
+
+    #[test]
+    fn begin_park_waits_for_the_job_queue() {
+        let shared = shared();
+        let job = shared.queue.submit(NewJob {
+            cmd: "daemon.selftest".to_string(),
+            name: None,
+            params: json!({}),
+            kind: JobKind::SelfTest {
+                steps: 1,
+                step_ms: 1,
+            },
+            session_id: "test".to_string(),
+            total_frames: 1,
+        });
+        assert!(!shared.begin_park(), "a queued job still has work to run");
+        let _ = shared.queue.cancel(&job.id);
+        assert!(shared.begin_park(), "a cancelled job leaves nothing to run");
+    }
+
+    #[test]
+    fn work_sequence_counts_admitted_work_only() {
+        let shared = shared();
+        let start = shared.work_sequence();
+        drop(InFlight::new(&shared).expect("admission is open"));
+        let admitted = shared.work_sequence();
+        assert!(
+            admitted > start,
+            "an admitted request advances the sequence"
+        );
+        assert!(shared.begin_park());
+        assert!(InFlight::new(&shared).is_err());
+        assert_eq!(
+            shared.work_sequence(),
+            admitted,
+            "a request refused for a park is not work"
+        );
+    }
+
+    #[test]
+    fn only_one_park_can_close_the_gate() {
+        let shared = shared();
+        let barrier = Arc::new(Barrier::new(2));
+        let park = |barrier: Arc<Barrier>, shared: Arc<Shared>| {
+            thread::spawn(move || {
+                barrier.wait();
+                shared.begin_park()
+            })
+        };
+        let first = park(Arc::clone(&barrier), Arc::clone(&shared));
+        let second = park(barrier, Arc::clone(&shared));
+        let results = [first, second].map(|handle| handle.join().expect("the park attempt ends"));
+        assert_eq!(
+            results.iter().filter(|won| **won).count(),
+            1,
+            "exactly one park closes the gate"
+        );
     }
 }

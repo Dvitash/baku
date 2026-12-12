@@ -15,7 +15,7 @@ Baku keeps one warm Blender 5.3 per named session. Script it in Psychoscript (bp
 2. **Read once.** `await ba.scene.inspect({})` gives the scene (narrow it with `type_filter`, `name_prefix`, `limit`); `await ba.scene.object_inspect({name})` gives one object. After an edit that succeeded, look at the render instead of reading again.
 3. **One round is one script:** edit, `await ba.session.save({path})`, render a still or a contact sheet, return a small result, then look at the model-sized images listed in `previews` (keep the output files).
 4. **Render the range** with a top-level `render.sequence` that encodes the MP4 in the same call ("Renders").
-5. **Stop** with `ba --session <name> session.shutdown`, or MCP `session_shutdown({session})`. A session left idle shuts down after 10 minutes without work by default, losing unsaved edits, and holds GPU memory until it does.
+5. **Stop** with `ba --session <name> session.shutdown`, or MCP `session_shutdown({session})`. Safe idle GPU sessions can park on disk and resume on the next call. GPU-free sessions shut down after 10 minutes idle by default.
 
 A round from Code Mode (in a plain shell, run the same heredoc):
 
@@ -52,7 +52,7 @@ return {result, result_file, truncated, warnings, problems};
 
 - On the CLI and legacy MCP, pass `--session <name>` on every call; the first scene call starts it (`BAKU_SESSION`, else `default`, when omitted). Stateless MCP passes the `session` returned by open/reset. A name is one live scene in one runtime root (`~/.baku`, `BAKU_RUNTIME_DIR` or `--runtime-dir`), and `session_list` sees only that root; names are addresses, not credentials, so use a unique prefix in a shared root and close only sessions you created.
 - Check `session.info` → `gpu.enabled`, `gpu.reason` and, after initialization, `gpu.renderer` (it may be software). On Linux `gpu: auto` needs a device it can open. If Vulkan fails to start, the session falls back to CPU (Cycles only; EEVEE and Workbench need a working GPU backend).
-- Commands act on the live scene; `session.save` writes the .blend. A session that ends - explicitly, or after `idle_shutdown_secs` (600 s by default) without work - loses unsaved edits. Jobs in progress keep it alive.
+- Commands act on the live scene; `session.save` writes the .blend. Ending a session discards unsaved edits. Resume a parked session by its ID, never by reopening the file. Jobs in progress keep it alive.
 - Pass absolute paths: a pooled server starts in `~`, `//` is relative to the open .blend, and `~` is home.
 - A session runs one command at a time. Do parallel work in a second session with another name.
 - `session.open`, `session.reset` and `snapshot.restore` replace the live scene and its filepath: get `C.scene` and `D.*` again after them (old references throw "stale").

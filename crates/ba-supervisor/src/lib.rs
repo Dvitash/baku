@@ -21,9 +21,11 @@ pub mod error;
 pub mod gpu_slot;
 pub mod liveness;
 pub mod logical;
+pub mod parking;
 pub mod paths;
 pub mod process;
 pub mod receipt;
+pub mod residency;
 pub mod session;
 pub mod tasks;
 pub mod vram;
@@ -45,6 +47,7 @@ pub use paths::{
     resolve_runtime_root, runtime_fs_network, socket_path_for, validate_session_id,
 };
 pub use process::FileLock;
+pub use residency::{DEFAULT_LIMIT, PARK_WAIT, Permit};
 pub use session::{
     DEFAULT_SESSION, DaemonLauncher, ExitRule, ExitWait, SessionClient, SessionManager,
     SessionRecord, SessionState, SessionStatus, StopOutcome, not_exited,

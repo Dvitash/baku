@@ -39,14 +39,15 @@ Sessions
   returned session to every Blender tool. Missing session is a validation error; an unknown
   or closed id is NOT_FOUND. No session for ba_describe, session_list, task, put, wait or status. Reconnect,
   or use a new MCP process, with the same id from session_list; opening again replaces the
-  scene. session_list lists live and pending sessions in that root, starting nothing.
+  scene. session_list lists running, pending and parked sessions in that root, starting nothing.
   A retried session_open or session_reset sends the same request_key (or
   _meta["baku.dev/operationId"]) and gets the stored result for 24 hours; the same key with
   different arguments is refused. A lost reply is looked up, never replayed blindly.
   open and reset discard the live scene's unsaved edits (snapshot.save first) and keep its
   snapshots unless reset says clear_snapshots: true. Neither resumes a session that ended.
-  A session ends on session_shutdown {session}, which also cancels its work, or by itself after
-  idle_shutdown_secs (600) without work: unsaved edits go with it, so session.save first.
+  session_shutdown ends the session and cancels work. A safe idle GPU scene can park on
+  disk and wake on its next call. Jobs and non-portable state pin workers. GPU-free workers
+  shut down after idle_shutdown_secs (600) without work; save before leaving.
   BAKU_MCP_AUTOSTART=0 or a fixed BAKU_SOCKET attaches only: open/reset need an id that exists.
   Use absolute paths; a pooled server starts in ~, // is relative to the open .blend, ~ is home.
 
@@ -169,7 +170,7 @@ Errors, jobs, config
   config.set takes each key as a param ({log_level: 'debug'}): this session only; persist: true
   writes the config file, which every running daemon reads.
   Stop what you started: session_shutdown {session} (CLI: ba --session <name> session.shutdown);
-  a session left idle ends after idle_shutdown_secs, losing unsaved edits.
+  save first. Parking is temporary and requires the original build.
 
 CLI
 ```js

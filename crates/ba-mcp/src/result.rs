@@ -429,6 +429,16 @@ pub fn error_catalog() -> Value {
             "Read the message and the daemon log; check the Blender library path and config.",
         ),
         (
+            "SESSION_CAPACITY",
+            "All GPU resident slots are occupied or the checkpoint budget is exhausted.",
+            "Finish a job or save and close a session you own before trying again.",
+        ),
+        (
+            "SESSION_RESTORE_FAILED",
+            "The parked scene could not be restored safely.",
+            "Check the build and checkpoint files. The checkpoint is retained on restore failure.",
+        ),
+        (
             "OUTCOME_UNKNOWN",
             "The request may have run but its result could not be confirmed.",
             "Check session_info or job_list. Do not repeat a mutation blindly.",

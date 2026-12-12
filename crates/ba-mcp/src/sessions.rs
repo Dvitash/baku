@@ -16,7 +16,7 @@ pub const ATTACH_GUIDE: &str = "Attach only. Call session_list({}) and pass a ru
 pub fn list_definition() -> Value {
     json!({
         "name": LIST,
-        "description":"List session IDs in this runtime without starting Blender. Reconnect by passing the same ID; open/reset would replace the scene.",
+        "description":"List running, pending and parked session IDs in this runtime without starting Blender. Reconnect by passing the same ID; open/reset would replace the scene.",
         "inputSchema":{"type":"object","properties":{},"additionalProperties":false},
         "outputSchema":{"type":"object","properties":{"sessions":{"type":"array","items":{"type":"string"}},"entries":{"type":"array","items":{"type":"object"}}},"required":["sessions"]},
         "annotations":{"readOnlyHint":true,"openWorldHint":false}
@@ -28,7 +28,12 @@ fn state(message: String) -> ClientError {
         Some((code, text))
             if matches!(
                 code,
-                "INVALID_STATE" | "OUTCOME_UNKNOWN" | "VALIDATION_ERROR" | "NOT_FOUND"
+                "INVALID_STATE"
+                    | "OUTCOME_UNKNOWN"
+                    | "SESSION_RESTORE_FAILED"
+                    | "SESSION_CAPACITY"
+                    | "VALIDATION_ERROR"
+                    | "NOT_FOUND"
             ) =>
         {
             ClientError::new(code, text)
@@ -185,6 +190,7 @@ pub(crate) fn call(
     };
     let _guard = if !fixed
         && (creator
+            || ba_supervisor::parking::is_parked(&root, &session).map_err(state)?
             || command == "session.shutdown"
             || logical::pending(&root, &session).map_err(state)?.is_some())
     {
@@ -241,6 +247,21 @@ impl Route<'_> {
         let fixed = is_fixed_socket(&self.options);
         let creator = policy(command) == ToolPolicy::CreateOrReplace;
         let restricted = creator && !self.options.autostart;
+        let parked =
+            !fixed && ba_supervisor::parking::is_parked(self.root, &session).map_err(state)?;
+        if parked && command.starts_with("job.") {
+            let value =
+                ba_supervisor::parking::job(self.root, &session, command, &args).map_err(state)?;
+            return Ok(Reply::local(session, value));
+        }
+        if parked && command == "session.shutdown" {
+            ba_supervisor::parking::close(self.root, &session).map_err(state)?;
+            receipt::close(self.root, &session).map_err(state)?;
+            return Ok(Reply::local(
+                session.clone(),
+                json!({"bye":true,"session_id":session,"exited":true}),
+            ));
+        }
         let pending = if !fixed {
             logical::pending(self.root, &session).map_err(state)?
         } else {
@@ -261,12 +282,16 @@ impl Route<'_> {
         }
         // Only a creator or first materialization can bootstrap. Retired generated
         // handles never become a new scene, including when supplied to a creator.
-        self.options.autostart &= pending.is_some()
+        self.options.autostart &= parked
+            || pending.is_some()
             || self.anonymous
             || (creator
                 && self.options.autostart
                 && !logical::reserve_name(self.root, &session).map_err(state)?);
         let mut client = SessionClient::new(self.options);
+        if parked {
+            client.require_checkpoint();
+        }
         client.set_cancellation(self.cancel);
         client.set_unclaimed(self.anonymous);
         if let Some(reset) = pending {
@@ -280,10 +305,16 @@ impl Route<'_> {
             logical::clear(self.root, &session).map_err(state)?;
             client.detach();
         }
-        let mut value=client.call_streaming(command,args,progress).map_err(|error| {
+        let outcome = client.call_streaming(command, args, progress);
+        // A woken document was already owned. A bad first command must
+        // not drop its restored worker and lose the only current revision.
+        if parked {
+            client.detach();
+        }
+        let mut value=outcome.map_err(|error| {
             if error.code=="NOT_FOUND" && error.details.as_ref().is_some_and(|d| d.get("socket_path").is_some()) {
                 if restricted {return state("Autostart is off; supply a running session from session_list.".into())}
-                ClientError::new("NOT_FOUND",format!("Session '{session}' is not live. Call session_list to reconnect; use session_open or session_reset only to start over."))
+                ClientError::new("NOT_FOUND",format!("Session '{session}' is not live or parked. Call session_list to reconnect; use session_open or session_reset only to start over."))
                     .with_hint("Call session_list. To create a new scene, use session_open or session_reset.")
                     .with_details(json!({"session":session}))
             } else {error}

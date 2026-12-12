@@ -362,6 +362,7 @@ pub struct SessionClient {
     build: Option<String>,
     cancellation: Option<Cancellation>,
     unclaimed: bool,
+    restoring: bool,
 }
 
 impl SessionClient {
@@ -376,6 +377,7 @@ impl SessionClient {
             build: None,
             cancellation: None,
             unclaimed: false,
+            restoring: false,
         }
     }
 
@@ -389,6 +391,9 @@ impl SessionClient {
         self.cancellation = Some(cancellation);
     }
 
+    pub(crate) fn require_checkpoint(&mut self) {
+        self.restoring = true;
+    }
     pub(crate) fn set_unclaimed(&mut self, unclaimed: bool) {
         self.unclaimed = unclaimed;
     }
@@ -570,6 +575,11 @@ impl SessionClient {
     fn start_daemon(&mut self) -> Result<(), ClientError> {
         let config = launch_config(self.options.respect_env, |name| std::env::var(name).ok());
         let mut mgr = SessionManager::new(Some(self.runtime_root.clone()), config);
+        if self.restoring {
+            mgr.daemon
+                .env
+                .push(("BAKU_REQUIRE_CHECKPOINT".into(), "1".into()));
+        }
         if self.unclaimed {
             mgr.daemon.env.push(("BAKU_UNCLAIMED".into(), "1".into()));
         }
@@ -585,7 +595,15 @@ impl SessionClient {
                 {
                     map.extend(boot);
                 }
-                ClientError::new(CODE_DAEMON_ERROR, error.to_string())
+                let message = error.to_string();
+                let code = if message.contains("SESSION_CAPACITY:") {
+                    "SESSION_CAPACITY"
+                } else if self.restoring || message.contains("SESSION_RESTORE_FAILED:") {
+                    "SESSION_RESTORE_FAILED"
+                } else {
+                    CODE_DAEMON_ERROR
+                };
+                ClientError::new(code, message)
                     .with_hint(error.hint())
                     .with_details(details)
             })?;
@@ -596,14 +614,14 @@ impl SessionClient {
             Err(error) => {
                 // The daemon this call spawned is not reachable: close that generation rather
                 // than leaving it behind. One it merely attached to belongs to its starter.
-                if outcome.started {
+                if outcome.started && !self.restoring {
                     let _ = mgr.close_if_own(&self.options.session_id, &token);
                 }
                 return Err(error);
             }
         };
         self.conn = Some(conn);
-        if outcome.started {
+        if outcome.started && !self.restoring {
             self.started_by_us = true;
             self.started_token = Some(token);
         } else {
@@ -658,9 +676,11 @@ impl RpcClient for SessionClient {
         // recreate one after closure or skip its pending reset.
         if self.cancellation.is_none() && !self.explicit_socket() && self.conn.is_none() {
             let id = &self.options.session_id;
-            if ba_supervisor::logical::pending(&self.runtime_root, id)
+            if ba_supervisor::parking::is_parked(&self.runtime_root, id)
                 .map_err(|e| ClientError::new("INVALID_STATE", e))?
-                .is_some()
+                || ba_supervisor::logical::pending(&self.runtime_root, id)
+                    .map_err(|e| ClientError::new("INVALID_STATE", e))?
+                    .is_some()
             {
                 self.build = Some(env!("BA_BUILD_COMMIT").to_string());
                 return crate::logical_call(self.options.clone(), cmd, params, None);

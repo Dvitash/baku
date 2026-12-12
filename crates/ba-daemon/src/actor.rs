@@ -434,9 +434,10 @@ pub(crate) fn run(
     engine: BlenderEngine,
     opts: ServerOptions,
     (config, status): (BaConfig, handlers::config::ConfigStatus),
-    scratch: ba_supervisor::OwnedDir,
+    state: SessionState,
     shared: Arc<Shared>,
     rx: Receiver<ActorMsg>,
+    permit: Option<&ba_supervisor::Permit>,
 ) -> Result<(), String> {
     cmd_jobs::set_engine_ready(true);
 
@@ -444,7 +445,7 @@ pub(crate) fn run(
         engine,
         handlers: HandlerRegistry::new(),
         specs: SpecRegistry::load_all(),
-        state: SessionState::in_dir(&opts.session_id, scratch),
+        state,
         config,
         config_generation: 0,
         queue: Arc::clone(&shared.queue),
@@ -461,9 +462,28 @@ pub(crate) fn run(
     ));
     shared.publish_config(&actor.config);
 
+    let mut idle_epoch = None;
+    if let Some(permit) = permit
+        && shared.unclaimed().is_none()
+    {
+        permit.idle(true);
+        idle_epoch = Some(0);
+    }
+    let mut pinned = None;
+    let mut pressure_at = Instant::now();
+    let mut pressure_seen = false;
     let reason: &str = loop {
         match rx.recv_timeout(Duration::from_millis(200)) {
-            Ok(msg) => handle_msg(&mut actor, &shared, msg),
+            Ok(msg) => {
+                // Don't advertise an actor as a victim while a long job owns
+                // this thread. Admission checks remain authoritative.
+                if let Some(permit) = permit
+                    && idle_epoch.take().is_some()
+                {
+                    permit.idle(false)
+                }
+                handle_msg(&mut actor, &shared, msg)
+            }
             Err(RecvTimeoutError::Timeout) => actor.refresh_config(&shared),
             Err(RecvTimeoutError::Disconnected) => break "all clients closed",
         }
@@ -477,6 +497,12 @@ pub(crate) fn run(
             break "server shutdown";
         }
 
+        if actor.queue.pending() > 0
+            && let Some(permit) = permit
+            && idle_epoch.take().is_some()
+        {
+            permit.idle(false);
+        }
         drain_jobs(&mut actor, &shared);
         if actor.state.shutdown_requested || shared.stop_requested.load(Ordering::SeqCst) {
             break "session.shutdown";
@@ -485,7 +511,83 @@ pub(crate) fn run(
         if let Some(reason) = actor.unclaimed_exit(&shared) {
             break reason;
         }
-        if actor.should_idle_shutdown(&shared) {
+        let expire = actor.should_idle_shutdown(&shared);
+        if let Some(permit) = permit {
+            let epoch = shared.work_sequence();
+            let eligible =
+                actor.is_idle(&shared) && pinned != Some(epoch) && shared.unclaimed().is_none();
+            let idle = eligible.then_some(epoch);
+            if idle != idle_epoch {
+                permit.idle(eligible);
+                idle_epoch = idle;
+            }
+            let mut pressure = false;
+            if eligible && opts.gpu && pressure_at.elapsed() >= ba_supervisor::gpu_slot::VRAM_POLL {
+                pressure_at = Instant::now();
+                let short = !handlers::gpu::holds_render_data()
+                    && handlers::gpu::vram_pressure(&actor.config).is_some();
+                pressure =
+                    short && pressure_seen && permit.oldest_idle(actor.config.max_gpu_sessions);
+                pressure_seen = short;
+            } else if !eligible {
+                pressure_seen = false;
+            }
+            if eligible && (expire || permit.requested() || pressure) && shared.begin_park() {
+                if shared.work_sequence() != epoch || stopping(&actor, &shared) {
+                    shared.abort_park();
+                    continue;
+                }
+                let result = ba_supervisor::parking::commit(
+                    &opts.runtime_root,
+                    &opts.session_id,
+                    &actor.config,
+                    actor.state.dirty || !actor.state.snapshots.is_empty(),
+                    |dir| {
+                        let history = actor.queue.checkpoint()?;
+                        // Returned scratch paths would expire on exit; leave their
+                        // owner resident until a durable equivalent exists.
+                        for entry in std::fs::read_dir(&actor.state.scratch_dir)
+                            .map_err(|e| e.to_string())?
+                        {
+                            let entry = entry.map_err(|e| e.to_string())?;
+                            if entry.path().is_file()
+                                && !entry.file_name().to_string_lossy().starts_with('.')
+                                && !actor
+                                    .state
+                                    .snapshots
+                                    .values()
+                                    .any(|s| s.path == entry.path())
+                            {
+                                return Err(
+                                    "live session scratch output cannot be relocated".into()
+                                );
+                            }
+                        }
+                        let mut meta = ba_commands::checkpoint::save(
+                            dir,
+                            &actor.engine,
+                            &mut actor.state,
+                            &actor.config,
+                        )?;
+                        meta["overrides"] = json!(handlers::config::session_overrides());
+                        meta["job_history"] = history;
+                        let file = std::fs::File::create(dir.join("state.json"))
+                            .map_err(|e| e.to_string())?;
+                        serde_json::to_writer(file, &meta).map_err(|e| e.to_string())?;
+                        Ok(json!({"file":meta["file"],"dirty":meta["dirty"],"build":meta["build"]}))
+                    },
+                );
+                match result {
+                    Ok(()) => break "parked",
+                    Err(reason) => {
+                        log(&format!("parking refused: {reason}"));
+                        pinned = Some(epoch);
+                        permit.decline();
+                        shared.abort_park();
+                    }
+                }
+            }
+        } else if expire {
             break "idle timeout";
         }
     };

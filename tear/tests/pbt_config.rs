@@ -395,6 +395,11 @@ fn config_gen() -> Gen<BaConfig> {
             r#gen::u64_range(0..=u64::MAX),
             path_list(),
         )),
+        r#gen::tuple((
+            r#gen::u64_range(1..=64),
+            r#gen::u64_range(0..=1 << 40),
+            r#gen::u64_range(0..=604800),
+        )),
         r#gen::bool(),
     ))
     .map(
@@ -403,8 +408,12 @@ fn config_gen() -> Gen<BaConfig> {
             (cache_dir, default_timeout_ms, idle_shutdown_secs, log_level),
             (shader_cache_size, gpu_slots, gpu_min_free_mib, gpu_slot_prefix),
             (gpu_slots_for_cpu_renders, priority, script_max_source_bytes, script_module_paths),
+            (max_gpu_sessions, max_parked_bytes, parked_ttl_secs),
             tasks,
         )| BaConfig {
+            max_gpu_sessions: max_gpu_sessions as usize,
+            max_parked_bytes,
+            parked_ttl_secs,
             gpu,
             gpu_env: None,
             default_engine,

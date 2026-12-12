@@ -1066,7 +1066,9 @@ impl SessionManager {
             // A listing prunes a crashed daemon's record; its snapshots are still in
             // the scratch folder under <session>-<pid>, so adopt them and recover as if the record
             // were still there.
-            if self.adopt_crash_snapshot(session_id) {
+            if !crate::parking::is_parked(&self.runtime_root, session_id).unwrap_or(true)
+                && self.adopt_crash_snapshot(session_id)
+            {
                 replaced = true;
                 original_error = Some(
                     "previous daemon's record was pruned; its snapshot was adopted".to_string(),
@@ -1081,7 +1083,14 @@ impl SessionManager {
                     session_id: session_id.to_string(),
                 })?;
         let client = SessionClient::new(record.socket_path.clone(), record.token.clone());
-        let recovery = if replaced {
+        let recovery = if replaced
+            && !self
+                .runtime_root
+                .join("sessions/logical")
+                .join(session_id)
+                .join("manifest.json")
+                .exists()
+        {
             let (restored, restore_error) = self.restore_snapshot(&client, session_id);
             Some(json!({
                 "session_id": session_id,

@@ -316,6 +316,40 @@ pub fn serve_session_with(mut opts: ServerOptions) -> Result<(), String> {
     );
     let scratch = ba_supervisor::OwnedDir::create(&scratch)
         .map_err(|e| format!("cannot create {}: {}", scratch.display(), e))?;
+    // Acquire in the process that owns the context, before the first Blender
+    // call, including on direct daemon launches. The kernel releases a dead
+    // owner's permit; no parent/child transfer window exists.
+    let (policy, _) = config::load_config();
+    policy.validate_host_policy()?;
+    let managed = opts.gpu
+        || (cfg!(debug_assertions) && std::env::var_os("BAKU_TEST_CPU_RESIDENCY").is_some());
+    let permit = if managed {
+        Some(ba_supervisor::Permit::acquire_with_prefix(
+            policy.max_gpu_sessions,
+            &ba_supervisor::gpu_slot_prefix(&policy),
+        )?)
+    } else {
+        None
+    };
+    if ba_supervisor::parking::fallback(&opts.runtime_root, &opts.session_id)? {
+        return Err("SESSION_RESTORE_FAILED: the previous worker died after restore; its checkpoint is an older revision, not the live scene".into());
+    }
+    let restore = ba_supervisor::parking::document(&opts.runtime_root, &opts.session_id)?;
+    if restore.is_none() && std::env::var_os("BAKU_REQUIRE_CHECKPOINT").is_some() {
+        return Err(
+            "SESSION_RESTORE_FAILED: the requested checkpoint is no longer available".into(),
+        );
+    }
+    if let Some((_, meta)) = &restore {
+        if meta["build"]["commit"] != env!("BA_BUILD_COMMIT") {
+            return Err(
+                "SESSION_RESTORE_FAILED: checkpoint needs the original daemon build".into(),
+            );
+        }
+        config::restore_session_overrides(
+            serde_json::from_value(meta["overrides"].clone()).map_err(|e| e.to_string())?,
+        )?;
+    }
     // MAIN THREAD: single-init rule. Every later Blender call happens on this thread.
     boot::enter(Stage::Blender);
     let engine =
@@ -331,11 +365,23 @@ pub fn serve_session_with(mut opts: ServerOptions) -> Result<(), String> {
     boot::enter(Stage::Devices);
     let started = actor::start(&engine, &opts);
 
+    let queue = Arc::new(JobQueue::new(opts.max_jobs_retained));
+    let mut state = ba_commands::SessionState::in_dir(&opts.session_id, scratch);
+    if let Some((dir, meta)) = restore {
+        ba_supervisor::parking::begin_restore(&opts.runtime_root, &opts.session_id)?;
+        let result = (|| {
+            ba_commands::checkpoint::restore(&dir, &meta, &engine, &mut state, &started.0)?;
+            queue.restore(&meta["job_history"])?;
+            ba_supervisor::parking::resumed(&opts.runtime_root, &opts.session_id)
+        })();
+        if let Err(e) = result {
+            let _ = ba_supervisor::parking::restore_failed(&opts.runtime_root, &opts.session_id);
+            return Err(format!("SESSION_RESTORE_FAILED: {e}; checkpoint retained"));
+        }
+    }
     boot::enter(Stage::Socket);
     let (listener, identity) = bind_socket(&socket_path)?;
     println!("READY {}", socket_path.display());
-
-    let queue = Arc::new(JobQueue::new(opts.max_jobs_retained));
     let session_id = opts.session_id.clone();
     // The task system's wake rule "a job I named ended" (config `tasks`, read as it is then).
     let (tasks_root, tasks_session) = (opts.runtime_root.clone(), session_id.clone());
@@ -399,7 +445,15 @@ pub fn serve_session_with(mut opts: ServerOptions) -> Result<(), String> {
     };
 
     let runtime_root = opts.runtime_root.clone();
-    let result = actor::run(engine, opts, started, scratch, Arc::clone(&shared), rx);
+    let result = actor::run(
+        engine,
+        opts,
+        started,
+        state,
+        Arc::clone(&shared),
+        rx,
+        permit.as_ref(),
+    );
 
     // Stop the watch first, so nothing binds the socket again once it is removed below.
     drop(stop_watch);
@@ -415,6 +469,9 @@ pub fn serve_session_with(mut opts: ServerOptions) -> Result<(), String> {
     ba_commands::handlers::jobs::set_engine_ready(false);
     let _ = std::fs::remove_file(&socket_path);
     // Clean exit (session.shutdown, idle timeout): drop the session's record, then the lock.
+    if !shared.parking() && result.is_ok() {
+        ba_supervisor::parking::close(&runtime_root, &session_id)?;
+    }
     ba_supervisor::session::remove_own_record(&runtime_root, &session_id);
     if let Ok(life) = Arc::try_unwrap(life) {
         life.release();

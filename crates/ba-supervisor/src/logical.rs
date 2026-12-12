@@ -144,6 +144,17 @@ pub fn list(root: &Path) -> Result<Value, String> {
             Ok(())
         })?;
     }
+    if root.join("sessions/logical").exists() {
+        crate::parking::gc(
+            root,
+            &ba_protocol::BaConfig::load().map_err(|e| e.to_string())?,
+        )?;
+    }
+    for id in crate::parking::list(root)? {
+        entries
+            .entry(id.clone())
+            .or_insert_with(|| json!({"session":id,"state":"parked"}));
+    }
     let sessions: Vec<String> = entries.keys().cloned().collect();
     let entries: Vec<Value> = entries.into_values().collect();
     Ok(json!({ "sessions": sessions, "entries": entries }))
