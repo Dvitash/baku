@@ -176,6 +176,67 @@ fn initialize_message(version: &str) -> Value {
 }
 
 #[test]
+fn pooled_stdio_discovers_and_calls_without_a_handshake() {
+    let fake = FakeClient::ok(json!({"pong":true}));
+    let mut mcp = server(fake, vec![test_spec("session.ping", false, false)]);
+    mcp.enable_session_use(
+        "main",
+        Box::new(|_| panic!("must not switch a shared connection")),
+    );
+    let meta = json!({
+        "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+        "io.modelcontextprotocol/clientInfo": {"name":"opencode","version":"test"},
+        "io.modelcontextprotocol/clientCapabilities": {}
+    });
+    let replies = roundtrip(
+        &mut mcp,
+        &[
+            json!({"jsonrpc":"2.0","id":1,"method":"server/discover","params":{"_meta":meta}}),
+            json!({"jsonrpc":"2.0","id":2,"method":"tools/list","params":{"_meta":meta}}),
+            json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"_meta":meta,"name":"ba_session_use","arguments":{"name":"other"}}}),
+            json!({"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"_meta":meta,"name":"session_ping","arguments":{}}}),
+        ],
+    );
+    let discover = &replies[0]["result"];
+    assert_eq!(discover["supportedVersions"][0], "2026-07-28");
+    assert_eq!(
+        discover["_meta"]["io.modelcontextprotocol/serverInfo"]["name"],
+        SERVER_NAME
+    );
+    assert!(
+        !discover["instructions"]
+            .as_str()
+            .unwrap()
+            .contains("ba_session_use")
+    );
+    for reply in &replies[..2] {
+        assert_eq!(reply["result"]["resultType"], "complete");
+        assert_eq!(reply["result"]["cacheScope"], "private");
+        assert_eq!(reply["result"]["ttlMs"], 0);
+    }
+    let tools = replies[1]["result"]["tools"].as_array().unwrap();
+    assert!(tools.iter().any(|t| t["name"] == "session_ping"));
+    assert!(!tools.iter().any(|t| t["name"] == "ba_session_use"));
+    assert!(replies[2]["error"].is_object());
+    assert_eq!(replies[3]["result"]["resultType"], "complete");
+    assert_eq!(text_payload(&replies[3])["pong"], true);
+}
+
+#[test]
+fn modern_request_can_skip_discovery_and_rejects_unknown_versions_before_dispatch() {
+    let mut mcp = server(FakeClient::ok(json!({})), vec![]);
+    let ping = |version: &str| {
+        json!({"jsonrpc":"2.0","id":1,"method":"ping","params":{
+            "_meta":{"io.modelcontextprotocol/protocolVersion":version}
+        }})
+    };
+    let replies = roundtrip(&mut mcp, &[ping("2026-07-28"), ping("2099-01-01")]);
+    assert_eq!(replies[0]["result"]["resultType"], "complete");
+    assert_eq!(replies[1]["error"]["code"], -32022);
+    assert_eq!(replies[1]["error"]["data"]["supported"][0], "2026-07-28");
+}
+
+#[test]
 fn initialize_ping_and_protocol_negotiation() {
     let fake = FakeClient::ok(json!({"pong": true}));
     let mut mcp = server(fake.clone(), vec![test_spec("session.ping", false, false)]);

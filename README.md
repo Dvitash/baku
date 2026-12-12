@@ -30,6 +30,9 @@ Set up Baku, a headless Blender for agents
    skills folder.
 3. Connect it: use the ba CLI, or add the MCP server "baku" with
    the command: ba mcp --session main
+   For OpenCode, use this global mcp.servers.baku entry to share one
+   process across folders (all folders edit the same main scene):
+   {"type":"local","command":["ba","mcp","--session","main"],"cwd":"~","pool":true}
 4. Check it: ba --session setup session.ping,
    then ba --session setup session.shutdown
 5. Learn it from the tool: ba guide, ba --help, ba describe <command>.

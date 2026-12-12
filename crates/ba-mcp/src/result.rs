@@ -29,13 +29,21 @@ const MAX_ERROR_LINE_MESSAGE: usize = 600;
 
 /// A successful tool result: `structuredContent` is the daemon result itself.
 pub fn tool_result(spec: &CommandSpec, result: &Value) -> Value {
+    format_tool_result(spec, result, true)
+}
+
+pub(crate) fn format_tool_result(
+    spec: &CommandSpec,
+    result: &Value,
+    session_switch: bool,
+) -> Value {
     let mut structured = match result {
         Value::Object(_) => result.clone(),
         // Result schemas are objects; keep a stray scalar visible all the same.
         other => json!({"result": other}),
     };
     if structured["background"] == true {
-        mcp_job_accepted(&mut structured);
+        mcp_job_accepted(&mut structured, session_switch);
     }
     drop_cli_lines(&mut structured);
     let images = if spec.returns_image {
@@ -150,11 +158,14 @@ pub(crate) fn tool_text(value: &Value) -> Value {
 
 /// A background job's acceptance as MCP shows it: the daemon's CLI-only `cli` line gives way to
 /// the [`SESSION_TOOL`] switch, the way to keep working while the job holds this session.
-fn mcp_job_accepted(accepted: &mut Value) {
+fn mcp_job_accepted(accepted: &mut Value, session_switch: bool) {
     let Some(object) = accepted.as_object_mut() else {
         return;
     };
     object.remove("cli");
+    if !session_switch {
+        return;
+    }
     let session = object
         .get("session")
         .and_then(Value::as_str)

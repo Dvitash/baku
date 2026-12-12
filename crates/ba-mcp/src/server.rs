@@ -6,7 +6,7 @@ use crate::jsonrpc::{
     result_response, valid_request_id,
 };
 use crate::result::{
-    attach_daemon_stale_notice, error_catalog, error_value, tool_error_result, tool_result,
+    attach_daemon_stale_notice, error_catalog, error_value, format_tool_result, tool_error_result,
     tool_text, validation_error,
 };
 use crate::tools::{
@@ -23,9 +23,15 @@ use std::time::{Duration, Instant};
 pub const SERVER_NAME: &str = "baku";
 pub const SERVER_VERSION: &str = env!("BA_BUILD_VERSION");
 
-/// Latest initialize-handshake revision (2025-11-25). Newer stateless MCP
-/// revisions are out of scope for this package; older handshake revisions are
-/// negotiated down when a client asks for them.
+const STATELESS_VERSION: &str = "2026-07-28";
+
+fn supported_versions() -> Vec<&'static str> {
+    std::iter::once(STATELESS_VERSION)
+        .chain(SUPPORTED_PROTOCOL_VERSIONS.iter().rev().copied())
+        .collect()
+}
+
+/// Latest revision negotiated through the legacy initialize handshake.
 pub const DEFAULT_PROTOCOL_VERSION: &str = "2025-11-25";
 pub const SUPPORTED_PROTOCOL_VERSIONS: &[&str] =
     &["2024-11-05", "2025-03-26", "2025-06-18", "2025-11-25"];
@@ -121,10 +127,8 @@ impl McpServer {
     /// List and answer [`SESSION_TOOL`]: the client drives session `current`; switching parks it
     /// and drives the named session's client (from `factory` on first use) instead.
     pub fn enable_session_use(&mut self, current: &str, factory: ClientFactory) {
-        self.instructions.push_str(&format!(
-            " This server drives Baku session '{current}'; {SESSION_TOOL} {{\"name\": \
-             \"<session>\"}} switches it, e.g. to keep working while a background job holds it."
-        ));
+        self.instructions
+            .push_str(&format!(" This server drives Baku session '{current}'."));
         self.sessions = Some(SessionUse {
             current: current.to_string(),
             factory,
@@ -334,6 +338,58 @@ impl McpServer {
     }
 
     fn dispatch(&mut self, method: &str, params: Value) -> Result<Value, ProtocolError> {
+        // A modern client may skip discovery. Check the revision before dispatch, especially
+        // before a mutating call. A stdio process serves one era: legacy session switches
+        // must never redirect a pooled client.
+        let version = params
+            .get("_meta")
+            .and_then(|m| m.get("io.modelcontextprotocol/protocolVersion"));
+        if let Some(version) = version
+            && version != STATELESS_VERSION
+        {
+            return Err(ProtocolError::new(-32022, "Unsupported protocol version")
+                .with_data(json!({"requested": version, "supported": supported_versions()})));
+        }
+        if !self.stateless() && (version.is_some() || method == "server/discover") {
+            if self.initialized {
+                return Err(ProtocolError::new(
+                    INVALID_REQUEST,
+                    "Already initialized for legacy MCP",
+                ));
+            }
+            self.protocol_version = STATELESS_VERSION.into();
+        }
+        if !self.stateless() {
+            return self.dispatch_method(method, params);
+        }
+        let mut result = match method {
+            "server/discover" => json!({
+                "supportedVersions": supported_versions(),
+                "capabilities": {"tools": {}},
+                "_meta": {"io.modelcontextprotocol/serverInfo": {"name": SERVER_NAME, "version": SERVER_VERSION}},
+                "instructions": self.instructions,
+            }),
+            "initialize" => {
+                return Err(ProtocolError::new(
+                    INVALID_REQUEST,
+                    "Already serving stateless MCP",
+                ));
+            }
+            _ => self.dispatch_method(method, params)?,
+        };
+        result["resultType"] = json!("complete");
+        if matches!(method, "server/discover" | "tools/list") {
+            result["ttlMs"] = json!(0);
+            result["cacheScope"] = json!("private");
+        }
+        Ok(result)
+    }
+
+    fn stateless(&self) -> bool {
+        self.protocol_version == STATELESS_VERSION
+    }
+
+    fn dispatch_method(&mut self, method: &str, params: Value) -> Result<Value, ProtocolError> {
         match method {
             "initialize" => self.initialize(params),
             "notifications/initialized" => {
@@ -368,11 +424,15 @@ impl McpServer {
             .to_string();
         self.protocol_version = version.clone();
         self.initialized = true;
+        let mut instructions = self.instructions.clone();
+        if self.sessions.is_some() {
+            instructions.push_str(&format!(" {SESSION_TOOL} {{\"name\": \"<session>\"}} switches it, e.g. to keep working while a background job holds it."));
+        }
         Ok(json!({
             "protocolVersion": version,
             "capabilities": {"tools": {"listChanged": false}},
             "serverInfo": {"name": SERVER_NAME, "version": SERVER_VERSION},
-            "instructions": self.instructions,
+            "instructions": instructions,
         }))
     }
 
@@ -385,7 +445,7 @@ impl McpServer {
             return Err(ProtocolError::invalid_params("'cursor' must be a string"));
         }
         let mut tools = self.tools.definitions();
-        if self.sessions.is_some() {
+        if !self.stateless() && self.sessions.is_some() {
             tools.push(session_tool_definition());
         }
         if self.tasks.is_some() {
@@ -438,7 +498,7 @@ impl McpServer {
         if name == DESCRIBE_TOOL {
             return Ok(self.describe(object.get("arguments")));
         }
-        if name == SESSION_TOOL && self.sessions.is_some() {
+        if name == SESSION_TOOL && !self.stateless() && self.sessions.is_some() {
             return Ok(self.use_session(object.get("arguments")));
         }
         if self.tasks.is_some() && TASK_TOOLS.contains(&name) {
@@ -500,7 +560,7 @@ impl McpServer {
         match outcome {
             Ok(result) => {
                 let build = self.client.daemon_build();
-                let mut tool = tool_result(&spec, &result);
+                let mut tool = format_tool_result(&spec, &result, !self.stateless());
                 attach_daemon_stale_notice(
                     &mut tool,
                     build.as_deref(),
