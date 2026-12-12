@@ -49,6 +49,12 @@ impl Runtime {
     /// A `ba mcp` command, cut off from the caller's HOME, runtime, config and GPU.
     fn command(&self, autostart: bool) -> Command {
         let mut command = Command::new(env!("CARGO_BIN_EXE_ba"));
+        let wrapper = self.dir.join("worker");
+        if wrapper.is_file() {
+            command
+                .env("BAKU_DAEMON_BIN", wrapper)
+                .env_remove("BAKU_GPU_SLOT_PREFIX");
+        }
         command
             .args(["mcp", "--session", "pooled"])
             .env("HOME", self.dir.join("home"))
@@ -700,4 +706,96 @@ fn a_legacy_process_exits_with_an_error_when_stdout_breaks() {
         !root.join("three.txt").exists(),
         "ba mcp ran a call after its stdout broke"
     );
+}
+
+/// Eight waiting boots must leave scene work responsive before anyone cancels.
+/// Cancellation and EOF have to reap the children, not just drop the replies.
+#[test]
+fn capacity_waits_leave_live_work_runnable_and_cancel_on_disconnect() {
+    use ba_supervisor::{Permit, SessionManager, ba_protocol::BaConfig};
+    use std::os::unix::fs::PermissionsExt;
+    let runtime = Runtime::new("capacity");
+    let prefix = runtime.dir.join("slots/slot");
+    let manager = SessionManager::new(Some(runtime.dir.join("runtime")), BaConfig::default());
+    let mut client = Mcp::start(&runtime, true);
+    client.call(1, "session_reset", json!({"session":"live"}), meta());
+    client.close_stdin();
+    assert!(client.wait_for_exit(EOF_EXIT).success());
+
+    std::fs::write(
+        runtime.dir.join("config.json"),
+        json!({"gpu":false,"gpu_slot_prefix":prefix,"max_gpu_sessions":1}).to_string(),
+    )
+    .unwrap();
+    let daemon = std::env::var_os("BAKU_DAEMON_BIN")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| Path::new(env!("CARGO_BIN_EXE_ba")).with_file_name("ba-daemon"));
+    let wrapper = runtime.dir.join("worker");
+    std::fs::write(
+        &wrapper,
+        format!(
+            "#!/bin/sh\nexec '{}' --no-gpu --residency \"$@\"\n",
+            daemon.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let held = Permit::acquire_with_prefix(1, &prefix).unwrap();
+    let mut client = Mcp::start(&runtime, true);
+    let create =
+        |id: u64| json!({"session":format!("boot-{id}"),"request_key":format!("retry-{id}")});
+    let alive = |id| manager.liveness(&format!("boot-{id}")).unwrap().is_alive();
+    for id in 2..=9 {
+        client.send_call(id, "session_reset", create(id), meta());
+    }
+    let until = |what: &str, ready: &dyn Fn() -> bool| {
+        let start = Instant::now();
+        while !ready() {
+            assert!(start.elapsed() < PROMPT, "{what}");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    };
+    until("boots did not reach residency", &|| {
+        (2..=9).all(|id| {
+            alive(id)
+                && std::fs::read_to_string(manager.log_path(&format!("boot-{id}")).unwrap())
+                    .unwrap()
+                    .contains("boot: residency")
+        })
+    });
+    client.send_call(
+        10,
+        "script_run",
+        json!({"session":"live","code":"return 21 * 2;"}),
+        meta(),
+    );
+    let (reply, _) = client.recv_until(10, PROMPT);
+    assert_eq!(
+        reply["result"]["structuredContent"]["result"], 42,
+        "{reply}"
+    );
+    client.send_call(11, "session_reset", create(11), meta());
+    let (busy, _) = client.recv_until(11, PROMPT);
+    assert_eq!(
+        busy["result"]["structuredContent"]["code"], "SERVER_BUSY",
+        "{busy}"
+    );
+    client
+        .send(json!({"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":2}}));
+    until("cancelled boot was not reaped", &|| !alive(2));
+    held.idle(true);
+    until("no park request before EOF", &|| held.requested());
+    client.close_stdin();
+    assert!(client.wait_for_exit(EOF_EXIT).success());
+    let dir = ba_supervisor::residency::residency_dir(&prefix);
+    assert!(
+        !dir.join("slot-1.request").exists(),
+        "EOF stranded a park request"
+    );
+    assert!(!held.requested());
+    assert!((2..=9).all(|id| !alive(id)), "a waiting boot survived EOF");
+    drop(held);
+    let mut retry = Mcp::start(&runtime, true);
+    let (created, _) = retry.call(1, "session_reset", create(2), meta());
+    assert_eq!(created["session"], "boot-2");
 }

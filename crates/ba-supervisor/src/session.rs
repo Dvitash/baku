@@ -272,8 +272,8 @@ pub struct SessionManager {
     pub sockets_dir: PathBuf,
     pub logs_dir: PathBuf,
     pub locks_dir: PathBuf,
-    /// How long a booting daemon may make no progress before it is stopped ([`SILENCE_LIMIT`]; see
-    /// [`boot`]).
+    /// How long a booting daemon may make no progress in a stage before it is stopped
+    /// ([`SILENCE_LIMIT`]; [`boot::Stage::stall_budget`] adds the park wait in the residency stage).
     pub boot_stall: Duration,
     pub daemon: DaemonLauncher,
     /// Some: the caller chose GPU or GPU-free ([`Self::set_init_gpu`]); None: decided when a
@@ -754,6 +754,8 @@ impl SessionManager {
         socket_path: &Path,
         log_file: &Path,
     ) -> Result<()> {
+        let parked_gpu = crate::parking::worker_gpu(&self.runtime_root, session_id)
+            .map_err(SupervisorError::Internal)?;
         let program = self.resolve_daemon_program()?;
         self.shader_cache.ensure()?;
         if let Some(parent) = socket_path.parent() {
@@ -799,7 +801,17 @@ impl SessionManager {
                 .arg("--idle-shutdown")
                 .arg(self.config.idle_shutdown_secs.to_string());
         }
-        let gpu = self.gpu_decision();
+        let gpu = if parked_gpu == Some(false) {
+            GpuDecision {
+                enabled: false,
+                reason: "restoring a GPU-free document".into(),
+            }
+        } else {
+            self.gpu_decision()
+        };
+        if parked_gpu.is_some() {
+            command.env("BAKU_REQUIRE_CHECKPOINT", "1");
+        }
         if gpu.enabled {
             command.arg("--gpu");
         }
@@ -836,12 +848,19 @@ impl SessionManager {
         let mut child = command
             .spawn()
             .map_err(|e| SupervisorError::io(format!("spawn {}", program.display()), e))?;
-        boot::wait_cancellable(
+        if let Err(error) = boot::wait_cancellable(
             &wait,
             &mut child,
             log_file,
             log_start,
             self.boot_stall,
+            |child| {
+                if parked_gpu.is_some() {
+                    crate::parking::cancel_wake(&self.runtime_root, session_id, child)
+                } else {
+                    boot::terminate(child)
+                }
+            },
             || {
                 socket_path.exists()
                     && exchange_value(
@@ -853,7 +872,12 @@ impl SessionManager {
                     )
                     .is_ok()
             },
-        )?;
+        ) {
+            // A signal (even SIGTERM with its default disposition) skips
+            // Rust destructors. The child has been reaped at this point.
+            crate::residency::reap_waiter(&crate::gpu_slot_prefix(&self.config), child.id());
+            return Err(error);
+        }
         // Reap the daemon when it exits, so a long-lived supervisor (ba mcp) keeps no zombie. Its
         // liveness is its lock, not this handle.
         std::thread::spawn(move || child.wait());
@@ -976,9 +1000,22 @@ impl SessionManager {
         self.ensure_running_unlocked(session_id)
     }
 
+    /// Whether the session's scene is parked: a committed checkpoint, no live daemon. An
+    /// unreadable parked state is an error, never a guess: recovery picks its path on this.
+    fn is_parked(&self, session_id: &str) -> Result<bool> {
+        crate::parking::is_parked(&self.runtime_root, session_id).map_err(|error| {
+            SupervisorError::Internal(format!(
+                "parked state of session {session_id:?} is unreadable: {error}"
+            ))
+        })
+    }
+
     fn ensure_running_unlocked(&self, session_id: &str) -> Result<EnsureOutcome> {
         let started_at = Instant::now();
         let mut replaced = false;
+        // Whether it was parked before this call: its daemon rehydrates the checkpoint itself,
+        // rather than the crash snapshot path. Read before the spawn, which consumes it.
+        let mut parked = false;
         let mut original_error = None;
         let liveness = self.liveness(session_id)?;
         let old_pid = liveness.pid();
@@ -1051,6 +1088,11 @@ impl SessionManager {
                 // socket and snapshots; a crashed one leaves both behind.
                 !record.socket_path.exists()
             };
+            // A park that committed before its daemon was killed is not a crash either: the next
+            // daemon rehydrates that checkpoint, so its snapshot is not adopted over it.
+            if !stopped_as_asked {
+                parked = self.is_parked(session_id)?;
+            }
             if stopped_as_asked {
                 // It shut down as asked: nothing to recover, as if it had exited before this call.
                 original_error = None;
@@ -1058,7 +1100,9 @@ impl SessionManager {
                 self.cleanup_files(&record, false);
                 replaced = true;
             } else {
-                self.adopt_crash_snapshot(session_id);
+                if !parked {
+                    self.adopt_crash_snapshot(session_id);
+                }
                 self.cleanup_files(&record, true);
                 replaced = true;
             }
@@ -1077,8 +1121,9 @@ impl SessionManager {
             }
             // A listing prunes a crashed daemon's record; its snapshots are still in
             // the scratch folder under <session>-<pid>, so adopt them and recover as if the record
-            // were still there.
-            if self.adopt_crash_snapshot(session_id) {
+            // were still there. A parked session is not a crash: its checkpoint is its state.
+            parked = self.is_parked(session_id)?;
+            if !parked && self.adopt_crash_snapshot(session_id) {
                 replaced = true;
                 original_error = Some(
                     "previous daemon's record was pruned; its snapshot was adopted".to_string(),
@@ -1093,7 +1138,10 @@ impl SessionManager {
                     session_id: session_id.to_string(),
                 })?;
         let client = SessionClient::new(record.socket_path.clone(), record.token.clone());
-        let recovery = if replaced {
+        // A replaced daemon that was parked rehydrated its checkpoint in the spawn above (a resume
+        // deletes the parked payload, leaving no manifest to test), so only a crash falls back to
+        // the tracked snapshot; the same holds for a park interrupted after its commit.
+        let recovery = if replaced && !parked {
             let (restored, restore_error) = self.restore_snapshot(&client, session_id);
             Some(json!({
                 "session_id": session_id,
@@ -1611,8 +1659,15 @@ impl SessionManager {
         validate_session_id(session_id)?;
         let (mut client, mut recovery) = self.ensure_running_ex(session_id)?;
         let mut outcome = client.call(cmd, params.clone());
+        if matches!(&outcome,Err(SupervisorError::Remote(error)) if error.code==ErrorCode::InvalidState && crate::parking::refused(error.details.as_ref()))
+        {
+            crate::parking::after_park(&self.runtime_root, session_id)
+                .map_err(SupervisorError::Internal)?;
+            (client, recovery) = self.ensure_running_ex(session_id)?;
+            outcome = client.call(cmd, params.clone());
+        }
         // A daemon shutting down refused it unrun: send it to the fresh one ensure starts.
-        if matches!(&outcome, Err(SupervisorError::Remote(error)) if error.code == ErrorCode::SessionStopping)
+        else if matches!(&outcome, Err(SupervisorError::Remote(error)) if error.code == ErrorCode::SessionStopping)
         {
             (client, recovery) = self.ensure_running_ex(session_id)?;
             outcome = client.call(cmd, params.clone());

@@ -40,6 +40,13 @@ fn parent(path: &Path) -> &Path {
 /// The caller establishes the parent directory and holds any serialization
 /// lock. Never truncate a file in place, or change a user's directory mode.
 pub fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    publish(path, bytes)?;
+    sync_dir(parent(path))
+}
+
+/// Rename is the visibility boundary. Callers that cannot roll back after
+/// publication must handle the containing directory sync separately.
+pub(crate) fn publish(path: &Path, bytes: &[u8]) -> io::Result<()> {
     static SEQ: AtomicU64 = AtomicU64::new(0);
     let dir = parent(path);
     let (tmp, mut file) = loop {
@@ -72,7 +79,7 @@ pub fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
         }
         return Err(error);
     }
-    sync_dir(dir)
+    Ok(())
 }
 
 pub fn remove_file(path: &Path) -> io::Result<()> {

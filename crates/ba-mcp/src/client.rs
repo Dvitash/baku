@@ -442,6 +442,8 @@ pub struct SessionClient {
     build: Option<String>,
     cancellation: Option<Cancellation>,
     unclaimed: bool,
+    restoring: bool,
+    can_wake: bool,
 }
 
 impl SessionClient {
@@ -456,6 +458,8 @@ impl SessionClient {
             build: None,
             cancellation: None,
             unclaimed: false,
+            restoring: false,
+            can_wake: false,
         }
     }
 
@@ -469,6 +473,12 @@ impl SessionClient {
         self.cancellation = Some(cancellation);
     }
 
+    pub(crate) fn allow_wake(&mut self, enabled: bool) {
+        self.can_wake = enabled;
+    }
+    pub(crate) fn require_checkpoint(&mut self) {
+        self.restoring = true;
+    }
     pub(crate) fn set_unclaimed(&mut self, unclaimed: bool) {
         self.unclaimed = unclaimed;
     }
@@ -681,6 +691,11 @@ impl SessionClient {
     fn start_daemon(&mut self) -> Result<(), ClientError> {
         let config = launch_config(self.options.respect_env, |name| std::env::var(name).ok())?;
         let mut mgr = SessionManager::new(Some(self.runtime_root.clone()), config);
+        if self.restoring {
+            mgr.daemon
+                .env
+                .push(("BAKU_REQUIRE_CHECKPOINT".into(), "1".into()));
+        }
         if self.unclaimed {
             mgr.daemon.env.push(("BAKU_UNCLAIMED".into(), "1".into()));
         }
@@ -704,7 +719,15 @@ impl SessionClient {
                 {
                     map.extend(boot);
                 }
-                ClientError::new(CODE_DAEMON_ERROR, error.to_string())
+                let message = error.to_string();
+                let code = if message.contains("SESSION_CAPACITY:") {
+                    "SESSION_CAPACITY"
+                } else if self.restoring || message.contains("SESSION_RESTORE_FAILED:") {
+                    "SESSION_RESTORE_FAILED"
+                } else {
+                    CODE_DAEMON_ERROR
+                };
+                ClientError::new(code, message)
                     .with_hint(error.hint())
                     .with_details(details)
             })?;
@@ -716,6 +739,7 @@ impl SessionClient {
                 // The daemon this call spawned is not reachable: close that generation rather
                 // than leaving it behind. One it merely attached to belongs to its starter.
                 if outcome.started
+                    && !self.restoring
                     && let Err(close) = mgr.close_if_own(&self.options.session_id, &token)
                 {
                     eprintln!(
@@ -733,26 +757,14 @@ impl SessionClient {
                 .map_err(|error| adoption_error(&self.options.session_id, error))?;
         }
         self.conn = Some(conn);
-        self.started_by_us = outcome.started;
-        self.started_token = outcome.started.then_some(token);
+        self.started_by_us = outcome.started && !self.restoring;
+        self.started_token = self.started_by_us.then_some(token);
         Ok(())
     }
 }
 
-impl RpcClient for SessionClient {
-    fn call(&mut self, cmd: &str, params: Value) -> Result<Value, ClientError> {
-        self.call_streaming(cmd, params, &mut |_| {})
-    }
-
-    fn is_open(&self) -> bool {
-        self.is_connected()
-    }
-
-    fn daemon_build(&mut self) -> Option<String> {
-        self.build.clone()
-    }
-
-    fn call_streaming(
+impl SessionClient {
+    fn call_once(
         &mut self,
         cmd: &str,
         params: Value,
@@ -774,15 +786,20 @@ impl RpcClient for SessionClient {
         // recreate one after closure or skip its pending reset.
         if self.cancellation.is_none() && !self.explicit_socket() && self.conn.is_none() {
             let id = &self.options.session_id;
-            if ba_supervisor::logical::pending(&self.runtime_root, id)
-                .map_err(|e| ClientError::new("INVALID_STATE", e))?
-                .is_some()
+            if ba_supervisor::parking::is_parked(&self.runtime_root, id)
+                .map_err(crate::sessions::state)?
+                || ba_supervisor::parking::expiry(&self.runtime_root, id)
+                    .map_err(crate::sessions::state)?
+                    .is_some()
+                || ba_supervisor::logical::pending(&self.runtime_root, id)
+                    .map_err(crate::sessions::state)?
+                    .is_some()
             {
                 self.build = Some(env!("BA_BUILD_COMMIT").to_string());
                 return crate::logical_call(self.options.clone(), cmd, params, None);
             }
             attach_only |= ba_supervisor::logical::generated(&self.runtime_root, id)
-                .map_err(|e| ClientError::new("INVALID_STATE", e))?;
+                .map_err(crate::sessions::state)?;
         }
         if self.conn.is_none() {
             self.connect(self.options.autostart && !attach_only)?;
@@ -847,6 +864,52 @@ impl RpcClient for SessionClient {
                 error
             }
         })
+    }
+}
+
+impl RpcClient for SessionClient {
+    fn call(&mut self, cmd: &str, params: Value) -> Result<Value, ClientError> {
+        self.call_streaming(cmd, params, &mut |_| {})
+    }
+
+    fn is_open(&self) -> bool {
+        self.is_connected()
+    }
+
+    fn daemon_build(&mut self) -> Option<String> {
+        self.build.clone()
+    }
+
+    fn call_streaming(
+        &mut self,
+        cmd: &str,
+        params: Value,
+        progress: &mut dyn FnMut(Value),
+    ) -> Result<Value, ClientError> {
+        let can_wake = !self.explicit_socket() && (self.can_wake || self.options.autostart);
+        if !can_wake {
+            return self.call_once(cmd, params, progress);
+        }
+        let first = self.call_once(cmd, params.clone(), progress);
+        if !matches!(&first,Err(e) if e.code=="INVALID_STATE" && ba_supervisor::parking::refused(e.details.as_ref()))
+        {
+            return first;
+        }
+        // No work was admitted. Join the exact park before the one retry,
+        // with a new connection; a closed target must remain closed.
+        self.conn = None;
+        progress(json!({"stage":"parking"}));
+        let parked =
+            ba_supervisor::parking::after_park(&self.runtime_root, &self.options.session_id)
+                .map_err(crate::sessions::state)?;
+        let mut options = self.options.clone();
+        options.autostart = parked;
+        let mut retry = Self::new(options);
+        retry.cancellation = self.cancellation.clone();
+        retry.restoring = parked;
+        let result = retry.call_once(cmd, params, progress);
+        self.build = retry.build.take();
+        result
     }
 
     fn close(&mut self) {

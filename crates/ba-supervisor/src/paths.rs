@@ -4,7 +4,7 @@ use crate::error::{Result, SupervisorError};
 use std::ffi::OsString;
 use std::io;
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
 /// Maximum session identifier length, matching the Python M1 contract.
@@ -152,6 +152,12 @@ pub(crate) fn ensure_private_dir(path: &Path) -> io::Result<()> {
         return Err(io::Error::new(
             io::ErrorKind::AlreadyExists,
             format!("{} exists but is not a directory", path.display()),
+        ));
+    }
+    if meta.uid() != effective_uid() {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!("{} belongs to another user", path.display()),
         ));
     }
     let mode = meta.permissions().mode() & 0o777;

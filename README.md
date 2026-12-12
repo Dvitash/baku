@@ -52,3 +52,36 @@ Set up Baku, a headless Blender for agents
    then ba --session setup session.shutdown
 5. Learn it from the tool: ba guide, ba --help, ba describe <command>.
 ```
+
+## Keeping scenes warm
+
+One Blender process owns each resident scene. By default up to three GPU
+workers can stay resident, independently of the render-slot limit. When a
+slot is needed, Baku checkpoints a safe idle scene and exits that worker.
+Use the same session id to continue. `ba session.list` shows parked scenes;
+listing, closing and reading completed jobs do not wake them. Retained job
+previews follow the checkpoint. If a manifest is corrupt, `session.list`
+reports its name and reason under `quarantined` and leaves its files intact.
+
+A scene parked on a GPU worker can resume with `--no-gpu` or a GPU-free
+configuration. The waking reply flags this in `_recovery.warning`. Rendering
+then uses the CPU where supported. A scene parked on a CPU worker stays
+GPU-free, even if a later client auto-selects a GPU.
+
+Host config file settings: `max_gpu_sessions` (3), `max_parked_bytes`
+(4294967296), `parked_ttl_secs` (86400). Checkpoints live under
+`<runtime>/sessions/logical/<id>/`. Waking a scene releases its checkpoint
+space. Parking is temporary: on a new park, expired checkpoints (including
+unsaved edits) are collected first. Before expiry, only replaceable copies
+are evicted for space, oldest first. A quota refusal explains how to free
+storage. An expired name reports why it was evicted. Explicitly open or
+reset that name to start a new document. Save work to a `.blend` before leaving it idle.
+
+A running job always keeps its worker. If all slots are busy, new workers
+wait up to 120 seconds. Non-portable state (for example unsaved image
+pixels or process-global settings) prevents an early eviction. At the idle
+deadline a GPU worker parks an eligible scene, logs `parked on idle timeout`
+and exits to release VRAM. The scene stays listed as `parked`. A worker
+that cannot park shuts down and loses unsaved edits.
+`idle_shutdown_secs: 0` disables this timer. GPU-free workers normally use
+idle shutdown; `ba-daemon --residency` opts them into the same worker cap.

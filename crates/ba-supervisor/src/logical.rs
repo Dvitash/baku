@@ -138,9 +138,25 @@ pub fn list(root: &Path) -> Result<Value, String> {
             .entry(id.clone())
             .or_insert_with(|| json!({"session":id,"state":"pending","expires_at":expires}));
     }
+    let inventory = crate::parking::inventory(root)?;
+    for id in inventory.parked {
+        entries
+            .entry(id.clone())
+            .or_insert_with(|| json!({"session":id,"state":"parked"}));
+    }
     let sessions: Vec<String> = entries.keys().cloned().collect();
     let entries: Vec<Value> = entries.into_values().collect();
-    Ok(json!({ "sessions": sessions, "entries": entries }))
+    let mut view = json!({ "sessions": sessions, "entries": entries });
+    if !inventory.quarantined.is_empty() {
+        view["quarantined"] = Value::Array(
+            inventory
+                .quarantined
+                .into_iter()
+                .map(|(session, reason)| json!({"session":session,"reason":reason}))
+                .collect(),
+        );
+    }
+    Ok(view)
 }
 
 /// A materialization lock for `id`, separate from the supervisor's per-session lock so a worker
