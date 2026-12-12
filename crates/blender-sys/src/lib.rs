@@ -117,6 +117,7 @@ unsafe extern "C" {
     pub fn ba_gpu_initialized() -> c_int;
     pub fn ba_shutdown();
     pub fn ba_version() -> *const c_char;
+    pub fn ba_lib_patch() -> *const c_char;
     pub fn ba_last_error() -> *const c_char;
     pub fn ba_free_string(s: *mut c_char);
     pub fn ba_free_bytes(buf: *mut u8);
@@ -315,6 +316,13 @@ pub fn lib_file_name() -> String {
         std::env::consts::DLL_PREFIX,
         std::env::consts::DLL_SUFFIX
     )
+}
+
+/// The sha256 (hex) of the Baku patch the loaded library was built from, as the build recorded it in
+/// the library; None for a library built without one.
+pub fn lib_patch() -> Option<String> {
+    let hash = unsafe { CStr::from_ptr(ba_lib_patch()) }.to_string_lossy();
+    (!hash.is_empty()).then(|| hash.into_owned())
 }
 
 /// Path of the library this process loaded, as the dynamic loader found it (the executable's
