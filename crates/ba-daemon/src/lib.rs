@@ -230,7 +230,7 @@ pub fn serve_session(
 ///
 /// Returns `Ok(())` after the engine has been dropped and the socket removed;
 /// any initialisation or bind failure is returned as a human-readable message.
-pub fn serve_session_with(opts: ServerOptions) -> Result<(), String> {
+pub fn serve_session_with(mut opts: ServerOptions) -> Result<(), String> {
     let _ = ba_commands::BUILD.set((
         env!("BA_BUILD_VERSION"),
         env!("BA_BUILD_COMMIT"),
@@ -279,6 +279,14 @@ pub fn serve_session_with(opts: ServerOptions) -> Result<(), String> {
     boot::enter(Stage::Blender);
     let engine =
         BlenderEngine::init_default(opts.gpu).map_err(|e| format!("ba_init failed: {}", e))?;
+    if opts.gpu && !engine.gpu_enabled() {
+        // No GPU backend came up (no Vulkan driver, or no device it can use): GPU-free, as a
+        // daemon started without the GPU. Blender's log above says what failed.
+        let why = "no GPU backend could be initialised (see the daemon log): GPU-free, Cycles renders on the CPU";
+        eprintln!("[ba-daemon] warning: {why}");
+        ba_commands::handlers::gpu::remember_init_error(why);
+        opts.gpu = false;
+    }
     boot::enter(Stage::Devices);
     let started = actor::start(&engine, &opts);
 
