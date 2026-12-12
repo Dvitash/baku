@@ -92,7 +92,7 @@ const CONTROL: &str = "BA_ProofControl";
 const PROP: &str = "amount";
 
 fn main() {
-    let lib_path = blender_sys::default_lib_path();
+    let lib_path = blender_sys::loaded_lib_path();
     let scene_path = env::args_os()
         .nth(1)
         .map(PathBuf::from)
