@@ -23,8 +23,9 @@ base=$(awk '/^\[workspace\.package\]/ { p = 1; next } /^\[/ { p = 0 } p && /^ver
 semver='^[0-9]+\.[0-9]+\.[0-9]+$'
 [[ "$base" =~ $semver ]] || die "Cargo.toml's [workspace.package] version must be X.Y.Z, not '$base'."
 
-latest=$(gh api "repos/$GITHUB_REPOSITORY/git/matching-refs/tags/v" --paginate --jq '.[].ref' 2>/dev/null |
-  sed -n 's|^refs/tags/v||p' | grep -E "$semver" | sort -t. -k1,1n -k2,2n -k3,3n | tail -1 || true)
+# A failed lookup stops the run: read as "no tags", a stable release would fall back to $base.
+tags=$(gh api "repos/$GITHUB_REPOSITORY/git/matching-refs/tags/v" --paginate --jq '.[].ref') || die "Could not list the tags."
+latest=$(printf '%s\n' "$tags" | sed -n 's|^refs/tags/v||p' | { grep -E "$semver" || true; } | sort -t. -k1,1n -k2,2n -k3,3n | tail -1)
 
 bump() {
   local major minor patch
