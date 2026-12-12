@@ -487,17 +487,24 @@ fn a_job_wait_leaves_one_pid_free_for_a_peer_edit_ping_and_cancel() {
     mcp.call(9, "session_ping", json!({"session": a}), meta());
     assert_no_work_for(&mcp, 5, "the wait still answered after cancellation");
 
-    // End the job on the test's word; a leaked waiter would now report it too.
+    // A replacement must fail at admission rather than wait for a chance
+    // to discard the scene after the job finishes.
+    mcp.send_call(10, "session_reset", json!({"session":a}), meta());
+    let (busy, _) = mcp.recv_all(&[10], PROMPT);
+    let details = &response(&busy, 10)["result"]["structuredContent"]["details"];
+    assert_eq!(details["reason"], "SESSION_BUSY", "{busy:?}");
+    assert_eq!(details["job_id"], job_id);
+
+    // Now cancel the job itself, while another wait for its result is parked.
     let before = progress_count(&mcp.seen, "job-wait");
-    std::fs::write(&sentinel, b"end").unwrap();
-    let (ended, _) = mcp.call(
-        10,
-        "job_wait",
-        json!({"session": a, "job_id": job_id}),
-        meta(),
-    );
-    assert_eq!(ended["state"], "succeeded", "{ended}");
-    assert_eq!(ended["result"]["result"], "done", "{ended}");
+    let args = json!({"session":a,"job_id":job_id});
+    mcp.send_call(11, "job_wait", args.clone(), progress_meta("again"));
+    mcp.expect_progress("again", PROMPT);
+    mcp.send_call(12, "job_cancel", args, meta());
+    let (both, _) = mcp.recv_all(&[11, 12], PROMPT);
+    assert_eq!(response(&both, 12)["result"]["isError"], false, "{both:?}");
+    let ended = &response(&both, 11)["result"]["structuredContent"];
+    assert_eq!(ended["state"], "cancelled", "{ended}");
     assert!(first["params"]["progress"].as_u64().unwrap() >= 1);
 
     let late = mcp.drain(Duration::from_millis(1500));

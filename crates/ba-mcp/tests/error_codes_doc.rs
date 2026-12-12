@@ -46,6 +46,7 @@ fn error_catalog_lists_every_error_code() {
         CODE_TIMEOUT,
         CODE_DAEMON_ERROR,
         CODE_PROTOCOL_ERROR,
+        "OUTCOME_UNKNOWN",
     ]);
     assert_eq!(unique, expected);
     for entry in entries {

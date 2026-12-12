@@ -7,7 +7,7 @@ description: Drive Blender 5.3 through Baku (the `ba` CLI) - open a .blend once 
 
 Baku keeps one warm Blender 5.3 per named session. Script it in Psychoscript (bpy-style JavaScript: `D` is `bpy.data`, `C` is `bpy.context`, no Python). Call commands in the same program with `await ba.<group>.<command>({...})`. Commands act on the live scene; the saved `.blend` is only what `session.open` reads and `session.save` writes.
 
-**MCP:** stateless MCP (2026-07-28) has no default session. `session_open({path})` or `session_reset({})` returns a `session` - a name you passed, or a generated id like `s1` - and every later scene, script, job and shutdown tool needs it. An unnamed reset is pending until its first call and expires after 10 minutes unused; a named reset (`session: 'shot04'`) resets that session now, or refuses while it is busy. Pass the same `request_key` when retrying open/reset: its stored result is reused for 24 hours, and other arguments under that key are refused. For any other tool a missing or shut-down id is NOT_FOUND, never an empty scene: reconnect with the id from `session_list`, never by opening again. Legacy MCP keeps `--session`/`BAKU_SESSION`/`default`, and `ba_session_use` switches. Inside a script, ba calls already target its session.
+**MCP:** stateless MCP (2026-07-28) has no default session. `session_open({path})` or `session_reset({})` returns a `session` - a name you passed, or a generated id like `s1` - and every later scene, script, job and shutdown tool needs it. An unnamed reset is pending until its first call and expires after 10 minutes unused; a named reset (`session: 'shot04'`) resets that session now, or refuses while it is busy. Pass the same `request_key` when retrying open/reset: its stored result is reused for 24 hours, and other arguments under that key are refused. Config and schema tools also need the ID. A missing ID is a validation error; an unknown or shut-down ID is NOT_FOUND. Reconnect with the id from `session_list`, never by opening again. Legacy MCP keeps `--session`/`BAKU_SESSION`/`default`, and `ba_session_use` switches. Inside a script, ba calls already target its session.
 
 ## The loop
 
@@ -56,7 +56,7 @@ return {result, result_file, truncated, warnings, problems};
 - Pass absolute paths: a pooled server starts in `~`, `//` is relative to the open .blend, and `~` is home.
 - A session runs one command at a time. Do parallel work in a second session with another name.
 - `session.open`, `session.reset` and `snapshot.restore` replace the live scene and its filepath: get `C.scene` and `D.*` again after them (old references throw "stale").
-- After a Baku update, or when a result says `daemon_stale` or a call is refused naming two protocol versions: `session.save`, then `session.shutdown`, and restart the `baku` MCP server if you use one. The next call starts the new build; `session.open` the saved file again.
+- After a Baku update, or when a result says `daemon_stale` or a call is refused naming two protocol versions: `session.save`, then `session.shutdown`, and restart the `baku` MCP server if you use one. Open the saved file in a new session to use the new build.
 - `ba daemon list` lists the running sessions (MCP: `session_list`); check that a session stopped with it, not with `pgrep`.
 
 ## Scripts

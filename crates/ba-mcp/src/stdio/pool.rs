@@ -166,6 +166,7 @@ struct Inner {
     /// Request id key to its in-flight admission, for duplicate detection.
     inflight: HashMap<String, Flight>,
     queued: usize,
+    sending: usize,
     bytes: usize,
     queued_by_session: HashMap<String, usize>,
     closed: bool,
@@ -361,7 +362,7 @@ impl Pool {
     pub fn drain(&self, timeout: Duration) {
         let deadline = Instant::now() + timeout;
         let mut inner = self.shared.inner.lock().unwrap();
-        while inner.queued > 0 || !inner.inflight.is_empty() {
+        while inner.queued > 0 || inner.sending > 0 || !inner.inflight.is_empty() {
             let now = Instant::now();
             if now >= deadline {
                 return;
@@ -437,12 +438,17 @@ fn worker(shared: Arc<Shared>, lane: Lane, out: SyncSender<Msg>) {
                     &ProtocolError::new(INTERNAL_ERROR, "the server failed to handle this request"),
                 ))
             });
-        if !job.cancelled.load(Ordering::SeqCst)
+        // Retire the ID before the writer can make its response visible:
+        // the peer may immediately reuse it. EOF still waits for the send.
+        let live = complete(&shared, &job);
+        if live
+            && !job.cancelled.load(Ordering::SeqCst)
             && let Some(response) = response
         {
             let _ = out.send(Msg::Frame(response));
         }
-        complete(&shared, &job);
+        shared.inner.lock().unwrap().sending -= 1;
+        shared.ready.notify_all();
     }
 }
 
@@ -507,7 +513,7 @@ fn unqueue(inner: &mut Inner, job: &Job) {
 }
 
 /// Release a job's id and session slot, waking the next request of that session.
-fn complete(shared: &Shared, job: &Job) {
+fn complete(shared: &Shared, job: &Job) -> bool {
     let mut inner = shared.inner.lock().unwrap();
     let ours = job.key.as_ref().is_some_and(|key| {
         inner
@@ -526,8 +532,8 @@ fn complete(shared: &Shared, job: &Job) {
             inner.running.remove(&job.session);
         }
     }
-    drop(inner);
-    shared.ready.notify_all();
+    inner.sending += 1;
+    ours
 }
 
 /// Own stdout: one complete frame per write, in admission order, until Close or a
