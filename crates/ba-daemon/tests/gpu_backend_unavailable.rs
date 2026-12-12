@@ -5,8 +5,11 @@
 //! without the GPU's userspace), and a driver that loads but fails vkCreateInstance (a stub ICD
 //! built here; QA's lavapipe on Rocky 8 fails the same way). Touches no GPU: no real Vulkan driver
 //! loads, and a GPU-free daemon never probes Cycles' GPU devices.
+//!
+//! The tests run in parallel: each has its own root, runtime folder and sockets (named after the
+//! root), and every wait is bounded, so a hang fails the test and its daemons are ended.
 
-use ba_supervisor::SessionClient;
+use ba_supervisor::{SessionClient, SupervisorError};
 use serde_json::{Value, json};
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
@@ -46,17 +49,36 @@ __attribute__((visibility("default"))) Fn vk_icdGetInstanceProcAddr(void *instan
 }
 "#;
 
+/// How long any one step may take before the test calls it hung: failure detection, not a timing
+/// check.
+const HUNG: Duration = Duration::from_secs(180);
+
 struct Daemon {
     child: Child,
     client: SessionClient,
     log: PathBuf,
 }
 
-/// ba-daemon for `session` under `root`, with `env` added and `args`, answering.
+impl Drop for Daemon {
+    /// A daemon left by a failed step is ended, never left running (--idle-shutdown 0).
+    fn drop(&mut self) {
+        if let Ok(None) = self.child.try_wait() {
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+        }
+    }
+}
+
+fn log_of(log: &Path) -> String {
+    std::fs::read_to_string(log).unwrap_or_default()
+}
+
+/// ba-daemon for `session` under `root` (one per test: its socket is named after it), with `env`
+/// added and `args`, answering.
 fn start(root: &Path, session: &str, env: &[(&str, OsString)], args: &[&str]) -> Daemon {
     // Short: socket paths must fit in 100 bytes.
-    let socket =
-        std::env::temp_dir().join(format!("ba-gpuu-{}-{session}.sock", std::process::id()));
+    let tag = root.file_name().unwrap().to_string_lossy();
+    let socket = std::env::temp_dir().join(format!("ba-gpuu-{tag}-{session}.sock"));
     let log = root.join(format!("{session}.log"));
     let file = std::fs::File::create(&log).unwrap();
     let mut command = Command::new(env!("CARGO_BIN_EXE_ba-daemon"));
@@ -73,42 +95,65 @@ fn start(root: &Path, session: &str, env: &[(&str, OsString)], args: &[&str]) ->
     for (key, value) in env {
         command.env(key, value);
     }
-    let mut child = command.spawn().expect("start ba-daemon");
-    let client = SessionClient::new(socket, "t");
+    let mut daemon = Daemon {
+        child: command.spawn().expect("start ba-daemon"),
+        client: SessionClient::new(socket, "t"),
+        log,
+    };
     let started = Instant::now();
-    while client.ping().is_err() {
-        if let Ok(Some(status)) = child.try_wait() {
+    while daemon.client.ping().is_err() {
+        if let Ok(Some(status)) = daemon.child.try_wait() {
             panic!(
                 "ba-daemon exited during boot ({status}): {}",
-                std::fs::read_to_string(&log).unwrap_or_default()
+                log_of(&daemon.log)
             );
         }
-        assert!(
-            started.elapsed() < Duration::from_secs(120),
-            "ba-daemon never answered"
-        );
+        if started.elapsed() > HUNG {
+            panic!("ba-daemon never answered: {}", log_of(&daemon.log));
+        }
         std::thread::sleep(Duration::from_millis(50));
     }
-    Daemon { child, client, log }
+    daemon
 }
 
 impl Daemon {
+    /// `cmd`'s reply, waited for on a helper thread so a hung daemon fails the test (Drop then
+    /// ends it).
+    fn try_call(&self, cmd: &str, params: Value) -> Result<Value, SupervisorError> {
+        let (client, command) = (self.client.clone(), cmd.to_string());
+        let (reply, answer) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = reply.send(client.call(&command, params));
+        });
+        answer
+            .recv_timeout(HUNG)
+            .unwrap_or_else(|_| panic!("{cmd} did not answer: {}", log_of(&self.log)))
+    }
+
     fn call(&self, cmd: &str, params: Value) -> Value {
-        self.client.call(cmd, params).unwrap_or_else(|e| {
-            panic!(
-                "{cmd}: {e}; log: {}",
-                std::fs::read_to_string(&self.log).unwrap_or_default()
-            )
-        })
+        self.try_call(cmd, params)
+            .unwrap_or_else(|e| panic!("{cmd}: {e}; log: {}", log_of(&self.log)))
     }
 
     fn stop(mut self) {
         self.call("session.shutdown", json!({}));
-        let status = self.child.wait().unwrap();
+        let started = Instant::now();
+        let status = loop {
+            if let Some(status) = self.child.try_wait().unwrap() {
+                break status;
+            }
+            if started.elapsed() > HUNG {
+                panic!(
+                    "ba-daemon did not exit after session.shutdown: {}",
+                    log_of(&self.log)
+                );
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        };
         assert!(
             status.success(),
             "ba-daemon exited with {status}: {}",
-            std::fs::read_to_string(&self.log).unwrap_or_default()
+            log_of(&self.log)
         );
     }
 }
@@ -159,14 +204,13 @@ fn runs_gpu_free(root: &Path, vulkan: &Path) {
     assert_eq!(frame["device"], "CPU", "{frame}");
     assert!(png.is_file(), "{frame}");
     let eevee = daemon
-        .client
-        .call(
+        .try_call(
             "render.frame",
             json!({"path": root.join("eevee.png"), "engine": "BLENDER_EEVEE"}),
         )
         .unwrap_err();
     assert!(
-        matches!(&eevee, ba_supervisor::SupervisorError::Remote(body) if body.code == ba_supervisor::ba_protocol::ErrorCode::InvalidState),
+        matches!(&eevee, SupervisorError::Remote(body) if body.code == ba_supervisor::ba_protocol::ErrorCode::InvalidState),
         "{eevee:?}"
     );
     daemon.stop();
