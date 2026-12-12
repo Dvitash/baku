@@ -1,13 +1,13 @@
 //! Pure-Rust stdio MCP JSON-RPC 2.0 server.
 
-use crate::client::{ClientError, RpcClient, SessionClientOptions};
+use crate::client::{Cancellation, ClientError, RpcClient, SessionClient, SessionClientOptions};
 use crate::jsonrpc::{
     INVALID_REQUEST, METHOD_NOT_FOUND, PARSE_ERROR, ProtocolError, error_response, response_id,
     result_response, valid_request_id,
 };
 use crate::result::{
     attach_daemon_stale_notice, error_catalog, error_value, format_tool_result, tool_error_result,
-    tool_text, validation_error,
+    tool_text,
 };
 use crate::sessions;
 use crate::tools::{
@@ -19,6 +19,7 @@ use ba_spec::{CommandSpec, SpecRegistry};
 use serde_json::{Map, Value, json};
 use std::collections::HashMap;
 use std::io::{self, BufRead, Write};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 pub const SERVER_NAME: &str = "baku";
@@ -40,7 +41,7 @@ pub const SUPPORTED_PROTOCOL_VERSIONS: &[&str] =
 /// What is MCP-specific; [`instructions`] adds the guide's every-route part (`ba guide` without
 /// its CLI section).
 pub const MCP_INSTRUCTIONS: &str = "Baku: one tool per command (title = command name). \
-In code mode call them inside execute as await tools.ba.<tool>(args). ba_describe \
+In code mode call them inside execute as await tools.baku.<tool>(args) (use your configured server name). ba_describe \
 {\"command\": \"<name>\"} gives a command's signature and an example (full: true for its full \
 text), {\"errors\": true} every error code. A result is structuredContent and the same JSON as \
 text; renders add each picture as an image block. A failed call has isError true and text \
@@ -72,10 +73,19 @@ struct SessionUse {
     parked: HashMap<String, Box<dyn RpcClient>>,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Era {
+    Unselected,
+    Legacy,
+    Modern,
+}
+
 pub struct McpServer {
     client: Box<dyn RpcClient>,
-    tools: ToolIndex,
-    initialized: bool,
+    tools: Arc<ToolIndex>,
+    registry: Arc<ToolIndex>,
+    era: Era,
+    cancel: Cancellation,
     protocol_version: String,
     instructions: String,
     progress: Option<ProgressSink>,
@@ -104,10 +114,13 @@ impl McpServer {
     }
 
     fn with_index(client: Box<dyn RpcClient>, tools: ToolIndex) -> Self {
+        let tools = Arc::new(tools);
         Self {
             client,
+            registry: tools.clone(),
             tools,
-            initialized: false,
+            era: Era::Unselected,
+            cancel: Cancellation::default(),
             protocol_version: DEFAULT_PROTOCOL_VERSION.to_string(),
             instructions: instructions(),
             progress: None,
@@ -168,7 +181,31 @@ impl McpServer {
     }
 
     pub fn is_initialized(&self) -> bool {
-        self.initialized
+        self.era != Era::Unselected
+    }
+
+    pub fn enable_routing(&mut self, options: SessionClientOptions) {
+        self.routing = Some(options);
+    }
+
+    /// Each pooled call owns its client, progress stream and cancellation. The two
+    /// immutable catalogs are shared; there is no shared mutable "current" session.
+    pub(crate) fn fork(&self, cancel: Cancellation) -> Self {
+        let options = self.routing.clone().expect("modern routing");
+        Self {
+            client: Box::new(SessionClient::new(options.clone())),
+            registry: self.registry.clone(),
+            tools: self.tools.clone(),
+            era: Era::Modern,
+            cancel,
+            protocol_version: self.protocol_version.clone(),
+            instructions: self.instructions.clone(),
+            progress: None,
+            output_schema: self.output_schema,
+            sessions: None,
+            routing: Some(options),
+            tasks: self.tasks.clone(),
+        }
     }
 
     pub fn close(&mut self) {
@@ -183,6 +220,9 @@ impl McpServer {
 
     /// Handle one decoded JSON-RPC message. Returns None for notifications.
     pub fn handle_message(&mut self, message: Value) -> Option<Value> {
+        if let Err(response) = self.prepare(&message) {
+            return Some(response);
+        }
         match message {
             Value::Array(items) => {
                 if items.is_empty() {
@@ -301,9 +341,7 @@ impl McpServer {
         };
         let error_id = response_id(&object);
 
-        if let Some(version) = object.get("jsonrpc")
-            && version.as_str() != Some("2.0")
-        {
+        if object.get("jsonrpc").and_then(Value::as_str) != Some("2.0") {
             return Some(error_response(
                 error_id,
                 &ProtocolError::new(INVALID_REQUEST, "Unsupported JSON-RPC version"),
@@ -321,10 +359,7 @@ impl McpServer {
         };
         let params = object.get("params").cloned().unwrap_or(Value::Null);
 
-        let Some(id) = id else {
-            self.handle_notification(&method);
-            return None;
-        };
+        let id = id?;
 
         match self.dispatch(&method, params) {
             Ok(result) => Some(result_response(id, result)),
@@ -332,39 +367,128 @@ impl McpServer {
         }
     }
 
-    fn handle_notification(&mut self, method: &str) {
-        if method == "notifications/initialized" {
-            self.initialized = true;
+    /// Select the wire era on the reader, before any request can be admitted.
+    /// A malformed request must neither select a mode nor start a worker.
+    pub(crate) fn prepare(&mut self, message: &Value) -> Result<bool, Value> {
+        let invalid = |msg: &str| ProtocolError::new(INVALID_REQUEST, msg);
+        let Some(object) = message.as_object() else {
+            if self.stateless()
+                || message.as_array().is_some_and(|items| {
+                    items.iter().any(|item| {
+                        item.pointer("/params/_meta/io.modelcontextprotocol~1protocolVersion")
+                            .is_some()
+                            || item["method"] == "server/discover"
+                    })
+                })
+            {
+                return Err(error_response(
+                    Value::Null,
+                    &invalid("Expected a single JSON-RPC request"),
+                ));
+            }
+            return Ok(false);
+        };
+        let Some(id) = object.get("id") else {
+            return Ok(self.stateless());
+        };
+        if !valid_request_id(id) {
+            return Err(error_response(
+                Value::Null,
+                &invalid("Expected a string or integer request ID"),
+            ));
         }
+        let err = |e: ProtocolError| error_response(id.clone(), &e);
+        let method = message["method"].as_str().unwrap_or_default();
+        if message["jsonrpc"] != "2.0" || method.is_empty() {
+            return Err(err(invalid(
+                "Expected jsonrpc: '2.0' and a nonempty method",
+            )));
+        }
+        let params = &message["params"];
+        let meta = &params["_meta"];
+        let version = meta.get("io.modelcontextprotocol/protocolVersion");
+        if meta
+            .get("progressToken")
+            .is_some_and(|token| !valid_request_id(token))
+        {
+            return Err(err(ProtocolError::invalid_params(
+                "Expected a string or integer progressToken",
+            )));
+        }
+        if method == "initialize" {
+            return if self.stateless() || version.is_some() {
+                Err(err(invalid("initialize is only for legacy MCP")))
+            } else {
+                Ok(false)
+            };
+        }
+        if !self.stateless() && version.is_none() && method != "server/discover" {
+            if self.era == Era::Legacy || method == "ping" {
+                return Ok(false);
+            }
+            return Err(err(ProtocolError::invalid_params(
+                "Supply protocolVersion and clientCapabilities in _meta on every stateless request, or initialize legacy MCP first",
+            )));
+        }
+        if self.era == Era::Legacy {
+            return Err(err(invalid("Already initialized for legacy MCP")));
+        }
+        let Some(version) = version.and_then(Value::as_str) else {
+            return Err(err(ProtocolError::invalid_params(
+                "Expected _meta['io.modelcontextprotocol/protocolVersion'] string",
+            )));
+        };
+        if version != STATELESS_VERSION {
+            return Err(err(ProtocolError::new(
+                -32022,
+                "Unsupported protocol version",
+            )
+            .with_data(
+                json!({"requested":version,"supported":supported_versions()}),
+            )));
+        }
+        if !meta["io.modelcontextprotocol/clientCapabilities"].is_object()
+            || meta
+                .get("io.modelcontextprotocol/clientInfo")
+                .is_some_and(|v| !v["name"].is_string() || !v["version"].is_string())
+        {
+            return Err(err(ProtocolError::invalid_params(
+                "Expected _meta clientCapabilities object and optional clientInfo with name and version",
+            )));
+        }
+        if method == "tools/call"
+            && (!params["name"]
+                .as_str()
+                .is_some_and(|s| !s.is_empty() && s.len() <= MAX_TOOL_NAME_LEN)
+                || params.get("arguments").is_some_and(|a| !a.is_object()))
+        {
+            return Err(err(ProtocolError::invalid_params(
+                "Expected a tool name and optional arguments object",
+            )));
+        }
+        if self.era == Era::Unselected {
+            let Some(options) = &self.routing else {
+                return Err(err(invalid("Stateless MCP requires a session router")));
+            };
+            let strict = !options.autostart || crate::client::is_fixed_socket(options);
+            self.tools = Arc::new(self.registry.addressed(strict));
+            let guide = if strict {
+                sessions::ATTACH_GUIDE
+            } else {
+                sessions::GUIDE
+            };
+            self.instructions = format!("{guide}\n\n{}", self.instructions);
+            self.era = Era::Modern;
+            self.protocol_version = STATELESS_VERSION.into();
+        }
+        Ok(true)
     }
 
     fn dispatch(&mut self, method: &str, params: Value) -> Result<Value, ProtocolError> {
-        // A modern client may skip discovery. Check the revision before dispatch, especially
-        // before a mutating call. A stdio process serves one era: legacy session switches
-        // must never redirect a pooled client.
-        let version = params
-            .get("_meta")
-            .and_then(|m| m.get("io.modelcontextprotocol/protocolVersion"));
-        if let Some(version) = version
-            && version != STATELESS_VERSION
-        {
-            return Err(ProtocolError::new(-32022, "Unsupported protocol version")
-                .with_data(json!({"requested": version, "supported": supported_versions()})));
-        }
-        if !self.stateless() && (version.is_some() || method == "server/discover") {
-            if self.initialized {
-                return Err(ProtocolError::new(
-                    INVALID_REQUEST,
-                    "Already initialized for legacy MCP",
-                ));
-            }
-            self.protocol_version = STATELESS_VERSION.into();
-            if self.routing.is_some() {
-                self.tools.address_sessions();
-                self.instructions = format!("{}\n\n{}", sessions::GUIDE, self.instructions);
-            }
-        }
         if !self.stateless() {
+            if self.era == Era::Unselected && !matches!(method, "initialize" | "ping") {
+                return Err(ProtocolError::invalid_params("Initialize legacy MCP first"));
+            }
             return self.dispatch_method(method, params);
         }
         let mut result = match method {
@@ -391,17 +515,12 @@ impl McpServer {
     }
 
     fn stateless(&self) -> bool {
-        self.protocol_version == STATELESS_VERSION
+        self.era == Era::Modern
     }
 
     fn dispatch_method(&mut self, method: &str, params: Value) -> Result<Value, ProtocolError> {
         match method {
             "initialize" => self.initialize(params),
-            "notifications/initialized" => {
-                self.initialized = true;
-                Ok(json!({}))
-            }
-            "notifications/cancelled" => Ok(json!({})),
             "ping" => Ok(json!({})),
             "tools/list" => self.list_tools(params),
             "tools/call" => self.call_tool(params),
@@ -428,7 +547,7 @@ impl McpServer {
             .unwrap_or(DEFAULT_PROTOCOL_VERSION)
             .to_string();
         self.protocol_version = version.clone();
-        self.initialized = true;
+        self.era = Era::Legacy;
         let mut instructions = self.instructions.clone();
         if let Some(sessions) = &self.sessions {
             let current = &sessions.current;
@@ -453,7 +572,8 @@ impl McpServer {
         let mut tools = self.tools.definitions();
         if !self.stateless() && self.sessions.is_some() {
             tools.push(session_tool_definition());
-        } else if self.stateless() && self.routing.is_some() {
+        }
+        if self.routing.is_some() {
             tools.push(sessions::list_definition());
         }
         if self.tasks.is_some() {
@@ -503,11 +623,47 @@ impl McpServer {
             )));
         }
 
-        let routing = self.routing.as_ref().filter(|_| self.stateless());
-        if name == sessions::LIST
-            && let Some(options) = routing
+        let args = object.get("arguments");
+        if let Some(arguments) = args
+            && !arguments.is_object()
         {
-            return Ok(tool_text(&sessions::list(options)));
+            return Err(ProtocolError::invalid_params("Expected arguments object"));
+        }
+        if let Some(definition) = self.local_definition(name) {
+            let mut schema = definition["params_schema"].clone();
+            schema["additionalProperties"] = json!(false);
+            if let Some(args) = args
+                && args.get("session").is_some()
+            {
+                let hint = if name == "wait" {
+                    "Use job:\"shot04:<job_id>\" for an event, or job_wait for the result."
+                } else {
+                    "Omit session."
+                };
+                return Ok(tool_error_result(
+                    &ClientError::new(
+                        "VALIDATION_ERROR",
+                        format!("{name} has no session parameter. {hint}"),
+                    ),
+                    Some(name),
+                ));
+            }
+            if let Err(e) = ba_spec::check(name, args.unwrap_or(&json!({})), &schema) {
+                return Ok(tool_error_result(
+                    &ClientError::new("VALIDATION_ERROR", e.message)
+                        .with_hint(e.hint)
+                        .with_details(e.details),
+                    Some(name),
+                ));
+            }
+        }
+        if name == sessions::LIST
+            && let Some(options) = &self.routing
+        {
+            return Ok(match sessions::list(options) {
+                Ok(value) => tool_text(&value),
+                Err(error) => tool_error_result(&error, Some(name)),
+            });
         }
         if name == DESCRIBE_TOOL {
             return Ok(self.describe(object.get("arguments")));
@@ -531,69 +687,56 @@ impl McpServer {
         let spec = entry.spec.clone();
         let command = spec.name.clone();
 
-        let mut arguments = match object.get("arguments") {
-            None | Some(Value::Null) => json!({}),
-            Some(Value::Object(arguments)) => Value::Object(arguments.clone()),
-            Some(other) => {
-                let errors = ba_spec::validate_params(other, &spec.params_schema);
-                let error = validation_error(&spec.name, &errors);
-                return Ok(tool_error_result(&error, Some(&spec.name)));
-            }
-        };
-
-        let mut routed = if let Some(options) = routing {
-            match sessions::route(options, &command, &mut arguments) {
-                Ok(target) => Some(target),
-                Err(error) => return Ok(tool_error_result(&error, Some(&command))),
-            }
-        } else {
-            None
-        };
-        let client: &mut dyn RpcClient = match &mut routed {
-            Some((_, client)) => client,
-            None => self.client.as_mut(),
-        };
+        let arguments = args.cloned().unwrap_or_else(|| json!({}));
+        if self.stateless() {
+            let original = &self.registry.resolve(name).expect("same registry").spec;
+            let options = self.routing.as_ref().expect("modern router");
+            let token = object["_meta"].get("progressToken");
+            let mut progress = progress_forwarder(token, self.progress.as_mut());
+            let target = arguments["session"].as_str().map(str::to_owned);
+            let outcome = sessions::call(
+                options,
+                original,
+                arguments,
+                &object["_meta"],
+                self.cancel.clone(),
+                &mut progress,
+            );
+            return Ok(match outcome {
+                Ok(reply) => {
+                    let mut tool =
+                        crate::result::modern_result(original, &reply.value, &reply.session);
+                    attach_daemon_stale_notice(
+                        &mut tool,
+                        reply.build.as_deref(),
+                        env!("BA_BUILD_COMMIT"),
+                        &reply.session,
+                    );
+                    tool
+                }
+                Err(error) => match target.as_deref() {
+                    Some(session) => crate::result::modern_error(&error, &command, session),
+                    None => tool_error_result(&error, Some(&command)),
+                },
+            });
+        }
+        let client = self.client.as_mut();
         let job_id = arguments
             .get("job_id")
             .and_then(Value::as_str)
             .map(str::to_string);
-        let progress_token = object
+        let token = object
             .get("_meta")
-            .and_then(|meta| meta.get("progressToken"))
-            .filter(|token| valid_request_id(token))
-            .cloned();
-        let outcome = match (progress_token, self.progress.as_mut()) {
-            (Some(token), Some(sink)) => {
-                // Each ProgressEvent, and while there are none, from the daemon's keepalives,
-                // one at once and then one every PROGRESS_EVERY: a client resets its request
-                // timeout on progress, so a call lasts as long as the daemon works.
-                let mut sequence = 0u64;
-                let mut last: Option<Instant> = None;
-                client.call_streaming(&command, arguments, &mut |frame| {
-                    if frame.get("keepalive").is_some()
-                        && last.is_some_and(|at| at.elapsed() < PROGRESS_EVERY)
-                    {
-                        return;
-                    }
-                    last = Some(Instant::now());
-                    sequence += 1;
-                    sink(progress_notification(&token, sequence, &frame));
-                })
-            }
-            _ => client.call(&command, arguments),
-        };
+            .and_then(|meta| meta.get("progressToken"));
+        let outcome = client.call_streaming(
+            &command,
+            arguments,
+            &mut progress_forwarder(token, self.progress.as_mut()),
+        );
         match outcome {
-            Ok(mut result) => {
+            Ok(result) => {
                 let build = client.daemon_build();
-                let session = if let Some((name, client)) = &mut routed {
-                    client.detach();
-                    if sessions::opens(&command) {
-                        result["session"] = json!(name);
-                    }
-                    name.as_str()
-                } else {
-                    self.current_session()
-                };
+                let session = self.current_session();
                 let mut tool = format_tool_result(&spec, &result, !self.stateless());
                 attach_daemon_stale_notice(
                     &mut tool,
@@ -676,21 +819,25 @@ impl McpServer {
                 let mut sequence = 0u64;
                 let mut last: Option<Instant> = None;
                 let mut sink = self.progress.as_mut().zip(token);
-                store.wait(&args, &mut || {
-                    let Some((sink, token)) = sink.as_mut() else {
-                        return;
-                    };
-                    if last.is_some_and(|at| at.elapsed() < PROGRESS_EVERY) {
-                        return;
-                    }
-                    last = Some(Instant::now());
-                    sequence += 1;
-                    sink(progress_notification(
-                        token,
-                        sequence,
-                        &ba_protocol::keepalive(),
-                    ));
-                })
+                store.wait_cancellable(
+                    &args,
+                    &mut || {
+                        let Some((sink, token)) = sink.as_mut() else {
+                            return;
+                        };
+                        if last.is_some_and(|at| at.elapsed() < PROGRESS_EVERY) {
+                            return;
+                        }
+                        last = Some(Instant::now());
+                        sequence += 1;
+                        sink(progress_notification(
+                            token,
+                            sequence,
+                            &ba_protocol::keepalive(),
+                        ));
+                    },
+                    &|| self.cancel.cancelled(),
+                )
             }
             _ => ba_supervisor::tasks::status(root, config),
         };
@@ -724,6 +871,25 @@ impl McpServer {
         if let Err(error) = check_session_name(name) {
             return tool_error_result(&error, None);
         }
+        if let Some(options) = self
+            .routing
+            .as_ref()
+            .filter(|o| crate::client::is_fixed_socket(o))
+        {
+            match crate::client::fixed_identity(options) {
+                Ok(actual) if actual == name => return tool_text(&json!({"session":actual})),
+                Ok(actual) => {
+                    return tool_error_result(
+                        &ClientError::new(
+                            "INVALID_STATE",
+                            format!("Fixed socket serves '{actual}', not '{name}'."),
+                        ),
+                        None,
+                    );
+                }
+                Err(e) => return tool_error_result(&e, None),
+            }
+        }
         let previous = sessions.current.clone();
         if name != previous {
             let next = match sessions.parked.remove(name) {
@@ -735,6 +901,17 @@ impl McpServer {
             sessions.current = name.to_string();
         }
         tool_text(&json!({"session": name, "previous": previous}))
+    }
+
+    fn local_definition(&self, name: &str) -> Option<Value> {
+        match name {
+            SESSION_TOOL if self.stateless() || self.sessions.is_none() => None,
+            sessions::LIST if self.routing.is_none() => None,
+            _ if self.tasks.is_some() && TASK_TOOLS.contains(&name) => {
+                crate::tools::task_tool_describe(name)
+            }
+            _ => server_tool_describe(name),
+        }
     }
 
     /// Answer [`DESCRIBE_TOOL`] from the registry, without the daemon.
@@ -765,12 +942,7 @@ impl McpServer {
                 })
                 .or_else(|| {
                     let tool = name.replace('.', "_");
-                    if (tool == SESSION_TOOL && self.stateless())
-                        || (tool == sessions::LIST && !(self.stateless() && self.routing.is_some()))
-                    {
-                        return None;
-                    }
-                    server_tool_describe(&tool)
+                    self.local_definition(&tool)
                 })
                 .or_else(|| {
                     let spec = ba_spec::specs::script_functions()
@@ -807,6 +979,25 @@ impl McpServer {
             "Pass a command or tool name from tools/list, e.g. {\"command\": \"render.frame\"}.",
         )
         .with_details(json!({"command": command, "suggestions": suggestions}))
+    }
+}
+
+fn progress_forwarder<'a>(
+    token: Option<&'a Value>,
+    mut sink: Option<&'a mut ProgressSink>,
+) -> impl FnMut(Value) + 'a {
+    let mut sequence = 0u64;
+    let mut last: Option<Instant> = None;
+    move |frame| {
+        let (Some(token), Some(sink)) = (token, sink.as_mut()) else {
+            return;
+        };
+        if frame.get("keepalive").is_some() && last.is_some_and(|t| t.elapsed() < PROGRESS_EVERY) {
+            return;
+        }
+        last = Some(Instant::now());
+        sequence += 1;
+        sink(progress_notification(token, sequence, &frame));
     }
 }
 

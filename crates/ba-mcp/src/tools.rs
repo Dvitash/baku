@@ -9,8 +9,16 @@
 //! in the server-answered [`DESCRIBE_TOOL`], the MCP equivalent of
 //! `ba describe --full --json`, so tools/list stays small. The daemon still validates
 //! every call against the full schema.
+//!
+//! The stateless (pooled) catalog is [`ToolIndex::addressed`]: a copy of the index whose
+//! tools carry the per-call `session` routing field, and whose two creation tools
+//! (`session.open`, `session.reset`) also take a `request_key` and return the session
+//! they acted on. One [`ToolPolicy`] classifies every command, so listing, describing and
+//! dispatch agree on which tools may create a document and which only act on an existing
+//! one. The legacy catalog keeps the connection's selected session and no routing field.
 
 use ba_spec::job_options::{JOB_OPTION_KEYS, LONG_RUNNING_COMMANDS, accepts_job_options};
+use ba_spec::schema::CommandExample;
 use ba_spec::{CommandSpec, SpecRegistry};
 use serde_json::{Map, Value, json};
 use std::collections::{BTreeMap, BTreeSet};
@@ -74,6 +82,105 @@ const OUTPUT: Projection = Projection {
     max_depth: OUTPUT_MAX_DEPTH,
 };
 
+/// The routing field [`ToolIndex::addressed`] adds to every modern tool, and
+/// [`ToolPolicy`] classifies how each tool uses it.
+const SESSION_KEY: &str = "session";
+/// The retry key the modern creation tools take, beside their optional session.
+const REQUEST_KEY: &str = "request_key";
+/// A valid session name for examples (an invalid `<id>` teaches the wrong shape).
+const EXAMPLE_SESSION: &str = "shot04";
+
+/// What a command does to the session it names, whichever spelling arrives.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ToolPolicy {
+    /// Answered by the MCP server itself; no Blender session involved.
+    Local,
+    /// `session.open` / `session.reset`: a named (or generated) document is created or
+    /// replaced, so an unknown name may start a worker.
+    CreateOrReplace,
+    /// Acts on that exact live or resumable session and never creates one: an unknown or
+    /// stale name is an error, not an empty scene.
+    Existing,
+}
+
+/// Tools the MCP server answers itself, as dotted names, so both spellings classify alike.
+const LOCAL_TOOLS: [&str; 7] = [
+    "ba.describe",
+    "ba.session.use",
+    "session.list",
+    "task",
+    "put",
+    "wait",
+    "status",
+];
+
+/// Commands that may create or replace a document ([ToolPolicy::CreateOrReplace]).
+const CREATING_COMMANDS: [&str; 2] = ["session.open", "session.reset"];
+
+/// Commands that need an existing session ([ToolPolicy::Existing]): DESIGN.md §3's audit
+/// table, exhaustive for the registry. `asset.import` joins it when `origin/no-python` lands;
+/// until then an unlisted name already fails closed to this policy.
+const EXISTING_COMMANDS: [&str; 32] = [
+    "session.ping",
+    "session.info",
+    "session.save",
+    "session.shutdown",
+    "scene.inspect",
+    "scene.object_inspect",
+    "scene.overlaps",
+    "scene.validate",
+    "camera.fit",
+    "camera.project",
+    "mesh.bmesh_ops",
+    "snapshot.save",
+    "snapshot.restore",
+    "snapshot.diff",
+    "script.run",
+    "render.frame",
+    "render.sequence",
+    "render.contact_sheet",
+    "bake.clear",
+    "bake.physics",
+    "asset.catalog",
+    "asset.library",
+    "asset.load",
+    "asset.export",
+    "config.get",
+    "config.set",
+    "schema.search",
+    "schema.describe",
+    "job.list",
+    "job.status",
+    "job.wait",
+    "job.cancel",
+];
+
+/// How `command` uses the session it names, whichever of its two spellings (dotted
+/// registry command or underscored MCP tool) arrives. Every registry command is classified;
+/// an unknown name fails closed to [ToolPolicy::Existing], which can act on a session but
+/// never create one.
+pub fn policy(command: &str) -> ToolPolicy {
+    let dotted = command.replace('_', ".");
+    if LOCAL_TOOLS.contains(&dotted.as_str()) {
+        ToolPolicy::Local
+    } else if CREATING_COMMANDS.contains(&dotted.as_str()) {
+        ToolPolicy::CreateOrReplace
+    } else {
+        ToolPolicy::Existing
+    }
+}
+
+/// Whether `command` is one of the commands [policy] classifies, in either spelling. The
+/// registry test uses it to fail on a command added without a policy.
+pub fn classified(command: &str) -> bool {
+    let dotted = command.replace('_', ".");
+    LOCAL_TOOLS.contains(&dotted.as_str())
+        || CREATING_COMMANDS.contains(&dotted.as_str())
+        || EXISTING_COMMANDS
+            .iter()
+            .any(|name| *name == command || name.replace('.', "_") == command)
+}
+
 #[derive(Debug, Clone)]
 pub struct ToolEntry {
     pub spec: CommandSpec,
@@ -101,6 +208,14 @@ impl ToolIndex {
         for spec in specs {
             let mcp_name = spec.mcp_tool_name();
             validate_tool_name(&mcp_name)?;
+            for key in [SESSION_KEY, REQUEST_KEY] {
+                if spec.params_schema["properties"].get(key).is_some() {
+                    return Err(format!(
+                        "command '{}' already has a '{key}' parameter, which is reserved for session routing",
+                        spec.name
+                    ));
+                }
+            }
             entries.push(ToolEntry {
                 spec: spec.clone(),
                 mcp_name,
@@ -131,24 +246,16 @@ impl ToolIndex {
         Self::from_specs(&specs)
     }
 
-    /// Adapt only the MCP copy. The daemon and in-script ba calls never see the routing key.
-    pub(crate) fn address_sessions(&mut self) {
-        for entry in &mut self.entries {
-            let spec = &mut entry.spec;
-            let id = json!({"type":"string", "minLength":1, "maxLength":64});
-            spec.params_schema["properties"]["session"] = id.clone();
-            if crate::sessions::opens(&spec.name) {
-                spec.summary
-                    .push_str(" Omit session for a new id; pass one to replace its scene.");
-                spec.result_schema["properties"]["session"] = id;
-                require_session(&mut spec.result_schema);
-            } else {
-                require_session(&mut spec.params_schema);
-                for example in &mut spec.examples {
-                    example.params["session"] = json!("<id>");
-                }
-            }
+    /// The modern (stateless) catalog: a clone of this index whose tools name their
+    /// session per call, so no connection-selected default exists and listing, describing
+    /// and dispatch share one policy. `attach_only` (autostart off, a fixed socket) forbids
+    /// creation: open/reset require an existing session and no example omits it.
+    pub fn addressed(&self, attach_only: bool) -> Self {
+        let mut index = self.clone();
+        for entry in &mut index.entries {
+            address(&mut entry.spec, attach_only);
         }
+        index
     }
 
     pub fn entries(&self) -> &[ToolEntry] {
@@ -180,6 +287,150 @@ impl ToolIndex {
         tools.push(describe_tool_definition());
         tools
     }
+}
+
+/// Turn one command's spec into its modern tool: the routing fields of [`policy`], the
+/// session a creation tool returns, and clear creation/replacement wording. The registry
+/// spec itself is never mutated, so the daemon keeps its own schemas.
+fn address(spec: &mut CommandSpec, attach_only: bool) {
+    let creating = match policy(&spec.name) {
+        ToolPolicy::Local => return,
+        ToolPolicy::CreateOrReplace => true,
+        ToolPolicy::Existing => false,
+    };
+    let session = if creating && !attach_only {
+        "Name of the scene to create or replace; omit for a new generated id."
+    } else if creating {
+        "Live session whose scene to replace; this server never creates sessions."
+    } else {
+        "Existing ID from session_open, session_reset or session_list."
+    };
+    add_property(
+        &mut spec.params_schema,
+        SESSION_KEY,
+        session_schema(session),
+    );
+    if creating {
+        add_property(
+            &mut spec.result_schema,
+            SESSION_KEY,
+            json!({"type": "string", "description": "Session this call ran in; pass it to later calls."}),
+        );
+        require_session(&mut spec.result_schema);
+        add_property(&mut spec.params_schema, REQUEST_KEY, request_key_schema());
+        spec.summary = creation_summary(&spec.name, attach_only);
+        if attach_only {
+            require_session(&mut spec.params_schema);
+        } else {
+            // The untouched examples are creations: no session, a generated id.
+            spec.examples.push(replace_example(&spec.name));
+        }
+    } else {
+        require_session(&mut spec.params_schema);
+    }
+    if creating && !attach_only && spec.name == "session.reset" {
+        // A bare foreground reset is recorded before any worker exists and answers "pending".
+        add_property(&mut spec.result_schema, "state", pending_state_schema());
+        add_property(&mut spec.result_schema, "expires_at", expires_schema());
+    }
+    if attach_only || !creating {
+        // Every call must name one; only a creation example stays without a session.
+        for example in &mut spec.examples {
+            example.params[SESSION_KEY] = json!(EXAMPLE_SESSION);
+        }
+    }
+}
+
+/// The creation tools' summaries: the targeting rule is the first sentence, because the
+/// short describe keeps only that sentence. A name creates or replaces; omitted makes a new id.
+fn creation_summary(command: &str, attach_only: bool) -> String {
+    let reset = command == "session.reset";
+    match (attach_only, reset) {
+        (false, false) => {
+            "Open a .blend: session names the scene to create or overwrite; omit for a new ID. Returns session."
+        }
+        (false, true) => {
+            "Start empty: session names the scene to create or overwrite; omit for a new ID. Returns session. An unnamed foreground reset expires after 10 min unused."
+        }
+        (true, false) => "Needs session; never creates one. Open that session's .blend, replacing its scene. Returns session.",
+        (true, true) => "Needs session; never creates one. Replace that session's scene with an empty one. Returns session.",
+    }
+    .to_string()
+}
+
+/// A creation tool's replacement example: the valid name makes the destructive half of
+/// "create or replace" concrete, without repeating it on the 32 existing-session tools.
+fn replace_example(command: &str) -> CommandExample {
+    if command == "session.reset" {
+        CommandExample {
+            params: json!({"session": EXAMPLE_SESSION}),
+            note: format!("Replace {EXAMPLE_SESSION}'s scene with an empty one."),
+        }
+    } else {
+        CommandExample {
+            params: json!({"session": EXAMPLE_SESSION, "path": "/film/04.blend"}),
+            note: format!("Replace {EXAMPLE_SESSION}'s scene with that file."),
+        }
+    }
+}
+
+fn session_schema(description: &str) -> Value {
+    json!({
+        "type": "string",
+        "minLength": 1,
+        "maxLength": 64,
+        "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$",
+        "title":description, "description": description
+    })
+}
+
+fn request_key_schema() -> Value {
+    json!({
+        "type": "string",
+        "minLength": 1,
+        "title":"Reuse only for retries of this exact call (24 h).",
+        "maxLength": 128,
+        "description": "Stable id for this logical call: a retry with the same key and arguments returns the first receipt (pending or done) instead of opening or resetting again.",
+    })
+}
+
+fn pending_state_schema() -> Value {
+    json!({
+        "type": "string",
+        "enum": ["pending", "ready"],
+        "description": "pending: the reset is recorded and starts on first use before expires_at; ready: applied in a live session."
+    })
+}
+
+fn expires_schema() -> Value {
+    json!({
+        "type": "integer",
+        "description": "Unix time after which a pending reset is discarded; create it again instead of retrying."
+    })
+}
+
+/// Insert a property at the schema root, and inside root alternatives so no closed branch
+/// misses the routing field. [`require_session`] only needs the root.
+fn add_property(schema: &mut Value, key: &str, value: Value) {
+    let branches = ["anyOf", "oneOf"]
+        .into_iter()
+        .find(|k| schema[*k].is_array())
+        .and_then(|k| schema[k].as_array_mut());
+    if let Some(branches) = branches {
+        for branch in branches {
+            add_property(branch, key, value.clone());
+        }
+        return;
+    }
+    let Some(object) = schema.as_object_mut() else {
+        return;
+    };
+    object
+        .entry("properties")
+        .or_insert_with(|| json!({}))
+        .as_object_mut()
+        .expect("schema properties is an object")
+        .insert(key.into(), value);
 }
 
 pub fn validate_tool_name(name: &str) -> Result<(), String> {
@@ -264,7 +515,10 @@ fn job_accepted_schema() -> Value {
 ///   Descriptions, bounds and closed objects are dropped.
 /// - Every tool that accepts the job options (all but `job.*`, whether or not its
 ///   inputSchema lists them) may return the job acceptance instead, so its schema
-///   is `anyOf` [result, acceptance] under `type: object`.
+///   is `anyOf` [result, acceptance] under `type: object`. An addressed tool's
+///   acceptance also names its `session`.
+/// - An addressed creation reset may answer a pending descriptor instead of a reset
+///   result (no worker exists yet), so its schema is `anyOf` [result, pending] too.
 pub fn output_schema(spec: &CommandSpec) -> Value {
     let mut root = match &spec.result_schema {
         Value::Object(object) => object.clone(),
@@ -273,15 +527,24 @@ pub fn output_schema(spec: &CommandSpec) -> Value {
     merge_root_alternatives(&mut root, true);
     let mut schema = slim(&Value::Object(root), 0, &mut BTreeSet::new(), OUTPUT);
     schema["type"] = json!("object");
+    // An addressed tool's result may name its session; a creation tool's result must.
+    let names_session = spec.params_schema["properties"][SESSION_KEY].is_object()
+        && (policy(&spec.name) == ToolPolicy::CreateOrReplace
+            || LONG_RUNNING_COMMANDS.contains(&spec.name.as_str()));
+    let mut branches = vec![schema];
     if accepts_job_options(&spec.name) {
         let mut job = job_accepted_schema();
-        if crate::sessions::opens(&spec.name) && schema["properties"]["session"].is_object() {
-            job["properties"]["session"] = json!({"type":"string"});
+        if names_session {
+            job["properties"][SESSION_KEY] = json!({"type": "string"});
             require_session(&mut job);
         }
-        schema = json!({"type": "object", "anyOf": [schema, job]});
+        branches.push(job);
     }
-    schema
+    if branches.len() == 1 {
+        branches.remove(0)
+    } else {
+        json!({"type": "object", "anyOf": branches})
+    }
 }
 
 /// Fold root `anyOf`/`oneOf` branches into the root `properties` and keep as
@@ -584,7 +847,7 @@ pub fn task_tool_definitions() -> Vec<Value> {
     ]
 }
 /// [`DESCRIBE_TOOL`]'s answer for a tool the MCP server answers itself ([`DESCRIBE_TOOL`],
-/// [`SESSION_TOOL`]), in the shape of a command's.
+/// [`SESSION_TOOL`], `session_list`), in the shape of a command's.
 pub fn server_tool_describe(name: &str) -> Option<Value> {
     let (tool, examples) = match name {
         DESCRIBE_TOOL => (
@@ -605,17 +868,46 @@ pub fn server_tool_describe(name: &str) -> Option<Value> {
         ),
         _ => return None,
     };
-    Some(json!({
-        "name": name,
-        "mcp_name": name,
+    Some(describe_definition(tool, examples))
+}
+
+/// [`DESCRIBE_TOOL`]'s answer for one of [`TASK_TOOLS`], while config `tasks` lists it: its
+/// definition, its result left open (the task store's cards are not a registry schema) and
+/// one example per operation, so a client can learn the tool without calling it.
+pub fn task_tool_describe(name: &str) -> Option<Value> {
+    let definition = task_tool_definitions()
+        .into_iter()
+        .find(|tool| tool["name"] == name)?;
+    let examples = match name {
+        "task" => json!([
+            {"params": {"op": "add", "as": "director", "title": "Render shot04", "origin": "render shot 4 and save it"}, "note": "Record the user's words verbatim."},
+            {"params": {"op": "set", "as": "director", "id": "t-1", "to": "artist", "state": "doing"}, "note": "Assign it."},
+            {"params": {"op": "note", "as": "artist", "id": "t-1", "text": "saved /film/04.blend"}, "note": "Wake the assignee with a note."}
+        ]),
+        "put" => json!([
+            {"params": {"name": "round-1", "path": "/film/out/round-1.blend", "as": "artist"}, "note": "Publish the artifact's next version."}
+        ]),
+        "wait" => json!([
+            {"params": {"as": "director"}, "note": "Block until a task needs you; never poll."}
+        ]),
+        _ => json!([]),
+    };
+    Some(describe_definition(definition, examples))
+}
+
+/// A server-answered tool definition as a command's describe answer.
+fn describe_definition(tool: Value, examples: Value) -> Value {
+    json!({
+        "name": tool["name"],
+        "mcp_name": tool["name"],
         "summary": tool["description"],
         "description": tool["description"],
         "params_schema": tool["inputSchema"],
-        "result_schema": tool["outputSchema"],
+        "result_schema": tool.get("outputSchema").cloned().unwrap_or_else(|| json!({"type": "object"})),
         "examples": examples,
         "mutating": tool["annotations"]["readOnlyHint"] == false,
         "answered_by": "mcp_server",
-    }))
+    })
 }
 
 /// Session names as ba-supervisor accepts them.

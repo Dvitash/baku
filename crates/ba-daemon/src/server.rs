@@ -39,6 +39,9 @@ pub(crate) enum ActorMsg {
         reply: Sender<Response>,
         /// Set when the request's client disconnects before the reply.
         gone: Arc<AtomicBool>,
+        /// A scene-replacing open/reset admitted while no job was queued: it runs before any job
+        /// queued since, so no job is ever wiped by it.
+        scene_replace: bool,
     },
     /// A job was queued (or a worker woke up); re-check the queue.
     Wake,
@@ -67,6 +70,18 @@ pub(crate) struct Shared {
     /// The actor's config, published for control-plane reads. `None` until the
     /// actor has loaded it; those reads then go through the actor.
     pub config: Mutex<Option<BaConfig>>,
+    /// Held from a scene-replacing open/reset's busy check until it is queued on the actor, and
+    /// by every job submission: no job can be ordered before such a command, so the command can
+    /// never be delayed into wiping the scene that job built.
+    pub job_gate: Mutex<()>,
+    awaiting_creator: AtomicBool,
+    pub lease: Option<Duration>,
+    /// Until when a session started eagerly for a caller that has not used it yet
+    /// (`BAKU_UNCLAIMED`) is kept: nobody has claimed it.
+    pub unclaimed: Mutex<Option<Instant>>,
+    /// Scene-replacing commands admitted and queued on the actor but not started yet: a job
+    /// submitted meanwhile would run after one and act on a scene its caller never saw.
+    scene_pending: AtomicUsize,
 }
 
 impl Shared {
@@ -75,6 +90,7 @@ impl Shared {
         queue: Arc<crate::jobs::JobQueue>,
         blender_version: String,
         gpu: bool,
+        unclaimed_lease: Option<Duration>,
     ) -> Self {
         // The idle window of a daemon that is never used starts at its start.
         handlers::session::mark_work();
@@ -92,6 +108,11 @@ impl Shared {
             blender_version,
             gpu,
             config: Mutex::new(None),
+            job_gate: Mutex::new(()),
+            awaiting_creator: AtomicBool::new(unclaimed_lease.is_some()),
+            lease: unclaimed_lease,
+            unclaimed: Mutex::new(unclaimed_lease.map(|lease| Instant::now() + lease)),
+            scene_pending: AtomicUsize::new(0),
         }
     }
 
@@ -112,6 +133,53 @@ impl Shared {
 
     pub fn stopping(&self) -> bool {
         self.stop_requested.load(Ordering::SeqCst)
+    }
+
+    /// When a session started eagerly for a caller that has not used it yet must end, while
+    /// nobody has claimed it. `None` once an operation claimed it (or without a lease).
+    pub fn unclaimed(&self) -> Option<Instant> {
+        *self.unclaimed.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// The first real operation claims an eager start: from here it is an ordinary session, its
+    /// jobs are never expired with it and the lease no longer applies.
+    fn claim(&self, command: &str) {
+        // The anonymous creator is provisional. Only a subsequent user
+        // operation adopts it; diagnostic probes must never extend the lease.
+        if self.awaiting_creator.swap(false, Ordering::SeqCst) && replaces_scene(command) {
+            return;
+        }
+
+        let claimed = self
+            .unclaimed
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+            .is_some();
+        if claimed {
+            crate::actor::log("unclaimed: claimed by its first operation");
+        }
+    }
+
+    /// Whether an admitted session.open/reset is still queued on the actor: jobs submitted
+    /// meanwhile are refused (see `submit_job`), so none can run before it.
+    pub fn scene_replace_pending(&self) -> bool {
+        self.scene_pending.load(Ordering::SeqCst) > 0
+    }
+
+    /// An admitted scene-replacing command is queued on the actor (under [`Self::job_gate`],
+    /// atomically with the busy check that admitted it).
+    fn begin_scene_replace(&self) {
+        self.scene_pending.fetch_add(1, Ordering::SeqCst);
+    }
+
+    /// It started running on the actor: a job submitted from here is queued after it.
+    pub fn end_scene_replace(&self) {
+        let _ = self
+            .scene_pending
+            .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| {
+                Some(n.saturating_sub(1))
+            });
     }
 
     /// What the daemon is working on, for session.ping: {command, ms} for a request, plus job_id
@@ -190,6 +258,95 @@ pub(crate) fn stopping_error() -> CommandError {
 
 fn ms(started: Instant) -> f64 {
     started.elapsed().as_secs_f64() * 1000.0
+}
+
+/// Commands that replace the whole scene. A top-level one, sent or background, is refused while
+/// a job is queued or running: it must never queue behind that job and wipe what it built.
+const SCENE_REPLACING: [&str; 2] = ["session.open", "session.reset"];
+
+/// Whether `cmd` discards the scene it would run on.
+fn replaces_scene(cmd: &str) -> bool {
+    SCENE_REPLACING.contains(&cmd)
+}
+
+/// The refusal of a scene-replacing command while a job is queued or running, or `None` when no
+/// job is active. Called under [`Shared::job_gate`], so the answer cannot go stale before the
+/// command is queued or refused.
+fn session_busy(shared: &Shared, cmd: &str) -> Option<CommandError> {
+    // One queue snapshot (the job.list read), not separate queued/running reads: the actor
+    // moves a job from queued to running under the queue lock, so two reads could both miss it.
+    let filter = cmd_jobs::JobFilter {
+        states: Some(vec!["queued".to_string(), "running".to_string()]),
+        cmd: None,
+        limit: Some(1),
+    };
+    let Ok(view) = shared.queue.list(&filter) else {
+        return None;
+    };
+    let queued = view["queued"].as_u64().unwrap_or(0) as usize;
+    let running = view["running"].as_u64().unwrap_or(0) as usize;
+    if queued == 0 && running == 0 {
+        return None;
+    }
+    let job = view["jobs"].as_array().and_then(|jobs| jobs.first());
+    let job_id = job
+        .and_then(|job| job["job_id"].as_str())
+        .map(str::to_string);
+    let state = job
+        .and_then(|job| job["state"].as_str())
+        .unwrap_or("queued");
+    let work = match (running, queued) {
+        (0, queued) => format!("{queued} job(s) are queued"),
+        (running, 0) => format!("{running} job(s) are running"),
+        (running, queued) => format!("{running} job(s) are running and {queued} queued"),
+    };
+    let work = match job_id.as_deref() {
+        Some(id) => format!("{work}, including {id}"),
+        None => work,
+    };
+    let hint = format!(
+        "Wait for the job (job.wait), or stop it (job.cancel), then repeat '{cmd}' (without background)."
+    );
+    Some(
+        CommandError::new(
+            ErrorCode::InvalidState,
+            format!(
+                "session '{}' is busy: {work}; '{cmd}' did not run, so the job's scene is intact.",
+                shared.session_id
+            ),
+        )
+        .with_hint(hint)
+        .with_details(json!({
+            "reason": "SESSION_BUSY",
+            "session": shared.session_id,
+            "command": cmd,
+            "job_id": job_id,
+            "job_state": state,
+            "queued_jobs": queued,
+            "running_jobs": running,
+        })),
+    )
+}
+
+/// The refusal of work submitted while an admitted, not yet started session.open/reset is
+/// queued: it would run after that replacement, on a scene its parameters were not checked on.
+fn scene_replace_busy(shared: &Shared, cmd: &str) -> CommandError {
+    CommandError::new(
+        ErrorCode::InvalidState,
+        format!(
+            "session '{}' has a scene-replacing session.open/session.reset queued ahead; '{cmd}' was not queued.",
+            shared.session_id
+        ),
+    )
+    .with_hint(
+        "Retry the submission once that scene replacement has finished: commands without background are ordered after it automatically.",
+    )
+    .with_details(json!({
+        "reason": "SESSION_BUSY",
+        "session": shared.session_id,
+        "command": cmd,
+        "replacing_scene": true,
+    }))
 }
 
 fn normalized(params: &Value) -> Value {
@@ -399,6 +556,9 @@ fn connection_loop(
             }
         };
 
+        if req.cmd.starts_with("job.") || req.cmd == "config.get" {
+            shared.claim(&req.cmd);
+        }
         if req.cmd == "job.wait" {
             if handle_job_wait(&mut writer, &req, &deprecations, started).is_err() {
                 break;
@@ -455,19 +615,52 @@ fn connection_loop(
         };
         let (reply_tx, reply_rx) = mpsc::channel();
         let gone = Arc::new(AtomicBool::new(false));
-        if tx
-            .send(ActorMsg::Dispatch {
-                req,
-                admitted,
-                reply: reply_tx,
-                gone: Arc::clone(&gone),
-            })
-            .is_err()
-        {
+        // A scene-replacing command is admitted (and queued on the actor) under the job gate:
+        // either a job is queued or running and it is refused unrun, or it is queued before any
+        // job that could follow it, and such jobs are refused until it starts (submit_job), so
+        // no job is ever ordered before it nor wiped by it later.
+        let scene_replace = replaces_scene(&req.cmd);
+        let (refusal, actor_gone) = {
+            let _gate = shared.job_gate.lock().unwrap_or_else(|e| e.into_inner());
+            let refusal = if scene_replace {
+                session_busy(&shared, &req.cmd)
+            } else {
+                None
+            };
+            if refusal.is_some() {
+                (refusal, false)
+            } else {
+                shared.claim(&req.cmd);
+                if scene_replace {
+                    shared.begin_scene_replace();
+                }
+                let actor_gone = tx
+                    .send(ActorMsg::Dispatch {
+                        req,
+                        admitted,
+                        reply: reply_tx,
+                        gone: Arc::clone(&gone),
+                        scene_replace,
+                    })
+                    .is_err();
+                if actor_gone && scene_replace {
+                    shared.end_scene_replace();
+                }
+                (None, actor_gone)
+            }
+        };
+        if actor_gone {
             let resp = Response::err(request_id, stopping_error().to_body(), ms(started))
                 .with_build(build());
             let _ = write_frame(&mut writer, &resp);
             break;
+        }
+        if let Some(error) = refusal {
+            let resp = Response::err(request_id, error.to_body(), ms(started)).with_build(build());
+            if write_frame(&mut writer, &resp).is_err() {
+                break;
+            }
+            continue;
         }
         // Watch the socket while the actor works: a client that hangs up cancels the request.
         // Keepalives tell the client the daemon is working on it, however long that takes.
@@ -604,6 +797,22 @@ fn control_plane(
             Response::err(req.id.clone(), error.to_body(), ms(started)).with_build(build()),
         );
     }
+    // An eager start nobody has used yet reports its lease, so a list can show it and a caller
+    // that lost the reply can tell the session is still unclaimed.
+    let (unclaimed, lease_expires_in_s) = match shared.unclaimed() {
+        Some(deadline) => (
+            true,
+            json!(
+                (deadline
+                    .saturating_duration_since(Instant::now())
+                    .as_secs_f64()
+                    * 1000.0)
+                    .round()
+                    / 1000.0
+            ),
+        ),
+        None => (false, Value::Null),
+    };
     let result = match (req.cmd.as_str(), config) {
         ("session.ping", _) => Ok(json!({
             "pong": true,
@@ -616,6 +825,8 @@ fn control_plane(
             "stopping": shared.stopping(),
             "running": shared.running_view(),
             "protocol": PROTOCOL_VERSION,
+            "unclaimed": unclaimed,
+            "lease_expires_in_s": lease_expires_in_s,
         })),
         ("session.shutdown", _) => {
             // Queued jobs are cancelled when the actor exits; the running one is
@@ -673,14 +884,31 @@ fn submit_job(
         JobKind::SelfTest { steps, .. } => *steps,
         JobKind::Command(_) => 0,
     };
-    let record = shared.queue.submit(NewJob {
-        cmd: cmd.clone(),
-        name: options.name.clone(),
-        params,
-        kind,
-        session_id: shared.session_id.clone(),
-        total_frames,
-    });
+    // A background scene-replacing open/reset is refused the same way a top-level one is: it
+    // must not be queued behind an active job and wipe it when it finally runs. A job submitted
+    // while an admitted open/reset has not started yet is refused too: it would run after that
+    // replacement, on a scene its parameters were never validated against.
+    let record = {
+        let _gate = shared.job_gate.lock().unwrap_or_else(|e| e.into_inner());
+        if replaces_scene(&cmd)
+            && let Some(error) = session_busy(shared, &cmd)
+        {
+            return Response::err(req.id.clone(), error.to_body(), ms(started)).with_build(build());
+        }
+        if shared.scene_replace_pending() {
+            let error = scene_replace_busy(shared, &cmd);
+            return Response::err(req.id.clone(), error.to_body(), ms(started)).with_build(build());
+        }
+        shared.claim(&cmd);
+        shared.queue.submit(NewJob {
+            cmd: cmd.clone(),
+            name: options.name.clone(),
+            params,
+            kind,
+            session_id: shared.session_id.clone(),
+            total_frames,
+        })
+    };
     let wake_failed = tx.send(ActorMsg::Wake).is_err();
     if wake_failed {
         return Response::err(

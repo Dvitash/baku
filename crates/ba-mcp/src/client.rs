@@ -14,14 +14,41 @@ use std::fmt;
 use std::io;
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 
 pub const CODE_CONNECTION_ERROR: &str = "CONNECTION_ERROR";
 pub const CODE_TIMEOUT: &str = "TIMEOUT";
 pub const CODE_DAEMON_ERROR: &str = "DAEMON_ERROR";
 pub const CODE_PROTOCOL_ERROR: &str = "PROTOCOL_ERROR";
 
+/// A shared "the caller is gone" flag: a server sets it when its input ends or a request is
+/// cancelled, and every clone observes it. A cancelled client sends nothing more and drops its
+/// socket, which makes the daemon cancel the work of a peer that disconnected.
+#[derive(Clone, Debug, Default)]
+pub struct Cancellation {
+    flag: Arc<AtomicBool>,
+    socket: Arc<std::sync::Mutex<Option<Stream>>>,
+}
+
+impl Cancellation {
+    /// Signal that the caller is gone.
+    pub fn cancel(&self) {
+        self.flag.store(true, Ordering::SeqCst);
+        if let Some(socket) = self.socket.lock().unwrap().take() {
+            let _ = socket.shutdown(std::net::Shutdown::Both);
+        }
+    }
+
+    /// Whether [`Cancellation::cancel`] has been called.
+    pub fn cancelled(&self) -> bool {
+        self.flag.load(Ordering::SeqCst)
+    }
+}
+
 /// A command execution failure surfaced to the MCP client as a tool error.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct ClientError {
     pub code: String,
     pub message: String,
@@ -65,7 +92,7 @@ impl std::error::Error for ClientError {}
 
 /// Anything that can execute a Baku command. Tests inject fakes; the
 /// process uses SessionClient.
-pub trait RpcClient {
+pub trait RpcClient: Send {
     fn call(&mut self, cmd: &str, params: Value) -> Result<Value, ClientError>;
 
     /// Like [`RpcClient::call`], handing each ProgressEvent the daemon streams
@@ -155,6 +182,37 @@ impl BlenderClient {
     /// Build of the daemon that answered the last call.
     pub fn daemon_build(&self) -> Option<String> {
         self.build.clone()
+    }
+
+    /// The id of the session the daemon serves, by session.ping within `timeout`. A socket that
+    /// answers as another session (a reused path) or not as a ba daemon is refused here, before
+    /// any command reaches it.
+    pub fn identify(&mut self, timeout: Duration) -> Result<String, ClientError> {
+        let silence = silence_limit();
+        self.stream.set_read_timeout(Some(timeout)).map_err(|e| {
+            ClientError::new(
+                CODE_CONNECTION_ERROR,
+                format!("cannot set read timeout: {e}"),
+            )
+        })?;
+        let answer = self.call("session.ping", json!({}));
+        let _ = self.stream.set_read_timeout(Some(silence));
+        let pong = answer?;
+        if pong.get("pong").and_then(Value::as_bool) != Some(true) {
+            return Err(ClientError::new(
+                CODE_PROTOCOL_ERROR,
+                "the socket answered, but not as a ba daemon (session.ping has no pong)",
+            ));
+        }
+        pong.get("session_id")
+            .and_then(Value::as_str)
+            .map(str::to_string)
+            .ok_or_else(|| {
+                ClientError::new(
+                    CODE_PROTOCOL_ERROR,
+                    "the daemon did not report its session id",
+                )
+            })
     }
 
     pub fn call(&mut self, cmd: &str, params: Value) -> Result<Value, ClientError> {
@@ -297,8 +355,13 @@ pub struct SessionClient {
     runtime_root: PathBuf,
     conn: Option<BlenderClient>,
     started_by_us: bool,
+    /// Supervisor token of the daemon generation this client spawned: only that generation is
+    /// closed at EOF, and only while no other caller has attached to it.
+    started_token: Option<String>,
     /// Build the daemon reported last (`None` before the first answer or from an old daemon).
     build: Option<String>,
+    cancellation: Option<Cancellation>,
+    unclaimed: bool,
 }
 
 impl SessionClient {
@@ -309,8 +372,30 @@ impl SessionClient {
             runtime_root: manager.runtime_root,
             conn: None,
             started_by_us: false,
+            started_token: None,
             build: None,
+            cancellation: None,
+            unclaimed: false,
         }
+    }
+
+    fn manager(&self) -> SessionManager {
+        SessionManager::new(Some(self.runtime_root.clone()), BaConfig::default())
+    }
+
+    /// Share the caller's cancellation flag. Once it is cancelled no further command is sent,
+    /// and the open socket is dropped so the daemon cancels the work of a gone peer.
+    pub fn set_cancellation(&mut self, cancellation: Cancellation) {
+        self.cancellation = Some(cancellation);
+    }
+
+    pub(crate) fn set_unclaimed(&mut self, unclaimed: bool) {
+        self.unclaimed = unclaimed;
+    }
+    fn cancelled(&self) -> bool {
+        self.cancellation
+            .as_ref()
+            .is_some_and(Cancellation::cancelled)
     }
 
     pub fn runtime_root(&self) -> &Path {
@@ -326,6 +411,7 @@ impl SessionClient {
     /// shutdown, independently of this request's socket and the MCP process.
     pub(crate) fn detach(&mut self) {
         self.started_by_us = false;
+        self.started_token = None;
     }
 
     /// Whether this client started the daemon it is connected to.
@@ -367,56 +453,127 @@ impl SessionClient {
         }
     }
 
-    fn connect(&mut self) -> Result<(), ClientError> {
+    /// Connect for one command. With `autostart` false this only attaches: a session that is not
+    /// live is reported, never started, recovered or replaced.
+    fn connect(&mut self, autostart: bool) -> Result<(), ClientError> {
         let target = resolve_session_target(&self.options, &self.runtime_root)?;
         check_socket_path(&target.socket_path)?;
-        let autostart = self.options.autostart && !self.explicit_socket();
+        let fixed = self.explicit_socket();
+        let autostart = autostart && !fixed;
+        // A named attach needs a live registered daemon: a dead generation's leftover socket is
+        // a stale address, not something to reconnect to or replace.
+        if !autostart && !fixed {
+            let manager = self.manager();
+            let live = manager.read_record(&self.options.session_id).is_some()
+                && manager
+                    .liveness(&self.options.session_id)
+                    .is_ok_and(|liveness| liveness.is_alive());
+            if !live {
+                return Err(self.not_live(&target));
+            }
+        }
 
         if target.socket_path.exists() {
-            match BlenderClient::connect(target.socket_path.clone(), target.token.clone()) {
-                Ok(conn) => {
-                    self.conn = Some(conn);
-                    return Ok(());
-                }
+            match self.attach(&target) {
+                Ok(()) => return Ok(()),
+                // Another process may be replacing a dead daemon: the supervisor gets its usual
+                // single chance. An identity or auth refusal is final: never start over it.
+                Err(error) if autostart && error.code == CODE_CONNECTION_ERROR => {}
                 Err(error) => {
-                    if !autostart {
-                        return Err(error.with_hint(format!(
+                    return Err(match error.code.as_str() {
+                        CODE_CONNECTION_ERROR => error.with_hint(format!(
                             "Socket {} exists but refused the connection; start 'ba daemon start --session {}'.",
                             target.socket_path.display(),
                             self.options.session_id
-                        )));
-                    }
+                        )),
+                        _ => error,
+                    });
                 }
             }
         } else if !autostart {
-            return Err(ClientError::connection(format!(
+            return Err(self.not_live(&target));
+        }
+
+        self.start_daemon()
+    }
+
+    fn attach(&mut self, target: &SessionTarget) -> Result<(), ClientError> {
+        let mut conn = BlenderClient::connect(target.socket_path.clone(), target.token.clone())?;
+        if self.explicit_socket() && self.cancellation.is_some() {
+            let serves = conn.identify(Duration::from_secs(2))?;
+            if serves != self.options.session_id {
+                return Err(ClientError::new(
+                    "INVALID_STATE",
+                    format!(
+                        "Fixed socket serves '{serves}', not '{}'.",
+                        self.options.session_id
+                    ),
+                ));
+            }
+        }
+        self.conn = Some(conn);
+        self.note_attached(target);
+        Ok(())
+    }
+
+    /// Attaching to a daemon this client did not spawn makes it a session of another caller: its
+    /// starter must not close it on EOF. A token this client started with is its own generation.
+    fn note_attached(&self, target: &SessionTarget) {
+        if self.explicit_socket() {
+            return;
+        }
+        let Some(token) = target.token.as_deref() else {
+            return;
+        };
+        if self.started_token.as_deref() == Some(token) {
+            return;
+        }
+        let _ = self.manager().mark_adopted(&self.options.session_id, token);
+    }
+
+    /// No daemon is live for the session and this caller may not start one.
+    fn not_live(&self, target: &SessionTarget) -> ClientError {
+        if self.explicit_socket() {
+            return ClientError::connection(format!(
                 "no daemon socket at {}",
                 target.socket_path.display()
             ))
             .with_details(json!({
                 "session_id": self.options.session_id,
                 "socket_path": target.socket_path,
-            })));
+            }));
         }
-
-        self.start_daemon()
+        ClientError::new(
+            ErrorCode::NotFound.as_str(),
+            format!(
+                "session '{}' is not live or parked; no daemon was started",
+                self.options.session_id
+            ),
+        )
+        .with_hint("Call session_list; open/reset only to start over.")
+        .with_details(json!({
+            "session": self.options.session_id,
+            "socket_path": target.socket_path,
+        }))
     }
 
     /// An explicit socket names one daemon; the supervisor never starts one there.
     fn explicit_socket(&self) -> bool {
-        self.options.socket_path.is_some()
-            || (self.options.respect_env && std::env::var_os("BAKU_SOCKET").is_some())
+        is_fixed_socket(&self.options)
     }
 
     /// Start or recover the session through the supervisor, the one way ba starts a daemon.
     fn start_daemon(&mut self) -> Result<(), ClientError> {
         let config = launch_config(self.options.respect_env, |name| std::env::var(name).ok());
         let mut mgr = SessionManager::new(Some(self.runtime_root.clone()), config);
+        if self.unclaimed {
+            mgr.daemon.env.push(("BAKU_UNCLAIMED".into(), "1".into()));
+        }
         if let Some(ref daemon_bin) = self.options.daemon_bin {
             mgr.set_daemon_program(daemon_bin.clone());
         }
-        let client = mgr
-            .ensure_running(&self.options.session_id)
+        let outcome = mgr
+            .ensure_running_outcome(&self.options.session_id)
             .map_err(|error| {
                 let mut details = json!({"session_id": self.options.session_id});
                 if let (Some(map), Some(Value::Object(boot))) =
@@ -428,12 +585,28 @@ impl SessionClient {
                     .with_hint(error.hint())
                     .with_details(details)
             })?;
-        let conn = BlenderClient::connect(
-            client.socket_path().to_path_buf(),
-            Some(client.token().to_string()),
-        )?;
+        let socket = outcome.client.socket_path().to_path_buf();
+        let token = outcome.client.token().to_string();
+        let conn = match BlenderClient::connect(socket, Some(token.clone())) {
+            Ok(conn) => conn,
+            Err(error) => {
+                // The daemon this call spawned is not reachable: close that generation rather
+                // than leaving it behind. One it merely attached to belongs to its starter.
+                if outcome.started {
+                    let _ = mgr.close_if_own(&self.options.session_id, &token);
+                }
+                return Err(error);
+            }
+        };
         self.conn = Some(conn);
-        self.started_by_us = true;
+        if outcome.started {
+            self.started_by_us = true;
+            self.started_token = Some(token);
+        } else {
+            self.started_by_us = false;
+            self.started_token = None;
+            let _ = mgr.mark_adopted(&self.options.session_id, &token);
+        }
         Ok(())
     }
 }
@@ -457,6 +630,12 @@ impl RpcClient for SessionClient {
         params: Value,
         progress: &mut dyn FnMut(Value),
     ) -> Result<Value, ClientError> {
+        if self.cancelled() {
+            self.conn = None;
+            return Err(ClientError::connection(
+                "the caller disconnected; the command was not sent",
+            ));
+        }
         // This client keeps its connection open between calls, so the daemon it
         // belongs to may have exited meanwhile (idle shutdown releases its VRAM and
         // removes the socket). Reconnect before sending rather than after a failed
@@ -468,28 +647,31 @@ impl RpcClient for SessionClient {
         {
             self.conn = None;
         }
+        // job.* and shutdown only ever reach a session that is live: they never start or
+        // replace a daemon, even for a legacy caller that auto-starts other commands.
+        let attach_only = is_attach_only(cmd);
         if self.conn.is_none() {
-            self.connect()?;
+            self.connect(self.options.autostart && !attach_only)?;
         }
         if !matches!(cmd, "session.ping" | "session.shutdown") {
             self.check_protocol()?;
         }
-        let mut result = match self.conn.as_mut() {
+        if let (Some(cancel), Some(conn)) = (&self.cancellation, &self.conn) {
+            let mut socket = cancel.socket.lock().unwrap();
+            if cancel.cancelled() {
+                return Err(ClientError::new(
+                    "JOB_CANCELLED",
+                    "Request cancelled before dispatch",
+                ));
+            }
+            *socket = Some(conn.stream.try_clone().map_err(io_error_to_client)?);
+        }
+        let result = match self.conn.as_mut() {
             Some(conn) => conn.call_streaming(cmd, params.clone(), progress),
             None => Err(ClientError::connection("daemon connection is not open")),
         };
-        // A daemon shutting down refused it unrun: send it to the fresh one the supervisor starts
-        // once the old one has exited.
-        if let Err(error) = &result
-            && error.code == ErrorCode::SessionStopping.as_str()
-            && self.options.autostart
-            && !self.explicit_socket()
-        {
-            self.conn = None;
-            self.start_daemon()?;
-            if let Some(conn) = self.conn.as_mut() {
-                result = conn.call_streaming(cmd, params, progress);
-            }
+        if let Some(cancel) = &self.cancellation {
+            cancel.socket.lock().unwrap().take();
         }
         if let Some(build) = self.conn.as_ref().and_then(BlenderClient::daemon_build) {
             self.build = Some(build);
@@ -501,23 +683,37 @@ impl RpcClient for SessionClient {
         }
         if cmd == "session.shutdown" {
             self.conn = None;
-            let manager = SessionManager::new(Some(self.runtime_root.clone()), BaConfig::default());
+            let manager = self.manager();
             return result.map(|mut value| {
                 manager.await_shutdown_exit(&mut value, &self.options.session_id);
                 value
             });
         }
-        result
+        // Nothing is resent automatically: a daemon that dropped a reply may have run the
+        // command, and a replacement is a new, empty generation. SESSION_STOPPING is refused
+        // unrun, so that one alone is safe to repeat after checking.
+        result.map_err(|error| {
+            if error.code == ErrorCode::SessionStopping.as_str() {
+                error.with_hint(
+                    "The session was shutting down and the command did not run; call it again.",
+                )
+            } else {
+                error
+            }
+        })
     }
 
     fn close(&mut self) {
-        if self.started_by_us
-            && let Some(conn) = self.conn.as_mut()
-        {
-            let _ = conn.call("session.shutdown", json!({}));
-        }
         self.conn = None;
+        let close = (self.started_by_us, self.started_token.take());
         self.started_by_us = false;
+        if let (true, Some(token)) = close {
+            // Only the generation this client spawned, and only while no other caller has
+            // attached to it: an adopted session outlives the caller that started it.
+            let _ = self
+                .manager()
+                .close_if_own(&self.options.session_id, &token);
+        }
     }
 }
 
@@ -527,13 +723,14 @@ impl Drop for SessionClient {
     }
 }
 
-/// Config for an auto-started daemon: like the ba CLI, BAKU_GPU and the
-/// other BAKU_* overrides apply when the environment is respected.
+/// Config for an auto-started daemon: the config file (BAKU_CONFIG, else
+/// ~/.config/baku/config.json), then like the ba CLI the BAKU_* overrides when the environment
+/// is respected.
 pub fn launch_config<F>(respect_env: bool, get: F) -> BaConfig
 where
     F: FnMut(&str) -> Option<String>,
 {
-    let mut config = BaConfig::default();
+    let mut config = BaConfig::load_file(BaConfig::config_path()).unwrap_or_default();
     if respect_env {
         let _ = config.apply_env_overrides_with(get);
     }
@@ -580,10 +777,12 @@ pub fn resolve_session_target(
             .liveness(&options.session_id)
             .is_ok_and(|liveness| liveness.is_alive())
     {
+        // The live record is the preexisting identity: its socket and its token, not a stale
+        // BAKU_TOKEN or --token from another generation.
         return Ok(SessionTarget {
             session_id: options.session_id.clone(),
             socket_path: record.socket_path,
-            token: options.token.clone().or(Some(record.token)).or(env_token),
+            token: Some(record.token),
         });
     }
 
@@ -595,19 +794,43 @@ pub fn resolve_session_target(
 }
 
 pub fn validate_session_id(session_id: &str) -> Result<(), ClientError> {
-    let valid_len = !session_id.is_empty() && session_id.len() <= 64;
-    let valid_chars = session_id
-        .chars()
-        .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '.' | '_' | '-'));
-    if valid_len && valid_chars {
-        Ok(())
-    } else {
-        Err(ClientError::new(
+    ba_supervisor::validate_session_id(session_id).map_err(|_| {
+        ClientError::new(
             "VALIDATION_ERROR",
             format!("invalid session id '{session_id}'"),
         )
-        .with_hint("Session ids are 1-64 characters of [A-Za-z0-9._-]."))
+        .with_hint(
+            "Session ids are 1-64 characters of [A-Za-z0-9._-], starting with a letter or digit.",
+        )
+    })
+}
+
+/// Whether an explicit socket (not a supervised session) is in use: one daemon, no autostart.
+pub(crate) fn is_fixed_socket(options: &SessionClientOptions) -> bool {
+    options.socket_path.is_some()
+        || (options.respect_env && std::env::var_os("BAKU_SOCKET").is_some())
+}
+
+/// Commands that act on a live session only: never start or replace a daemon for them.
+fn is_attach_only(cmd: &str) -> bool {
+    cmd == "session.shutdown" || cmd.starts_with("job.")
+}
+
+/// The name a fixed socket serves. A live daemon is asked (one session.ping, which also
+/// checks the token), so a socket reused for another session is not mistaken for the
+/// configured one. A failed probe never synthesizes a session.
+pub fn fixed_identity(options: &SessionClientOptions) -> Result<String, ClientError> {
+    if !is_fixed_socket(options) {
+        return Err(ClientError::new(
+            ErrorCode::InvalidState.as_str(),
+            "this client is not attached to a fixed socket",
+        )
+        .with_hint("Pass socket_path or set BAKU_SOCKET to use the fixed socket's session id."));
     }
+    let root = runtime_root(options.runtime_dir.clone());
+    let target = resolve_session_target(options, &root)?;
+    check_socket_path(&target.socket_path)?;
+    BlenderClient::connect(target.socket_path, target.token)?.identify(Duration::from_secs(2))
 }
 
 fn check_socket_path(path: &Path) -> Result<(), ClientError> {

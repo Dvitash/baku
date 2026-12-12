@@ -256,10 +256,10 @@ impl SessionClient {
 }
 
 /// The outcome of an ensure_running call, including whether a daemon was spawned.
-pub(crate) struct EnsureOutcome {
+pub struct EnsureOutcome {
     pub client: SessionClient,
     pub recovery: Option<Value>,
-    #[allow(dead_code)]
+    /// This call spawned the daemon; false when it only attached to a healthy one.
     pub started: bool,
 }
 
@@ -503,6 +503,9 @@ impl SessionManager {
 
     fn remove_record(&self, session_id: &str) {
         if let Ok(path) = self.record_path(session_id) {
+            let _ = std::fs::remove_file(path);
+        }
+        if let Ok(path) = self.adoption_path(session_id) {
             let _ = std::fs::remove_file(path);
         }
     }
@@ -862,6 +865,17 @@ impl SessionManager {
     }
 
     fn start_unlocked(&self, session_id: &str, force_restart: bool) -> Result<SessionStatus> {
+        self.start_unlocked_report(session_id, force_restart)
+            .map(|(status, _)| status)
+    }
+
+    /// [`Self::start_unlocked`], also saying whether this call spawned a daemon: false when it
+    /// found a healthy one already running and the caller only attaches to it.
+    fn start_unlocked_report(
+        &self,
+        session_id: &str,
+        force_restart: bool,
+    ) -> Result<(SessionStatus, bool)> {
         self.ensure_dirs()?;
         if force_restart {
             self.stop_unlocked(session_id)?;
@@ -874,7 +888,8 @@ impl SessionManager {
                         .probe(record, Duration::from_secs(2), Some(session_id))
                         .is_some()
                 {
-                    return self.status_with_timeout(session_id, Duration::from_secs(2));
+                    let status = self.status_with_timeout(session_id, Duration::from_secs(2))?;
+                    return Ok((status, false));
                 }
                 return Err(self.unreachable(
                     session_id,
@@ -912,7 +927,12 @@ impl SessionManager {
             self.cleanup_files(&record, false);
             return Err(e);
         }
-        self.status_with_timeout(session_id, Duration::from_secs(2))
+        // A marker names one token; an older generation's must not shadow this one.
+        if let Ok(path) = self.adoption_path(session_id) {
+            let _ = std::fs::remove_file(path);
+        }
+        let status = self.status_with_timeout(session_id, Duration::from_secs(2))?;
+        Ok((status, true))
     }
 
     /// The wire protocol of the session's running daemon: its record's, else what its
@@ -938,7 +958,9 @@ impl SessionManager {
         Ok((outcome.client, outcome.recovery))
     }
 
-    pub(crate) fn ensure_running_outcome(&self, session_id: &str) -> Result<EnsureOutcome> {
+    /// [`Self::ensure_running`], also reporting whether this call spawned the daemon (a
+    /// caller that only attached must not treat the session as its own).
+    pub fn ensure_running_outcome(&self, session_id: &str) -> Result<EnsureOutcome> {
         validate_session_id(session_id)?;
         let _lock = self.lock(session_id)?;
         self.ensure_running_unlocked(session_id)
@@ -966,6 +988,9 @@ impl SessionManager {
                 // A daemon shutting down refuses new work: wait for it to exit and start afresh.
                 let stopping = pong.as_ref().is_some_and(|pong| pong["stopping"] == true);
                 if pong.is_some() && !stopping {
+                    // A caller other than the one that spawned it is attaching: record that
+                    // once, so the starter does not close the session on its own EOF.
+                    let _ = self.adopt(&record.session_id, &record.token);
                     let client = SessionClient::new(record.socket_path, record.token);
                     return Ok(EnsureOutcome {
                         client,
@@ -1049,7 +1074,7 @@ impl SessionManager {
             }
         }
 
-        let status = self.start_unlocked(session_id, false)?;
+        let (status, spawned) = self.start_unlocked_report(session_id, false)?;
         let record =
             self.read_record(session_id)
                 .ok_or_else(|| SupervisorError::NotRegistered {
@@ -1074,7 +1099,7 @@ impl SessionManager {
         Ok(EnsureOutcome {
             client,
             recovery,
-            started: true,
+            started: spawned,
         })
     }
 
@@ -1228,6 +1253,90 @@ impl SessionManager {
             reason: wait.reason,
             running: wait.running,
         })
+    }
+
+    /// Where a session generation's adoption marker lives (owner-only `<id>.adopted` beside
+    /// its record). It holds the token of the generation another caller adopted; a marker left
+    /// by an older generation never matches a newer token, so no new record field (which older
+    /// binaries refuse) is needed.
+    fn adoption_path(&self, session_id: &str) -> Result<PathBuf> {
+        validate_session_id(session_id)?;
+        Ok(self.sessions_dir.join(format!("{session_id}.adopted")))
+    }
+
+    fn is_adopted(&self, session_id: &str, token: &str) -> bool {
+        self.adoption_path(session_id)
+            .ok()
+            .and_then(|path| std::fs::read_to_string(path).ok())
+            .is_some_and(|owner| owner.trim() == token)
+    }
+
+    /// Mark `token`'s generation adopted (caller holds the session lock, or no other process may
+    /// write it). Best effort: a marker that cannot be written only makes EOF close more eager.
+    fn adopt(&self, session_id: &str, token: &str) -> Result<bool> {
+        if token.is_empty() || self.is_adopted(session_id, token) {
+            return Ok(!token.is_empty());
+        }
+        let path = self.adoption_path(session_id)?;
+        std::fs::write(&path, token)
+            .map_err(|e| SupervisorError::io(format!("write {}", path.display()), e))?;
+        let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
+        Ok(true)
+    }
+
+    /// Record that a caller other than the one that started `token`'s generation has attached:
+    /// that starter must not close the session when its own caller goes away. No-op unless the
+    /// record is still that live generation.
+    pub fn mark_adopted(&self, session_id: &str, token: &str) -> Result<bool> {
+        validate_session_id(session_id)?;
+        if token.is_empty() {
+            return Ok(false);
+        }
+        let _lock = self.lock(session_id)?;
+        let Some(record) = self.read_record(session_id) else {
+            return Ok(false);
+        };
+        if record.token != token {
+            return Ok(false);
+        }
+        if !self.liveness(session_id).is_ok_and(|l| l.is_alive()) {
+            return Ok(false);
+        }
+        self.adopt(session_id, token)
+    }
+
+    /// Close the daemon a client spawned at EOF, but only if it is still that same live
+    /// generation and no other caller attached meanwhile. Conditional and bounded: it never
+    /// signals, never starts anything, and never waits long. Returns whether shutdown was sent.
+    pub fn close_if_own(&self, session_id: &str, token: &str) -> Result<bool> {
+        validate_session_id(session_id)?;
+        let _lock = self.lock(session_id)?;
+        let Some(record) = self.read_record(session_id) else {
+            return Ok(false);
+        };
+        if record.token != token || self.is_adopted(session_id, token) {
+            return Ok(false);
+        }
+        if !self.liveness(session_id).is_ok_and(|l| l.is_alive()) {
+            return Ok(false);
+        }
+        let asked = self
+            .probe(&record, Duration::from_millis(500), Some(session_id))
+            .is_some()
+            && exchange_value(
+                &record.socket_path,
+                &record.token,
+                "session.shutdown",
+                json!({}),
+                Duration::from_secs(1),
+            )
+            .is_ok();
+        if asked {
+            // The daemon removes its own record and socket on a clean exit; do not hold EOF
+            // for a long wind-down.
+            let _ = self.await_exit(session_id, ExitRule::Within(Duration::from_secs(1)));
+        }
+        Ok(asked)
     }
 
     /// Ask the session's daemon to exit and wait until its lock is released, by `rule`; with
@@ -1591,11 +1700,12 @@ pub fn remove_own_record(runtime_root: &Path, session_id: &str) {
     if validate_session_id(session_id).is_err() {
         return;
     }
-    let _ = std::fs::remove_file(
-        runtime_root
-            .join("sessions")
-            .join(format!("{session_id}.json")),
-    );
+    for name in [
+        format!("{session_id}.json"),
+        format!("{session_id}.adopted"),
+    ] {
+        let _ = std::fs::remove_file(runtime_root.join("sessions").join(name));
+    }
 }
 
 /// The protocol a session.ping answer reports; 0 for a daemon from before protocol versions.

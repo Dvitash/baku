@@ -1,8 +1,10 @@
 //! RS-17 acceptance tests for the pure-Rust MCP stdio server.
 //!
 //! These tests never initialize Blender and never leave a process behind: the
-//! command transport is injected, except for one UnixStream::pair framing test
-//! and one lazy-client test that points at a missing socket with autostart off.
+//! command transport is injected, except for one UnixStream::pair framing test,
+//! one lazy-client test that points at a missing socket with autostart off, and
+//! an in-process fake daemon (a UnixListener answering ba frames) for modern
+//! fixed-socket routing. Modern tests use an isolated temporary runtime root.
 //!
 //! GPU policy: no test here starts a daemon, initializes a GPU backend, or
 //! renders. ImageContent tests use the pre-made 1x1 PNG fixture below. Any
@@ -13,22 +15,23 @@ use ba_mcp::client::{
     BlenderClient, ClientError, RpcClient, SessionClient, SessionClientOptions, launch_config,
     resolve_session_target,
 };
-use ba_mcp::tools::{DESCRIBE_TOOL, input_schema, json_types, output_schema};
+use ba_mcp::tools::{DESCRIBE_TOOL, TASK_TOOLS, input_schema, json_types, output_schema};
 use ba_mcp::{McpServer, SERVER_NAME, SERVER_VERSION, tool_count};
 use ba_protocol::error::{ErrorBody, ErrorCode};
-use ba_protocol::{GpuMode, Request, Response, read_frame, write_frame};
+use ba_protocol::{BaConfig, GpuMode, Request, Response, read_frame, write_frame};
 use ba_spec::job_options::{JOB_OPTION_KEYS, LONG_RUNNING_COMMANDS, accepts_job_options};
 use ba_spec::validate_params;
 use ba_spec::{CommandExample, CommandPlane, CommandSpec, SpecRegistry};
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use serde_json::{Value, json};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::Cursor;
-use std::os::unix::net::UnixStream;
-use std::path::PathBuf;
+use std::os::unix::net::{UnixListener, UnixStream};
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 const PNG_B64: &str =
     "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=";
@@ -120,8 +123,269 @@ impl RpcClient for FakeClient {
     }
 }
 
-fn server(client: FakeClient, specs: Vec<CommandSpec>) -> McpServer {
+const MODERN: &str = "2026-07-28";
+/// A legacy server rejects tools/list and tools/call before initialize (invalid params).
+const LEGACY_NOT_READY: i64 = -32602;
+
+fn raw_server(client: FakeClient, specs: Vec<CommandSpec>) -> McpServer {
     McpServer::with_specs(Box::new(client), specs).unwrap()
+}
+
+/// A legacy server after its initialize handshake.
+fn server(client: FakeClient, specs: Vec<CommandSpec>) -> McpServer {
+    let mut mcp = raw_server(client, specs);
+    initialize_legacy(&mut mcp);
+    mcp
+}
+
+fn raw_registry(client: FakeClient) -> McpServer {
+    McpServer::try_new(Box::new(client), SpecRegistry::load_all()).unwrap()
+}
+
+fn initialize_legacy(mcp: &mut McpServer) {
+    let response = mcp
+        .handle_message(initialize_message(ba_mcp::DEFAULT_PROTOCOL_VERSION))
+        .expect("initialize is a request");
+    assert!(response["result"]["serverInfo"].is_object(), "{response}");
+    let _ = mcp.handle_message(json!({"jsonrpc": "2.0", "method": "notifications/initialized"}));
+    assert!(mcp.is_initialized());
+}
+
+/// The metadata every modern (2026-07-28) request must carry.
+fn modern_meta() -> Value {
+    json!({
+        "io.modelcontextprotocol/protocolVersion": MODERN,
+        "io.modelcontextprotocol/clientInfo": {"name": "rs17-tests", "version": "0.0.1"},
+        "io.modelcontextprotocol/clientCapabilities": {}
+    })
+}
+
+fn modern_request(method: &str, id: i64, params: Value) -> Value {
+    let mut params = params;
+    if !params.is_object() {
+        params = json!({});
+    }
+    params["_meta"] = modern_meta();
+    json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params})
+}
+
+fn modern_call(id: i64, name: &str, arguments: Value) -> Value {
+    modern_request(
+        "tools/call",
+        id,
+        json!({"name": name, "arguments": arguments}),
+    )
+}
+
+fn modern_list(mcp: &mut McpServer) -> Vec<Value> {
+    let response = roundtrip(mcp, &[modern_request("tools/list", 1, json!({}))]);
+    assert!(response[0]["result"]["tools"].is_array(), "{}", response[0]);
+    response[0]["result"]["tools"].as_array().unwrap().clone()
+}
+
+fn legacy_list(mcp: &mut McpServer) -> Vec<Value> {
+    let response = roundtrip(
+        mcp,
+        &[json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"})],
+    );
+    assert!(response[0]["result"]["tools"].is_array(), "{}", response[0]);
+    response[0]["result"]["tools"].as_array().unwrap().clone()
+}
+
+/// Modern routing over an isolated runtime root, with no daemon started.
+fn modern_routing(root: &Path) -> SessionClientOptions {
+    SessionClientOptions {
+        session_id: "main".to_string(),
+        runtime_dir: Some(root.to_path_buf()),
+        autostart: false,
+        respect_env: false,
+        ..SessionClientOptions::default()
+    }
+}
+
+fn modern_server(
+    client: FakeClient,
+    specs: Vec<CommandSpec>,
+    options: SessionClientOptions,
+) -> McpServer {
+    let mut mcp = raw_server(client, specs);
+    mcp.enable_routing(options);
+    mcp
+}
+
+fn modern_registry(options: SessionClientOptions) -> McpServer {
+    let mut mcp = raw_registry(FakeClient::ok(json!({})));
+    mcp.enable_routing(options);
+    mcp
+}
+
+/// Tasks over an isolated root; the GPU slot prefix stays inside it (never ~/.baku).
+fn tasks_config(root: &Path) -> BaConfig {
+    BaConfig {
+        gpu_slot_prefix: Some(root.join("gpu-slot")),
+        ..Default::default()
+    }
+}
+
+/// An in-process fake daemon speaking the ba length-prefixed wire protocol; no Blender, no GPU.
+struct FakeDaemon {
+    socket: PathBuf,
+    calls: Arc<Mutex<Vec<(String, Value)>>>,
+    stop: Arc<std::sync::atomic::AtomicBool>,
+    handle: Option<std::thread::JoinHandle<()>>,
+}
+
+impl FakeDaemon {
+    /// Answer up to `expected` requests (one connection each) with a ba frame.
+    fn start(root: &Path, expected: usize) -> Self {
+        let socket = root.join("fake-daemon.sock");
+        let listener = UnixListener::bind(&socket).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let calls: Arc<Mutex<Vec<(String, Value)>>> = Arc::default();
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let log = calls.clone();
+        let halted = stop.clone();
+        let handle = std::thread::spawn(move || {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            let mut served = 0usize;
+            while served < expected && !halted.load(Ordering::Relaxed) && Instant::now() < deadline
+            {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+                        // A routed call authenticates the fixed daemon on the
+                        // very same connection before forwarding the real command.
+                        for frame in 0..2 {
+                            let Ok(Some(request)): Result<Option<Request>, _> =
+                                read_frame(&mut stream)
+                            else {
+                                break;
+                            };
+                            if frame == 0 {
+                                assert_eq!(request.cmd, "session.ping");
+                            } else {
+                                log.lock()
+                                    .unwrap()
+                                    .push((request.cmd, request.params.clone()));
+                            }
+                            let mut response = Response::ok(
+                                request.id,
+                                json!({"ok":true,"pong":true,"session_id":"hero","echo":request.params}),
+                                0.0,
+                            );
+                            response.build = Some(env!("BA_BUILD_COMMIT").to_string());
+                            write_frame(&mut stream, &response).unwrap();
+                        }
+                        served += 1;
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(2));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+        Self {
+            socket,
+            calls,
+            stop,
+            handle: Some(handle),
+        }
+    }
+
+    fn calls(&self) -> Vec<(String, Value)> {
+        self.calls.lock().unwrap().clone()
+    }
+
+    fn finish(mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+fn tool<'a>(tools: &'a [Value], name: &str) -> &'a Value {
+    tools
+        .iter()
+        .find(|tool| tool["name"] == name)
+        .unwrap_or_else(|| panic!("missing tool {name}"))
+}
+
+fn tool_names(tools: &[Value]) -> BTreeSet<String> {
+    tools
+        .iter()
+        .map(|tool| tool["name"].as_str().unwrap().to_string())
+        .collect()
+}
+
+fn registry_names() -> BTreeMap<String, CommandSpec> {
+    SpecRegistry::load_all()
+        .all()
+        .into_iter()
+        .map(|spec| (spec.mcp_tool_name(), spec.clone()))
+        .collect()
+}
+
+fn is_creator(command: &str) -> bool {
+    matches!(command, "session.open" | "session.reset")
+}
+
+fn required_has_session(schema: &Value) -> bool {
+    schema["required"]
+        .as_array()
+        .is_some_and(|required| required.contains(&json!("session")))
+}
+
+/// Every registry command is one tool; only session.open/reset may omit the target
+/// (unless strict attach), and no modern catalog offers ba_session_use.
+fn check_modern_catalog(
+    tools: &[Value],
+    specs: &BTreeMap<String, CommandSpec>,
+    creation_takes_a_name: bool,
+) {
+    assert_eq!(
+        tool_names(tools).len(),
+        tools.len(),
+        "tool names are unique"
+    );
+    for (mcp_name, spec) in specs {
+        let tool = tool(tools, mcp_name);
+        assert_eq!(tool["title"], spec.name);
+        let schema = &tool["inputSchema"];
+        let session = &schema["properties"]["session"];
+        assert_eq!(session["type"], "string", "{mcp_name}");
+        assert_eq!(schema["type"], "object", "{mcp_name}");
+        assert_eq!(
+            required_has_session(schema),
+            !is_creator(&spec.name) || !creation_takes_a_name,
+            "{mcp_name}: session is required on every addressed tool"
+        );
+        assert_eq!(
+            schema["properties"].get("request_key").is_some(),
+            is_creator(&spec.name),
+            "{mcp_name}: only creations take a retry key"
+        );
+        assert_eq!(tool["annotations"]["readOnlyHint"], !spec.mutating);
+        assert!(tool.get("_meta").is_none());
+        let name = tool["name"].as_str().unwrap();
+        assert!(
+            name.chars()
+                .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '_' | '-' | '.')),
+            "{name}"
+        );
+    }
+    for local in [DESCRIBE_TOOL, "session_list"] {
+        let tool = tool(tools, local);
+        assert!(
+            tool["inputSchema"]["properties"].get("session").is_none(),
+            "{local} takes no session"
+        );
+    }
+    assert!(
+        tools.iter().all(|tool| tool["name"] != "ba_session_use"),
+        "ba_session_use is legacy-only"
+    );
 }
 
 fn roundtrip(server: &mut McpServer, messages: &[Value]) -> Vec<Value> {
@@ -176,29 +440,29 @@ fn initialize_message(version: &str) -> Value {
 }
 
 #[test]
-fn pooled_stdio_discovers_and_calls_without_a_handshake() {
-    let fake = FakeClient::ok(json!({"pong":true}));
-    let mut mcp = server(fake, vec![test_spec("session.ping", false, false)]);
-    mcp.enable_session_use(
-        "main",
-        Box::new(|_| panic!("must not switch a shared connection")),
-    );
-    let meta = json!({
-        "io.modelcontextprotocol/protocolVersion": "2026-07-28",
-        "io.modelcontextprotocol/clientInfo": {"name":"opencode","version":"test"},
-        "io.modelcontextprotocol/clientCapabilities": {}
-    });
+fn modern_stdio_discovers_and_calls_without_a_handshake() {
+    let root = temp_dir("modern-handshake");
+    let fake = FakeDaemon::start(&root, 1);
+    let options = SessionClientOptions {
+        session_id: "hero".to_string(),
+        runtime_dir: Some(root.clone()),
+        socket_path: Some(fake.socket.clone()),
+        autostart: false,
+        respect_env: false,
+        ..SessionClientOptions::default()
+    };
+    let mut mcp = modern_registry(options);
     let replies = roundtrip(
         &mut mcp,
         &[
-            json!({"jsonrpc":"2.0","id":1,"method":"server/discover","params":{"_meta":meta}}),
-            json!({"jsonrpc":"2.0","id":2,"method":"tools/list","params":{"_meta":meta}}),
-            json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"_meta":meta,"name":"ba_session_use","arguments":{"name":"other"}}}),
-            json!({"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"_meta":meta,"name":"session_ping","arguments":{}}}),
+            modern_request("server/discover", 1, json!({})),
+            modern_request("tools/list", 2, json!({})),
+            modern_call(3, "ba_session_use", json!({"name": "other"})),
+            modern_call(4, "session_ping", json!({"session": "hero"})),
         ],
     );
     let discover = &replies[0]["result"];
-    assert_eq!(discover["supportedVersions"][0], "2026-07-28");
+    assert_eq!(discover["supportedVersions"][0], MODERN);
     assert_eq!(
         discover["_meta"]["io.modelcontextprotocol/serverInfo"]["name"],
         SERVER_NAME
@@ -215,31 +479,46 @@ fn pooled_stdio_discovers_and_calls_without_a_handshake() {
         assert_eq!(reply["result"]["ttlMs"], 0);
     }
     let tools = replies[1]["result"]["tools"].as_array().unwrap();
-    assert!(tools.iter().any(|t| t["name"] == "session_ping"));
-    assert!(!tools.iter().any(|t| t["name"] == "ba_session_use"));
-    assert!(replies[2]["error"].is_object());
+    assert!(tools.iter().any(|tool| tool["name"] == "session_ping"));
+    assert!(tools.iter().any(|tool| tool["name"] == "session_list"));
+    assert!(!tools.iter().any(|tool| tool["name"] == "ba_session_use"));
+    // The legacy switch tool is gone from the modern catalog, so it is unknown.
+    assert_eq!(replies[2]["error"]["code"], -32602);
+    assert_eq!(replies[2]["error"]["data"]["code"], "UNKNOWN_COMMAND");
     assert_eq!(replies[3]["result"]["resultType"], "complete");
-    assert_eq!(text_payload(&replies[3])["pong"], true);
+    let payload = text_payload(&replies[3]);
+    assert_eq!(payload["ok"], true);
+    assert_eq!(payload["echo"], json!({}));
+    assert_eq!(
+        fake.calls(),
+        vec![("session.ping".to_string(), json!({}))],
+        "the routing key is stripped at the envelope"
+    );
+    fake.finish();
+    let _ = std::fs::remove_dir_all(root);
 }
 
 #[test]
 fn modern_request_can_skip_discovery_and_rejects_unknown_versions_before_dispatch() {
-    let mut mcp = server(FakeClient::ok(json!({})), vec![]);
+    let root = temp_dir("modern-skip");
+    let mut mcp = modern_registry(modern_routing(&root));
     let ping = |version: &str| {
-        json!({"jsonrpc":"2.0","id":1,"method":"ping","params":{
-            "_meta":{"io.modelcontextprotocol/protocolVersion":version}
-        }})
+        let mut request = modern_request("ping", 1, json!({}));
+        request["params"]["_meta"]["io.modelcontextprotocol/protocolVersion"] = json!(version);
+        request
     };
-    let replies = roundtrip(&mut mcp, &[ping("2026-07-28"), ping("2099-01-01")]);
+    let replies = roundtrip(&mut mcp, &[ping(MODERN), ping("2099-01-01")]);
     assert_eq!(replies[0]["result"]["resultType"], "complete");
     assert_eq!(replies[1]["error"]["code"], -32022);
-    assert_eq!(replies[1]["error"]["data"]["supported"][0], "2026-07-28");
+    assert_eq!(replies[1]["error"]["data"]["requested"], "2099-01-01");
+    assert_eq!(replies[1]["error"]["data"]["supported"][0], MODERN);
+    let _ = std::fs::remove_dir_all(root);
 }
 
 #[test]
 fn initialize_ping_and_protocol_negotiation() {
     let fake = FakeClient::ok(json!({"pong": true}));
-    let mut mcp = server(fake.clone(), vec![test_spec("session.ping", false, false)]);
+    let mut mcp = raw_server(fake.clone(), vec![test_spec("session.ping", false, false)]);
 
     let responses = roundtrip(
         &mut mcp,
@@ -266,14 +545,14 @@ fn initialize_ping_and_protocol_negotiation() {
     assert!(mcp.is_initialized());
     assert_eq!(mcp.protocol_version(), "2025-11-25");
 
-    let mut negotiated = server(
+    let mut negotiated = raw_server(
         FakeClient::ok(json!({})),
         vec![test_spec("session.ping", false, false)],
     );
     let old = roundtrip(&mut negotiated, &[initialize_message("2024-11-05")]);
     assert_eq!(old[0]["result"]["protocolVersion"], "2024-11-05");
 
-    let mut fallback = server(
+    let mut fallback = raw_server(
         FakeClient::ok(json!({})),
         vec![test_spec("session.ping", false, false)],
     );
@@ -282,6 +561,621 @@ fn initialize_ping_and_protocol_negotiation() {
         unknown[0]["result"]["protocolVersion"],
         ba_mcp::DEFAULT_PROTOCOL_VERSION
     );
+}
+
+/// The modern catalog is the exhaustive command audit: every registry command is
+/// one tool, named once, with only session.open/reset able to omit the target.
+/// The slim list is the same catalog without outputSchemas.
+#[test]
+fn modern_catalog_is_exhaustive_in_full_and_slim_forms() {
+    let root = temp_dir("modern-catalog");
+    let registry = SpecRegistry::load_all();
+    let specs = registry_names();
+    assert_eq!(tool_count(), specs.len());
+    for spec in registry.all() {
+        assert!(
+            ba_mcp::tools::classified(&spec.name),
+            "unclassified registry command '{}'",
+            spec.name
+        );
+    }
+
+    let mut options = modern_routing(&root);
+    options.autostart = true;
+    let mut mcp = modern_registry(options.clone());
+    let full = modern_list(&mut mcp);
+    assert_eq!(
+        full.len(),
+        specs.len() + 2,
+        "commands + ba_describe + session_list"
+    );
+    check_modern_catalog(&full, &specs, true);
+    for tool in &full {
+        let name = tool["name"].as_str().unwrap();
+        if !matches!(name, DESCRIBE_TOOL | "session_list") {
+            assert!(specs.contains_key(name), "unclassified tool '{name}'");
+        }
+    }
+    assert!(full.iter().any(|tool| tool.get("outputSchema").is_some()));
+
+    let mut slim = raw_registry(FakeClient::ok(json!({})));
+    slim.set_output_schema(false);
+    slim.enable_routing(options);
+    let slim = modern_list(&mut slim);
+    assert_eq!(tool_names(&full), tool_names(&slim));
+    for entry in &slim {
+        assert!(
+            entry.get("outputSchema").is_none(),
+            "{}: slim list has no outputSchema",
+            entry["name"]
+        );
+        let mut full_tool = tool(&full, entry["name"].as_str().unwrap()).clone();
+        full_tool.as_object_mut().unwrap().remove("outputSchema");
+        assert_eq!(&full_tool, entry);
+    }
+
+    // Describe covers catalog tools, including server tools, and not legacy-only ones.
+    let replies = roundtrip(
+        &mut mcp,
+        &[
+            modern_call(10, DESCRIBE_TOOL, json!({"command": "session_list"})),
+            modern_call(11, DESCRIBE_TOOL, json!({"command": "render.frame"})),
+            modern_call(12, DESCRIBE_TOOL, json!({"command": "ba_session_use"})),
+        ],
+    );
+    assert_eq!(replies[0]["result"]["isError"], false);
+    assert_eq!(text_payload(&replies[0])["name"], "session_list");
+    assert_eq!(text_payload(&replies[1])["name"], "render.frame");
+    assert_eq!(text_payload(&replies[2])["code"], "UNKNOWN_COMMAND");
+
+    // A local tool never takes a routing key.
+    let reply = roundtrip(
+        &mut mcp,
+        &[modern_call(
+            13,
+            "session_list",
+            json!({"session": "shot04"}),
+        )],
+    );
+    assert_eq!(reply[0]["result"]["isError"], true);
+    assert_eq!(text_payload(&reply[0])["code"], "VALIDATION_ERROR");
+    assert!(
+        text_payload(&reply[0])["message"]
+            .as_str()
+            .unwrap()
+            .contains("no session parameter"),
+        "{}",
+        reply[0]
+    );
+    let _ = std::fs::remove_dir_all(root);
+}
+
+/// Task tools are local (no session) and appear only when the task system is on.
+#[test]
+fn modern_lists_task_tools_only_when_tasks_are_enabled() {
+    let root = temp_dir("modern-tasks");
+    let mut mcp = modern_registry(modern_routing(&root));
+    mcp.enable_tasks(root.clone(), tasks_config(&root));
+    let tools = modern_list(&mut mcp);
+    for name in TASK_TOOLS {
+        let tool = tool(&tools, name);
+        assert!(tool["inputSchema"]["properties"].get("session").is_none());
+    }
+
+    let replies = roundtrip(
+        &mut mcp,
+        &[
+            modern_call(1, "status", json!({})),
+            modern_call(
+                2,
+                "task",
+                json!({"op": "add", "as": "tester", "title": "Ship it"}),
+            ),
+            modern_call(3, "status", json!({})),
+        ],
+    );
+    let status = text_payload(&replies[0]);
+    assert_eq!(status["tasks"], json!([]));
+    assert_eq!(status["artifacts"], json!([]));
+    assert_eq!(status["jobs"], json!([]));
+    assert!(status["gpu"].is_object());
+    let card = text_payload(&replies[1]);
+    assert_eq!(card["id"], "t1");
+    assert_eq!(card["title"], "Ship it");
+    assert_eq!(card["state"], "open");
+    let status = text_payload(&replies[2]);
+    let tasks = status["tasks"].as_array().unwrap();
+    assert!(
+        tasks
+            .iter()
+            .any(|line| line.as_str() == Some("t1 [open] unassigned: Ship it")),
+        "{tasks:?}"
+    );
+
+    // Off: not listed, and a call is an unknown command, not a silent local answer.
+    let mut off = modern_registry(modern_routing(&root));
+    let tools = modern_list(&mut off);
+    assert!(
+        tools
+            .iter()
+            .all(|tool| !TASK_TOOLS.contains(&tool["name"].as_str().unwrap()))
+    );
+    let reply = roundtrip(&mut off, &[modern_call(4, "task", json!({}))]);
+    assert_eq!(reply[0]["error"]["code"], -32602);
+    assert_eq!(reply[0]["error"]["data"]["code"], "UNKNOWN_COMMAND");
+    let _ = std::fs::remove_dir_all(root);
+}
+
+/// Metadata is validated on every request, not only the first; malformed metadata
+/// is -32602, an unsupported revision -32022, and neither dispatches a tool.
+#[test]
+fn modern_validates_request_metadata_on_every_request() {
+    let root = temp_dir("modern-metadata");
+    let base = FakeClient::ok(json!({}));
+    let mut mcp = raw_registry(base.clone());
+    mcp.enable_routing(modern_routing(&root));
+
+    let valid = roundtrip(&mut mcp, &[modern_request("server/discover", 1, json!({}))]);
+    assert!(valid[0]["result"].is_object(), "{}", valid[0]);
+
+    let mut missing_meta = modern_request(
+        "tools/call",
+        2,
+        json!({"name": "ba_describe", "arguments": {"command": "render.frame"}}),
+    );
+    missing_meta["params"]
+        .as_object_mut()
+        .unwrap()
+        .remove("_meta");
+    let string_meta =
+        json!({"jsonrpc": "2.0", "id": 3, "method": "tools/list", "params": {"_meta": "x"}});
+    let mut no_version = modern_request(
+        "tools/call",
+        4,
+        json!({"name": "ba_describe", "arguments": {}}),
+    );
+    no_version["params"]["_meta"]
+        .as_object_mut()
+        .unwrap()
+        .remove("io.modelcontextprotocol/protocolVersion");
+    let mut number_version = modern_request(
+        "tools/call",
+        5,
+        json!({"name": "ba_describe", "arguments": {}}),
+    );
+    number_version["params"]["_meta"]["io.modelcontextprotocol/protocolVersion"] = json!(20260728);
+    let mut no_capabilities = modern_request(
+        "tools/call",
+        6,
+        json!({"name": "ba_describe", "arguments": {}}),
+    );
+    no_capabilities["params"]["_meta"]
+        .as_object_mut()
+        .unwrap()
+        .remove("io.modelcontextprotocol/clientCapabilities");
+    let mut array_capabilities = modern_request(
+        "tools/call",
+        7,
+        json!({"name": "ba_describe", "arguments": {}}),
+    );
+    array_capabilities["params"]["_meta"]["io.modelcontextprotocol/clientCapabilities"] = json!([]);
+    let mut bad_client_info = modern_request(
+        "tools/call",
+        8,
+        json!({"name": "ba_describe", "arguments": {}}),
+    );
+    bad_client_info["params"]["_meta"]["io.modelcontextprotocol/clientInfo"] = json!("rs17");
+    let mut old_version = modern_request(
+        "tools/call",
+        9,
+        json!({"name": "ba_describe", "arguments": {}}),
+    );
+    old_version["params"]["_meta"]["io.modelcontextprotocol/protocolVersion"] = json!("2025-11-25");
+    let mut future_version = modern_request(
+        "tools/call",
+        10,
+        json!({"name": "ba_describe", "arguments": {}}),
+    );
+    future_version["params"]["_meta"]["io.modelcontextprotocol/protocolVersion"] =
+        json!("2099-01-01");
+    let valid_unknown_tool = modern_call(11, "no_such_tool", json!({}));
+    let valid_describe = modern_call(12, DESCRIBE_TOOL, json!({"command": "render.frame"}));
+
+    let replies = roundtrip(
+        &mut mcp,
+        &[
+            missing_meta,
+            string_meta,
+            no_version,
+            number_version,
+            no_capabilities,
+            array_capabilities,
+            bad_client_info,
+            old_version,
+            future_version,
+            valid_unknown_tool,
+            valid_describe,
+        ],
+    );
+    for reply in &replies[..7] {
+        assert_eq!(reply["error"]["code"], -32602, "{}", reply);
+    }
+    assert_eq!(replies[7]["error"]["code"], -32022);
+    assert_eq!(replies[7]["error"]["data"]["requested"], "2025-11-25");
+    assert_eq!(replies[8]["error"]["code"], -32022);
+    assert_eq!(replies[8]["error"]["data"]["requested"], "2099-01-01");
+    assert_eq!(replies[8]["error"]["data"]["supported"][0], MODERN);
+    // Valid metadata: dispatch continues normally.
+    assert_eq!(replies[9]["error"]["code"], -32602);
+    assert_eq!(replies[9]["error"]["data"]["code"], "UNKNOWN_COMMAND");
+    assert_eq!(replies[10]["result"]["isError"], false);
+    assert_eq!(replies[10]["result"]["resultType"], "complete");
+    assert!(base.calls().is_empty());
+    assert!(!root.join("sessions").exists() || !has_session_record(&root));
+
+    // The very first request is checked too: a call before any era is selected must
+    // not fall through to the legacy client.
+    let fresh_base = FakeClient::ok(json!({}));
+    let mut fresh = raw_registry(fresh_base.clone());
+    fresh.enable_routing(modern_routing(&root));
+    let replies = roundtrip(
+        &mut fresh,
+        &[
+            json!({"jsonrpc": "2.0", "id": 20, "method": "tools/call",
+                "params": {"name": "session_ping", "arguments": {"session": "hero"}}}),
+            json!({"jsonrpc": "2.0", "id": 21, "method": "server/discover", "params": {}}),
+        ],
+    );
+    for reply in &replies {
+        assert_eq!(reply["error"]["code"], -32602, "{}", reply);
+    }
+    assert!(fresh_base.calls().is_empty());
+    assert!(!has_session_record(&root));
+    let _ = std::fs::remove_dir_all(root);
+}
+
+fn has_session_record(root: &Path) -> bool {
+    std::fs::read_dir(root.join("sessions"))
+        .map(|entries| {
+            entries
+                .flatten()
+                .any(|entry| entry.file_name().to_string_lossy().ends_with(".json"))
+        })
+        .unwrap_or(false)
+}
+
+/// Without enable_routing a modern request must not silently use a single legacy client.
+#[test]
+fn modern_requests_need_a_router() {
+    let root = temp_dir("modern-no-router");
+    let base = FakeClient::ok(json!({}));
+    let mut mcp = raw_registry(base.clone());
+    let replies = roundtrip(
+        &mut mcp,
+        &[
+            modern_request("server/discover", 1, json!({})),
+            modern_request("tools/list", 2, json!({})),
+            modern_call(3, "session_ping", json!({"session": "hero"})),
+        ],
+    );
+    for reply in &replies {
+        assert!(
+            reply["error"].is_object(),
+            "a modern request without a router must be rejected: {reply}"
+        );
+    }
+    assert!(base.calls().is_empty());
+    let _ = std::fs::remove_dir_all(root);
+}
+
+/// A fixed socket serves exactly one session; the routing key is stripped at the
+/// envelope, and open returns the session to every later call.
+#[test]
+fn modern_fixed_socket_routes_calls_and_strips_the_session_key() {
+    let root = temp_dir("modern-fixed");
+    let fake = FakeDaemon::start(&root, 4);
+    let options = SessionClientOptions {
+        session_id: "hero".to_string(),
+        runtime_dir: Some(root.clone()),
+        socket_path: Some(fake.socket.clone()),
+        autostart: false,
+        respect_env: false,
+        ..SessionClientOptions::default()
+    };
+    let mut mcp = modern_server(FakeClient::ok(json!({})), specs(), options);
+    let replies = roundtrip(
+        &mut mcp,
+        &[
+            modern_call(1, "session_ping", json!({"session": "hero"})),
+            modern_call(
+                2,
+                "session.open",
+                json!({"session": "hero", "path": "/shots/04.blend"}),
+            ),
+            modern_call(3, "scene_inspect", json!({"session": "hero"})),
+            modern_call(4, "session.ping", json!({"session": "hero"})),
+            modern_call(5, "session_ping", json!({})),
+        ],
+    );
+    for reply in &replies[..4] {
+        assert_eq!(reply["result"]["isError"], false, "{reply}");
+        assert_eq!(reply["result"]["resultType"], "complete");
+    }
+    assert_eq!(text_payload(&replies[1])["session"], "hero");
+    assert_eq!(replies[4]["result"]["isError"], true);
+    assert_eq!(text_payload(&replies[4])["code"], "VALIDATION_ERROR");
+    assert_eq!(
+        fake.calls(),
+        vec![
+            ("session.ping".to_string(), json!({})),
+            (
+                "session.open".to_string(),
+                json!({"path": "/shots/04.blend"})
+            ),
+            ("scene.inspect".to_string(), json!({})),
+            ("session.ping".to_string(), json!({})),
+        ]
+    );
+    fake.finish();
+    let _ = std::fs::remove_dir_all(root);
+}
+
+fn specs() -> Vec<CommandSpec> {
+    SpecRegistry::load_all()
+        .all()
+        .into_iter()
+        .cloned()
+        .collect()
+}
+
+/// Strict attach (autostart off, or a fixed socket) never creates a session and
+/// requires a name on session.open/session.reset.
+#[test]
+fn modern_fixed_and_no_start_refuse_implicit_creation() {
+    let root = temp_dir("modern-strict");
+    let specs = registry_names();
+
+    let mut mcp = modern_registry(modern_routing(&root));
+    let tools = modern_list(&mut mcp);
+    check_modern_catalog(&tools, &specs, false);
+    let replies = roundtrip(
+        &mut mcp,
+        &[
+            modern_call(1, "session_open", json!({})),
+            modern_call(2, "session_reset", json!({})),
+            modern_call(3, "session_list", json!({})),
+            modern_call(4, "scene_inspect", json!({})),
+            modern_call(5, "scene_inspect", json!({"session": "shot04"})),
+            modern_call(6, "scene_inspect", json!({"session": "-bad"})),
+            modern_call(7, "scene_inspect", json!({"session": "a".repeat(65)})),
+        ],
+    );
+    // A strict creation with no name is restricted; a missing name on an existing
+    // tool or an invalid name is a validation error.
+    for reply in [&replies[0], &replies[1]] {
+        assert_eq!(reply["result"]["isError"], true, "{reply}");
+        assert_eq!(text_payload(reply)["code"], "INVALID_STATE");
+        assert!(
+            text_payload(reply)["message"]
+                .as_str()
+                .unwrap()
+                .contains("Autostart is off"),
+            "{reply}"
+        );
+    }
+    for reply in [&replies[3], &replies[5], &replies[6]] {
+        assert_eq!(reply["result"]["isError"], true, "{reply}");
+        assert_eq!(text_payload(reply)["code"], "VALIDATION_ERROR");
+    }
+    assert_eq!(text_payload(&replies[2])["sessions"], json!([]));
+    assert_eq!(replies[4]["result"]["isError"], true);
+    let gone = text_payload(&replies[4]);
+    assert_eq!(gone["code"], "NOT_FOUND", "{gone}");
+    assert_eq!(gone["retryable"], false);
+    assert!(
+        gone["fix_hint"].as_str().unwrap().contains("session_list"),
+        "{gone}"
+    );
+    assert!(!has_session_record(&root));
+    assert!(!root.join("sockets").join("hero.sock").exists());
+
+    // A fixed socket names one target, never a generated or a different one.
+    let fake = FakeDaemon::start(&root, 4);
+    let mut options = modern_routing(&root);
+    options.session_id = "hero".to_string();
+    options.socket_path = Some(fake.socket.clone());
+    let mut mcp = modern_registry(options);
+    let tools = modern_list(&mut mcp);
+    check_modern_catalog(&tools, &specs, false);
+    let replies = roundtrip(
+        &mut mcp,
+        &[
+            modern_call(10, "session_list", json!({})),
+            modern_call(11, "session_open", json!({})),
+            modern_call(
+                12,
+                "session_open",
+                json!({"session": "other","path":"/film.blend"}),
+            ),
+            modern_call(13, "session_ping", json!({"session": "other"})),
+            modern_call(14, "session_ping", json!({"session": "hero"})),
+        ],
+    );
+    assert_eq!(text_payload(&replies[0])["sessions"], json!(["hero"]));
+    assert_eq!(text_payload(&replies[1])["code"], "INVALID_STATE");
+    for reply in [&replies[2], &replies[3]] {
+        assert_eq!(text_payload(reply)["code"], "INVALID_STATE", "{reply}");
+        assert_eq!(text_payload(reply)["session"], "other", "{reply}");
+    }
+    assert_eq!(replies[4]["result"]["isError"], false, "{}", replies[4]);
+    let calls = fake.calls();
+    assert!(
+        calls
+            .iter()
+            .all(|(cmd, params)| cmd == "session.ping" && *params == json!({})),
+        "only identity probes and the named call reach the daemon: {calls:?}"
+    );
+    assert!(!calls.is_empty() && calls.len() <= 2, "{calls:?}");
+    assert!(!has_session_record(&root), "attach never creates a session");
+    fake.finish();
+    let _ = std::fs::remove_dir_all(root);
+}
+
+/// Legacy keeps its own catalog and wire shapes: no routing keys, no session_list,
+/// and the selected-session switch tool.
+#[test]
+fn legacy_catalog_has_no_routing_keys() {
+    let root = temp_dir("legacy-catalog");
+    let specs = registry_names();
+    let mut mcp = raw_registry(FakeClient::ok(json!({})));
+    mcp.enable_session_use("main", Box::new(|_| panic!("no switch")));
+    mcp.enable_tasks(root.clone(), tasks_config(&root));
+    initialize_legacy(&mut mcp);
+    let tools = legacy_list(&mut mcp);
+    assert_eq!(
+        tools.len(),
+        specs.len() + 2 + TASK_TOOLS.len(),
+        "commands + ba_describe + ba_session_use + task tools"
+    );
+    for (mcp_name, spec) in &specs {
+        let tool = tool(&tools, mcp_name);
+        assert_eq!(tool["title"], spec.name);
+        assert!(
+            tool["inputSchema"]["properties"].get("session").is_none(),
+            "{mcp_name}: legacy has no routing key"
+        );
+    }
+    assert!(tools.iter().any(|tool| tool["name"] == "ba_session_use"));
+    assert!(tools.iter().all(|tool| tool["name"] != "session_list"));
+    for name in TASK_TOOLS {
+        assert!(tools.iter().any(|tool| tool["name"] == name));
+    }
+    let _ = std::fs::remove_dir_all(root);
+}
+
+/// Legacy is stateful: tools/list and tools/call before initialize are refused,
+/// a stray initialized notification does not count, and answers keep request order.
+#[test]
+fn legacy_requires_initialize_before_list_and_call() {
+    let fake = FakeClient::ok(json!({"pong": true}));
+    let mut mcp = raw_server(fake.clone(), vec![test_spec("session.ping", false, false)]);
+    let pre = roundtrip(
+        &mut mcp,
+        &[
+            json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"}),
+            json!({"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "session_ping", "arguments": {}}}),
+            json!({"jsonrpc": "2.0", "id": 3, "method": "ping"}),
+        ],
+    );
+    assert_eq!(pre[0]["error"]["code"], LEGACY_NOT_READY);
+    assert_eq!(pre[1]["error"]["code"], LEGACY_NOT_READY);
+    assert_eq!(
+        pre[2]["result"],
+        json!({}),
+        "ping is allowed before initialize"
+    );
+    assert!(!mcp.is_initialized());
+    assert!(fake.calls().is_empty());
+
+    let _ = mcp.handle_message(json!({"jsonrpc": "2.0", "method": "notifications/initialized"}));
+    let still = roundtrip(
+        &mut mcp,
+        &[json!({"jsonrpc": "2.0", "id": 4, "method": "tools/list"})],
+    );
+    assert_eq!(still[0]["error"]["code"], LEGACY_NOT_READY);
+
+    let ready = roundtrip(
+        &mut mcp,
+        &[
+            initialize_message("2025-11-25"),
+            json!({"jsonrpc": "2.0", "method": "notifications/initialized"}),
+            json!({"jsonrpc": "2.0", "id": 6, "method": "tools/list"}),
+            json!({"jsonrpc": "2.0", "id": 7, "method": "tools/call", "params": {"name": "session_ping", "arguments": {}}}),
+        ],
+    );
+    assert_eq!(ready.len(), 3, "the notification has no response");
+    assert_eq!(ready[0]["id"], 1);
+    assert_eq!(ready[1]["id"], 6);
+    assert_eq!(ready[2]["id"], 7);
+    assert_eq!(fake.calls(), vec![("session.ping".to_string(), json!({}))]);
+}
+
+/// The epoch is chosen once: modern requests on a legacy server are refused, and
+/// initialize cannot arrive after a server has already served modern requests.
+#[test]
+fn eras_do_not_mix() {
+    let root = temp_dir("eras");
+    let specs = registry_names();
+    // A legacy server (no router) refuses modern requests in the same process.
+    let mut mcp = raw_registry(FakeClient::ok(json!({"pong": true})));
+    initialize_legacy(&mut mcp);
+    let tools = legacy_list(&mut mcp);
+    check_legacy_has_no_session(&tools, &specs);
+    let replies = roundtrip(
+        &mut mcp,
+        &[
+            modern_request("server/discover", 2, json!({})),
+            modern_call(3, "session_ping", json!({"session": "hero"})),
+        ],
+    );
+    assert!(
+        replies.iter().all(|reply| reply["error"].is_object()),
+        "{replies:?}"
+    );
+
+    let mut modern = modern_registry(modern_routing(&root));
+    let replies = roundtrip(
+        &mut modern,
+        &[
+            modern_request("server/discover", 1, json!({})),
+            initialize_message(ba_mcp::DEFAULT_PROTOCOL_VERSION),
+            modern_request("tools/list", 3, json!({})),
+        ],
+    );
+    assert!(
+        replies[1]["error"].is_object(),
+        "initialize cannot follow modern: {}",
+        replies[1]
+    );
+    assert!(replies[2]["result"]["tools"].is_array());
+    let _ = std::fs::remove_dir_all(root);
+}
+
+fn check_legacy_has_no_session(tools: &[Value], specs: &BTreeMap<String, CommandSpec>) {
+    for name in specs.keys() {
+        assert!(
+            tool(tools, name)["inputSchema"]["properties"]
+                .get("session")
+                .is_none(),
+            "{name}: legacy has no routing key"
+        );
+    }
+}
+
+/// Modern JSON-RPC has no batches: reject one before any tool runs.
+#[test]
+fn modern_rejects_batches_before_any_side_effect() {
+    let root = temp_dir("modern-batch");
+    let fake = FakeDaemon::start(&root, 0);
+    let options = SessionClientOptions {
+        session_id: "hero".to_string(),
+        runtime_dir: Some(root.clone()),
+        socket_path: Some(fake.socket.clone()),
+        autostart: false,
+        respect_env: false,
+        ..SessionClientOptions::default()
+    };
+    let mut mcp = modern_server(FakeClient::ok(json!({})), specs(), options);
+    let batch = json!([
+        modern_call(1, "session_ping", json!({"session": "hero"})),
+        modern_request("tools/list", 2, json!({})),
+    ]);
+    let replies = roundtrip(&mut mcp, &[batch]);
+    assert_eq!(replies.len(), 1);
+    assert!(replies[0]["error"].is_object(), "{}", replies[0]);
+    assert!(fake.calls().is_empty());
+    fake.finish();
+    let _ = std::fs::remove_dir_all(root);
 }
 
 #[test]
@@ -296,6 +1190,7 @@ fn tools_list_is_generated_from_registry() {
 
     let fake = FakeClient::ok(json!({}));
     let mut mcp = McpServer::try_new(Box::new(fake), registry).unwrap();
+    initialize_legacy(&mut mcp);
     let responses = roundtrip(
         &mut mcp,
         &[json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list"})],
@@ -352,28 +1247,29 @@ fn tools_list_is_generated_from_registry() {
 #[test]
 fn output_schema_can_be_left_out_of_tools_list() {
     let fake = FakeClient::ok(json!({"pong": true}));
-    let mut mcp = McpServer::try_new(Box::new(fake), SpecRegistry::load_all()).unwrap();
-    let list = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"});
-    let with = roundtrip(&mut mcp, std::slice::from_ref(&list));
-    mcp.set_output_schema(false);
+    let mut mcp = raw_registry(fake.clone());
+    initialize_legacy(&mut mcp);
+    let with = legacy_list(&mut mcp);
+
+    let mut slim = raw_registry(fake);
+    slim.set_output_schema(false);
+    initialize_legacy(&mut slim);
     let responses = roundtrip(
-        &mut mcp,
+        &mut slim,
         &[
-            list,
             json!({"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "session_ping", "arguments": {}}}),
         ],
     );
-    let with = with[0]["result"]["tools"].as_array().unwrap();
-    let without = responses[0]["result"]["tools"].as_array().unwrap();
+    let without = legacy_list(&mut slim);
     assert_eq!(with.len(), without.len());
-    for (a, b) in with.iter().zip(without) {
+    for (a, b) in with.iter().zip(&without) {
         assert!(a["outputSchema"].is_object());
         assert!(b.get("outputSchema").is_none());
         let mut a = a.clone();
         a.as_object_mut().unwrap().remove("outputSchema");
         assert_eq!(&a, b);
     }
-    assert_eq!(text_payload(&responses[1]), json!({"pong": true}));
+    assert_eq!(text_payload(&responses[0]), json!({"pong": true}));
 }
 
 /// Every outputSchema is a plain JSON Schema 2020-12 object schema (no $ref); a
@@ -423,6 +1319,7 @@ fn output_schemas_accept_the_job_acceptance_on_every_job_accepting_tool() {
     // still returns structuredContent that validates against its outputSchema.
     let fake = FakeClient::ok(accepted("scene.inspect"));
     let mut mcp = McpServer::try_new(Box::new(fake.clone()), SpecRegistry::load_all()).unwrap();
+    initialize_legacy(&mut mcp);
     let responses = roundtrip(
         &mut mcp,
         &[
@@ -715,6 +1612,7 @@ fn every_input_schema_is_plain_json_schema_2020_12() {
 fn ba_describe_serves_the_full_spec_without_the_daemon() {
     let fake = FakeClient::ok(json!({}));
     let mut mcp = McpServer::try_new(Box::new(fake.clone()), SpecRegistry::load_all()).unwrap();
+    initialize_legacy(&mut mcp);
     let describe = |id: i64, command: &str| json!({"jsonrpc": "2.0", "id": id, "method": "tools/call", "params": {"name": DESCRIBE_TOOL, "arguments": {"command": command, "full": true}}});
     let responses = roundtrip(
         &mut mcp,
@@ -754,6 +1652,7 @@ fn ba_describe_serves_the_full_spec_without_the_daemon() {
 fn ba_describe_answers_the_short_form_by_default() {
     let fake = FakeClient::ok(json!({}));
     let mut mcp = McpServer::try_new(Box::new(fake.clone()), SpecRegistry::load_all()).unwrap();
+    initialize_legacy(&mut mcp);
     let responses = roundtrip(
         &mut mcp,
         &[
@@ -773,6 +1672,7 @@ fn ba_describe_answers_the_short_form_by_default() {
 fn ba_describe_lists_error_codes() {
     let fake = FakeClient::ok(json!({}));
     let mut mcp = McpServer::try_new(Box::new(fake.clone()), SpecRegistry::load_all()).unwrap();
+    initialize_legacy(&mut mcp);
     let responses = roundtrip(
         &mut mcp,
         &[
@@ -798,6 +1698,8 @@ fn ba_describe_lists_error_codes() {
 fn ba_describe_serves_server_tools_and_prefixed_names() {
     let fake = FakeClient::ok(json!({}));
     let mut mcp = McpServer::try_new(Box::new(fake.clone()), SpecRegistry::load_all()).unwrap();
+    mcp.enable_session_use("hero", Box::new(|_| Box::new(FakeClient::ok(json!({})))));
+    initialize_legacy(&mut mcp);
     let describe = |id: i64, command: &str| json!({"jsonrpc": "2.0", "id": id, "method": "tools/call", "params": {"name": DESCRIBE_TOOL, "arguments": {"command": command}}});
     let names = [
         "ba_session_use",
@@ -835,6 +1737,7 @@ fn ba_describe_serves_server_tools_and_prefixed_names() {
 fn ba_describe_serves_script_functions() {
     let fake = FakeClient::ok(json!({}));
     let mut mcp = McpServer::try_new(Box::new(fake.clone()), SpecRegistry::load_all()).unwrap();
+    initialize_legacy(&mut mcp);
     let functions = ba_spec::specs::script_functions();
     let messages: Vec<Value> = functions
         .iter()
@@ -871,7 +1774,7 @@ fn unknown_job_names_the_parked_session_that_has_it() {
     let current = FakeClient::err(not_found());
     let shots = FakeClient::ok(json!({"job_id": "job-000001", "state": "running"}));
     let parked = shots.clone();
-    let mut mcp = McpServer::try_new(Box::new(current), SpecRegistry::load_all()).unwrap();
+    let mut mcp = raw_registry(current);
     mcp.enable_session_use(
         "main",
         Box::new(move |name| match name {
@@ -879,6 +1782,7 @@ fn unknown_job_names_the_parked_session_that_has_it() {
             _ => Box::new(FakeClient::err(not_found())),
         }),
     );
+    initialize_legacy(&mut mcp);
     let call = |id: u64, name: &str, arguments: Value| json!({"jsonrpc": "2.0", "id": id, "method": "tools/call", "params": {"name": name, "arguments": arguments}});
     let responses = roundtrip(
         &mut mcp,
@@ -923,6 +1827,7 @@ fn unknown_job_names_the_parked_session_that_has_it() {
         SpecRegistry::load_all(),
     )
     .unwrap();
+    initialize_legacy(&mut plain);
     let responses = roundtrip(
         &mut plain,
         &[call(1, "job_status", json!({"job_id": "job-000001"}))],
@@ -937,6 +1842,7 @@ fn unknown_job_names_the_parked_session_that_has_it() {
 fn job_options_are_listed_on_long_running_tools_and_pass_through_everywhere() {
     let fake = FakeClient::ok(json!({"job_id": "job-000001", "state": "queued"}));
     let mut mcp = McpServer::try_new(Box::new(fake.clone()), SpecRegistry::load_all()).unwrap();
+    initialize_legacy(&mut mcp);
     let responses = roundtrip(
         &mut mcp,
         &[
@@ -1254,7 +2160,7 @@ fn tool_errors_are_iserror_with_hint_and_server_survives() {
     ));
     assert_eq!(
         payload["describe"],
-        "Call ba_describe {\"command\": \"session.reset\"} for every parameter with its type and default (code mode: await tools.ba.ba_describe({command: \"session.reset\"}))."
+        "Call ba_describe {\"command\": \"session.reset\"} for every parameter with its type and default (code mode: await tools.baku.ba_describe({command: \"session.reset\"}))."
     );
 
     fake.set_result(json!({"pong": true}));
@@ -1265,60 +2171,45 @@ fn tool_errors_are_iserror_with_hint_and_server_survives() {
     assert_eq!(fake.calls().len(), 1);
 }
 
-/// Arguments ba-mcp rejects itself fail like the daemon's validation errors: a tool
-/// error with the same structuredContent shape, and the daemon is never called.
+/// A malformed tools/call envelope is a protocol error and reaches no daemon; a
+/// server-answered tool's own schema still answers an actionable tool error.
 #[test]
-fn mcp_validation_errors_match_daemon_errors() {
+fn mcp_rejects_malformed_calls_before_the_daemon() {
     let fake = FakeClient::ok(json!({"pong": true}));
     let mut mcp = server(fake.clone(), vec![test_spec("session.ping", false, false)]);
-    let local = roundtrip(
+    let replies = roundtrip(
         &mut mcp,
         &[
             json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "session_ping", "arguments": "wrong"}}),
+            json!({"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "", "arguments": {}}}),
+            json!({"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "session_ping", "arguments": []}}),
         ],
     );
+    for reply in &replies {
+        assert_eq!(reply["error"]["code"], -32602, "{reply}");
+    }
     assert!(fake.calls().is_empty());
 
-    // What the daemon (ba-commands HandlerRegistry::dispatch) answers for the same call.
-    let body = ErrorBody::new(
-        ErrorCode::ValidationError,
-        "Invalid parameters for 'session.ping': params must be a JSON object",
-    )
-    .with_hint("Run `ba describe session.ping` to inspect required fields and types.")
-    .with_details(json!({"command": "session.ping", "errors": ["params must be a JSON object"]}));
-    let remote_error = ClientError::new(body.code.as_str(), body.message.clone())
-        .with_hint(body.fix_hint.clone().unwrap())
-        .with_details(body.details.clone().unwrap());
-    let mut remote = server(
-        FakeClient::err(remote_error),
-        vec![test_spec("session.ping", false, false)],
+    let local = roundtrip(
+        &mut mcp,
+        &[json!({"jsonrpc": "2.0", "id": 4, "method": "tools/call",
+            "params": {"name": DESCRIBE_TOOL, "arguments": {"errors": "yes"}}})],
     );
-    let daemon = roundtrip(
-        &mut remote,
-        &[
-            json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "session_ping", "arguments": {}}}),
-        ],
-    );
-    assert_eq!(local, daemon);
     let result = &local[0]["result"];
-    assert_eq!(result["isError"], true);
-    assert_eq!(result["structuredContent"]["code"], "VALIDATION_ERROR");
-    let keys: Vec<&String> = result["structuredContent"]
-        .as_object()
-        .unwrap()
-        .keys()
-        .collect();
-    assert_eq!(
-        keys,
-        [
-            "code",
-            "describe",
-            "details",
-            "fix_hint",
-            "message",
-            "ok",
-            "retryable"
-        ]
+    assert_eq!(result["isError"], true, "{result}");
+    let structured = &result["structuredContent"];
+    assert_eq!(structured["code"], "VALIDATION_ERROR");
+    assert_eq!(structured["ok"], false);
+    assert_eq!(structured["retryable"], false);
+    assert!(
+        structured["describe"]
+            .as_str()
+            .unwrap()
+            .contains(DESCRIBE_TOOL)
+    );
+    assert!(
+        fake.calls().is_empty(),
+        "local validation never reaches the daemon"
     );
 }
 
@@ -1339,7 +2230,7 @@ fn protocol_faults_return_jsonrpc_errors() {
                 "params": {"name": "no_such_tool", "arguments": {}}
             }),
             json!({"jsonrpc": "2.0", "id": 54, "method": "tools/list", "params": {"cursor": 5}}),
-            json!({"jsonrpc": "2.0", "id": 55, "method": "initialize", "params": "bad"}),
+            json!({"jsonrpc": "2.0", "id": 55, "method": "tools/call", "params": {"name": 5}}),
             json!({"jsonrpc": "1.0", "id": 56, "method": "ping"}),
             json!({"jsonrpc": "2.0", "id": null, "method": "ping"}),
             json!({"jsonrpc": "2.0", "id": 57}),
@@ -1608,6 +2499,7 @@ fn missing_socket_without_autostart_is_a_tool_error() {
         vec![test_spec("session.ping", false, false)],
     )
     .unwrap();
+    initialize_legacy(&mut mcp);
     let response = roundtrip(
         &mut mcp,
         &[json!({
@@ -1712,7 +2604,7 @@ fn mcp_drops_cli_lines_and_names_its_own_tools() {
         error["describe"]
             .as_str()
             .unwrap()
-            .contains("tools.ba.ba_describe({command: \"test.cmd\"})")
+            .contains("tools.baku.ba_describe({command: \"test.cmd\"})")
     );
 
     let fake = FakeClient::ok(json!({
@@ -1749,7 +2641,7 @@ fn mcp_drops_cli_lines_and_names_its_own_tools() {
 fn session_use_switches_and_parks_clients() {
     let first = FakeClient::ok(json!({"session_id": "a"}));
     let made: Arc<Mutex<Vec<String>>> = Arc::default();
-    let mut mcp = server(first.clone(), vec![test_spec("test.cmd", false, false)]);
+    let mut mcp = raw_server(first.clone(), vec![test_spec("test.cmd", false, false)]);
     let log = made.clone();
     mcp.enable_session_use(
         "a",
@@ -1758,6 +2650,7 @@ fn session_use_switches_and_parks_clients() {
             Box::new(FakeClient::ok(json!({"session_id": name})))
         }),
     );
+    initialize_legacy(&mut mcp);
     let call = |id: u64, name: &str, arguments: Value| json!({"jsonrpc": "2.0", "id": id, "method": "tools/call", "params": {"name": name, "arguments": arguments}});
     let responses = roundtrip(
         &mut mcp,

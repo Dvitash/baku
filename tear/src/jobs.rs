@@ -246,6 +246,12 @@ impl Job {
 
 #[derive(Serialize, Default)]
 pub struct Model {
+    /// The daemon incarnation in every submission's id (new ids only).
+    #[serde(skip)]
+    incarnation: Option<String>,
+    /// The highest submission sequence seen; new submissions must increase it.
+    #[serde(skip)]
+    last_seq: u64,
     /// The empties A, B, C and J0 (J0's job properties follow from the jobs, not from here).
     scene: Scene,
     jobs: Vec<Job>,
@@ -1260,10 +1266,48 @@ impl Jobs {
                 format!("submit reply {} ({} known jobs)", r.result, m.jobs.len()),
             ));
         }
-        let seq = id
-            .trim_start_matches("job-")
+        // New ids are job-<incarnation>-<sequence>: unique to the daemon process and never
+        // reused by a later one. Within one daemon the sequence (submission order) increases.
+        let Some(rest) = id.strip_prefix("job-") else {
+            return Err(fail("M-JOB-1@submit", format!("job id {id}")));
+        };
+        let parts: Vec<&str> = rest.split('-').collect();
+        let [incarnation, sequence] = parts.as_slice() else {
+            return Err(fail(
+                "M-JOB-1@submit",
+                format!("job id {id} is not job-<incarnation>-<sequence>"),
+            ));
+        };
+        let (incarnation, sequence) = (*incarnation, *sequence);
+        if incarnation.is_empty()
+            || incarnation.len() > 32
+            || !incarnation.chars().all(|c| c.is_ascii_alphanumeric())
+        {
+            return Err(fail(
+                "M-JOB-1@submit",
+                format!("job id {id} has an invalid incarnation"),
+            ));
+        }
+        let seq = sequence
             .parse::<u64>()
-            .map_err(|_| fail("M-JOB-1@submit", format!("job id {id}")))?;
+            .map_err(|_| fail("M-JOB-1@submit", format!("job id {id} has no sequence")))?;
+        match &m.incarnation {
+            Some(known) if known.as_str() != incarnation => {
+                return Err(fail(
+                    "M-JOB-1@submit",
+                    format!("job id {id} changed incarnation {known}"),
+                ));
+            }
+            None => m.incarnation = Some(incarnation.to_string()),
+            _ => {}
+        }
+        if seq <= m.last_seq {
+            return Err(fail(
+                "M-JOB-1@submit",
+                format!("job id {id} does not increase the sequence {}", m.last_seq),
+            ));
+        }
+        m.last_seq = seq;
         m.jobs.push(Job {
             id,
             seq,

@@ -42,6 +42,18 @@
 //!   `--idle-shutdown`), no client connections and no queued/running jobs, the
 //!   actor returns, the engine is dropped (`ba_shutdown`) releasing VRAM, and the
 //!   socket file disappears. `--idle-shutdown 0` disables it.
+//! * **Unclaimed eager starts**: `BAKU_UNCLAIMED` (`1`, or a number of seconds;
+//!   see [`unclaimed_lease_from_env`]) marks a daemon started on spec for a caller that
+//!   has not used it yet. Its first authenticated *operation* claims it; liveness probes
+//!   (`session.ping`, `job.*`, `config.get`) do not, and `session.ping` reports
+//!   `unclaimed` and `lease_expires_in_s`. If none arrives within the lease (90 s by
+//!   default) the daemon exits like an idle one. A claimed session, and any queued or running
+//!   job, is never ended by the lease; a caller's EOF only closes its connection, never a
+//!   session (closing a session it started is the client's decision, DESIGN §2 EOF row).
+//! * **Scene-replacing commands**: a top-level `session.open`/`session.reset`, sent or
+//!   `background: true`, is refused unrun with `INVALID_STATE` (`details.reason` =
+//!   `SESSION_BUSY`) while a job is queued or running: it is never delayed behind that job
+//!   and never wipes the scene the job built.
 //!
 //! All handlers run on the main thread; job control and progress are the only
 //! cross-thread surface.
@@ -138,6 +150,35 @@ fn file_identity(path: &Path) -> Option<(u64, u64)> {
 
 /// How often the daemon checks that its socket and life lock files are still its own.
 const WATCH_TICK: Duration = Duration::from_millis(200);
+
+/// The lease of a session started eagerly for a caller that has not used it yet, when
+/// `BAKU_UNCLAIMED=1`.
+pub const UNCLAIMED_LEASE: Duration = Duration::from_secs(90);
+
+/// The eager-start lease from `BAKU_UNCLAIMED`: unset, empty, `0` or false means none (the
+/// default); `1`/`true`/`yes`/`on` means [`UNCLAIMED_LEASE`]; a number is that many seconds.
+///
+/// A caller that starts a worker before anything is known to be needed sets it: the first
+/// authenticated operation claims the session, liveness probes do not, and an unclaimed session
+/// exits when the lease ends, so a lost reply leaves no worker (and no VRAM) behind.
+pub fn unclaimed_lease_from_env() -> Option<Duration> {
+    let raw = std::env::var("BAKU_UNCLAIMED").ok()?;
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "" | "0" | "false" | "no" | "off" => None,
+        "1" | "true" | "yes" | "on" => Some(UNCLAIMED_LEASE),
+        other => match other.parse::<u64>() {
+            // At most a day: a typo must not warm a worker forever.
+            Ok(secs) if secs > 0 => Some(Duration::from_secs(secs.min(86_400))),
+            _ => {
+                eprintln!(
+                    "ba-daemon: warning: ignoring BAKU_UNCLAIMED={}; use 1 or a number of seconds",
+                    raw.trim()
+                );
+                None
+            }
+        },
+    }
+}
 
 /// Watch the session's two files until `stop` disconnects. A socket file removed or replaced
 /// under the daemon is bound again (holding the lock, the daemon owns the path; clients find it
@@ -312,11 +353,19 @@ pub fn serve_session_with(mut opts: ServerOptions) -> Result<(), String> {
             );
         }
     }));
+    let unclaimed_lease = unclaimed_lease_from_env();
+    if let Some(lease) = unclaimed_lease {
+        eprintln!(
+            "[ba-daemon] unclaimed start: it exits after {} s unless its first operation claims it",
+            lease.as_secs()
+        );
+    }
     let shared = Arc::new(Shared::new(
         session_id.clone(),
         queue.clone(),
         engine.version(),
         opts.gpu,
+        unclaimed_lease,
     ));
     ba_commands::handlers::jobs::install_backend(Arc::new(DaemonBackend::new(queue)));
 
