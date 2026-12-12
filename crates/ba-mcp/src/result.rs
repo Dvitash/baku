@@ -421,12 +421,17 @@ pub fn error_catalog() -> Value {
         (
             CODE_CONNECTION_ERROR,
             "The client cannot reach the session's daemon, or the daemon closed the connection.",
-            "Start the session (ba daemon start); the next call auto-starts it and restores the last snapshot. A mutating call whose connection dropped may have run: check the scene first.",
+            "Check session_list for the original session. A mutating call whose connection dropped may have run: inspect the scene before retrying.",
         ),
         (
             CODE_DAEMON_ERROR,
             "MCP: the session daemon could not be started.",
             "Read the message and the daemon log; check the Blender library path and config.",
+        ),
+        (
+            "OUTCOME_UNKNOWN",
+            "The request may have run but its result could not be confirmed.",
+            "Check session_info or job_list. Do not repeat a mutation blindly.",
         ),
         (
             CODE_PROTOCOL_ERROR,

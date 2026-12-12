@@ -209,20 +209,13 @@ fn not_found(job_id: &str) -> CommandError {
     }
 }
 
-/// A per-process id prefix. No randomness dependency, and none is needed: the pid, the boot
-/// time and a stack address differ between daemons, and a job id is an address, not a secret.
+/// Salt the counter independently for each queue, including after a restart.
 fn incarnation() -> String {
-    use std::collections::hash_map::DefaultHasher;
-    use std::hash::{Hash, Hasher};
-    let mut hasher = DefaultHasher::new();
-    std::process::id().hash(&mut hasher);
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_nanos()
-        .hash(&mut hasher);
-    (&hasher as *const DefaultHasher as usize).hash(&mut hasher);
-    format!("{:012x}", hasher.finish() & 0xffff_ffff_ffff)
+    use std::hash::{BuildHasher, RandomState};
+    format!(
+        "{:016x}",
+        RandomState::new().hash_one(std::time::SystemTime::now())
+    )
 }
 
 /// The stage of a terminal [`ProgressEvent`]; `finish` and a queued `cancel` each write theirs once.
@@ -1172,7 +1165,7 @@ mod tests {
         ] {
             assert!(!valid_job_id(bad), "{bad}");
         }
-        assert_eq!(incarnation().len(), 12);
+        assert_eq!(incarnation().len(), 16);
     }
 
     #[test]

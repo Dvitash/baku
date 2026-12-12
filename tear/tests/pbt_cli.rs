@@ -1006,6 +1006,7 @@ enum RefInv {
     Commands(Vec<String>),
     Search(Vec<String>),
     Daemon(Vec<String>),
+    SessionList(Vec<String>),
     Mcp,
     SubHelp,
     Run { cmd: String, args: Vec<String> },
@@ -1020,6 +1021,7 @@ fn inv_of(invocation: &Invocation) -> RefInv {
         Invocation::Commands(v) => RefInv::Commands(v.clone()),
         Invocation::Search(v) => RefInv::Search(v.clone()),
         Invocation::Daemon(v) => RefInv::Daemon(v.clone()),
+        Invocation::SessionList(v) => RefInv::SessionList(v.clone()),
         Invocation::Mcp(_) => RefInv::Mcp,
         Invocation::SubHelp(_) => RefInv::SubHelp,
         Invocation::Run { cmd, args } => RefInv::Run {

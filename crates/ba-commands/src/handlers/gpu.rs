@@ -1080,7 +1080,14 @@ mod tests {
         releaser.join().unwrap();
         assert_eq!(result["gpu_slot"]["waited_for"], "slot", "{result}");
         assert!(result["gpu_wait_ms"].as_f64().unwrap() >= 300.0, "{result}");
-        assert!(waiting().is_none(), "no wait is reported once admitted");
+        // Parallel unit tests may have their own live waits in this process.
+        let waits = WAITING.lock().unwrap_or_else(|e| e.into_inner());
+        assert!(
+            waits
+                .iter()
+                .all(|w| w.thread != std::thread::current().id()),
+            "this command no longer reports a wait once admitted"
+        );
     }
 
     /// While it waits, the request's place in the queue and the holders are published for

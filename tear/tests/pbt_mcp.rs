@@ -467,13 +467,11 @@ fn meta_state(params: &Value) -> Meta {
 fn model_object(obj: &Map<String, Value>, era: &mut Era) -> Option<Expect> {
     let id = match obj.get("id") {
         None => None,
-        Some(v @ (Value::String(_) | Value::Number(_))) => Some(v.clone()),
+        Some(v) if valid_request_id(v) => Some(v.clone()),
         Some(_) => return Some(Expect::err(Value::Null, INVALID_REQUEST)),
     };
     let rid = response_id(obj);
-    if let Some(v) = obj.get("jsonrpc")
-        && v != &json!("2.0")
-    {
+    if obj.get("jsonrpc") != Some(&json!("2.0")) {
         return Some(Expect::err(rid, INVALID_REQUEST));
     }
     let method = match obj.get("method") {
@@ -533,14 +531,7 @@ fn model_object(obj: &Map<String, Value>, era: &mut Era) -> Option<Expect> {
     };
     match method {
         "server/discover" => done(None, "server/discover"),
-        "notifications/initialized" | "notifications/cancelled" | "ping" => {
-            let name = match method {
-                "ping" => "ping",
-                "notifications/initialized" => "notifications/initialized",
-                _ => "notifications/cancelled",
-            };
-            done(None, name)
-        }
+        "ping" => done(None, "ping"),
         "tools/list" => {
             if !optional_object(&params) || !string_or_null(params.get("cursor")) {
                 return err(&id, INVALID_PARAMS);
@@ -563,12 +554,9 @@ fn model_object(obj: &Map<String, Value>, era: &mut Era) -> Option<Expect> {
                 return err(&id, INVALID_PARAMS);
             };
             let args = match p.get("arguments") {
-                None | Some(Value::Null) => json!({}),
+                None => json!({}),
                 Some(a @ Value::Object(_)) => a.clone(),
-                // Stateless prepare refuses a non-object arguments member; legacy reports the
-                // tool's own VALIDATION_ERROR instead.
-                Some(_) if modern => return err(&id, INVALID_PARAMS),
-                Some(_) => return done(None, "tools/call"),
+                Some(_) => return err(&id, INVALID_PARAMS),
             };
             done(Some((spec.name.clone(), args)), "tools/call")
         }
@@ -672,12 +660,12 @@ fn check_response(response: &Value, expect: &Expect) -> Result<Option<(String, V
                         "{method}: stateless result without resultType complete: {response}"
                     ));
                 }
-                if matches!(*method, "server/discover" | "tools/list") {
-                    if result["ttlMs"] != json!(0) || result["cacheScope"] != json!("private") {
-                        return Err(format!(
-                            "{method}: stateless result needs ttlMs 0 and cacheScope private: {response}"
-                        ));
-                    }
+                if matches!(*method, "server/discover" | "tools/list")
+                    && (result["ttlMs"] != json!(0) || result["cacheScope"] != json!("private"))
+                {
+                    return Err(format!(
+                        "{method}: stateless result needs ttlMs 0 and cacheScope private: {response}"
+                    ));
                 }
             }
             if let Some((cmd, args)) = call {
@@ -821,7 +809,7 @@ fn p_mcp_3_modern_metadata_is_checked_before_dispatch() {
     };
 
     // Missing and malformed metadata is a protocol error before dispatch.
-    let (mut server, fake) = server();
+    let (mut server, fake) = self::server();
     server.enable_routing(SessionClientOptions::default());
     for params in [
         json!({}),
@@ -917,7 +905,7 @@ fn p_mcp_3_modern_metadata_is_checked_before_dispatch() {
     );
 
     // A bare ping before initialize is a legacy probe, not a stateless request.
-    let (mut server, fake) = server();
+    let (mut server, fake) = self::server();
     let bare = ping(&mut server, json!({}));
     assert_eq!(bare["result"], json!({}), "{bare}");
     assert!(fake.calls.lock().unwrap().is_empty());
@@ -925,7 +913,7 @@ fn p_mcp_3_modern_metadata_is_checked_before_dispatch() {
     // Legacy initialize negotiates without metadata and keeps metadata-free calls; a malformed
     // modern request first does not change the era, and a valid one cannot switch a legacy
     // connection.
-    let (mut server, fake) = server();
+    let (mut server, fake) = self::server();
     let bad = discover(&mut server, json!({}));
     assert_eq!(bad["error"]["code"], json!(INVALID_PARAMS));
     let init = server
@@ -957,7 +945,7 @@ fn p_mcp_3_modern_metadata_is_checked_before_dispatch() {
 fn p_mcp_2_handle_line_answers_as_jsonrpc() {
     // One legacy-initialized server for every case (handle_line keeps no state that changes
     // answers); only the recorded calls are reset.
-    let (mut server, fake) = server();
+    let (mut server, fake) = self::server();
     let init = server
         .handle_line(
             &json!({

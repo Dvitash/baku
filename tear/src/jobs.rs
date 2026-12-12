@@ -249,9 +249,6 @@ pub struct Model {
     /// The daemon incarnation in every submission's id (new ids only).
     #[serde(skip)]
     incarnation: Option<String>,
-    /// The highest submission sequence seen; new submissions must increase it.
-    #[serde(skip)]
-    last_seq: u64,
     /// The empties A, B, C and J0 (J0's job properties follow from the jobs, not from here).
     scene: Scene,
     jobs: Vec<Job>,
@@ -1301,13 +1298,14 @@ impl Jobs {
             None => m.incarnation = Some(incarnation.to_string()),
             _ => {}
         }
-        if seq <= m.last_seq {
+        // Concurrency permits out-of-order replies. Sequence numbers must
+        // be unique; the FIFO check below compares actual start times.
+        if seq == 0 || m.jobs.iter().any(|job| job.seq == seq) {
             return Err(fail(
                 "M-JOB-1@submit",
-                format!("job id {id} does not increase the sequence {}", m.last_seq),
+                format!("duplicate or zero sequence in {id}"),
             ));
         }
-        m.last_seq = seq;
         m.jobs.push(Job {
             id,
             seq,

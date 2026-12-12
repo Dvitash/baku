@@ -263,7 +263,9 @@ impl Route<'_> {
         // handles never become a new scene, including when supplied to a creator.
         self.options.autostart &= pending.is_some()
             || self.anonymous
-            || (creator && !logical::generated(self.root, &session).map_err(state)?);
+            || (creator
+                && self.options.autostart
+                && !logical::reserve_name(self.root, &session).map_err(state)?);
         let mut client = SessionClient::new(self.options);
         client.set_cancellation(self.cancel);
         client.set_unclaimed(self.anonymous);

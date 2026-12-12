@@ -57,7 +57,7 @@ pub fn instructions() -> String {
     )
 }
 
-const MAX_MESSAGE_BYTES: usize = 32 * 1024 * 1024;
+use crate::stdio::pool::{Frame, MAX_FRAME_BYTES as MAX_MESSAGE_BYTES, read_frame};
 
 /// Receives `notifications/progress` messages while a tools/call runs.
 pub type ProgressSink = Box<dyn FnMut(Value) + Send>;
@@ -292,14 +292,12 @@ impl McpServer {
             {
                 break;
             }
-            buffer.clear();
-            let read = input.read_until(b'\n', &mut buffer)?;
-            if read == 0 {
+            let frame = read_frame(&mut input, &mut buffer)?;
+            if matches!(frame, Frame::Eof) {
                 break;
             }
             handled += 1;
-
-            if buffer.len() > MAX_MESSAGE_BYTES {
+            if matches!(frame, Frame::Overlong) {
                 let response = error_response(
                     Value::Null,
                     &ProtocolError::new(
@@ -860,35 +858,36 @@ impl McpServer {
         let Some(sessions) = self.sessions.as_mut() else {
             return tool_error_result(&self.unknown_command(SESSION_TOOL), None);
         };
-        let name = match arguments.and_then(|arguments| arguments.get("name")) {
-            None | Some(Value::Null) => return tool_text(&json!({"session": sessions.current})),
-            Some(Value::String(name)) => name.as_str(),
-            Some(_) => {
-                let error = ClientError::new("VALIDATION_ERROR", "'name' must be a string");
-                return tool_error_result(&error, None);
-            }
-        };
-        if let Err(error) = check_session_name(name) {
-            return tool_error_result(&error, None);
-        }
+        let selected = arguments
+            .and_then(|args| args.get("name"))
+            .and_then(Value::as_str);
         if let Some(options) = self
             .routing
             .as_ref()
             .filter(|o| crate::client::is_fixed_socket(o))
         {
-            match crate::client::fixed_identity(options) {
-                Ok(actual) if actual == name => return tool_text(&json!({"session":actual})),
-                Ok(actual) => {
-                    return tool_error_result(
-                        &ClientError::new(
-                            "INVALID_STATE",
-                            format!("Fixed socket serves '{actual}', not '{name}'."),
-                        ),
-                        None,
-                    );
+            return match crate::client::fixed_identity(options) {
+                Ok(actual) if selected.is_none_or(|name| name == actual) => {
+                    tool_text(&json!({"session":actual}))
                 }
-                Err(e) => return tool_error_result(&e, None),
-            }
+                Ok(actual) => tool_error_result(
+                    &ClientError::new(
+                        "INVALID_STATE",
+                        format!(
+                            "Fixed socket serves '{actual}', not '{}'.",
+                            selected.unwrap_or_default()
+                        ),
+                    ),
+                    None,
+                ),
+                Err(e) => tool_error_result(&e, None),
+            };
+        }
+        let Some(name) = selected else {
+            return tool_text(&json!({"session":sessions.current}));
+        };
+        if let Err(error) = check_session_name(name) {
+            return tool_error_result(&error, None);
         }
         let previous = sessions.current.clone();
         if name != previous {

@@ -221,7 +221,7 @@ pub fn ensure_session_slow(paths: &Paths, name: &str) -> Result<Session, CliErro
     // still starting holds its lock, so attaching to it is fine.
     let mgr = paths.manager();
     let starting = mgr.liveness(name).is_ok_and(|liveness| liveness.is_alive());
-    if !starting && is_generated(&paths.runtime_root(), name)? {
+    if !starting && logical::reserve_name(&paths.runtime_root(), name).map_err(logical_error)? {
         return Err(generated_error(name));
     }
     let (client, recovery) = mgr.ensure_running_ex(name).map_err(map_sup_err)?;

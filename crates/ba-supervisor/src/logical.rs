@@ -81,7 +81,32 @@ pub fn pending(root: &Path, id: &str) -> Result<Option<Value>, String> {
 /// whole `s<digits>` shape (an explicit `s1` is fine while it was never generated).
 pub fn generated(root: &Path, id: &str) -> Result<bool, String> {
     validate_id(id)?;
+    if !numeric_id(id) {
+        return Ok(false);
+    }
+
     Ok(read_generated(root)?.contains(id))
+}
+
+fn numeric_id(id: &str) -> bool {
+    id.strip_prefix('s')
+        .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+}
+
+/// Fence a user's explicit sN name against concurrent generated allocations.
+/// Other names never compete with the monotonic counter.
+pub fn reserve_name(root: &Path, id: &str) -> Result<bool, String> {
+    validate_id(id)?;
+    if !numeric_id(id) {
+        return Ok(false);
+    }
+    ensure_state_dirs(root)?;
+    with_reservation_lock(root, || {
+        if generated(root, id)? {
+            return Ok(true);
+        }
+        write_atomic(&state_dir(root).join(format!("named-{id}")), b"").map(|_| false)
+    })
 }
 
 /// Remove a pending descriptor (and so its reservation). Generated history is preserved, so the
@@ -158,7 +183,11 @@ fn allocate(root: &Path) -> Result<String, String> {
 }
 
 fn taken(root: &Path, id: &str, generated: &BTreeSet<String>) -> bool {
-    if generated.contains(id) || pending_path(root, id).exists() {
+    if generated.contains(id)
+        || pending_path(root, id).exists()
+        || state_dir(root).join(format!("named-{id}")).exists()
+        || root.join("locks").join(format!("{id}.lock")).exists()
+    {
         return true;
     }
     let sessions = root.join("sessions");
@@ -285,7 +314,11 @@ fn gc_pending(root: &Path, now: u64) -> Result<(), String> {
             // A descriptor we cannot read was never a valid pending reset of ours.
             None => true,
         };
-        if expired {
+        if expired
+            && let Some(id) = name.strip_suffix(".json")
+            && validate_session_id(id).is_ok()
+        {
+            crate::receipt::close(root, id)?;
             match std::fs::remove_file(&path) {
                 Ok(()) => {}
                 Err(error) if error.kind() == io::ErrorKind::NotFound => {}

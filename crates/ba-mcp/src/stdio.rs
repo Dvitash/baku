@@ -1,8 +1,8 @@
 //! Process-level stdio entry point used by 'ba mcp'.
 
-mod pool;
+pub(crate) mod pool;
 
-use crate::client::{ClientError, RpcClient, SessionClient, SessionClientOptions};
+use crate::client::{SessionClient, SessionClientOptions};
 use crate::jsonrpc::{
     INVALID_REQUEST, PARSE_ERROR, ProtocolError, error_response, valid_request_id,
 };
@@ -32,19 +32,9 @@ pub fn run_mcp_stdio(session_id: &str, output_schema: bool) -> i32 {
         let root = ba_supervisor::resolve_runtime_root(options.runtime_dir.as_deref());
         server.enable_tasks(root, config);
     }
-    let fixed = options.socket_path.is_some();
-    let fixed_session = options.session_id.clone();
     server.enable_session_use(
         &session,
         Box::new(move |name| {
-            // A fixed socket names one daemon: a legacy switch must fail clearly rather
-            // than resolve another session name to a different daemon.
-            if fixed {
-                return Box::new(FixedSocket {
-                    current: fixed_session.clone(),
-                    requested: name.to_string(),
-                });
-            }
             Box::new(SessionClient::new(SessionClientOptions {
                 session_id: name.to_string(),
                 ..options.clone()
@@ -134,7 +124,10 @@ pub(crate) fn serve(
         };
         // Cancellation never queues: it only stops the matching admitted work, and must
         // be handled even while this reader is busy admitting the next request.
-        if let Some(id) = cancellation_id(&message) {
+        if message["jsonrpc"] == "2.0"
+            && message.get("id").is_none()
+            && let Some(id) = cancellation_id(&message)
+        {
             pool.cancel(id);
             continue;
         }
@@ -161,7 +154,7 @@ pub(crate) fn serve(
                 &ProtocolError::new(INVALID_REQUEST, "Missing JSON-RPC 'id'"),
             )),
             Ok(true) => {
-                if let Err(response) = pool.admit(server, message) {
+                if let Err(response) = pool.admit(server, message, bytes.len()) {
                     pool.write(response);
                 }
             }
@@ -203,30 +196,6 @@ fn is_notification(message: &Value) -> bool {
             .get("method")
             .and_then(Value::as_str)
             .is_some_and(|method| method.starts_with("notifications/"))
-}
-
-/// The legacy `ba_session_use` target when BAKU_SOCKET fixed this process: a fixed
-/// socket serves one session, so a switch must fail clearly instead of redirecting.
-struct FixedSocket {
-    current: String,
-    requested: String,
-}
-
-impl RpcClient for FixedSocket {
-    fn call(&mut self, _command: &str, _params: Value) -> Result<Value, ClientError> {
-        Err(ClientError::new(
-            "INVALID_STATE",
-            format!(
-                "this MCP process is attached to the fixed socket of session '{}'; ba_session_use cannot switch to '{}'",
-                self.current, self.requested
-            ),
-        )
-        .with_hint("Start 'ba mcp' without BAKU_SOCKET to drive named sessions."))
-    }
-
-    fn is_open(&self) -> bool {
-        false
-    }
 }
 
 /// The session from the argument, then BAKU_SESSION, then "default".

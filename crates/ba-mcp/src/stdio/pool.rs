@@ -25,7 +25,7 @@ use std::time::{Duration, Instant};
 
 /// Frames longer than this are refused without buffering them (the same limit as
 /// `server::MAX_MESSAGE_BYTES`).
-pub(super) const MAX_FRAME_BYTES: usize = 32 * 1024 * 1024;
+pub(crate) const MAX_FRAME_BYTES: usize = 32 * 1024 * 1024;
 
 /// Scene work: sessions run at most one call at a time, 8 sessions at once.
 const WORK_SLOTS: usize = 8;
@@ -39,7 +39,7 @@ const MAX_QUEUED: usize = 256;
 /// One session cannot fill the work queue.
 const MAX_QUEUED_PER_SESSION: usize = 64;
 /// Frames handed to the writer before producers wait for it.
-const WRITE_QUEUE: usize = 512;
+const WRITE_QUEUE: usize = 32;
 /// How long EOF lets admitted work finish before it is cancelled.
 pub(super) const EOF_GRACE: Duration = Duration::from_millis(500);
 /// How long shutdown waits for the writer to flush what it was handed.
@@ -139,11 +139,13 @@ fn busy(id: Value, reason: &str) -> Value {
 /// An admitted request's cancellation, shared by the reader and its worker.
 struct Flight {
     seq: u64,
+    progress: Option<Value>,
     cancelled: Arc<AtomicBool>,
     cancel: Cancellation,
 }
 
 struct Job {
+    bytes: usize,
     seq: u64,
     /// The request id as a map key (`None` for a request without one).
     key: Option<String>,
@@ -164,6 +166,7 @@ struct Inner {
     /// Request id key to its in-flight admission, for duplicate detection.
     inflight: HashMap<String, Flight>,
     queued: usize,
+    bytes: usize,
     queued_by_session: HashMap<String, usize>,
     closed: bool,
     seq: u64,
@@ -235,7 +238,7 @@ impl Pool {
     /// `Err` is the response frame when the id is already in flight or the bounded
     /// queues are full. Only the reader thread calls this, so admission order is
     /// frame order.
-    pub fn admit(&self, server: &McpServer, message: Value) -> Result<(), Value> {
+    pub fn admit(&self, server: &McpServer, message: Value, bytes: usize) -> Result<(), Value> {
         let id = message.get("id").cloned().unwrap_or(Value::Null);
         let key = (!id.is_null()).then(|| serde_json::to_string(&id).unwrap_or_default());
         let (lane, session) = classify(&message);
@@ -256,7 +259,21 @@ impl Pool {
                 .with_data(json!({"retryable": false})),
             ));
         }
-        if inner.queued >= MAX_QUEUED {
+        let progress = message.pointer("/params/_meta/progressToken").cloned();
+        if progress.is_some() && inner.inflight.values().any(|f| f.progress == progress) {
+            return Err(error_response(
+                id,
+                &ProtocolError::invalid_params("Duplicate progressToken in flight"),
+            ));
+        }
+        // Keep space for a task/put or cancellation even under work-lane pressure.
+        let reserve = if lane == Lane::Quick { 0 } else { QUICK_SLOTS };
+        let budget = if lane == Lane::Quick {
+            3 * MAX_FRAME_BYTES
+        } else {
+            2 * MAX_FRAME_BYTES
+        };
+        if inner.queued + reserve >= MAX_QUEUED || inner.bytes + bytes > budget {
             return Err(busy(
                 id,
                 "too many requests are pending; retry when some finish",
@@ -276,6 +293,7 @@ impl Pool {
         inner.seq += 1;
         let seq = inner.seq;
         inner.queued += 1;
+        inner.bytes += bytes;
         if lane == Lane::Work {
             *inner.queued_by_session.entry(session.clone()).or_default() += 1;
         }
@@ -283,6 +301,7 @@ impl Pool {
             inner.inflight.insert(
                 key.clone(),
                 Flight {
+                    progress,
                     seq,
                     cancelled: cancelled.clone(),
                     cancel: cancel.clone(),
@@ -290,6 +309,7 @@ impl Pool {
             );
         }
         inner.queues[lane.index()].push_back(Job {
+            bytes,
             seq,
             key,
             lane,
@@ -417,12 +437,12 @@ fn worker(shared: Arc<Shared>, lane: Lane, out: SyncSender<Msg>) {
                     &ProtocolError::new(INTERNAL_ERROR, "the server failed to handle this request"),
                 ))
             });
-        complete(&shared, &job);
         if !job.cancelled.load(Ordering::SeqCst)
             && let Some(response) = response
         {
             let _ = out.send(Msg::Frame(response));
         }
+        complete(&shared, &job);
     }
 }
 
@@ -475,6 +495,7 @@ fn startable(inner: &mut Inner, lane: Lane) -> Option<Job> {
 /// Account for a job that left its queue without running.
 fn unqueue(inner: &mut Inner, job: &Job) {
     inner.queued = inner.queued.saturating_sub(1);
+    inner.bytes -= job.bytes;
     if job.lane == Lane::Work
         && let Some(queued) = inner.queued_by_session.get_mut(&job.session)
     {
@@ -557,7 +578,7 @@ fn write_frame(output: &mut impl Write, frame: &Value) -> io::Result<()> {
 }
 
 /// One frame read from the input.
-pub(super) enum Frame {
+pub(crate) enum Frame {
     /// A complete frame of this many bytes at the start of the buffer.
     Data(usize),
     Overlong,
@@ -566,7 +587,7 @@ pub(super) enum Frame {
 
 /// Read one newline-terminated frame, buffering at most [`MAX_FRAME_BYTES`] of it;
 /// a longer frame is consumed to its newline and reported as [`Frame::Overlong`].
-pub(super) fn read_frame(input: &mut impl BufRead, buffer: &mut Vec<u8>) -> io::Result<Frame> {
+pub(crate) fn read_frame(input: &mut impl BufRead, buffer: &mut Vec<u8>) -> io::Result<Frame> {
     buffer.clear();
     let mut overlong = false;
     loop {

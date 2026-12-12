@@ -462,14 +462,18 @@ impl SessionClient {
         let autostart = autostart && !fixed;
         // A named attach needs a live registered daemon: a dead generation's leftover socket is
         // a stale address, not something to reconnect to or replace.
-        if !autostart && !fixed {
+        if !fixed {
             let manager = self.manager();
             let live = manager.read_record(&self.options.session_id).is_some()
                 && manager
                     .liveness(&self.options.session_id)
                     .is_ok_and(|liveness| liveness.is_alive());
             if !live {
-                return Err(self.not_live(&target));
+                return if autostart {
+                    self.start_daemon()
+                } else {
+                    Err(self.not_live(&target))
+                };
             }
         }
 
@@ -499,13 +503,13 @@ impl SessionClient {
 
     fn attach(&mut self, target: &SessionTarget) -> Result<(), ClientError> {
         let mut conn = BlenderClient::connect(target.socket_path.clone(), target.token.clone())?;
-        if self.explicit_socket() && self.cancellation.is_some() {
+        if self.cancellation.is_some() {
             let serves = conn.identify(Duration::from_secs(2))?;
             if serves != self.options.session_id {
                 return Err(ClientError::new(
                     "INVALID_STATE",
                     format!(
-                        "Fixed socket serves '{serves}', not '{}'.",
+                        "Socket serves '{serves}', not '{}'.",
                         self.options.session_id
                     ),
                 ));
@@ -649,7 +653,21 @@ impl RpcClient for SessionClient {
         }
         // job.* and shutdown only ever reach a session that is live: they never start or
         // replace a daemon, even for a legacy caller that auto-starts other commands.
-        let attach_only = is_attach_only(cmd);
+        let mut attach_only = is_attach_only(cmd);
+        // Legacy callers can adopt an existing generated handle, but cannot
+        // recreate one after closure or skip its pending reset.
+        if self.cancellation.is_none() && !self.explicit_socket() && self.conn.is_none() {
+            let id = &self.options.session_id;
+            if ba_supervisor::logical::pending(&self.runtime_root, id)
+                .map_err(|e| ClientError::new("INVALID_STATE", e))?
+                .is_some()
+            {
+                self.build = Some(env!("BA_BUILD_COMMIT").to_string());
+                return crate::logical_call(self.options.clone(), cmd, params, None);
+            }
+            attach_only |= ba_supervisor::logical::generated(&self.runtime_root, id)
+                .map_err(|e| ClientError::new("INVALID_STATE", e))?;
+        }
         if self.conn.is_none() {
             self.connect(self.options.autostart && !attach_only)?;
         }
@@ -667,7 +685,7 @@ impl RpcClient for SessionClient {
             *socket = Some(conn.stream.try_clone().map_err(io_error_to_client)?);
         }
         let result = match self.conn.as_mut() {
-            Some(conn) => conn.call_streaming(cmd, params.clone(), progress),
+            Some(conn) => conn.call_streaming(cmd, params, progress),
             None => Err(ClientError::connection("daemon connection is not open")),
         };
         if let Some(cancel) = &self.cancellation {
@@ -693,7 +711,20 @@ impl RpcClient for SessionClient {
         // command, and a replacement is a new, empty generation. SESSION_STOPPING is refused
         // unrun, so that one alone is safe to repeat after checking.
         result.map_err(|error| {
-            if error.code == ErrorCode::SessionStopping.as_str() {
+            if self.cancellation.is_some()
+                && matches!(
+                    error.code.as_str(),
+                    CODE_CONNECTION_ERROR | CODE_TIMEOUT | CODE_PROTOCOL_ERROR
+                )
+            {
+                let session = &self.options.session_id;
+                ClientError::new(
+                    "OUTCOME_UNKNOWN",
+                    format!("Session '{session}' may have changed: {}", error.message),
+                )
+                .with_hint("Check session_info or job_list before repeating a change.")
+                .with_details(json!({"session":session}))
+            } else if error.code == ErrorCode::SessionStopping.as_str() {
                 error.with_hint(
                     "The session was shutting down and the command did not run; call it again.",
                 )
@@ -789,7 +820,7 @@ pub fn resolve_session_target(
     Ok(SessionTarget {
         session_id: options.session_id.clone(),
         socket_path: ba_supervisor::socket_path_for(runtime_root, &options.session_id),
-        token: options.token.clone().or(env_token),
+        token: None,
     })
 }
 
