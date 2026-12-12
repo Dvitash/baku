@@ -65,6 +65,55 @@ fn bundled_python_has_no_interpreter_and_exports_still_work() {
         python.join("bin").display()
     );
 
+    // Nor what the trim takes out: the static libpython, build tools, unused bindings and add-ons.
+    fn archives(dir: &std::path::Path, out: &mut Vec<String>) {
+        for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                archives(&path, out);
+            } else if path.file_name().is_some_and(|n| {
+                let n = n.to_string_lossy();
+                n.starts_with("libpython") && n.ends_with(".a")
+            }) {
+                out.push(path.display().to_string());
+            }
+        }
+    }
+    let mut left = Vec::new();
+    archives(&python, &mut left);
+    let stdlib = python.join("lib/python3.13");
+    for name in [
+        "site-packages/pxr",
+        "site-packages/MaterialX",
+        "site-packages/Cython",
+        "site-packages/pip",
+        "site-packages/setuptools",
+        "ensurepip",
+        "pydoc_data",
+    ] {
+        if stdlib.join(name).exists() {
+            left.push(name.to_string());
+        }
+    }
+    let addons = lib_dir.join("5.3/scripts/addons_core");
+    for name in [
+        "rigify",
+        "hydra_storm",
+        "viewport_vr_preview",
+        "ui_translate",
+        "node_wrangler",
+    ] {
+        if addons.join(name).exists() {
+            left.push(format!("addons_core/{name}"));
+        }
+    }
+    assert_eq!(
+        left,
+        Vec::<String>::new(),
+        "trimmed parts of {}",
+        lib_dir.display()
+    );
+
     let handlers = HandlerRegistry::new();
     let specs = SpecRegistry::load_all();
     let mut state = SessionState::new("test-bundled-python");
@@ -73,7 +122,7 @@ fn bundled_python_has_no_interpreter_and_exports_still_work() {
     let _ = std::fs::remove_dir_all(&root);
     std::fs::create_dir_all(&root).unwrap();
     let mut run = |code: &str| -> Value {
-        let params = json!({"code": code, "params": {"dir": root}, "full_result": true});
+        let params = json!({"code": code, "params": {"dir": root}});
         handlers
             .dispatch("script.run", &params, &eng, &mut state, &mut cfg, &specs)
             .unwrap_or_else(|e| panic!("{code}: {e:?}"))["result"]
