@@ -495,7 +495,7 @@ pub const TASK_TOOLS: [&str; 4] = ["task", "put", "wait", "status"];
 
 /// [`TASK_TOOLS`]' definitions, listed only while config `tasks` is on.
 pub fn task_tool_definitions() -> Vec<Value> {
-    let role = json!({"type": "string", "description": "Your role, any name."});
+    let role = json!({"type": "string"});
     let strings = json!({"type": "array", "items": {"type": "string"}});
     let write = json!({"readOnlyHint": false, "openWorldHint": false});
     vec![
@@ -505,12 +505,12 @@ pub fn task_tool_definitions() -> Vec<Value> {
             "description": "Tasks shared by agents. add: origin is the user's words verbatim, never changed. set: to, state, needs. note: wakes the assignee.",
             "inputSchema": {"type": "object", "required": ["op", "as"], "properties": {
                 "op": {"enum": ["add", "set", "note"]},
-                "as": role,
+                "as": {"type": "string", "description": "Your role, any name."},
                 "id": {"type": "string"},
                 "title": {"type": "string"},
                 "origin": {"type": "string"},
                 "parent": {"type": "string"},
-                "to": {"type": "string", "description": "Assignee role."},
+                "to": {"type": "string"},
                 "state": {"enum": ["open", "doing", "blocked", "review", "done", "cancelled"]},
                 "needs": strings,
                 "text": {"type": "string"}
@@ -520,7 +520,7 @@ pub fn task_tool_definitions() -> Vec<Value> {
         json!({
             "name": "put",
             "title": "ba put",
-            "description": "Record a file or folder as artifact name's next version, built from the latest of from. Stale when one of those has a newer version.",
+            "description": "A file or folder as artifact name's next version, built from the latest of from; stale once one of those has a newer version.",
             "inputSchema": {"type": "object", "required": ["name", "path", "as"], "properties": {
                 "name": {"type": "string"},
                 "path": {"type": "string"},
@@ -533,7 +533,7 @@ pub fn task_tool_definitions() -> Vec<Value> {
         json!({
             "name": "wait",
             "title": "ba wait",
-            "description": "Blocks until another agent or a job needs you: work assigned to you, another's note on your task, its needs all done, job ended, or a task you created done, blocked or review. Returns those events with task cards. Never poll. job_wait waits for one job.",
+            "description": "Blocks until you are needed: work assigned to you, another's note on your task, its needs all done, the job ended, or a task you created done, blocked or review. Returns events and task cards. Never poll; job_wait is one job.",
             "inputSchema": {"type": "object", "required": ["as"], "properties": {
                 "as": role,
                 "job": {"type": "string", "description": "session:job_id"},
