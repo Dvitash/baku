@@ -54,6 +54,7 @@ fn rgb(path: &Path) -> Vec<u8> {
 /// Render frame 1 of `blend` with stock Blender to `<prefix>1.png`.
 fn stock_render(stock: &Path, blend: &Path, prefix: &Path) {
     let status = Command::new(stock)
+        .env_remove("BLENDER_SYSTEM_RESOURCES")
         .args(["-b", "--factory-startup"])
         .arg(blend)
         .arg("-o")

@@ -94,6 +94,7 @@ return n;", "params": {"png": png, "out": in_script}}),
         return;
     }
     let out = Command::new(&stock)
+        .env_remove("BLENDER_SYSTEM_RESOURCES")
         .args(["-b", "--factory-startup", "--python-expr", STOCK_PY, "--"])
         .arg(&png)
         .arg(dir.join("stock.blend"))

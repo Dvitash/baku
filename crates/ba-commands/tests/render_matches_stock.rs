@@ -202,6 +202,7 @@ fn render_frame_matches_stock_blender() {
         );
         let prefix = dir.join(format!("stock_{label}_"));
         let out = Command::new(&stock)
+            .env_remove("BLENDER_SYSTEM_RESOURCES")
             .args(["-b", "--factory-startup"])
             .arg(&blend)
             .arg("-o")
@@ -249,6 +250,7 @@ fn render_frame_matches_stock_blender() {
                 json!({"frame": 1, "file_format": "JPEG", "path": ours_jpg.to_string_lossy()}),
             );
             Command::new(&stock)
+                .env_remove("BLENDER_SYSTEM_RESOURCES")
                 .args(["-b", "--factory-startup"])
                 .arg(&blend)
                 .arg("-o")

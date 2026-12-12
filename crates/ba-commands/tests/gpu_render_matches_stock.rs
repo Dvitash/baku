@@ -135,6 +135,7 @@ fn gpu_renders_match_stock_blender() {
             );
             let prefix = dir.join(format!("stock_{tag}_"));
             let out = Command::new(&stock)
+                .env_remove("BLENDER_SYSTEM_RESOURCES")
                 .args(["-b", "--factory-startup"])
                 .arg(&blend)
                 .arg("-o")

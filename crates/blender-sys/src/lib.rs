@@ -4,6 +4,8 @@
 
 #![allow(non_camel_case_types)]
 
+mod cycles;
+
 use libc::{c_char, c_double, c_float, c_int, c_void};
 use std::ffi::{CStr, CString};
 use std::path::{Path, PathBuf};
@@ -432,6 +434,7 @@ impl BlenderEngine {
         }
         ba_fluid::register();
         let c_prog = cstr(&program_path.as_ref().to_string_lossy())?;
+        cycles::install_hooks();
         if let Err(err) = check(unsafe { ba_init(c_prog.as_ptr(), if init_gpu { 1 } else { 0 }) }) {
             ba_fluid::unregister();
             return Err(err);
@@ -1107,6 +1110,13 @@ impl Drop for BlenderEngine {
         ba_fluid::unregister();
         *life = EngineLife::ShutDown;
     }
+}
+
+/// Compile an OSL shader file to `.oso` bytecode via Cycles' OSL compiler.
+pub fn cycles_osl_compile(input: &Path, output: &Path) -> Result<bool> {
+    let c_in = cstr(&input.to_string_lossy())?;
+    let c_out = cstr(&output.to_string_lossy())?;
+    Ok(unsafe { cycles::ffi::ba_ccl_osl_compile(c_in.as_ptr(), c_out.as_ptr()) } != 0)
 }
 
 /// The background Cycles kernel warm-up ([`BlenderEngine::cycles_warm_kernels`]): "none" (no
