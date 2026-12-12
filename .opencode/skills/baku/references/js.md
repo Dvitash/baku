@@ -7,6 +7,7 @@ Everything not listed here is spelled as in bpy: `coll['name']`, `coll[0]`, `ob[
 | `f(k=v)` | `f({k: v})`: `ob.keyframe_insert('location', {index: 2, frame: 10})` |
 | `coll.get('keys')`, a computed name | `coll.get(name)`: collection methods (`keys`, `get`, `find`, `new`, `length`) win over item names; a missing key is `null` |
 | `for name, item in coll.items()` | `coll.items()` gives `[name, item]` pairs; `Array.from(coll)` makes an array of the items |
+| an enum-flag set: `align_axis={'X', 'Z'}`, `set()` | a list: `bpy.ops.object.align({align_axis: ['X', 'Z']})`, `[]` clears; a single string throws, as in bpy; the property reads back as a list |
 | several return values | a JS array: `const [hit, loc, norm, idx, ob, mat] = C.scene.ray_cast(C.evaluated_depsgraph_get(), origin, direction)` |
 | `m @ v` | `m.matmul(v)`, `q.matmul(r)`: there is no operator overloading |
 | `v * 2`, `v + u` | `v.mul(2)`, `v.add(u)`, `v.sub(u)`, `v.div(2)`, `v.dot(u)`, `v.cross(u)`; `v * 2` throws |
