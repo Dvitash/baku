@@ -603,6 +603,31 @@ index 8f707265..f100c534 100644
  
  /**
   * Temp backup of paths from all IDs in given \a bmain.
+diff --git a/source/blender/blenkernel/BKE_global.hh b/source/blender/blenkernel/BKE_global.hh
+index e89b3cc3..77d3d3f6 100644
+--- a/source/blender/blenkernel/BKE_global.hh
++++ b/source/blender/blenkernel/BKE_global.hh
+@@ -497,6 +497,20 @@ enum {
+ /** Defined in `blender.cc` */
+ extern Global G;
+ 
++/**
++ * Whether scripts carried by data may run: registered text blocks, Python drivers beyond the
++ * restricted check, Freestyle style modules. Every auto-execution check reads this, not
++ * #G_FLAG_SCRIPT_AUTOEXEC. Never in Baku: no operator, preference or file turns it on.
++ */
++inline bool G_script_autoexec()
++{
++#ifdef WITH_BAKU_LIB
++  return false;
++#else
++  return (G.f & G_FLAG_SCRIPT_AUTOEXEC) != 0;
++#endif
++}
++
+ /**
+  * Stupid macro to hide the few *valid* usages of `G.main` (from startup/exit code e.g.),
+  * helps with cleanup task.
 diff --git a/source/blender/blenkernel/intern/bpath.cc b/source/blender/blenkernel/intern/bpath.cc
 index fe72aae7..14094d3e 100644
 --- a/source/blender/blenkernel/intern/bpath.cc
@@ -1170,6 +1195,85 @@ index cb8e2a69..d5f88ad4 100644
  }
  
  void DRW_gpu_context_destroy()
+diff --git a/source/blender/editors/space_script/script_edit.cc b/source/blender/editors/space_script/script_edit.cc
+index 1dbf0344..edab4513 100644
+--- a/source/blender/editors/space_script/script_edit.cc
++++ b/source/blender/editors/space_script/script_edit.cc
+@@ -67,6 +67,8 @@ void SCRIPT_OT_python_file_run(wmOperatorType *ot)
+ 
+   prop = RNA_def_string_file_path(ot->srna, "filepath", nullptr, FILE_MAX, "Path", "");
+   RNA_def_property_translation_context(prop, BLT_I18NCONTEXT_EDITOR_FILEBROWSER);
++
++  ot->flag |= OPTYPE_RUNS_PYTHON;
+ }
+ 
+ #ifdef WITH_PYTHON
+@@ -145,6 +147,8 @@ void SCRIPT_OT_reload(wmOperatorType *ot)
+ 
+   /* API callbacks. */
+   ot->exec = script_reload_exec;
++
++  ot->flag |= OPTYPE_RUNS_PYTHON;
+ }
+ 
+ }  // namespace blender
+diff --git a/source/blender/editors/space_text/text_ops.cc b/source/blender/editors/space_text/text_ops.cc
+index 7cac6d44..bbf49ea2 100644
+--- a/source/blender/editors/space_text/text_ops.cc
++++ b/source/blender/editors/space_text/text_ops.cc
+@@ -957,6 +957,8 @@ void TEXT_OT_run_script(wmOperatorType *ot)
+ 
+   /* Flags. */
+   ot->flag = OPTYPE_REGISTER | OPTYPE_UNDO;
++
++  ot->flag |= OPTYPE_RUNS_PYTHON;
+ }
+ 
+ /** \} */
+@@ -4190,6 +4192,8 @@ void TEXT_OT_jump_to_file_at_point(wmOperatorType *ot)
+   RNA_def_property_translation_context(prop, BLT_I18NCONTEXT_ID_TEXT);
+   prop = RNA_def_int(ot->srna, "column", 0, 0, INT_MAX, "Column", "Column to jump to", 1, 10000);
+   RNA_def_property_flag(prop, PROP_HIDDEN | PROP_SKIP_SAVE);
++
++  ot->flag |= OPTYPE_RUNS_PYTHON;
+ }
+ 
+ /** \} */
+diff --git a/source/blender/editors/space_userpref/userpref_ops.cc b/source/blender/editors/space_userpref/userpref_ops.cc
+index ce7ad4ab..0bd1cac9 100644
+--- a/source/blender/editors/space_userpref/userpref_ops.cc
++++ b/source/blender/editors/space_userpref/userpref_ops.cc
+@@ -1062,6 +1062,8 @@ static void PREFERENCES_OT_associate_blend(wmOperatorType *ot)
+   /* API callbacks. */
+   ot->exec = associate_blend_exec;
+   ot->poll = associate_blend_poll;
++
++  ot->flag |= OPTYPE_RUNS_PYTHON;
+ }
+ 
+ static wmOperatorStatus unassociate_blend_exec(bContext * /*C*/, wmOperator *op)
+@@ -1110,6 +1112,8 @@ static void PREFERENCES_OT_unassociate_blend(wmOperatorType *ot)
+   /* API callbacks. */
+   ot->exec = unassociate_blend_exec;
+   ot->poll = associate_blend_poll;
++
++  ot->flag |= OPTYPE_RUNS_PYTHON;
+ }
+ 
+ /** \} */
+diff --git a/source/blender/freestyle/intern/blender_interface/FRS_freestyle.cpp b/source/blender/freestyle/intern/blender_interface/FRS_freestyle.cpp
+index 0d229109..3c929c3d 100644
+--- a/source/blender/freestyle/intern/blender_interface/FRS_freestyle.cpp
++++ b/source/blender/freestyle/intern/blender_interface/FRS_freestyle.cpp
+@@ -312,7 +312,7 @@ static void prepare(Render *re, ViewLayer *view_layer, Depsgraph *depsgraph)
+           const char *id_name = module_conf.script->id.name + 2;
+ 
+           /* Style modules are Python scripts, skip them if auto-run is disabled. */
+-          if (!(G.f & G_FLAG_SCRIPT_AUTOEXEC)) {
++          if (!G_script_autoexec()) {
+             if (!(G.f & G_FLAG_SCRIPT_AUTOEXEC_FAIL_QUIET)) {
+               G.f |= G_FLAG_SCRIPT_AUTOEXEC_FAIL;
+               SNPRINTF_UTF8(G.autoexec_fail, RPT_("Freestyle style module '%s'"), id_name);
 diff --git a/source/blender/gpu/GPU_material.hh b/source/blender/gpu/GPU_material.hh
 index 45088ee4..e4af42ac 100644
 --- a/source/blender/gpu/GPU_material.hh
@@ -1804,10 +1908,10 @@ index 30ed919d..f5b3fd3c 100644
  # RNA_prototypes.hh
 diff --git a/source/blender/python/intern/bpy_app_agent.cc b/source/blender/python/intern/bpy_app_agent.cc
 new file mode 100644
-index 00000000..83dc4319
+index 00000000..b72abd57
 --- /dev/null
 +++ b/source/blender/python/intern/bpy_app_agent.cc
-@@ -0,0 +1,403 @@
+@@ -0,0 +1,404 @@
 +/* SPDX-FileCopyrightText: 2026 Blender Authors
 + *
 + * SPDX-License-Identifier: GPL-2.0-or-later */
@@ -2105,7 +2209,8 @@ index 00000000..83dc4319
 +  }
 +  app->append_int("debug_value", G.debug_value);
 +  for (const auto &[name, flag] : app_global_flags) {
-+    app->append_bool(name, (G.f & flag) != 0);
++    /* Auto-run as every check reads it: never on in Baku, whatever set the flag. */
++    app->append_bool(name, flag == G_FLAG_SCRIPT_AUTOEXEC ? G_script_autoexec() : (G.f & flag) != 0);
 +  }
 +  if (G.autoexec_override.has_value()) {
 +    app->append_bool("autoexec_override", *G.autoexec_override);
@@ -2693,8 +2798,30 @@ index 2f7ef005..b42f98c2 100644
 +#endif
 +
  }  // namespace blender
+diff --git a/source/blender/python/intern/bpy_driver.cc b/source/blender/python/intern/bpy_driver.cc
+index 5d859f19..f9c05497 100644
+--- a/source/blender/python/intern/bpy_driver.cc
++++ b/source/blender/python/intern/bpy_driver.cc
+@@ -359,7 +359,7 @@ float BPY_driver_exec(PathResolvedRNA *anim_rna,
+   }
+ 
+ #ifndef USE_BYTECODE_SECURE
+-  if (!(G.f & G_FLAG_SCRIPT_AUTOEXEC)) {
++  if (!G_script_autoexec()) {
+     if (!(G.f & G_FLAG_SCRIPT_AUTOEXEC_FAIL_QUIET)) {
+       G.f |= G_FLAG_SCRIPT_AUTOEXEC_FAIL;
+       SNPRINTF_UTF8(G.autoexec_fail, "Driver '%s'", expr);
+@@ -510,7 +510,7 @@ float BPY_driver_exec(PathResolvedRNA *anim_rna,
+ 
+ #ifdef USE_BYTECODE_SECURE
+   if (is_recompile && expr_code) {
+-    if (!(G.f & G_FLAG_SCRIPT_AUTOEXEC)) {
++    if (!G_script_autoexec()) {
+       PyObject *py_namespaces[] = {
+           bpy_pydriver_Dict, bpy_pydriver_Dict__secure_ids, driver_vars, nullptr};
+       if (!BPY_driver_secure_bytecode_test_ex(
 diff --git a/source/blender/python/intern/bpy_interface.cc b/source/blender/python/intern/bpy_interface.cc
-index 27f35042..e961e3a0 100644
+index 27f35042..71d5c406 100644
 --- a/source/blender/python/intern/bpy_interface.cc
 +++ b/source/blender/python/intern/bpy_interface.cc
 @@ -525,6 +525,10 @@ void BPY_python_start(bContext *C, int argc, const char **argv)
@@ -2716,6 +2843,96 @@ index 27f35042..e961e3a0 100644
  
      /* Allow to use our own included Python. `py_path_bundle` may be nullptr. */
      {
+@@ -829,8 +834,8 @@ void BPY_modules_load_user(bContext *C)
+ 
+   bpy_context_set(C, &gilstate);
+ 
+-  if (!(G.f & (G_FLAG_SCRIPT_AUTOEXEC | G_FLAG_SCRIPT_AUTOEXEC_FAIL |
+-               G_FLAG_SCRIPT_AUTOEXEC_FAIL_QUIET)))
++  if (!G_script_autoexec() &&
++      !(G.f & (G_FLAG_SCRIPT_AUTOEXEC_FAIL | G_FLAG_SCRIPT_AUTOEXEC_FAIL_QUIET)))
+   {
+     for (Scene &scene : bmain->scenes) {
+       for (ViewLayer &view_layer : scene.view_layers) {
+@@ -848,7 +853,7 @@ void BPY_modules_load_user(bContext *C)
+ 
+   for (text = bmain->texts.first(); text; text = static_cast<Text *>(text->id.next)) {
+     if (text->flags & TXT_ISSCRIPT) {
+-      if (!(G.f & G_FLAG_SCRIPT_AUTOEXEC)) {
++      if (!G_script_autoexec()) {
+         if (!(G.f & G_FLAG_SCRIPT_AUTOEXEC_FAIL_QUIET)) {
+           G.f |= G_FLAG_SCRIPT_AUTOEXEC_FAIL;
+           SNPRINTF_UTF8(G.autoexec_fail, RPT_("Text '%s'"), text->id.name + 2);
+diff --git a/source/blender/python/intern/bpy_operator_wrap.cc b/source/blender/python/intern/bpy_operator_wrap.cc
+index 8a6cea92..edd7cfbb 100644
+--- a/source/blender/python/intern/bpy_operator_wrap.cc
++++ b/source/blender/python/intern/bpy_operator_wrap.cc
+@@ -24,8 +24,52 @@
+ #include "bpy_operator_wrap.hh" /* own include */
+ #include "bpy_rna.hh"
+ 
++#ifdef WITH_BAKU_LIB
++#  include <filesystem>
++
++#  include "BKE_appdir.hh"
++#endif
++
+ namespace blender {
+ 
++#ifdef WITH_BAKU_LIB
++/**
++ * Whether `py_class` comes from a module file of Blender's bundled scripts: `scripts/startup` or
++ * `scripts/addons_core` of this install's system resources.
++ */
++static bool py_class_is_stock(PyTypeObject *py_class)
++{
++  namespace fs = std::filesystem;
++  const std::optional<std::string> resources = BKE_appdir_resource_path_id(
++      BLENDER_RESOURCE_PATH_SYSTEM, true);
++  if (!resources) {
++    return false;
++  }
++  PyObject *module_name = PyObject_GetAttrString(reinterpret_cast<PyObject *>(py_class),
++                                                 "__module__");
++  PyObject *module = module_name ? PyImport_GetModule(module_name) : nullptr;
++  Py_XDECREF(module_name);
++  PyObject *file = module ? PyObject_GetAttrString(module, "__file__") : nullptr;
++  Py_XDECREF(module);
++  const char *path = (file && PyUnicode_Check(file)) ? PyUnicode_AsUTF8(file) : nullptr;
++  bool stock = false;
++  if (path) {
++    std::error_code error;
++    const fs::path file_path = fs::weakly_canonical(fs::path(path), error);
++    const fs::path scripts = fs::weakly_canonical(fs::path(*resources) / "scripts", error);
++    for (const char *dir : {"startup", "addons_core"}) {
++      const fs::path relative = file_path.lexically_relative(scripts / dir);
++      if (!error && !relative.empty() && *relative.begin() != "..") {
++        stock = true;
++      }
++    }
++  }
++  Py_XDECREF(file);
++  PyErr_Clear();
++  return stock;
++}
++#endif
++
+ static void operator_properties_init(wmOperatorType *ot)
+ {
+   PyTypeObject *py_class = static_cast<PyTypeObject *>(ot->rna_ext.data);
+@@ -39,6 +83,12 @@ static void operator_properties_init(wmOperatorType *ot)
+    */
+   RNA_def_struct_identifier_no_struct_map(ot->srna, ot->idname);
+ 
++#ifdef WITH_BAKU_LIB
++  if (py_class_is_stock(py_class)) {
++    ot->flag |= OPTYPE_STOCK_PYTHON;
++  }
++#endif
++
+   if (pyrna_deferred_register_class(ot->srna, py_class) != 0) {
+     PyErr_Print(); /* failed to register operator props */
+   }
 diff --git a/source/blender/render/RE_pipeline.h b/source/blender/render/RE_pipeline.h
 index 07a58cb3..8940c94b 100644
 --- a/source/blender/render/RE_pipeline.h
@@ -2930,6 +3147,79 @@ index 293f1cd3..63f229f2 100644
  void RE_PreviewRender(Render *re, Main *bmain, Scene *sce)
  {
    /* Ensure within GPU render boundary. */
+diff --git a/source/blender/windowmanager/WM_types.hh b/source/blender/windowmanager/WM_types.hh
+index 83cd1af0..638c0809 100644
+--- a/source/blender/windowmanager/WM_types.hh
++++ b/source/blender/windowmanager/WM_types.hh
+@@ -232,6 +232,19 @@ enum {
+ 
+   /** Operator is registered from a local node group or a node group asset. */
+   OPTYPE_NODE_TOOL = (1 << 13),
++
++  /**
++   * A native operator that runs Python (a `BPY_run_*` call: a script, add-on or preference
++   * reset). Like an operator registered from Python, Baku's script.run never runs it.
++   */
++  OPTYPE_RUNS_PYTHON = (1 << 14),
++
++  /**
++   * Registered from Python by a module of Blender's bundled scripts (`scripts/startup` or
++   * `scripts/addons_core` of the running install), not by an add-on or script from elsewhere.
++   * Set at registration in Baku's build only.
++   */
++  OPTYPE_STOCK_PYTHON = (1 << 15),
+ };
+ 
+ /** For #WM_cursor_grab_enable wrap axis. */
+diff --git a/source/blender/windowmanager/intern/wm_files.cc b/source/blender/windowmanager/intern/wm_files.cc
+index fddb50b0..2248ce55 100644
+--- a/source/blender/windowmanager/intern/wm_files.cc
++++ b/source/blender/windowmanager/intern/wm_files.cc
+@@ -2619,7 +2619,7 @@ enum class OpenTrust {
+     }
+     case OpenTrust::CurrentSession: {
+       /* Keep the trust of the current session rather than the preference. */
+-      value = (G.f & G_FLAG_SCRIPT_AUTOEXEC) != 0;
++      value = G_script_autoexec();
+       break;
+     }
+     case OpenTrust::Recover: {
+@@ -2918,6 +2918,8 @@ void WM_OT_read_userpref(wmOperatorType *ot)
+ 
+   ot->invoke = wm_userpref_revert_invoke;
+   ot->exec = wm_userpref_read_exec;
++
++  ot->flag |= OPTYPE_RUNS_PYTHON;
+ }
+ 
+ static wmOperatorStatus wm_userpref_read_invoke(bContext *C,
+@@ -2961,6 +2963,8 @@ void WM_OT_read_factory_userpref(wmOperatorType *ot)
+   ot->exec = wm_userpref_read_exec;
+ 
+   read_factory_reset_props(ot);
++
++  ot->flag |= OPTYPE_RUNS_PYTHON;
+ }
+ 
+ /** \} */
+@@ -3192,6 +3196,8 @@ void WM_OT_read_homefile(wmOperatorType *ot)
+   read_homefile_props(ot);
+ 
+   /* Omit poll to run in background mode. */
++
++  ot->flag |= OPTYPE_RUNS_PYTHON;
+ }
+ 
+ static wmOperatorStatus wm_read_factory_settings_invoke(bContext *C,
+@@ -3241,6 +3247,8 @@ void WM_OT_read_factory_settings(wmOperatorType *ot)
+   read_factory_reset_props(ot);
+ 
+   read_homefile_props(ot);
++
++  ot->flag |= OPTYPE_RUNS_PYTHON;
+ }
+ 
+ /** \} */
 diff --git a/source/blender/windowmanager/intern/wm_init_exit.cc b/source/blender/windowmanager/intern/wm_init_exit.cc
 index 2c262d52..c636c42e 100644
 --- a/source/blender/windowmanager/intern/wm_init_exit.cc
@@ -3196,10 +3486,10 @@ index 75b66379..32c76d55 100644
        ${CMAKE_SOURCE_DIR}/release/darwin/scripts/blender-system-info.sh.in
 diff --git a/source/creator/ba_shim.cc b/source/creator/ba_shim.cc
 new file mode 100644
-index 00000000..7033acfb
+index 00000000..7f68b9b3
 --- /dev/null
 +++ b/source/creator/ba_shim.cc
-@@ -0,0 +1,3148 @@
+@@ -0,0 +1,3151 @@
 +/* SPDX-FileCopyrightText: 2026 Baku contributors
 + * SPDX-License-Identifier: GPL-3.0-or-later
 + */
@@ -4914,7 +5204,6 @@ index 00000000..7033acfb
 + * resolve against the file the copy records, which the read reports as its path; a copy of a
 + * scene that had no file records none and reports none. */
 +static int32_t file_open(const char *filepath,
-+                         const bool allow_scripts,
 +                         const bool copy,
 +                         int32_t *out_object_count)
 +{
@@ -4936,7 +5225,8 @@ index 00000000..7033acfb
 +  if (copy) {
 +    G.fileflags |= G_FILE_RECOVER_READ;
 +  }
-+  const bool ok = WM_file_read(C, filepath, !allow_scripts, &reports);
++  /* No autoexec exclusion check: scripts never run in Baku (G_script_autoexec). */
++  const bool ok = WM_file_read(C, filepath, false, &reports);
 +  if (copy) {
 +    G.fileflags &= ~G_FILE_RECOVER_READ;
 +    Main *bmain = CTX_data_main(C);
@@ -4959,14 +5249,14 @@ index 00000000..7033acfb
 +  return BA_OK;
 +}
 +
-+BA_API int32_t ba_file_open(const char *filepath, int32_t allow_scripts, int32_t *out_object_count)
++BA_API int32_t ba_file_open(const char *filepath, int32_t *out_object_count)
 +{
-+  return file_open(filepath, allow_scripts != 0, false, out_object_count);
++  return file_open(filepath, false, out_object_count);
 +}
 +
 +BA_API int32_t ba_file_open_copy(const char *filepath, int32_t *out_object_count)
 +{
-+  return file_open(filepath, false, true, out_object_count);
++  return file_open(filepath, true, out_object_count);
 +}
 +
 +/* ba_file_save, or with a sink the bytes it would write at filepath, handed to the sink. */
@@ -6343,6 +6633,9 @@ index 00000000..7033acfb
 +    set_error(std::string("Operator not found: ") + op_idname);
 +    return BA_ERR_NOT_FOUND;
 +  }
++  if (ba_internal::op_refused(ot)) {
++    return ba_internal::refuse_op(ot);
++  }
 +  *out_can_run = WM_operator_poll(C, ot) ? 1 : 0;
 +  return BA_OK;
 +}
@@ -6350,10 +6643,10 @@ index 00000000..7033acfb
 +}  // extern "C"
 diff --git a/source/creator/ba_shim.h b/source/creator/ba_shim.h
 new file mode 100644
-index 00000000..eda311a6
+index 00000000..93ff1a5c
 --- /dev/null
 +++ b/source/creator/ba_shim.h
-@@ -0,0 +1,396 @@
+@@ -0,0 +1,406 @@
 +/* SPDX-FileCopyrightText: 2026 Baku contributors
 + * SPDX-License-Identifier: GPL-3.0-or-later
 + *
@@ -6386,6 +6679,8 @@ index 00000000..eda311a6
 +  BA_ERR_DRIVER_UNSAFE = 6,
 +  BA_ERR_IO = 7,
 +  BA_ERR_INTERNAL = 8,
++  /* The operator is refused: it can run code (see ba_op_call_json). */
++  BA_ERR_OP_REFUSED = 9,
 +} BaStatus;
 +
 +typedef struct BaRenderOpts {
@@ -6485,7 +6780,8 @@ index 00000000..eda311a6
 +
 +/* --- Blend file I/O --- */
 +BA_API int32_t ba_file_reset(int32_t width, int32_t height, int32_t samples, int32_t fps);
-+BA_API int32_t ba_file_open(const char *filepath, int32_t allow_scripts, int32_t *out_object_count);
++/* Scripts in the file never run (G_script_autoexec). */
++BA_API int32_t ba_file_open(const char *filepath, int32_t *out_object_count);
 +/* Restore the scene from an exact copy (ba_file_save exact): its paths as they were, and the file
 + * path it records (none for a scene that had no file). */
 +BA_API int32_t ba_file_open_copy(const char *filepath, int32_t *out_object_count);
@@ -6607,11 +6903,18 @@ index 00000000..eda311a6
 +BA_API int32_t ba_cycles_get_device(char **out_json);
 +
 +/* --- Native operators, physics bakes & asset IO --- */
++/* Both refuse with BA_ERR_OP_REFUSED an operator that can run code: a native one flagged
++ * OPTYPE_RUNS_PYTHON, a Python one that is not Blender's own (OPTYPE_STOCK_PYTHON), or one of
++ * Blender's own Python operators in the audited blocked set (it runs strings or .py files, enables
++ * add-ons or extensions, changes preferences or auto-run, or starts programs). */
 +BA_API int32_t ba_op_poll(const char *op_idname, int32_t *out_can_run);
 +BA_API int32_t ba_op_call_json(const char *op_idname,
 +                               const char *args_json,
 +                               const char *override_json,
 +                               char **out_json);
++/* {"blocked": the audited blocked set, "native": registered OPTYPE_RUNS_PYTHON operators,
++ * "foreign": registered Python operators that are not Blender's own}, as bpy idnames. */
++BA_API int32_t ba_op_refused_json(char **out_json);
 +BA_API int32_t ba_bake_op_json(const char *op, const char *payload_json, char **out_json);
 +BA_API int32_t ba_asset_io_json(const char *op, const char *payload_json, char **out_json);
 +/* Library .blend access (ba_shim_library.cc): op "list" reports what a .blend offers without
@@ -7302,10 +7605,10 @@ index 00000000..31f2d1b2
 +}  // extern "C"
 diff --git a/source/creator/ba_shim_extra.cc b/source/creator/ba_shim_extra.cc
 new file mode 100644
-index 00000000..ead52366
+index 00000000..c09e80ee
 --- /dev/null
 +++ b/source/creator/ba_shim_extra.cc
-@@ -0,0 +1,1785 @@
+@@ -0,0 +1,2031 @@
 +/* SPDX-FileCopyrightText: 2026 Baku contributors
 + * SPDX-License-Identifier: GPL-3.0-or-later
 + *
@@ -7316,6 +7619,7 @@ index 00000000..ead52366
 +#include "ba_shim_internal.hh"
 +
 +#include <algorithm>
++#include <string_view>
 +#include <chrono>
 +#include <cmath>
 +#include <cstring>
@@ -7704,6 +8008,201 @@ index 00000000..ead52366
 +}  // namespace
 +
 +namespace blender::ba_internal {
++
++/**
++ * Blender's own Python operators that can run code: they run strings (exec, eval, compile,
++ * import by name), run or write .py files (presets, key configurations, style modules), enable or
++ * install add-ons or extensions, change preferences or auto-run, start programs, or call an
++ * operator that does. Sorted. From the audit of the bundled operator sources (scripts/startup and
++ * scripts/addons_core); ba-commands tests/no_python.rs repeats it and fails when the sources and
++ * this list disagree.
++ */
++static const char *const BLOCKED_PYTHON_OPS[] = {
++    "asset.browse_containing_blend_file",
++    "asset.open_containing_blend_file",
++    "camera.preset_add",
++    "camera.safe_areas_preset_add",
++    "clip.camera_preset_add",
++    "clip.track_color_preset_add",
++    "clip.tracking_settings_preset_add",
++    "cloth.preset_add",
++    "console.autocomplete",
++    "console.banner",
++    "console.copy_as_script",
++    "console.execute",
++    "console.language",
++    "extensions.package_asset_library_disable",
++    "extensions.package_asset_library_enable",
++    "extensions.package_asset_library_show",
++    "extensions.package_disable",
++    "extensions.package_install",
++    "extensions.package_install_files",
++    "extensions.package_install_marked",
++    "extensions.package_mark_clear",
++    "extensions.package_mark_clear_all",
++    "extensions.package_mark_set",
++    "extensions.package_mark_set_all",
++    "extensions.package_obsolete_marked",
++    "extensions.package_show_clear",
++    "extensions.package_show_set",
++    "extensions.package_show_settings",
++    "extensions.package_theme_disable",
++    "extensions.package_theme_enable",
++    "extensions.package_uninstall",
++    "extensions.package_uninstall_marked",
++    "extensions.package_uninstall_system",
++    "extensions.package_upgrade_all",
++    "extensions.repo_enable_from_drop",
++    "extensions.repo_lock_all",
++    "extensions.repo_refresh_all",
++    "extensions.repo_sync",
++    "extensions.repo_sync_all",
++    "extensions.repo_unlock",
++    "extensions.repo_unlock_all",
++    "extensions.status_clear",
++    "extensions.status_clear_errors",
++    "extensions.userpref_allow_online",
++    "extensions.userpref_allow_online_popup",
++    "extensions.userpref_show_for_update",
++    "extensions.userpref_show_online",
++    "extensions.userpref_show_package",
++    "extensions.userpref_tags_set",
++    "fluid.preset_add",
++    "image.external_edit",
++    "image.project_edit",
++    "node.add_closure_zone",
++    "node.add_empty_group",
++    "node.add_foreach_geometry_element_zone",
++    "node.add_node",
++    "node.add_repeat_zone",
++    "node.add_simulation_zone",
++    "node.add_typed_bundle",
++    "node.add_zone",
++    "node.node_color_preset_add",
++    "node.swap_empty_group",
++    "node.swap_node",
++    "node.swap_typed_bundle",
++    "node.swap_zone",
++    "particle.hair_dynamics_preset_add",
++    "preferences.addon_disable",
++    "preferences.addon_enable",
++    "preferences.addon_expand",
++    "preferences.addon_install",
++    "preferences.addon_refresh",
++    "preferences.addon_remove",
++    "preferences.addon_show",
++    "preferences.app_template_install",
++    "preferences.copy_prev",
++    "preferences.keyconfig_activate",
++    "preferences.keyconfig_export",
++    "preferences.keyconfig_import",
++    "preferences.keyconfig_remove",
++    "preferences.keyconfig_test",
++    "preferences.keyitem_add",
++    "preferences.keyitem_remove",
++    "preferences.keyitem_restore",
++    "preferences.keymap_restore",
++    "preferences.script_directory_add",
++    "preferences.script_directory_remove",
++    "preferences.studiolight_copy_settings",
++    "preferences.studiolight_install",
++    "preferences.studiolight_new",
++    "preferences.studiolight_uninstall",
++    "preferences.theme_install",
++    "render.color_management_white_balance_preset_add",
++    "render.cycles_integrator_preset_add",
++    "render.cycles_performance_preset_add",
++    "render.cycles_sampling_preset_add",
++    "render.cycles_viewport_sampling_preset_add",
++    "render.eevee_raytracing_preset_add",
++    "render.play_rendered_anim",
++    "render.preset_add",
++    "scene.freestyle_module_open",
++    "scene.gpencil_brush_preset_add",
++    "scene.gpencil_material_preset_add",
++    "script.execute_preset",
++    "sequencer.text_strip_style_preset_add",
++    "text_editor.preset_add",
++    "wm.context_collection_boolean_set",
++    "wm.context_cycle_array",
++    "wm.context_cycle_enum",
++    "wm.context_cycle_int",
++    "wm.context_menu_enum",
++    "wm.context_modal_mouse",
++    "wm.context_pie_enum",
++    "wm.context_scale_float",
++    "wm.context_scale_int",
++    "wm.context_set_boolean",
++    "wm.context_set_enum",
++    "wm.context_set_float",
++    "wm.context_set_id",
++    "wm.context_set_int",
++    "wm.context_set_string",
++    "wm.context_set_value",
++    "wm.context_toggle",
++    "wm.context_toggle_enum",
++    "wm.doc_view",
++    "wm.doc_view_manual",
++    "wm.drop_blend_file",
++    "wm.interface_theme_preset_add",
++    "wm.interface_theme_preset_remove",
++    "wm.interface_theme_preset_save",
++    "wm.keyconfig_preset_add",
++    "wm.keyconfig_preset_remove",
++    "wm.operator_pie_enum",
++    "wm.operator_preset_add",
++    "wm.operator_presets_cleanup",
++    "wm.path_open",
++    "wm.previews_batch_clear",
++    "wm.previews_batch_generate",
++    "wm.properties_add",
++    "wm.properties_edit",
++    "wm.properties_edit_value",
++    "wm.properties_remove",
++    "wm.url_open",
++    "wm.url_open_preset",
++};
++
++static bool python_op(const wmOperatorType *ot)
++{
++  return ot->rna_ext.data != nullptr || ot->pyop_poll != nullptr;
++}
++
++static bool blocked_python_op(const wmOperatorType *ot)
++{
++  const std::string id = wm_idname_to_py(ot->idname);
++  return std::binary_search(std::begin(BLOCKED_PYTHON_OPS),
++                            std::end(BLOCKED_PYTHON_OPS),
++                            id,
++                            [](const auto &a, const auto &b) {
++                              return std::string_view(a) < std::string_view(b);
++                            });
++}
++
++bool op_refused(const wmOperatorType *ot)
++{
++  if (ot->flag & OPTYPE_RUNS_PYTHON) {
++    return true;
++  }
++  if (!python_op(ot)) {
++    return false;
++  }
++  return !(ot->flag & OPTYPE_STOCK_PYTHON) || blocked_python_op(ot);
++}
++
++int32_t refuse_op(const wmOperatorType *ot)
++{
++  const std::string id = wm_idname_to_py(ot->idname);
++  if (python_op(ot) && !(ot->flag & OPTYPE_STOCK_PYTHON)) {
++    set_error("Operator '" + id + "' is a Python operator that is not Blender's own, so Baku refuses it");
++  }
++  else {
++    set_error("Operator '" + id +
++              "' can run code or Python files, enable add-ons, change preferences or start "
++              "programs, so Baku refuses it");
++  }
++  return BA_ERR_OP_REFUSED;
++}
 +
 +std::string op_py_to_wm_idname(const std::string &op_name)
 +{
@@ -8648,13 +9147,37 @@ index 00000000..ead52366
 +  return BA_ERR_INVALID_ARG;
 +}
 +
++BA_API int32_t ba_op_refused_json(char **out_json)
++{
++  if (!out_json) {
++    set_error("out_json required");
++    return BA_ERR_INVALID_ARG;
++  }
++  auto out = std::make_shared<DictionaryValue>();
++  auto blocked = out->append_array("blocked");
++  for (const char *id : BLOCKED_PYTHON_OPS) {
++    blocked->append_str(id);
++  }
++  auto native = out->append_array("native");
++  auto foreign = out->append_array("foreign");
++  for (wmOperatorType *ot : WM_operatortypes_registered_get()) {
++    if (ot->flag & OPTYPE_RUNS_PYTHON) {
++      native->append_str(wm_idname_to_py(ot->idname));
++    }
++    else if (python_op(ot) && !(ot->flag & OPTYPE_STOCK_PYTHON)) {
++      foreign->append_str(wm_idname_to_py(ot->idname));
++    }
++  }
++  *out_json = dup_cstr(serialize_json_val(*out));
++  return BA_OK;
++}
++
 +BA_API int32_t ba_op_call_json(const char *op_idname,
 +                               const char *args_json,
 +                               const char *override_json,
 +                               char **out_json)
 +{
-+  bContext *C = require_ctx();
-+  if (!C) return BA_ERR_NOT_INIT;
++  if (!require_ctx()) return BA_ERR_NOT_INIT;
 +  if (!op_idname || !op_idname[0]) {
 +    set_error("op_idname required");
 +    return BA_ERR_INVALID_ARG;
@@ -8665,6 +9188,18 @@ index 00000000..ead52366
 +    set_error(std::string("Operator not found: ") + op_idname);
 +    return BA_ERR_NOT_FOUND;
 +  }
++  if (op_refused(ot)) {
++    return refuse_op(ot);
++  }
++  return ba_internal::op_call_json(ot, args_json, override_json, out_json);
++}
++
++static int32_t op_call_json_unchecked(wmOperatorType *ot,
++                                      const char *args_json,
++                                      const char *override_json,
++                                      char **out_json)
++{
++  bContext *C = require_ctx();
 +
 +  Main *bmain = CTX_data_main(C);
 +  Scene *scene = CTX_data_scene(C);
@@ -8815,7 +9350,7 @@ index 00000000..ead52366
 +      PropertyRNA *pr = RNA_struct_find_property(&props, kv.first.c_str());
 +      if (!pr) {
 +        WM_operator_properties_free(&props);
-+        set_error("Unknown operator argument '" + kv.first + "' for " + op_idname);
++        set_error("Unknown operator argument '" + kv.first + "' for " + ot->idname);
 +        return BA_ERR_INVALID_ARG;
 +      }
 +      std::string perr;
@@ -9064,7 +9599,13 @@ index 00000000..ead52366
 +
 +  std::string args_str = serialize_json_val(*args);
 +  char *op_res = nullptr;
-+  int32_t rc = ba_op_call_json(wm_op.c_str(), args_str.c_str(), nullptr, &op_res);
++  /* Baku's own call with fixed parameters: the glTF and FBX exporters are Python operators. */
++  wmOperatorType *ot = WM_operatortype_find(wm_op.c_str(), false);
++  if (!ot) {
++    set_error("Operator not found: " + wm_op);
++    return BA_ERR_NOT_FOUND;
++  }
++  int32_t rc = ba_internal::op_call_json(ot, args_str.c_str(), nullptr, &op_res);
 +  if (op_res) std::free(op_res);
 +  if (!saved_select.empty()) {
 +    for (auto &[base, was_selected] : saved_select) {
@@ -9091,6 +9632,14 @@ index 00000000..ead52366
 +}
 +
 +}  // extern "C"
++
++int32_t blender::ba_internal::op_call_json(wmOperatorType *ot,
++                                           const char *args_json,
++                                           const char *override_json,
++                                           char **out_json)
++{
++  return op_call_json_unchecked(ot, args_json, override_json, out_json);
++}
 diff --git a/source/creator/ba_shim_health.cc b/source/creator/ba_shim_health.cc
 new file mode 100644
 index 00000000..952dc5f1
@@ -9711,10 +10260,10 @@ index 00000000..952dc5f1
 +}  // namespace blender::ba_internal
 diff --git a/source/creator/ba_shim_internal.hh b/source/creator/ba_shim_internal.hh
 new file mode 100644
-index 00000000..98fa3151
+index 00000000..27ffe76a
 --- /dev/null
 +++ b/source/creator/ba_shim_internal.hh
-@@ -0,0 +1,113 @@
+@@ -0,0 +1,127 @@
 +/* SPDX-FileCopyrightText: 2026 Baku contributors
 + * SPDX-License-Identifier: GPL-3.0-or-later
 + */
@@ -9745,6 +10294,10 @@ index 00000000..98fa3151
 +#include "BKE_main.hh"
 +#include "RNA_access.hh"
 +#include "RNA_path.hh"
++
++namespace blender {
++struct wmOperatorType;
++}
 +#include "RNA_types.hh"
 +
 +namespace blender::ba_internal {
@@ -9760,6 +10313,16 @@ index 00000000..98fa3151
 +/** bpy's "mesh.primitive_cube_add" as its WM idname "MESH_OT_primitive_cube_add"; unchanged when
 + * it is already a WM idname or has no category. */
 +std::string op_py_to_wm_idname(const std::string &op_name);
++/** Whether the public operator entry points refuse `ot`, see #BA_ERR_OP_REFUSED. */
++bool op_refused(const wmOperatorType *ot);
++/** Sets the refusal for `ot` and returns #BA_ERR_OP_REFUSED. */
++int32_t refuse_op(const wmOperatorType *ot);
++/** ba_op_call_json without the refusal, for Baku's own fixed calls (asset IO's glTF and FBX
++ * exporters). */
++int32_t op_call_json(wmOperatorType *ot,
++                     const char *args_json,
++                     const char *override_json,
++                     char **out_json);
 +const char *object_type_name(short type);
 +bool resolve_rna_root_and_path(bContext *C,
 +                               const char *full_path,

@@ -202,8 +202,7 @@ pub fn specs() -> Vec<CommandSpec> {
             params_schema: json!({
                 "type": "object",
                 "properties": {
-                    "path": {"type": "string", "minLength": 1, "description": "Absolute path to a .blend file; relative paths resolve against the daemon's working directory."},
-                    "allow_scripts": {"type": "boolean", "default": false, "description": "Execute Python scripts embedded/registered in the file; arbitrary code runs, so leave off for untrusted files."}
+                    "path": {"type": "string", "minLength": 1, "description": "Absolute path to a .blend file; relative paths resolve against the daemon's working directory."}
                 },
                 "required": ["path"],
                 "additionalProperties": false
@@ -217,8 +216,7 @@ pub fn specs() -> Vec<CommandSpec> {
                 "required": ["path", "object_count"]
             }),
             examples: vec![
-                CommandExample { params: json!({"path": "/data/scene.blend"}), note: "Load a scene without running embedded scripts.".into() },
-                CommandExample { params: json!({"path": "/tmp/trusted.blend", "allow_scripts": true}), note: "Load a trusted file that needs its registered Python drivers/scripts.".into() },
+                CommandExample { params: json!({"path": "/data/scene.blend"}), note: "Load a scene; scripts it carries never run.".into() },
             ],
             mutating: true,
             scene_write: crate::schema::SceneWrite::Always,

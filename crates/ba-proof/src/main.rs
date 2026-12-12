@@ -112,7 +112,7 @@ fn main() {
     // 2. Open the scene (or keep the factory startup scene)
     let t_open = Instant::now();
     let obj_count = match &scene_path {
-        Some(path) => eng.file_open(path, false).expect("file_open failed"),
+        Some(path) => eng.file_open(path).expect("file_open failed"),
         None => -1,
     };
     let open_ms = t_open.elapsed().as_secs_f64() * 1000.0;

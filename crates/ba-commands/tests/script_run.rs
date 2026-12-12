@@ -223,7 +223,7 @@ fn calls_commands_reports_calls_and_errors(eng: &BlenderEngine) {
     s.ok("scene.object_inspect", json!({"name": "Unawaited"}));
 
     // Python has no way in: the namespaces are not there, and an operator that runs Python
-    // is refused (python_operators_cannot_bypass_via_whitespace_or_case covers the spellings).
+    // is refused (python_operators_are_refused_however_spelled covers the spellings).
     let out = s
         .script("return [typeof ba.python, typeof ba.ops]")
         .expect("typeof python");
@@ -448,7 +448,7 @@ fn programs_over_a_megabyte_run_by_default() {
 }
 
 #[test]
-fn python_operators_cannot_bypass_via_whitespace_or_case() {
+fn python_operators_are_refused_however_spelled() {
     shared_engine(|eng| {
         let mut s = Session::new(eng);
         let dir = std::env::temp_dir().join(format!("ba-py-bypass-{}", std::process::id()));
@@ -462,8 +462,9 @@ fn python_operators_cannot_bypass_via_whitespace_or_case() {
         )
         .unwrap();
 
-        // bpy.ops reaches the denylist through trivia and case too: the module and the
-        // operator are bracketed, so the exact spelling survives to the check.
+        // The refusal is the operator's (the one a spelling resolves to), not its name's: a
+        // spelling with trivia is no operator id, and any other reaches the operator and is
+        // refused. The module and the operator are bracketed, so the exact spelling survives.
         for (module, name) in [
             ("SCRIPT", "python_file_run "),
             ("\tSCRIPT", "python_file_run"),
@@ -478,15 +479,16 @@ fn python_operators_cannot_bypass_via_whitespace_or_case() {
                 py.to_string_lossy()
             );
             let err = s.call("script.run", json!({"code": call})).unwrap_err();
-            assert_eq!(
-                err.code.as_str(),
-                "SCRIPT_ERROR",
-                "{module}.{name}: {err:?}"
-            );
-            assert!(err.message.contains("runs Python"), "{err:?}");
+            let trivia = module.trim() != module || name.trim() != name;
+            let expected = if trivia {
+                "must be a 'category.name' identifier"
+            } else {
+                "so Baku refuses it"
+            };
+            assert!(err.message.contains(expected), "{module}.{name}: {err:?}");
         }
 
-        assert!(!marker.exists(), "Python script executed despite denylist!");
+        assert!(!marker.exists(), "Python script executed");
         let _ = std::fs::remove_dir_all(&dir);
     });
 }

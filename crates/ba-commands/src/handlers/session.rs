@@ -87,7 +87,13 @@ pub fn idle_seconds() -> f64 {
     (idle_for().as_secs_f64() * 1000.0).round() / 1000.0
 }
 
+/// The hint on a refused operator.
+pub const OP_REFUSED_HINT: &str = "Blender's own operators work, except those that can run code or Python files, enable add-ons, change preferences or start programs: for those, use Baku's commands, D and C.";
+
 pub fn map_shim_err(e: ShimError) -> CommandError {
+    if e.code == blender_sys::BA_ERR_OP_REFUSED {
+        return CommandError::new(ErrorCode::ValidationError, e.message).with_hint(OP_REFUSED_HINT);
+    }
     let code = match e.code {
         BA_ERR_NOT_FOUND => ErrorCode::NotFound,
         2 => ErrorCode::ValidationError,
@@ -250,13 +256,9 @@ fn handle_reset(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Value, C
 fn handle_open(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Value, CommandError> {
     // Already home-expanded by HandlerRegistry::dispatch.
     let path = params.get("path").and_then(|v| v.as_str()).unwrap_or("");
-    let allow_scripts = params
-        .get("allow_scripts")
-        .and_then(|v| v.as_bool())
-        .unwrap_or(false);
     let objects = ctx
         .engine
-        .file_open(Path::new(path), allow_scripts)
+        .file_open(Path::new(path))
         .map_err(map_shim_err)?;
     ctx.state.dirty = false;
     Ok(json!({"path": path, "object_count": objects}))

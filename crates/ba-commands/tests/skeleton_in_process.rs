@@ -102,7 +102,7 @@ fn in_process_skeleton_smoke_gpu_free() {
     let _ = std::fs::remove_file(&tmp);
 
     if let Some(scene) = test_scene() {
-        let count = eng.file_open(&scene, false).unwrap();
+        let count = eng.file_open(&scene).unwrap();
         let inspected: serde_json::Value =
             serde_json::from_str(&eng.scene_inspect_json().unwrap()).unwrap();
         let objs = inspected["objects"].as_array().unwrap();
@@ -118,7 +118,7 @@ fn workbench_anim_progress_gpu() {
     let eng = BlenderEngine::init_default(true).expect("ba_init failed");
     // The factory startup scene, or BA_TEST_SCENE when set.
     if let Some(scene) = test_scene() {
-        eng.file_open(&scene, false).unwrap();
+        eng.file_open(&scene).unwrap();
     }
     unsafe extern "C" fn on_prog(
         _frame: i32,

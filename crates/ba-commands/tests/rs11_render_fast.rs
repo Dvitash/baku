@@ -27,7 +27,7 @@ fn rs11_gpu_render_suite() {
     let eng = BlenderEngine::init_default(true).expect("ba_init(GPU) failed");
     // The factory startup scene (cube, light, camera), or BA_TEST_SCENE when set.
     if let Some(scene) = test_scene() {
-        let objects = eng.file_open(&scene, false).expect("open BA_TEST_SCENE");
+        let objects = eng.file_open(&scene).expect("open BA_TEST_SCENE");
         assert!(objects > 0, "BA_TEST_SCENE has no objects");
     }
 

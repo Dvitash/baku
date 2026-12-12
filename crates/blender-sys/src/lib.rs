@@ -17,6 +17,8 @@ pub const BA_ERR_BLENDER: i32 = 5;
 pub const BA_ERR_DRIVER_UNSAFE: i32 = 6;
 pub const BA_ERR_IO: i32 = 7;
 pub const BA_ERR_INTERNAL: i32 = 8;
+/// The operator is refused: it can run code (see `ba_op_call_json` in ba_shim.h).
+pub const BA_ERR_OP_REFUSED: i32 = 9;
 
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]
@@ -133,11 +135,7 @@ unsafe extern "C" {
 
     pub fn ba_file_reset(width: i32, height: i32, samples: i32, fps: i32) -> c_int;
     pub fn ba_file_open_copy(filepath: *const c_char, out_object_count: *mut i32) -> c_int;
-    pub fn ba_file_open(
-        filepath: *const c_char,
-        allow_scripts: i32,
-        out_object_count: *mut i32,
-    ) -> c_int;
+    pub fn ba_file_open(filepath: *const c_char, out_object_count: *mut i32) -> c_int;
     pub fn ba_file_save(
         filepath: *const c_char,
         copy: i32,
@@ -188,6 +186,7 @@ unsafe extern "C" {
     pub fn ba_cycles_warm_kernels() -> c_int;
     pub fn ba_cycles_kernels_state() -> *const c_char;
     pub fn ba_cycles_get_device(out_json: *mut *mut c_char) -> c_int;
+    pub fn ba_op_refused_json(out_json: *mut *mut c_char) -> c_int;
     pub fn ba_op_poll(op_idname: *const c_char, out_can_run: *mut i32) -> c_int;
 
     pub fn ba_custom_props_op_json(
@@ -477,16 +476,11 @@ impl BlenderEngine {
         check(unsafe { ba_file_reset(width, height, samples, fps) })
     }
 
-    pub fn file_open(&self, path: impl AsRef<Path>, allow_scripts: bool) -> Result<i32> {
+    /// Open a .blend; scripts it carries never run.
+    pub fn file_open(&self, path: impl AsRef<Path>) -> Result<i32> {
         let c_path = cstr(&path.as_ref().to_string_lossy())?;
         let mut count: i32 = 0;
-        check(unsafe {
-            ba_file_open(
-                c_path.as_ptr(),
-                if allow_scripts { 1 } else { 0 },
-                &mut count,
-            )
-        })?;
+        check(unsafe { ba_file_open(c_path.as_ptr(), &mut count) })?;
         Ok(count)
     }
 
@@ -749,6 +743,15 @@ impl BlenderEngine {
     pub fn cycles_get_device(&self) -> Result<String> {
         let mut out: *mut c_char = std::ptr::null_mut();
         check(unsafe { ba_cycles_get_device(&mut out) })?;
+        Ok(unsafe { take_owned_string(out) })
+    }
+
+    /// The operators the shim refuses, as JSON: {"blocked": the audited blocked set, "native":
+    /// registered native operators that run Python, "foreign": registered Python operators that
+    /// are not Blender's own}.
+    pub fn op_refused_json(&self) -> Result<String> {
+        let mut out: *mut c_char = std::ptr::null_mut();
+        check(unsafe { ba_op_refused_json(&mut out) })?;
         Ok(unsafe { take_owned_string(out) })
     }
 
