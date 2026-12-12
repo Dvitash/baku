@@ -2949,7 +2949,7 @@ index 2c262d52..c636c42e 100644
    GPU_init();
  
 diff --git a/source/creator/CMakeLists.txt b/source/creator/CMakeLists.txt
-index 75b66379..69a7d2a3 100644
+index 75b66379..32c76d55 100644
 --- a/source/creator/CMakeLists.txt
 +++ b/source/creator/CMakeLists.txt
 @@ -11,10 +11,17 @@ set(INC
@@ -2970,7 +2970,7 @@ index 75b66379..69a7d2a3 100644
    PRIVATE bf::blenlib
    PRIVATE bf::bmesh
    bf_compositor
-@@ -298,7 +305,36 @@ endif()
+@@ -298,7 +305,40 @@ endif()
  add_c_and_cxx_flags_custom_test(blender)
  
  # message(STATUS "Configuring blender")
@@ -2992,6 +2992,10 @@ index 75b66379..69a7d2a3 100644
 +    ba_shim_internal.hh
 +  )
 +  add_library(blender SHARED ${SRC})
++  # The sha256 of the Baku patch the library is built from, which ba_lib_patch() reports
++  # (tools/build-blender.sh sets it).
++  set(BAKU_LIB_PATCH "" CACHE STRING "sha256 of the Baku patch this library is built from")
++  set_property(SOURCE ba_shim.cc APPEND PROPERTY COMPILE_DEFINITIONS "BA_LIB_PATCH=\"${BAKU_LIB_PATCH}\"")
 +  if(APPLE)
 +    set(_ba_origin "@loader_path")
 +  else()
@@ -3008,7 +3012,7 @@ index 75b66379..69a7d2a3 100644
    add_definitions(-DWITH_PYTHON_MODULE)
  
    # Creates `./bpy/__init__.so` which can be imported as a Python module.
-@@ -439,6 +475,10 @@ elseif(APPLE)
+@@ -439,6 +479,10 @@ elseif(APPLE)
        set(TARGETDIR_VER ${PYTHON_SITE_PACKAGES}/bpy/${BLENDER_VERSION})
        set(TARGETDIR_LIB ${PYTHON_SITE_PACKAGES}/bpy/lib)
      endif()
@@ -3019,7 +3023,7 @@ index 75b66379..69a7d2a3 100644
    else()
      set(TARGETDIR_VER "Blender.app/Contents/Resources/${BLENDER_VERSION}")
      set(TARGETDIR_LIB "Blender.app/Contents/Resources/lib")
-@@ -854,6 +894,10 @@ if(UNIX AND NOT APPLE)
+@@ -854,6 +898,10 @@ if(UNIX AND NOT APPLE)
        DESTINATION "."
      )
  
@@ -3030,7 +3034,7 @@ index 75b66379..69a7d2a3 100644
      if(WITH_CPU_CHECK)
        install(
          TARGETS blender_cpu_check
-@@ -1830,80 +1874,90 @@ elseif(WIN32)
+@@ -1830,80 +1878,90 @@ elseif(WIN32)
      windows_process_platform_bundled_libraries("${PLATFORM_BUNDLED_LIBRARIES}")
    endif()
  elseif(APPLE)
@@ -3181,7 +3185,7 @@ index 75b66379..69a7d2a3 100644
    endif()
  
    if(PLATFORM_BUNDLED_LIBRARIES AND TARGETDIR_LIB)
-@@ -1951,7 +2005,7 @@ elseif(APPLE)
+@@ -1951,7 +2009,7 @@ elseif(APPLE)
      )
    endif()
  
@@ -3192,10 +3196,10 @@ index 75b66379..69a7d2a3 100644
        ${CMAKE_SOURCE_DIR}/release/darwin/scripts/blender-system-info.sh.in
 diff --git a/source/creator/ba_shim.cc b/source/creator/ba_shim.cc
 new file mode 100644
-index 00000000..6d08a4ad
+index 00000000..7033acfb
 --- /dev/null
 +++ b/source/creator/ba_shim.cc
-@@ -0,0 +1,3139 @@
+@@ -0,0 +1,3148 @@
 +/* SPDX-FileCopyrightText: 2026 Baku contributors
 + * SPDX-License-Identifier: GPL-3.0-or-later
 + */
@@ -4729,6 +4733,15 @@ index 00000000..6d08a4ad
 +BA_API const char *ba_version(void)
 +{
 +  return BKE_blender_version_string();
++}
++
++#ifndef BA_LIB_PATCH
++#  define BA_LIB_PATCH ""
++#endif
++
++BA_API const char *ba_lib_patch(void)
++{
++  return BA_LIB_PATCH;
 +}
 +
 +BA_API const char *ba_last_error(void)
@@ -6337,10 +6350,10 @@ index 00000000..6d08a4ad
 +}  // extern "C"
 diff --git a/source/creator/ba_shim.h b/source/creator/ba_shim.h
 new file mode 100644
-index 00000000..28e78231
+index 00000000..eda311a6
 --- /dev/null
 +++ b/source/creator/ba_shim.h
-@@ -0,0 +1,393 @@
+@@ -0,0 +1,396 @@
 +/* SPDX-FileCopyrightText: 2026 Baku contributors
 + * SPDX-License-Identifier: GPL-3.0-or-later
 + *
@@ -6430,6 +6443,9 @@ index 00000000..28e78231
 +BA_API int32_t ba_gpu_initialized(void);
 +BA_API void ba_shutdown(void);
 +BA_API const char *ba_version(void);
++/* sha256 (hex) of the Baku patch this library was built from (tools/build-blender.sh hashes it into
++ * the build); "" for a build that had none. Static storage. */
++BA_API const char *ba_lib_patch(void);
 +BA_API const char *ba_last_error(void);
 +BA_API void ba_free_string(char *s);
 +BA_API void ba_free_bytes(uint8_t *buf);

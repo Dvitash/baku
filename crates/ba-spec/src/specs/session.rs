@@ -125,7 +125,7 @@ pub fn specs() -> Vec<CommandSpec> {
                             "commit": {"type": "string", "description": "Git commit of the daemon build, with a '-dirty' suffix when it was built from uncommitted changes."},
                             "date": {"type": "string"},
                             "lib": {"type": "string", "description": "Path of the loaded libbaku."},
-                            "lib_patch": {"type": ["string", "null"], "description": "First 12 hex digits of the sha256 of the shim patch; null when the lib dir has no .ba-lib-patch record."}
+                            "lib_patch": {"type": ["string", "null"], "description": "First 12 hex digits of the sha256 of the shim patch the lib was built from; null when the lib was built without one."}
                         },
                         "required": ["version", "commit", "date", "lib", "lib_patch"]
                     },
