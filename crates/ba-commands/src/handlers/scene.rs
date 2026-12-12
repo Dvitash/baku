@@ -1354,7 +1354,7 @@ pub(crate) fn push_health_issues(_engine: &BlenderEngine, issues: &mut Vec<Value
                 format!(
                     "Compositor node tree '{name}' has nodes but no scene effect uses it, so renders skip it"
                 ),
-                json!({"node_group": name}),
+                json!({"compositing_node_group": name}),
             )
         } else {
             (
@@ -1362,7 +1362,7 @@ pub(crate) fn push_health_issues(_engine: &BlenderEngine, issues: &mut Vec<Value
                 format!(
                     "Compositor node tree '{name}' is bound but compositing is off for renders"
                 ),
-                json!({"enabled": true}),
+                json!({"render.use_compositing": true}),
             )
         };
         push_issue(issues, "warning", code, Some(&name), message);

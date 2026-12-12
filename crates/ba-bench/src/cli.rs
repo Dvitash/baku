@@ -55,10 +55,6 @@ pub fn parse(raw: &[String]) -> Result<Args, String> {
             "--md" | "--markdown" => args.markdown = true,
             "--toy-only" => args.toy_only = true,
             "--scene-only" => args.scene_only = true,
-            "--clay-only" => {
-                eprintln!("[ba-bench] warning: --clay-only is deprecated; use --scene-only");
-                args.scene_only = true;
-            }
             "--heavy" => args.heavy = true,
             "--cycles" => args.cycles = true,
             "--strict" => args.strict = true,
@@ -74,10 +70,7 @@ pub fn parse(raw: &[String]) -> Result<Args, String> {
                 args.repeat = parse_repeat(value)?;
                 i += 1;
             }
-            "--scene" | "--clay" => {
-                if arg == "--clay" {
-                    eprintln!("[ba-bench] warning: --clay is deprecated; use --scene");
-                }
+            "--scene" => {
                 let value = raw
                     .get(i + 1)
                     .ok_or_else(|| format!("{arg} needs a path"))?;
@@ -171,7 +164,7 @@ OPTIONS:
     --strict           exit 2 if any measured metric misses its target
     -h, --help         show this help
 
-Targets come from REWRITE.md section 3. Renders are tiny (320x180, 4 samples)
+Each metric's target is set where it is measured. Renders are tiny (320x180, 4 samples)
 except with --heavy. GPU metrics are skipped, not failed, in GPU-free mode.
 
 "
@@ -260,14 +253,6 @@ mod tests {
         assert!(parse(&argv(&["--repeat", "101"])).is_err());
         assert!(parse(&argv(&["--repeat", "x"])).is_err());
         assert!(parse(&argv(&["--toy-only", "--scene-only"])).is_err());
-        assert_eq!(
-            parse(&argv(&["--clay", "/old.blend"]))
-                .unwrap()
-                .scene
-                .as_deref(),
-            Some(std::path::Path::new("/old.blend")),
-            "deprecated alias"
-        );
         assert!(parse(&argv(&["--json", "--md"])).is_err());
         assert!(parse(&argv(&["--scene"])).is_err());
     }
