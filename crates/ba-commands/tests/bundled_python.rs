@@ -122,7 +122,7 @@ fn bundled_python_has_no_interpreter_and_exports_still_work() {
     let _ = std::fs::remove_dir_all(&root);
     std::fs::create_dir_all(&root).unwrap();
     let mut run = |code: &str| -> Value {
-        let params = json!({"code": code, "params": {"dir": root}, "full_result": true});
+        let params = json!({"code": code, "params": {"dir": root}});
         handlers
             .dispatch("script.run", &params, &eng, &mut state, &mut cfg, &specs)
             .unwrap_or_else(|e| panic!("{code}: {e:?}"))["result"]
