@@ -472,14 +472,13 @@ impl R {
                 .map_err(|e| format!("{}.{key}: {}", ty.name, e.message))
         })
     }
-    pub fn set_pixels(self, data: &[f32]) -> Result<()> {
+    pub fn set_pixels(self, data: &mut [f32]) -> Result<()> {
         let (_, prop) = self.prop("pixels")?;
         let len = rna::prop_len(self.0, prop).map_err(shim)?;
         if data.len() != len as usize {
             return Err("wrong pixel buffer size".into());
         }
-        let mut buf = data.to_vec();
-        rna::prop_foreach(self.0, prop, true, raw_bytes(&mut buf), RAW_FLOAT, len).map_err(shim)
+        rna::prop_foreach(self.0, prop, true, raw_bytes(data), RAW_FLOAT, len).map_err(shim)
     }
     pub fn put(self, name: &str, data: &mut [f32]) -> Result<()> {
         let count = u32::try_from(data.len()).map_err(|_| "RNA float data too large")?;

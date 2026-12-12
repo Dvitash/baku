@@ -6,6 +6,9 @@ parity gate. The local regression scenes below cover a smaller set of cases.
 `cargo test -p ba-commands --features script --test gltf` exercises the native
 handler in process, without a GPU or a running daemon. It builds each scene
 with Psychoscript and writes GLB and separate glTF, both plain and compressed.
+It then imports all 42 outputs through `asset.import`, `asset.load` or
+`bpy.ops.import_scene.gltf` and re-exports to GLB. It also checks that malformed
+inputs leave the pre-existing scene usable.
 
 For the differential run use a Blender library with the 5.3 glTF add-on.
 From the repository root:
@@ -24,7 +27,8 @@ cover the export call through file close. The GLB runs alternate which writer
 goes first. Discard the first pair for warm comparisons. The separate glTF
 runs, compressed exports and selected frame range are correctness checks.
 
-The validator checks both writers' output, including sidecars. The comparison
+The validator checks 100 files, including sidecar resources: 15 reference pairs,
+28 compressed outputs and 42 native roundtrips. The comparison
 resolves accessor and image references, canonicalizes oriented triangles,
 compares SHA-256 hashes at four decimal places, and checks numeric values,
 accessor counts, hierarchy, materials, decoded PNGs, inverse binds and sampled

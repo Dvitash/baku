@@ -400,10 +400,9 @@ pub(crate) fn animate(doc: &mut Doc, engine: &blender_sys::BlenderEngine, scene:
             let path = &field.path;
             if path.ends_with("/baseColorFactor") {
                 let m = &mut doc.root["materials"][id];
-                if values.as_chunks::<4>().0.iter().any(|v| v[3] != values[3])
-                    && m["alphaMode"] != "MASK"
-                {
+                if values.as_chunks::<4>().0.iter().any(|v| v[3] != values[3]) {
                     m["alphaMode"] = json!("BLEND");
+                    m.as_object_mut().unwrap().remove("alphaCutoff");
                 }
                 if m["alphaMode"] == "BLEND"
                     && m["pbrMetallicRoughness"]["baseColorFactor"].is_null()
@@ -499,11 +498,13 @@ pub(crate) fn animate(doc: &mut Doc, engine: &blender_sys::BlenderEngine, scene:
                 }
                 used |= m["extensions"].get(ext).is_some();
             }
-            if !used {
-                doc.root["extensionsUsed"]
-                    .as_array_mut()
-                    .unwrap()
-                    .retain(|v| v != ext);
+            if !used
+                && let Some(used) = doc
+                    .root
+                    .get_mut("extensionsUsed")
+                    .and_then(Value::as_array_mut)
+            {
+                used.retain(|v| v != ext);
             }
         }
         doc.extension("KHR_animation_pointer");

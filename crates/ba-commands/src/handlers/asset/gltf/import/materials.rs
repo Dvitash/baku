@@ -39,23 +39,59 @@ pub(super) fn read(input: &Input) -> Result<Vec<R>> {
         .flat_map(|a| super::items(&a["channels"]))
         .filter_map(super::pointers::pointer)
         .collect();
-    let mut ctx = Ctx {
-        animated,
-        vertex_color: false,
-        material_id: 0,
-        input,
-        images: HashMap::new(),
-    };
-    let mut out = Vec::with_capacity(materials.len());
-    for (index, material) in materials.iter().enumerate() {
-        ctx.material_id = index;
-        ctx.vertex_color = color_materials.contains(&index);
-        out.push(ctx.material(index, material)?);
-    }
-    Ok(out)
+    // KTX transcodes are independent of Blender. Limit the lookahead to
+    // two textures; keep all RNA calls, including image creation, on the
+    // scene thread. Scoped workers cannot outlive the import.
+    std::thread::scope(|scope| {
+        let mut pending = HashMap::new();
+        for texture in super::items(&input.root["textures"]) {
+            let Some(id) = texture["extensions"]["KHR_texture_basisu"]["source"]
+                .as_u64()
+                .map(|v| v as usize)
+            else {
+                continue;
+            };
+            if pending.contains_key(&id) {
+                continue;
+            }
+            let Some(uri) = input.root["images"][id]["uri"]
+                .as_str()
+                .filter(|v| v.to_ascii_lowercase().ends_with(".ktx2"))
+            else {
+                continue;
+            };
+            let Ok(path) = input.file_resource(uri) else {
+                continue;
+            };
+            pending.insert(
+                id,
+                scope.spawn(move || super::super::ktx::decode(&[], Some(&path))),
+            );
+            if pending.len() == 2 {
+                break;
+            }
+        }
+        let mut ctx = Ctx {
+            pending,
+            animated,
+            vertex_color: false,
+            material_id: 0,
+            input,
+            images: HashMap::new(),
+        };
+        let mut out = Vec::with_capacity(materials.len());
+        for (index, material) in materials.iter().enumerate() {
+            ctx.material_id = index;
+            ctx.vertex_color = color_materials.contains(&index);
+            out.push(ctx.material(index, material)?);
+        }
+        Ok(out)
+    })
 }
 
-struct Ctx<'a> {
+type Decoded = Result<(u32, u32, Vec<f32>)>;
+struct Ctx<'a, 'scope> {
+    pending: HashMap<usize, std::thread::ScopedJoinHandle<'scope, Decoded>>,
     animated: std::collections::HashSet<&'a str>,
     vertex_color: bool,
     material_id: usize,
@@ -63,7 +99,7 @@ struct Ctx<'a> {
     images: HashMap<usize, R>,
 }
 
-impl Ctx<'_> {
+impl Ctx<'_, '_> {
     fn animated(&self, path: &str) -> bool {
         !self.animated.is_empty()
             && self
@@ -782,13 +818,9 @@ impl Ctx<'_> {
             let image = self.image(source as usize)?;
             tex.write("image", Arg::Ptr(image))?;
             if data {
-                let format = image.string("file_format")?;
                 image
                     .ptr("colorspace_settings")?
                     .write("is_data", Arg::Bool(true))?;
-                if format == "JPEG" {
-                    image.write("file_format", Arg::Str("JPEG"))?;
-                }
             }
         }
 
@@ -908,52 +940,76 @@ impl Ctx<'_> {
                 Some(std::path::Path::new(uri).file_stem()?.to_str()?.to_owned())
             })
             .unwrap_or_else(|| format!("Image_{index}"));
-        let bytes = self.input.image(index)?;
-        let (width, height, pixels) = if bytes.starts_with(b"\xABKTX 20\xBB") {
-            super::super::ktx::decode(&bytes)?
+        let images = R::data()?.ptr("images")?;
+        let uri = self.input.root["images"][index]["uri"]
+            .as_str()
+            .filter(|s| !s.starts_with("data:"));
+        let path = uri.map(|v| self.input.file_resource(v)).transpose()?;
+        let ktx = path
+            .as_ref()
+            .and_then(|p| p.extension())
+            .is_some_and(|s| s.eq_ignore_ascii_case("ktx2"));
+        let bytes = if path.is_none() {
+            self.input.image(index)?
         } else {
-            let decoded = image::load_from_memory(&bytes)
-                .ok()
-                .map(|image| image.to_rgba8());
-            match decoded {
-                Some(image) => {
-                    let (width, height) = image.dimensions();
-                    let row = (width * 4) as usize;
-                    let mut pixels = Vec::with_capacity((width * height * 4) as usize);
-                    // glTF stores rows top-down, Blender bottom-up.
-                    for y in (0..height).rev() {
-                        let start = y as usize * row;
-                        for pixel in image.as_raw()[start..start + row].as_chunks::<4>().0 {
-                            pixels.extend([
-                                pixel[0] as f32 / 255.,
-                                pixel[1] as f32 / 255.,
-                                pixel[2] as f32 / 255.,
-                                pixel[3] as f32 / 255.,
-                            ]);
-                        }
-                    }
-                    (width, height, pixels)
-                }
-                None => return Err(format!("invalid or unsupported image {index}")),
-            }
+            vec![]
         };
-        let image = R::data()?.ptr("images")?.make(
-            "new",
-            &[
-                Arg::Str(&name),
-                Arg::Num(width as f64),
-                Arg::Num(height as f64),
-                Arg::Bool(true),
-            ],
-        )?;
-        image.write("alpha_mode", Arg::Str("CHANNEL_PACKED"))?;
-        image.set_pixels(&pixels)?;
-        image.exec("pack", &[])?;
-        if bytes.starts_with(&[0xff, 0xd8]) {
-            image.write("file_format", Arg::Str("JPEG"))?;
-            let filename = format!("//{}.jpg", name.replace(['/', '\\'], "_"));
-            image.write("filepath_raw", Arg::Str(&filename))?;
-        }
+        let image = if ktx || bytes.starts_with(b"\xABKTX 20\xBB") {
+            let (width, height, mut pixels) = if let Some(task) = self.pending.remove(&index) {
+                task.join().map_err(|_| "KTX decoder failed")??
+            } else {
+                super::super::ktx::decode(&bytes, path.as_deref())?
+            };
+            let image = images.make(
+                "new",
+                &[
+                    Arg::Str(&name),
+                    Arg::Num(width as f64),
+                    Arg::Num(height as f64),
+                    Arg::Bool(true),
+                    Arg::Bool(true),
+                ],
+            )?;
+            image.write("alpha_mode", Arg::Str("CHANNEL_PACKED"))?;
+            image.set_pixels(&mut pixels)?;
+            image.exec("pack", &[])?;
+            image
+        } else {
+            // Keep the original encoded image in the .blend. Loading through
+            // RNA avoids a lossy decode -> float -> PNG cycle for file textures.
+            // Only embedded images need a private file during load and pack.
+            let scratch;
+            let embedded = path.is_none();
+            let source = if let Some(path) = path {
+                path
+            } else {
+                let ext = match image::guess_format(&bytes).map_err(|e| e.to_string())? {
+                    image::ImageFormat::Png => "png",
+                    image::ImageFormat::Jpeg => "jpg",
+                    image::ImageFormat::WebP => "webp",
+                    _ => return Err(format!("unsupported image {index}")),
+                };
+                scratch = tempfile::tempdir().map_err(|e| e.to_string())?;
+                let path = scratch.path().join(format!("image.{ext}"));
+                std::fs::write(&path, &bytes).map_err(|e| e.to_string())?;
+                path
+            };
+            let image = images.make(
+                "load",
+                &[
+                    Arg::Str(source.to_str().ok_or("invalid image path")?),
+                    Arg::Bool(false),
+                ],
+            )?;
+            image.write("name", Arg::Str(&name))?;
+            image.exec("pack", &[])?;
+            if embedded {
+                let ext = source.extension().unwrap().to_string_lossy();
+                let relative = format!("//{}.{ext}", name.replace(['/', '\\'], "_"));
+                image.write("filepath_raw", Arg::Str(&relative))?;
+            }
+            image
+        };
         self.images.insert(index, image);
         Ok(image)
     }

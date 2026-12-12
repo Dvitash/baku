@@ -868,6 +868,15 @@ impl Input {
         if let Some(rest) = uri.strip_prefix("data:") {
             return data_uri(rest);
         }
+        let path = self.file_resource(uri)?;
+        let data = fs::read(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+        if data.len() > MAX_RESOURCE {
+            return Err(format!("{} is too large", path.display()));
+        }
+        Ok(Bytes::owned(data))
+    }
+
+    pub(super) fn file_resource(&self, uri: &str) -> Result<PathBuf> {
         let path = self.locate(uri)?;
         let meta = fs::metadata(&path).map_err(|e| format!("{}: {e}", path.display()))?;
         if !meta.is_file() {
@@ -876,11 +885,7 @@ impl Input {
         if meta.len() > MAX_RESOURCE as u64 {
             return Err(format!("{} is too large", path.display()));
         }
-        let data = fs::read(&path).map_err(|e| format!("{}: {e}", path.display()))?;
-        if data.len() > MAX_RESOURCE {
-            return Err(format!("{} is too large", path.display()));
-        }
-        Ok(Bytes::owned(data))
+        Ok(path)
     }
 
     /// The path a relative uri names, confined to the document's directory.

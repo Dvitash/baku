@@ -1,4 +1,4 @@
-"""Run both pinned upstream suites verbatim against the native glTF writer."""
+"""Run both pinned upstream suites verbatim against native glTF import and export."""
 from collections import Counter
 import json
 import os

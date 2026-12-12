@@ -42,6 +42,7 @@ pub(super) fn skeleton(
     idx: usize,
     skin: &Value,
     parents: &[Option<usize>],
+    guess_bind: bool,
 ) -> Result<Skeleton> {
     let nodes = items(&input.root["nodes"]);
     let ids = items(&skin["joints"])
@@ -87,7 +88,7 @@ pub(super) fn skeleton(
     for (i, &j) in ids.iter().enumerate() {
         let mut local = transform(&nodes[j])?;
         let mut inferred = false;
-        if let Some(m) = ibm.get(i) {
+        if guess_bind && let Some(m) = ibm.get(i) {
             let parent_bind = match parents[j] {
                 Some(p) if lookup.contains_key(&p) => Some(ibm[lookup[&p]]),
                 None => Some(Mat4::IDENTITY),
@@ -510,41 +511,39 @@ pub(super) fn animate(
                     })
                     .collect::<Vec<_>>();
                 points.put("co", &mut co)?;
-                for (i, key) in points.items()?.iter().enumerate() {
-                    key.write(
+                // Blender's Keyframe.interpolation RNA enum: CONSTANT=0,
+                // LINEAR=1. Cubic curves also need per-key handle coordinates.
+                if !cubic {
+                    points.put_ints(
                         "interpolation",
-                        Arg::Str(match interp {
-                            "STEP" => "CONSTANT",
-                            "CUBICSPLINE" => "BEZIER",
-                            _ => "LINEAR",
-                        }),
+                        &mut vec![i32::from(interp != "STEP"); times.len()],
                     )?;
-                    if cubic {
-                        let t = times[i];
-                        let before = if i == 0 { 0. } else { (t - times[i - 1]) / 3. };
-                        let after = if i + 1 == times.len() {
-                            0.
-                        } else {
-                            (times[i + 1] - t) / 3.
-                        };
-                        let v = co[i * 2 + 1];
-                        key.write("handle_left_type", Arg::Str("FREE"))?;
-                        key.write("handle_right_type", Arg::Str("FREE"))?;
-                        key.write(
-                            "handle_left",
-                            Arg::Array(&[
-                                (t - before) * fps,
-                                v - before * read(&values[i * stride..]),
-                            ]),
-                        )?;
-                        key.write(
-                            "handle_right",
-                            Arg::Array(&[
-                                (t + after) * fps,
-                                v + after * read(&values[i * stride + 2 * width..]),
-                            ]),
-                        )?;
-                    }
+                    curve.invoke("update")?;
+                    continue;
+                }
+                for (i, key) in points.items()?.iter().enumerate() {
+                    key.write("interpolation", Arg::Str("BEZIER"))?;
+                    let t = times[i];
+                    let before = if i == 0 { 0. } else { (t - times[i - 1]) / 3. };
+                    let after = if i + 1 == times.len() {
+                        0.
+                    } else {
+                        (times[i + 1] - t) / 3.
+                    };
+                    let v = co[i * 2 + 1];
+                    key.write("handle_left_type", Arg::Str("FREE"))?;
+                    key.write("handle_right_type", Arg::Str("FREE"))?;
+                    key.write(
+                        "handle_left",
+                        Arg::Array(&[(t - before) * fps, v - before * read(&values[i * stride..])]),
+                    )?;
+                    key.write(
+                        "handle_right",
+                        Arg::Array(&[
+                            (t + after) * fps,
+                            v + after * read(&values[i * stride + 2 * width..]),
+                        ]),
+                    )?;
                 }
                 curve.invoke("update")?;
             }

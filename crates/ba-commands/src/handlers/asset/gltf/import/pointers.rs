@@ -133,11 +133,12 @@ pub(super) fn material(
                 } else {
                     "inputs"
                 };
+                let identifier = socket.string("identifier")?;
                 let i = node
                     .ptr(dir)?
                     .items()?
                     .iter()
-                    .position(|s| s.string("identifier") == socket.string("identifier"))
+                    .position(|s| s.string("identifier").is_ok_and(|id| id == identifier))
                     .ok_or("unknown socket")?;
                 let path = format!(
                     "nodes[{}].{dir}[{i}].default_value",
@@ -155,12 +156,10 @@ pub(super) fn material(
                     .flat_map(|(t, v)| [t * fps, v])
                     .collect::<Vec<_>>();
                 points.put("co", &mut co)?;
-                for pt in points.items()? {
-                    pt.write(
-                        "interpolation",
-                        Arg::Str(if k.step { "CONSTANT" } else { "LINEAR" }),
-                    )?;
-                }
+                points.put_ints(
+                    "interpolation",
+                    &mut vec![i32::from(!k.step); k.times.len()],
+                )?;
                 curve.invoke("update")
             };
             let col = |i: usize| {

@@ -277,7 +277,14 @@ pub(crate) fn load(engine: &BlenderEngine, path: &Path, options: &Value) -> Resu
         let mut skeletons = vec![];
         let mut joints = HashSet::new();
         for (i, skin) in items(&root["skins"]).iter().enumerate() {
-            let skeleton = motion::skeleton(engine, &input, i, skin, &parents)?;
+            let skeleton = motion::skeleton(
+                engine,
+                &input,
+                i,
+                skin,
+                &parents,
+                options["guess_original_bind_pose"] != false,
+            )?;
             for &j in &skeleton.ids {
                 joints.insert(j);
             }

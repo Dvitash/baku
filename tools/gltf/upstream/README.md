@@ -25,12 +25,40 @@ saving and reopening temporary .blend files. The three import references
 inspect the actual native import, and roundtrips exercise both ports. Only the
 two Khronos validator smoke tests are controls.
 
-To compare in-process import latency (in milliseconds) on all three original
-import fixtures, run `python3 tools/gltf/upstream/bench.py` in the same
-environment. The direct Python operator in the test executable is used only
-as a timing oracle. The benchmark reloads the original empty scene before
-every call, alternates execution order and drops the first pair.
+The runner fails on any mismatch or incomplete inventory (614 Khronos,
+18 Blender export, 10 Blender roundtrip and 3 Blender import). See `mocha.json`,
+`summary.json`, the Blender HTML diffs and the three logs in the results directory.
+Do not update the upstream references or loosen their thresholds.
 
-The runner fails on any mismatch or incomplete inventory. See `mocha.json`,
-the Blender HTML diffs and the three logs in the results directory. Do not
-update the upstream references or loosen their thresholds.
+## Independent validation and import timings
+
+After the parity gate, validate the 132 Khronos roundtrip outputs, including
+cases whose drivers can skip validation. This also runs the ten Blender
+roundtrip inputs through the native importer and exporter in both containers,
+with `export_tangents` enabled as in `asset.export`. Run in the same environment
+as above; pass a new directory for the 20 additional outputs.
+
+```sh
+export GLTF_CHECKS="$(mktemp -d)"
+npm install --prefix "$GLTF_CHECKS" --no-audit --no-fund --ignore-scripts gltf-validator@2.0.0-dev.3.10
+NODE_PATH="$GLTF_CHECKS/node_modules" node tools/gltf/upstream/roundtrips.cjs \
+  "$BA_GLTF_UPSTREAM_OUT" "$GLTF_CHECKS/roundtrips"
+```
+
+The original `import_animation_pointer_material` export and roundtrip
+references omit tangents. With those exact settings, stock Blender and Baku
+both produce three `MESH_PRIMITIVE_NO_TANGENT_SPACE` errors apiece. The
+independent validator run uses a separate destination and treats every error
+as a failure.
+
+```sh
+python3 tools/gltf/upstream/bench.py --roundtrips
+```
+
+The default benchmark uses the three import fixtures. `--roundtrips` adds
+the ten roundtrip sources. Use a Blender library with the stock import add-on
+and its Draco, meshopt and KTX bridges available at Blender’s usual paths.
+The Python operator is only a timing oracle. Each pair runs in one process;
+the benchmark reloads the original empty scene before each call, alternates
+execution order and drops the first pair. It reports the median of ten timed
+calls in milliseconds and fails if the native median is higher.

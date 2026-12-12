@@ -42,11 +42,16 @@ type Destroy = unsafe extern "C" fn(*mut c_void);
 type Encode =
     unsafe extern "C" fn(*const c_char, *const u8, u32, u32, u32, i32, i32, i32, i32) -> i32;
 
-pub(super) fn decode(bytes: &[u8]) -> Result<(u32, u32, Vec<f32>)> {
-    let dir = tempfile::tempdir().map_err(|e| e.to_string())?;
-    let file = dir.path().join("image.ktx2");
-    std::fs::write(&file, bytes).map_err(|e| e.to_string())?;
-    let file = path(&file)?;
+pub(super) fn decode(bytes: &[u8], source: Option<&Path>) -> Result<(u32, u32, Vec<f32>)> {
+    let dir;
+    let file = if let Some(source) = source {
+        path(source)?
+    } else {
+        dir = tempfile::tempdir().map_err(|e| e.to_string())?;
+        let file = dir.path().join("image.ktx2");
+        std::fs::write(&file, bytes).map_err(|e| e.to_string())?;
+        path(&file)?
+    };
     let lib = codec()?;
     // SAFETY: signatures from decoder.h. The handle is only read on success,
     // is freed exactly once before unloading, and the byte length of the
