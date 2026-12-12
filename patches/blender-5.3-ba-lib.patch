@@ -3486,10 +3486,10 @@ index 75b66379..32c76d55 100644
        ${CMAKE_SOURCE_DIR}/release/darwin/scripts/blender-system-info.sh.in
 diff --git a/source/creator/ba_shim.cc b/source/creator/ba_shim.cc
 new file mode 100644
-index 00000000..7f68b9b3
+index 00000000..d89206cb
 --- /dev/null
 +++ b/source/creator/ba_shim.cc
-@@ -0,0 +1,3151 @@
+@@ -0,0 +1,3215 @@
 +/* SPDX-FileCopyrightText: 2026 Baku contributors
 + * SPDX-License-Identifier: GPL-3.0-or-later
 + */
@@ -4768,6 +4768,40 @@ index 00000000..7f68b9b3
 +  }
 +}
 +
++bool enum_flag_value(bContext *C,
++                     PointerRNA *ptr,
++                     PropertyRNA *prop,
++                     const std::vector<std::string> &items,
++                     int *r_value,
++                     std::string &err_out)
++{
++  int value = 0;
++  for (const std::string &item : items) {
++    int bit = 0;
++    if (!RNA_property_enum_value(C, ptr, prop, item.c_str(), &bit)) {
++      /* bpy's: 'NOPE' not found in ('X', 'Y', 'Z') */
++      const EnumPropertyItem *enum_items = nullptr;
++      int totitem = 0;
++      bool free_items = false;
++      RNA_property_enum_items(C, ptr, prop, &enum_items, &totitem, &free_items);
++      std::string names;
++      for (int i = 0; i < totitem; i++) {
++        if (enum_items[i].identifier && enum_items[i].identifier[0]) {
++          names += (names.empty() ? "'" : ", '") + std::string(enum_items[i].identifier) + "'";
++        }
++      }
++      if (free_items) {
++        MEM_delete(enum_items);
++      }
++      err_out = "'" + item + "' not found in (" + names + ")";
++      return false;
++    }
++    value |= bit;
++  }
++  *r_value = value;
++  return true;
++}
++
 +bool apply_json_to_rna_prop(bContext *C,
 +                            PointerRNA *ptr,
 +                            PropertyRNA *prop,
@@ -4894,7 +4928,37 @@ index 00000000..7f68b9b3
 +      break;
 +    }
 +    case PROP_ENUM: {
-+      if (const auto *s = val.as_string_value()) {
++      /* An enum-flag property takes the names of the items to set, as bpy takes a set, and
++       * nothing else. */
++      if (RNA_property_flag(prop) & PROP_ENUM_FLAG) {
++        const auto *flags = val.as_array_value();
++        if (!flags) {
++          const char *type = val.as_string_value()     ? "str" :
++                             val.as_boolean_value()    ? "bool" :
++                             val.as_int_value()        ? "int" :
++                             val.as_double_value()     ? "float" :
++                             val.as_dictionary_value() ? "dict" :
++                                                         "NoneType";
++          err_out = std::string(RNA_struct_identifier(ptr->type)) + "." +
++                    RNA_property_identifier(prop) + " expected a set, not a " + type;
++          return false;
++        }
++        std::vector<std::string> items;
++        for (const auto &item : flags->elements()) {
++          const auto *name = item->as_string_value();
++          if (!name) {
++            err_out = "Expected enum identifier strings";
++            return false;
++          }
++          items.push_back(name->value());
++        }
++        int eval = 0;
++        if (!enum_flag_value(C, ptr, prop, items, &eval, err_out)) {
++          return false;
++        }
++        RNA_property_enum_set(ptr, prop, eval);
++      }
++      else if (const auto *s = val.as_string_value()) {
 +        int eval = 0;
 +        if (!RNA_property_enum_value(C, ptr, prop, s->value().c_str(), &eval)) {
 +          err_out = "Invalid enum value '" + s->value() + "'";
@@ -10260,10 +10324,10 @@ index 00000000..952dc5f1
 +}  // namespace blender::ba_internal
 diff --git a/source/creator/ba_shim_internal.hh b/source/creator/ba_shim_internal.hh
 new file mode 100644
-index 00000000..27ffe76a
+index 00000000..58f5073a
 --- /dev/null
 +++ b/source/creator/ba_shim_internal.hh
-@@ -0,0 +1,127 @@
+@@ -0,0 +1,135 @@
 +/* SPDX-FileCopyrightText: 2026 Baku contributors
 + * SPDX-License-Identifier: GPL-3.0-or-later
 + */
@@ -10360,6 +10424,14 @@ index 00000000..27ffe76a
 +                            const io::serialize::Value &val,
 +                            std::string &err_out);
 +ID *find_id_by_name(Main *bmain, const char *kind, const char *name);
++/** The value of enum-flag property `prop` with the items named `items` set, as bpy sets one from
++ * a set; an empty list clears them. False, with bpy's message in `err_out`, for an unknown name. */
++bool enum_flag_value(bContext *C,
++                     PointerRNA *ptr,
++                     PropertyRNA *prop,
++                     const std::vector<std::string> &items,
++                     int *r_value,
++                     std::string &err_out);
 +/** The spatial_* ops of ba_inspect_op_json (ba_shim_spatial.cc). */
 +int32_t spatial_op_json(bContext *C,
 +                        const char *op,
@@ -12300,10 +12372,10 @@ index 00000000..bbef78dc
 +}  // extern "C"
 diff --git a/source/creator/ba_shim_rna.cc b/source/creator/ba_shim_rna.cc
 new file mode 100644
-index 00000000..b8c9f0b0
+index 00000000..42e1289b
 --- /dev/null
 +++ b/source/creator/ba_shim_rna.cc
-@@ -0,0 +1,4581 @@
+@@ -0,0 +1,4614 @@
 +/* SPDX-FileCopyrightText: 2026 Baku contributors
 + * SPDX-License-Identifier: GPL-3.0-or-later
 + *
@@ -13280,22 +13352,20 @@ index 00000000..b8c9f0b0
 +bool enum_from_string(bContext *C, PointerRNA *ptr, PropertyRNA *prop, const char *s, int *r_value)
 +{
 +  if (RNA_property_flag(prop) & PROP_ENUM_FLAG) {
-+    int v = 0;
++    std::vector<std::string> items;
 +    const std::string all = s ? s : "";
 +    size_t start = 0;
 +    while (start <= all.size()) {
 +      const size_t end = std::min(all.find(',', start), all.size());
-+      const std::string one = all.substr(start, end - start);
-+      if (!one.empty()) {
-+        int bit = 0;
-+        if (!RNA_property_enum_value(C, ptr, prop, one.c_str(), &bit)) {
-+          return fail("enum \"" + one + "\" not found in '" + RNA_property_identifier(prop) + "'");
-+        }
-+        v |= bit;
++      if (end > start) {
++        items.push_back(all.substr(start, end - start));
 +      }
 +      start = end + 1;
 +    }
-+    *r_value = v;
++    std::string err;
++    if (!enum_flag_value(C, ptr, prop, items, r_value, err)) {
++      return fail(err);
++    }
 +    return true;
 +  }
 +  if (!s || !RNA_property_enum_value(C, ptr, prop, s, r_value)) {
@@ -13303,6 +13373,51 @@ index 00000000..b8c9f0b0
 +                RNA_property_identifier(prop) + "'");
 +  }
 +  return true;
++}
++
++/** Python's name for the type of `v`, as bpy names what it was given. */
++const char *py_type_name(const BaRnaValue &v)
++{
++  switch (v.tag) {
++    case BA_RNA_NONE:
++      return "NoneType";
++    case BA_RNA_BOOL:
++      return "bool";
++    case BA_RNA_NUMBER:
++      return v.num == double(int64_t(v.num)) ? "int" : "float";
++    case BA_RNA_STRING:
++      return "str";
++    case BA_RNA_HANDLE:
++      return "bpy_struct";
++    default:
++      return "list";
++  }
++}
++
++/** The value of enum property `prop` given `v`. An enum-flag property takes a list of item names
++ * (BA_RNA_FLAGS, or an empty array to clear them), as bpy takes a set, and nothing else; any other
++ * enum takes one name. */
++bool enum_from_value(bContext *C,
++                     PointerRNA *ptr,
++                     PropertyRNA *prop,
++                     const BaRnaValue &v,
++                     const std::string &label,
++                     int *r_value)
++{
++  if (RNA_property_flag(prop) & PROP_ENUM_FLAG) {
++    if (v.tag == BA_RNA_ARRAY && v.len == 0) {
++      *r_value = 0;
++      return true;
++    }
++    if (v.tag != BA_RNA_FLAGS) {
++      return fail(label + " expected a set, not a " + py_type_name(v));
++    }
++    return enum_from_string(C, ptr, prop, v.str, r_value);
++  }
++  if (v.tag != BA_RNA_STRING) {
++    return fail(label + ": expected an enum identifier string");
++  }
++  return enum_from_string(C, ptr, prop, v.str, r_value);
 +}
 +
 +Handle *handle_arg(const BaRnaValue &v, StructRNA *want, const std::string &what)
@@ -14099,15 +14214,8 @@ index 00000000..b8c9f0b0
 +        RNA_property_string_set(ptr, prop, v.str);
 +        break;
 +      case PROP_ENUM: {
-+        if (v.tag == BA_RNA_ARRAY && v.len == 0 && (RNA_property_flag(prop) & PROP_ENUM_FLAG)) {
-+          RNA_property_enum_set(ptr, prop, 0);
-+          break;
-+        }
-+        if (!ELEM(v.tag, BA_RNA_STRING, BA_RNA_FLAGS)) {
-+          return fail(label + ": expected an enum identifier string");
-+        }
 +        int value = 0;
-+        if (!enum_from_string(C, ptr, prop, v.str, &value)) {
++        if (!enum_from_value(C, ptr, prop, v, label, &value)) {
 +          return false;
 +        }
 +        RNA_property_enum_set(ptr, prop, value);
@@ -14264,11 +14372,8 @@ index 00000000..b8c9f0b0
 +      }
 +      return true;
 +    case PROP_ENUM: {
-+      if (!ELEM(v.tag, BA_RNA_STRING, BA_RNA_FLAGS)) {
-+        return fail(label + ": expected an enum identifier string");
-+      }
 +      int value = 0;
-+      if (!enum_from_string(C, self, parm, v.str, &value)) {
++      if (!enum_from_value(C, self, parm, v, label, &value)) {
 +        return false;
 +      }
 +      *static_cast<int *>(data) = value;
