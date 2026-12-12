@@ -45,6 +45,7 @@ pub const KEYS: &[&str] = &[
     "gpu_priority",
     "script_max_source_bytes",
     "script_module_paths",
+    "tasks",
 ];
 
 /// Environment variable -> config key overrides, applied on top of the file.
@@ -66,6 +67,7 @@ pub const ENV_KEYS: &[(&str, &str)] = &[
     ),
     ("BAKU_SCRIPT_MAX_SOURCE_BYTES", "script_max_source_bytes"),
     ("BAKU_SCRIPT_MODULE_PATHS", "script_module_paths"),
+    ("BAKU_TASKS", "tasks"),
 ];
 
 /// Upper bound for config.shader_cache_size (64 GiB).
@@ -228,7 +230,7 @@ fn parse_env_value(key: &str, raw: &str) -> Option<Value> {
         | "gpu_min_free_mib"
         | "script_max_source_bytes" => raw.trim().parse::<u64>().ok().map(|n| json!(n)),
         "gpu" => ba_protocol::GpuMode::parse(raw).map(ba_protocol::GpuMode::to_json),
-        "gpu_slots_for_cpu_renders" => match raw.trim().to_ascii_lowercase().as_str() {
+        "gpu_slots_for_cpu_renders" | "tasks" => match raw.trim().to_ascii_lowercase().as_str() {
             "1" | "true" | "yes" | "on" => Some(json!(true)),
             "0" | "false" | "no" | "off" => Some(json!(false)),
             _ => None,
@@ -340,6 +342,7 @@ pub fn apply_update(cfg: &mut BaConfig, key: &str, value: &Value) -> Result<(), 
             }
         }
         "gpu_slots_for_cpu_renders" => cfg.gpu_slots_for_cpu_renders = as_boolean(key, value)?,
+        "tasks" => cfg.tasks = as_boolean(key, value)?,
         "gpu_priority" => {
             let map = value.as_object().ok_or_else(|| {
                 invalid(

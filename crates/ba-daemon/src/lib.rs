@@ -296,6 +296,22 @@ pub fn serve_session_with(mut opts: ServerOptions) -> Result<(), String> {
 
     let queue = Arc::new(JobQueue::new(opts.max_jobs_retained));
     let session_id = opts.session_id.clone();
+    // The task system's wake rule "a job I named ended" (config `tasks`, read as it is then).
+    let (tasks_root, tasks_session) = (opts.runtime_root.clone(), session_id.clone());
+    queue.on_end(Box::new(move |job_id, state| {
+        if config::live_config().is_none_or(|(_, config)| config.tasks)
+            && let Err(error) = ba_supervisor::tasks::Store::new(&tasks_root).job_ended(
+                &tasks_session,
+                job_id,
+                state,
+            )
+        {
+            eprintln!(
+                "ba-daemon: warning: job {job_id} ended unrecorded: {}",
+                error.message
+            );
+        }
+    }));
     let shared = Arc::new(Shared::new(
         session_id.clone(),
         queue.clone(),

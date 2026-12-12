@@ -167,7 +167,12 @@ pub struct JobQueue {
     inner: Mutex<Inner>,
     changed: Condvar,
     cap: usize,
+    /// Called with (job id, final state) once a job ends, outside the lock ([`JobQueue::on_end`]).
+    on_end: std::sync::OnceLock<EndHook>,
 }
+
+/// What [`JobQueue::on_end`] calls when a job ends.
+pub type EndHook = Box<dyn Fn(&str, &str) + Send + Sync>;
 
 fn now_secs() -> f64 {
     SystemTime::now()
@@ -199,6 +204,7 @@ impl JobQueue {
                 subscribers: Vec::new(),
             }),
             changed: Condvar::new(),
+            on_end: std::sync::OnceLock::new(),
             cap: cap.max(8),
         }
     }
@@ -407,7 +413,22 @@ impl JobQueue {
         }
         drop(g);
         self.changed.notify_all();
+        if info.was_queued {
+            self.ended(job_id, "cancelled");
+        }
         Ok((view, info))
+    }
+
+    /// Call `hook` with (job id, final state) whenever a job ends: the task system's "job ended"
+    /// event. Set once, at daemon start.
+    pub fn on_end(&self, hook: EndHook) {
+        let _ = self.on_end.set(hook);
+    }
+
+    fn ended(&self, job_id: &str, state: &str) {
+        if let Some(hook) = self.on_end.get() {
+            hook(job_id, state);
+        }
     }
 
     /// Apply the actor's terminal outcome.
@@ -465,6 +486,7 @@ impl JobQueue {
         self.trim(&mut g);
         drop(g);
         self.changed.notify_all();
+        self.ended(job_id, stage);
     }
 
     pub fn status(&self, job_id: &str) -> Result<Value, CommandError> {
