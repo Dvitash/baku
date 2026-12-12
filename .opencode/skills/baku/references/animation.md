@@ -20,7 +20,7 @@ fc.update();                                // recalculates handles once, at the
 
 ## Keyed render settings
 
-Keys on `C.scene.render.*` (motion blur shutter, resolution) reach a render only after `C.scene.frame_set(N)`, as in stock Blender. Before each still: `C.scene.frame_set(N); await ba.render.frame({path})`. `render.sequence` sets each frame itself.
+For a keyed `C.scene.render.motion_blur_shutter`, use `C.scene.frame_set(N); await ba.render.frame({path})` for each frame. Both `render.frame({frame: N})` alone and `render.sequence` use the last evaluated shutter. If it changes between shots, set the first frame of each shot and render that range separately.
 
 ## Per-frame shader values
 

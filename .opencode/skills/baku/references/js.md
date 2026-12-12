@@ -18,7 +18,7 @@ Everything not listed here is spelled as in bpy: `coll['name']`, `coll[0]`, `ob[
 | `bpy.path.abspath('//tex.png')` | the same; `relpath`, `basename`, `ensure_ext`, `clean_name` too |
 | `world_to_camera_view` | `import { world_to_camera_view } from 'bpy_extras.object_utils'` |
 
-- **Identity:** the same data is the same JS object (`ob === D.objects.get(ob.name)`). Compare `.name` across a reload.
+- **Identity:** lookups of the same object agree (`ob === D.objects.get(ob.name)`). Compare `.name` across a reload.
 - **Typos fail:** `ob.locaton = v` is refused because it is near a property name; `ob['locaton'] = v` sets an ID property, as in bpy.
 - **ID properties:** a new property set to a whole number (`2` or `2.0`, the same number in JS) is an INT; an existing FLOAT stays FLOAT. Create a float property with a non-integer value first. `ctrl['k'] = v` tags the owner for drivers.
 - **Bulk data:** `foreach_get`/`foreach_set` take typed or plain arrays (vertices, UVs, shape keys, `Image.pixels`, `keyframe_points`). `bulk.mesh_upload`, `bulk.vertex_groups` and `bulk.vertex_group_weights` take typed arrays; `ba describe bulk.<name>` gives their shapes.
@@ -27,9 +27,9 @@ Everything not listed here is spelled as in bpy: `coll['name']`, `coll[0]`, `ob[
 
 ## Blender 5.3
 
-- Address sockets by name, never by index. 5.x renamed `Subsurface Weight`, `Specular IOR Level`, `Emission Color` and `Emission Strength` (default 0).
+- Address sockets by name, never by index. Use `Subsurface Weight`, `Specular IOR Level`, `Emission Color` and `Emission Strength` (default 0).
 - A polymorphic node repeats socket names: set `mix.data_type = 'RGBA'`, then `mix.inputs.get('A')`, `.get('B')` and `outputs.get('Result')` give the enabled sockets.
-- Writing to a linked socket is refused (`RNA_LINKED`): remove the link first (`nt.links.remove(link)`).
+- Writing to a linked socket is refused: remove the link first (`nt.links.remove(link)`).
 - Drivers: expressions up to 255 bytes, simple ones only (no Python); `drivers.new` makes an AVERAGE driver that ignores its expression until `driver.type = 'SCRIPTED'`.
 - Geometry Nodes modifier inputs: `mod.properties.inputs[sock.identifier].value`; `mod['Socket_2']` is gone.
 - The compositor is a node group on the scene; there is no `scene.node_tree`:
