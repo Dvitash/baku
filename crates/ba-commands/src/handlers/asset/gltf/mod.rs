@@ -14,7 +14,7 @@ mod mesh;
 mod meshopt;
 mod morph;
 mod ordered;
-mod rna;
+use super::scene::rna;
 mod skin;
 mod texture;
 mod variants;
@@ -77,17 +77,7 @@ fn local(ob: R, parent: Option<R>) -> Result<Mat4> {
         * correction(ob)?)
 }
 
-// Both static nodes and sampled channels need the same sign convention
-// for mirrored objects, and zero scales must not produce NaN quaternions.
-fn decompose(m: Mat4) -> (Vec3, Quat, Vec3) {
-    let (scale, rotation, translation) = m.to_scale_rotation_translation();
-    let rotation = if rotation.is_finite() {
-        rotation.normalize()
-    } else {
-        Quat::IDENTITY
-    };
-    (translation, rotation, scale)
-}
+use super::scene::decompose;
 
 fn trs(node: &mut Value, m: Mat4) {
     let (translation, rotation, scale) = decompose(m);
@@ -103,34 +93,14 @@ fn trs(node: &mut Value, m: Mat4) {
     }
 }
 
-// A call from script.run shares the program's RNA handles. Starting a second
-// table here would invalidate every object the caller still holds.
-struct Handles(bool);
-impl Drop for Handles {
-    fn drop(&mut self) {
-        if self.0 {
-            blender_sys::rna::end();
-        }
-    }
-}
-
 pub(super) fn export(
     engine: &BlenderEngine,
     request: &ExportRequest,
     settings: &Value,
 ) -> Result<Value> {
-    let own = !crate::handlers::script::rna_active();
-    if own {
-        blender_sys::rna::begin().map_err(|e| e.message)?;
-    }
-    let _handles = Handles(own);
-    let scene = R::context()?.ptr("scene")?;
-    let frame = scene.int("frame_current")?;
-    let subframe = scene.num("frame_subframe")?;
-    engine.scene_set_frame(0).map_err(|e| e.message)?;
-    let gathered = gather(engine, scene, request, settings);
-    scene.frame_set(frame, subframe)?;
-    let (mut doc, names) = gathered?;
+    let (mut doc, names) = super::scene::with_scene_handles(engine, Some(0), |scene| {
+        gather(engine, scene, request, settings)
+    })?;
     let warnings = std::mem::take(&mut doc.warnings);
     let bytes = doc.write(
         Path::new(&request.path),

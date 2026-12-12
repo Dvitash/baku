@@ -5,7 +5,8 @@ mod input;
 mod materials;
 mod motion;
 mod pointers;
-use super::{AXIS, Handles, R, Result, rna::Arg};
+use super::{AXIS, R, Result, rna::Arg};
+use crate::handlers::asset::scene::Handles;
 use blender_sys::BlenderEngine;
 use glam::{Mat4, Quat, Vec3};
 use input::Input;
@@ -226,11 +227,7 @@ pub(crate) fn load(engine: &BlenderEngine, path: &Path, options: &Value) -> Resu
     let root = &input.root;
     let nodes = items(&root["nodes"]);
     let parents = parents(nodes)?;
-    let own = !crate::handlers::script::rna_active();
-    if own {
-        blender_sys::rna::begin().map_err(|e| e.message)?;
-    }
-    let _guard = Handles(own);
+    let _guard = Handles::acquire()?;
     let ctx = R::context()?;
     let scene = ctx.ptr("scene")?;
     let frame = scene.int("frame_current")?;

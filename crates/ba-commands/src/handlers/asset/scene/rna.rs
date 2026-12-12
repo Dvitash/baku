@@ -421,7 +421,7 @@ fn kind(tag: i32) -> &'static str {
 /// Typed inputs for RNA constructors, edits and bulk uploads. No borrowed
 /// pointers from the shim are held across a second call.
 #[derive(Clone, Copy)]
-pub(super) enum Arg<'a> {
+pub(crate) enum Arg<'a> {
     Str(&'a str),
     Num(f64),
     Ptr(R),

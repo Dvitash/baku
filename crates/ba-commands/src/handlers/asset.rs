@@ -1,10 +1,13 @@
 //! Exchange-format export ("asset.export"): geometry for another tool. .blend data comes in
 //! through asset_library.rs (asset.load) and a .blend is written by session.save.
 //!
-//! glTF and GLB are written in Rust. Other formats go through Blender operators via
-//! ba_asset_io_json, with their specific option names mapped by exporter_options.
+//! glTF, GLB and FBX are written in Rust over shared scene extraction. Other formats
+//! go through Blender operators via ba_asset_io_json, with their specific option names
+//! mapped by exporter_options.
 
+mod fbx;
 mod gltf;
+mod scene;
 
 use crate::handlers::session::map_shim_err;
 use crate::{CommandContext, HandlerRegistry};
@@ -169,13 +172,7 @@ fn exporter_options(
             }
         }
         AssetFormat::Glb | AssetFormat::Gltf => unreachable!("native glTF export"),
-        AssetFormat::Fbx => {
-            set("use_selection", json!(selection));
-            set("use_mesh_modifiers", json!(request.apply_modifiers));
-            if let Some(animate) = animate {
-                set("bake_anim", json!(animate));
-            }
-        }
+        AssetFormat::Fbx => unreachable!("native FBX export"),
     }
     Ok(options)
 }
@@ -380,7 +377,7 @@ fn export_asset_via_blender(
         "objects": request.objects,
         "options": options,
     });
-    // Exporters without explicit frames (FBX, USD) export the scene range.
+    // Exporters without explicit frames (USD) export the scene range.
     let raw = match request.frame_range {
         Some((start, end)) => super::bake::with_scene_range(engine, start, end, || {
             engine.asset_io_json("export", &payload.to_string())
@@ -506,6 +503,9 @@ pub fn handle_export(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Val
         .map_err(|e| {
             CommandError::new(ErrorCode::BlenderError, format!("glTF export failed: {e}"))
         })?,
+        AssetFormat::Fbx => fbx::export(ctx.engine, &request).map_err(|e| {
+            CommandError::new(ErrorCode::BlenderError, format!("FBX export failed: {e}"))
+        })?,
         _ => export_asset_via_blender(ctx.engine, &request)?,
     };
     if let Some(obj) = result.as_object_mut() {
@@ -624,13 +624,6 @@ mod tests {
 
     #[test]
     fn generic_parameters_map_to_each_exporters_options() {
-        let mut fbx = request(AssetFormat::Fbx);
-        fbx.selected_only = true;
-        fbx.export_animations = Some(false);
-        assert_eq!(
-            options(&fbx),
-            json!({"use_selection": true, "use_mesh_modifiers": true, "bake_anim": false})
-        );
         // Omitted export_animations keeps the exporter's default.
         assert_eq!(
             options(&request(AssetFormat::Usd)),

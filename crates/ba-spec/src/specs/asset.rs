@@ -334,7 +334,7 @@ pub fn specs() -> Vec<CommandSpec> {
                     "apply_modifiers": {
                         "type": "boolean",
                         "default": true,
-                        "description": "Write modifier results instead of the base meshes, for GLTF, FBX, OBJ and STL. Set false to keep glTF shape keys; USD and Alembic always write them and reject false."
+                        "description": "Write modifier results instead of the base meshes, for GLTF, FBX, OBJ and STL. Set false to keep glTF and FBX shape keys; USD and Alembic always write them and reject false."
                     },
                     "export_animations": {
                         "type": "boolean",

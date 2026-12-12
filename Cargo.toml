@@ -4,6 +4,7 @@ members = [
     "crates/ba-bl-ops",
     "crates/ba-fluid",
     "crates/blender-sys",
+    "crates/ufbx-write",
     "crates/ba-protocol",
     "crates/ba-spec",
     "crates/ba-imaging",
