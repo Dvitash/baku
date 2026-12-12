@@ -25,17 +25,27 @@ const MAX_STEPS: usize = 256;
 pub(super) fn write(doc: &mut Doc, ob: R, node: usize, scene: R) -> Result<()> {
     match ob.string("type")?.as_str() {
         "CAMERA" => {
-            let Some(camera) = camera(doc, &ob.ptr("data")?, scene)? else {
+            let Some(mut camera) = camera(doc, &ob.ptr("data")?, scene)? else {
                 return Ok(());
             };
+            if doc.opt("export_extras", false)
+                && let Some(extras) = super::extras::extras(doc, ob.ptr("data")?)?
+            {
+                camera["extras"] = extras;
+            }
             let index = doc.push("cameras", camera);
             doc.root["nodes"][node]["camera"] = json!(index);
             Ok(())
         }
         "LIGHT" => {
-            let Some(light) = light(doc, &ob.ptr("data")?, scene)? else {
+            let Some(mut light) = light(doc, &ob.ptr("data")?, scene)? else {
                 return Ok(());
             };
+            if doc.opt("export_extras", false)
+                && let Some(extras) = super::extras::extras(doc, ob.ptr("data")?)?
+            {
+                light["extras"] = extras;
+            }
             let index = push_light(doc, light)?;
             doc.root["nodes"][node]["extensions"]["KHR_lights_punctual"] = json!({"light":index});
             Ok(())

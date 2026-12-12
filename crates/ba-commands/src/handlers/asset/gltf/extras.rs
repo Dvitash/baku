@@ -20,14 +20,17 @@ const BLACK_LIST: [&str; 4] = [
 /// `generate_extras`: the ID properties of `ob` as a JSON object, or `None` when nothing is left.
 pub(super) fn extras(doc: &mut Doc, ob: R) -> Result<Option<Value>> {
     let mut extras = Map::new();
-    gather(doc, ob, &mut extras)?;
+    gather(doc, ob, &mut extras, 0)?;
     if let Ok(system) = ob.call("bl_system_properties_get", &[]) {
-        gather(doc, system, &mut extras)?;
+        gather(doc, system, &mut extras, 0)?;
     }
     Ok((!extras.is_empty()).then_some(Value::Object(extras)))
 }
 
-fn gather(doc: &mut Doc, ob: R, extras: &mut Map<String, Value>) -> Result<()> {
+fn gather(doc: &mut Doc, ob: R, extras: &mut Map<String, Value>, depth: usize) -> Result<()> {
+    if depth > 16 {
+        return Err("custom-property nesting exceeds 16 groups".into());
+    }
     let keys = rna::idprop_keys(ob.0).map_err(|e| e.message)?;
     let keys: Vec<String> =
         serde_json::from_str(&keys).map_err(|e| format!("malformed ID property names: {e}"))?;
@@ -41,11 +44,21 @@ fn gather(doc: &mut Doc, ob: R, extras: &mut Map<String, Value>) -> Result<()> {
                     extras.insert(key, value);
                 }
             }
-            Err(error) => doc.warnings.push(format!(
-                "{}: skipped extras '{key}': {}",
-                ob.string("name").unwrap_or_else(|_| "?".into()),
-                error.message
-            )),
+            Err(error) => {
+                if let Ok(v) = rna::path_resolve(ob.0, &format!("[{}]", json!(key)), true)
+                    && v.tag == rna::HANDLE
+                {
+                    let mut group = Map::new();
+                    gather(doc, R(v.num), &mut group, depth + 1)?;
+                    extras.insert(key, Value::Object(group));
+                    continue;
+                }
+                doc.warnings.push(format!(
+                    "{}: skipped extras '{key}': {}",
+                    ob.string("name").unwrap_or_else(|_| "?".into()),
+                    error.message
+                ));
+            }
         }
     }
     Ok(())

@@ -26,6 +26,7 @@ const IMAGE_EXTENSIONS: [&str; 6] = ["png", "jpg", "jpeg", "webp", "ktx2", "tif"
 
 /// A glTF 2.0 document under construction.
 pub struct Doc {
+    pub tile: Option<i32>,
     pub uv_names: Vec<String>,
     pub active_uv: usize,
     pub meshes: HashMap<(u64, Vec<u64>), usize>,
@@ -59,6 +60,7 @@ impl Doc {
     }
     pub fn new() -> Self {
         Self {
+            tile: None,
             uv_names: vec![],
             active_uv: 0,
             settings: json!({}),
@@ -280,6 +282,22 @@ impl Doc {
         Ok(index)
     }
 
+    pub fn joint_indices(&mut self, values: &[u16]) -> Result<usize> {
+        if values.iter().any(|&i| i > 255) {
+            return self.joints(values);
+        }
+        align4(&mut self.bin);
+        let offset = self.bin.len();
+        self.bin.extend(values.iter().map(|&v| v as u8));
+        let view = append_view(
+            &mut self.root,
+            offset,
+            values.len(),
+            Some(TARGET_ARRAY_BUFFER),
+        )?;
+        self.accessor(view, 5121, values.len() / 4, "VEC4", None)
+    }
+
     /// Pack four joint indices per vertex as an unsigned-short `VEC4`.
     pub fn joints(&mut self, values: &[u16]) -> Result<usize> {
         if values.is_empty() {
@@ -393,8 +411,67 @@ impl Doc {
         Ok(())
     }
 
+    fn ktx(&mut self) -> Result<()> {
+        let exclusive = self.setting("export_image_format", "AUTO") == "KTX2";
+        if !exclusive
+            && (!self.opt("export_image_add_compressed_images", false)
+                || self.setting("export_compressed_images_type", "WEBP") != "KTX2")
+        {
+            return Ok(());
+        }
+        let level = if self.opt("export_use_ktx_compression", false) {
+            self.setting("export_ktx_zstd_level", "1")
+                .parse()
+                .unwrap_or(1)
+        } else {
+            0
+        };
+        let quality = self
+            .setting("export_image_quality", "75")
+            .parse()
+            .unwrap_or(75);
+        let mut ids = self
+            .images
+            .iter()
+            .map(|(key, &id)| (id, key.clone()))
+            .collect::<Vec<_>>();
+        ids.sort_by_key(|e| e.0);
+        let mut compressed = HashMap::new();
+        for (id, key) in ids {
+            let data =
+                key.contains("Non-Color") || key.contains("|normal|") || key.contains("|orm|");
+            let bytes = super::ktx::encode(&self.image_data[&id].1, data, quality, level)?;
+            let new = if exclusive {
+                self.image_data.insert(id, ("image/ktx2".into(), bytes));
+                self.root["images"][id]["mimeType"] = json!("image/ktx2");
+                id
+            } else {
+                self.image(&format!("{key}|ktx2"), "image/ktx2", bytes)?
+            };
+            compressed.insert(id, new);
+        }
+        if let Some(textures) = self.root.get_mut("textures").and_then(Value::as_array_mut) {
+            for texture in textures {
+                let Some(src) = texture["source"].as_u64() else {
+                    continue;
+                };
+                texture["extensions"]["KHR_texture_basisu"]["source"] =
+                    json!(compressed[&(src as usize)]);
+                if exclusive {
+                    texture.as_object_mut().unwrap().remove("source");
+                }
+            }
+            self.extension("KHR_texture_basisu");
+            if exclusive {
+                self.push("extensionsRequired", json!("KHR_texture_basisu"));
+            }
+        }
+        Ok(())
+    }
+
     pub fn write(mut self, path: &Path, glb: bool, compression: Compression) -> Result<u64> {
         self.webp()?;
+        self.ktx()?;
         let khr = !glb
             && self.setting("export_meshopt_extension", "EXT_meshopt_compression")
                 == "KHR_meshopt_compression";

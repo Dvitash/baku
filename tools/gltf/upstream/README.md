@@ -17,14 +17,19 @@ export BA_GLTF_UPSTREAM_OUT=/absolute/path/to/new-results-dir
 cargo test -p ba-commands --features script --test gltf upstream_gltf -- --ignored --nocapture
 ```
 
-`blender` on the suite PATH adds `hook.py` before the upstream scripts. It
-intercepts only `bpy.ops.export_scene.gltf`. The original scripts still select
-the inputs, remember scene options, run imports, supply keyword arguments and
-perform all comparisons. Native exports open the source blend directly, or a
-temporary copy of the scene imported by Blender for roundtrips. The latter
-includes a save/reopen boundary. No stock exporter is used to produce results.
-The three Blender import tests and two Khronos validator smoke tests are
-controls; they don't exercise Baku's writer.
+`blender` on the suite PATH adds `hook.py` before the upstream scripts.
+Both `bpy.ops.import_scene.gltf` and `bpy.ops.export_scene.gltf` call the Rust
+implementation in the test binary. Blender still orchestrates scene setup,
+options, references and assertions. The two processes exchange scenes by
+saving and reopening temporary .blend files. The three import references
+inspect the actual native import, and roundtrips exercise both ports. Only the
+two Khronos validator smoke tests are controls.
+
+To compare in-process import latency (in milliseconds) on all three original
+import fixtures, run `python3 tools/gltf/upstream/bench.py` in the same
+environment. The direct Python operator in the test executable is used only
+as a timing oracle. The benchmark reloads the original empty scene before
+every call, alternates execution order and drops the first pair.
 
 The runner fails on any mismatch or incomplete inventory. See `mocha.json`,
 the Blender HTML diffs and the three logs in the results directory. Do not

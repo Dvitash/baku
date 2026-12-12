@@ -193,6 +193,9 @@ function scene({ doc, accessors, views }) {
 
 async function main() {
   await meshopt.ready;
+  for(const file of fs.readdirSync(dir).filter(f=>f.endsWith(".roundtrip.glb"))){
+    await load(file);
+  }
   const draco = await require("draco3d").createDecoderModule({});
   const files = fs.readdirSync(dir).filter((f) => /\.native\.gl(tf|b)$/.test(f));
   assert(files.length > 0, "no glTF pairs");

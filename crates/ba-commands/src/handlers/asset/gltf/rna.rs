@@ -417,3 +417,97 @@ fn kind(tag: i32) -> &'static str {
         _ => "an unknown value",
     }
 }
+
+/// Typed inputs for RNA constructors, edits and bulk uploads. No borrowed
+/// pointers from the shim are held across a second call.
+#[derive(Clone, Copy)]
+pub(super) enum Arg<'a> {
+    Str(&'a str),
+    Num(f64),
+    Ptr(R),
+    Array(&'a [f32]),
+    Bool(bool),
+    Null,
+    Skip,
+}
+
+fn arguments<T>(args: &[Arg], call: impl FnOnce(&[Value]) -> Result<T>) -> Result<T> {
+    let mut strings = Vec::new();
+    let mut arrays = Vec::<Vec<f64>>::new();
+    let mut raw = Vec::with_capacity(args.len());
+    for &arg in args {
+        raw.push(match arg {
+            Arg::Str(text) => {
+                strings.push(std::ffi::CString::new(text).map_err(|_| "NUL in glTF string")?);
+                Value::text_of(rna::STRING, strings.last().unwrap())
+            }
+            Arg::Array(values) => {
+                if values.len() > i32::MAX as usize {
+                    return Err("RNA array too large".into());
+                }
+                arrays.push(values.iter().map(|&v| f64::from(v)).collect());
+                Value::array_of(arrays.last().unwrap())
+            }
+            Arg::Num(n) => Value::number(rna::NUMBER, n),
+            Arg::Ptr(handle) => Value::number(rna::HANDLE, handle.0),
+            Arg::Bool(b) => Value::number(rna::BOOL, if b { 1. } else { 0. }),
+            Arg::Null => Value::default(),
+            Arg::Skip => Value::number(rna::UNSET, 0.),
+        });
+    }
+    call(&raw)
+}
+
+impl R {
+    pub fn make(self, name: &str, args: &[Arg]) -> Result<Self> {
+        arguments(args, |raw| Self::pointer(name, self.run(name, raw)?))
+    }
+    pub fn exec(self, name: &str, args: &[Arg]) -> Result<()> {
+        arguments(args, |raw| self.run(name, raw).map(|_| ()))
+    }
+    pub fn write(self, key: &str, arg: Arg) -> Result<()> {
+        let (ty, id) = self.prop(key)?;
+        arguments(&[arg], |raw| {
+            rna::set(self.0, id, -1, &raw[0])
+                .map_err(|e| format!("{}.{key}: {}", ty.name, e.message))
+        })
+    }
+    pub fn set_pixels(self, data: &[f32]) -> Result<()> {
+        let (_, prop) = self.prop("pixels")?;
+        let len = rna::prop_len(self.0, prop).map_err(shim)?;
+        if data.len() != len as usize {
+            return Err("wrong pixel buffer size".into());
+        }
+        let mut buf = data.to_vec();
+        rna::prop_foreach(self.0, prop, true, raw_bytes(&mut buf), RAW_FLOAT, len).map_err(shim)
+    }
+    pub fn put(self, name: &str, data: &mut [f32]) -> Result<()> {
+        let count = u32::try_from(data.len()).map_err(|_| "RNA float data too large")?;
+        if count == 0 {
+            return Ok(());
+        }
+        rna::foreach(self.0, name, true, raw_bytes(data), RAW_FLOAT, count)
+            .map_err(|e| format!("foreach_set {name}: {}", e.message))
+    }
+    pub fn put_ints(self, name: &str, data: &mut [i32]) -> Result<()> {
+        let count = u32::try_from(data.len()).map_err(|_| "RNA integer data too large")?;
+        if count == 0 {
+            return Ok(());
+        }
+        rna::foreach(self.0, name, true, raw_bytes(data), RAW_INT, count)
+            .map_err(|e| format!("foreach_set {name}: {}", e.message))
+    }
+}
+
+// SAFETY: use only for initialized, padding-free i32/f32 buffers. Their
+// storage remains exclusively borrowed for the duration of foreach_set.
+fn raw_bytes<T: bytemuck::Pod>(data: &mut [T]) -> &mut [u8] {
+    bytemuck::cast_slice_mut(data)
+}
+impl R {
+    pub fn custom(self, key: &str, value: Arg) -> Result<()> {
+        arguments(&[value], |raw| {
+            rna::idprop_set(self.0, key, &raw[0]).map_err(shim)
+        })
+    }
+}

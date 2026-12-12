@@ -435,6 +435,14 @@ fn primitive(
             let start = if a.point { v } else { c } * a.width;
             data.extend_from_slice(&a.data[start..start + a.width]);
         }
+        if let Some(tile) = doc.tile
+            && a.name == format!("TEXCOORD_{}", doc.active_uv)
+        {
+            for uv in data.as_chunks_mut::<2>().0 {
+                uv[0] -= ((tile - 1001) % 10) as f32;
+                uv[1] += ((tile - 1001) / 10) as f32;
+            }
+        }
         let mut width = a.width;
         if a.name == "COLOR_0" && width == 4 && data.as_chunks::<4>().0.iter().all(|v| v[3] == 1.) {
             data = data
@@ -478,7 +486,7 @@ fn primitive(
                     weights.push(w);
                 }
             }
-            primitive["attributes"][format!("JOINTS_{set}")] = json!(doc.joints(&joints)?);
+            primitive["attributes"][format!("JOINTS_{set}")] = json!(doc.joint_indices(&joints)?);
             primitive["attributes"][format!("WEIGHTS_{set}")] =
                 json!(doc.floats("VEC4", &weights, false, true)?);
         }
@@ -601,16 +609,52 @@ pub(super) fn write(
     }
     let materials = tris.ints("material_index", 1)?;
     let mode = doc.setting("export_materials", "EXPORT");
-    let mut groups = BTreeMap::<i64, Vec<usize>>::new();
+    let mut tiled = Vec::new();
+    for slot in slots.items()? {
+        if let Some(mat) = slot.opt("material")?
+            && let Some(tree) = mat.opt("node_tree")?
+        {
+            tiled.push(tree.ptr("nodes")?.items()?.iter().any(|node| {
+                node.opt("image")
+                    .ok()
+                    .flatten()
+                    .is_some_and(|image| image.string("source").as_deref() == Ok("TILED"))
+            }));
+        } else {
+            tiled.push(false);
+        }
+    }
+    let uv = attrs
+        .iter()
+        .find(|a| a.name == format!("TEXCOORD_{}", doc.active_uv));
+    let mut groups = BTreeMap::<(i64, Option<i32>), Vec<usize>>::new();
     for (tri, slot) in corners.as_chunks::<3>().0.iter().zip(materials) {
         let slot = if mode == "NONE" { -1 } else { slot as i64 };
+        let tile = if tiled.get(slot as usize) == Some(&true)
+            && let Some(uv) = uv
+        {
+            // A corner on a tile boundary belongs to the face's tile.
+            let u = tri.iter().map(|&c| uv.data[2 * c as usize]).sum::<f32>() / 3.;
+            let v = tri
+                .iter()
+                .map(|&c| 1. - uv.data[2 * c as usize + 1])
+                .sum::<f32>()
+                / 3.;
+            if !(0.0..10.).contains(&u) || !(0.0..100.).contains(&v) {
+                return Err("UV outside UDIM range".into());
+            }
+            Some(1001 + (u.floor() as i32) + 10 * (v.floor() as i32))
+        } else {
+            None
+        };
         groups
-            .entry(slot)
+            .entry((slot, tile))
             .or_default()
             .extend(tri.iter().map(|&c| c as usize));
     }
-    let mut primitives = Vec::new();
-    for (slot, corner_ids) in groups {
+    let mut primitives = vec![];
+    for ((slot, tile), corner_ids) in groups {
+        doc.tile = tile;
         if corner_ids.is_empty() {
             continue;
         }
@@ -640,16 +684,19 @@ pub(super) fn write(
             attrs[i].data = data;
         }
         if mode != "NONE" && mode != "PLACEHOLDER" {
-            let mat = if slot >= 0 && (slot as usize) < slots.len()? {
-                slots.at(slot as usize)?.opt("material")?
-            } else {
-                let mats = mesh.ptr("materials")?;
-                if slot >= 0 && (slot as usize) < mats.len()? {
-                    mats.at(slot as usize).ok()
+            super::variants::export(doc, ob.ptr("data")?, slot as usize, &mut prim)?;
+            let mat =
+                if slot >= 0 && (slot as usize) < slots.len()? && !doc.opt("export_gn_mesh", false)
+                {
+                    slots.at(slot as usize)?.opt("material")?
                 } else {
-                    None
-                }
-            };
+                    let mats = mesh.ptr("materials")?;
+                    if slot >= 0 && (slot as usize) < mats.len()? {
+                        mats.at(slot as usize).ok()
+                    } else {
+                        None
+                    }
+                };
             if let Some(mat) = mat {
                 prim["material"] = json!(material::write(doc, mat)?);
             }
@@ -678,6 +725,7 @@ pub(super) fn write(
         }
         primitives.push(prim);
     }
+    doc.tile = None;
     let edges = mesh.ptr("edges")?;
     let edge_verts = if doc.opt("use_mesh_edges", false) || doc.opt("use_mesh_vertices", false) {
         edges.ints("vertices", 2)?
@@ -774,7 +822,10 @@ pub(super) fn pointcloud(doc: &mut Doc, data: R) -> Result<Option<usize>> {
         return Ok(None);
     }
     attrs["POSITION"] = json!(doc.floats("VEC3", &points, true, true)?);
-    if let Some(radius) = layers.named("radius")? {
+    if let Some(radius) = layers
+        .named("radius")?
+        .or(layers.named("baku_point_radius")?)
+    {
         attrs["_RADIUS"] = json!(doc.floats(
             "SCALAR",
             &radius.ptr("data")?.floats("value", 1)?,

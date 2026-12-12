@@ -2,10 +2,13 @@
 //! document owns its buffers before temporary meshes or frame samples go away.
 mod animation;
 mod camera;
+mod components;
 mod doc;
 mod draco;
 mod extras;
+pub(super) mod import;
 mod instances;
+mod ktx;
 mod material;
 mod mesh;
 mod meshopt;
@@ -14,6 +17,7 @@ mod ordered;
 mod rna;
 mod skin;
 mod texture;
+mod variants;
 
 use super::{AssetFormat, Compression, ExportRequest};
 use blender_sys::BlenderEngine;
@@ -304,6 +308,8 @@ fn gather(
                     if let Some(index) = mesh::write(&mut doc, ob, mesh, weights.as_ref(), &keys)? {
                         doc.root["nodes"][node]["mesh"] = json!(index);
                         if let Some(w) = weights {
+                            let ibm = doc.floats("MAT4", &w.matrices, false, false)?;
+                            doc.root["skins"][w.skin]["inverseBindMatrices"] = json!(ibm);
                             doc.root["nodes"][node]["skin"] = json!(w.skin);
                             transform = Mat4::IDENTITY;
                         }
@@ -314,6 +320,13 @@ fn gather(
                     write(ob.ptr("data")?)?;
                 } else {
                     with_mesh(ob, &modifiers, request.apply_modifiers, write)?;
+                }
+                if doc.opt("export_gn_mesh", false)
+                    && modifiers
+                        .iter()
+                        .any(|m| m.string("type").as_deref() == Ok("NODES"))
+                {
+                    components::gather(&mut doc, ob, node)?;
                 }
                 if doc.opt("export_morph_animation", true) {
                     objects[i].morphs = keys.iter().map(|k| k.key).collect();
@@ -329,6 +342,15 @@ fn gather(
         }
         trs(&mut doc.root["nodes"][node], transform);
         attach(&mut doc, parent_node, node);
+    }
+    // Object children precede root bones in Blender's object hierarchy.
+    for arm in objects.iter().filter(|o| !o.joints.is_empty()) {
+        if let Some(children) = doc.root["nodes"][arm.node]
+            .get_mut("children")
+            .and_then(Value::as_array_mut)
+        {
+            children.sort_by_key(|id| arm.joints.iter().any(|b| *id == b.node));
+        }
     }
     if doc.opt("export_hierarchy_full_collections", false) {
         instances::collections(&mut doc, scene, &objects)?;

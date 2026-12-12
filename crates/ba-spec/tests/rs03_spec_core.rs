@@ -261,7 +261,7 @@ fn catalog_has_expected_core_commands() {
         ("job.", 4),
         ("camera.", 2),
         ("render.", 3),
-        ("asset.", 4),
+        ("asset.", 5),
         ("schema.", 2),
     ] {
         let count = names.iter().filter(|name| name.starts_with(prefix)).count();
@@ -646,13 +646,14 @@ fn mutating_and_image_flags_are_accurate() {
         ("bake.clear", true, false),
         ("asset.library", false, false),
         ("asset.load", true, false),
+        ("asset.import", true, false),
         ("asset.catalog", false, false),
         ("asset.export", false, false),
         ("schema.search", false, false),
         ("schema.describe", false, false),
         ("script.run", true, true),
     ];
-    assert_eq!(expectations.len(), 34);
+    assert_eq!(expectations.len(), 35);
     for (name, mutating, returns_image) in expectations {
         let spec = registry()
             .get(name)

@@ -562,8 +562,41 @@ pub fn export_gltf(engine: &BlenderEngine, options: &Value) -> Result<Value, Str
     gltf::export(engine, &request, options)
 }
 
+/// Import glTF 2.0 through the same native reader used by the Blender-style operator.
+pub fn handle_import(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Value, CommandError> {
+    let start = Instant::now();
+    let (_, path) = required_path(params)?;
+    if !matches!(
+        AssetFormat::from_path(&path),
+        Some(AssetFormat::Gltf | AssetFormat::Glb)
+    ) {
+        return Err(invalid(
+            "asset.import reads .glb and .gltf files",
+            "Use asset.load with datablocks for .blend libraries.",
+        ));
+    }
+    if !path.is_file() {
+        return Err(CommandError::new(
+            ErrorCode::NotFound,
+            format!("glTF file not found: {}", path.display()),
+        ));
+    }
+    let mut result = import_gltf(ctx.engine, &path, params).map_err(|message| {
+        CommandError::new(
+            ErrorCode::BlenderError,
+            format!("glTF import failed: {message}"),
+        )
+    })?;
+    result["elapsed_ms"] = json!(start.elapsed().as_secs_f64() * 1000.);
+    Ok(result)
+}
+
+pub fn import_gltf(engine: &BlenderEngine, path: &Path, options: &Value) -> Result<Value, String> {
+    gltf::import::load(engine, path, options)
+}
 pub fn register(reg: &mut HandlerRegistry) {
     reg.register("asset.export", handle_export);
+    reg.register("asset.import", handle_import);
 }
 
 #[cfg(test)]

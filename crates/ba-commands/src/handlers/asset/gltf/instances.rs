@@ -355,6 +355,17 @@ pub(super) fn postorder(doc: &mut Doc) -> Result<()> {
             continue;
         }
         stack.push((id, true));
+        // The skin's joint references are serialized before the mesh node.
+        if let Some(skin) = nodes[id]["skin"].as_u64() {
+            stack.extend(
+                doc.root["skins"][skin as usize]["joints"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .rev()
+                    .filter_map(|j| Some((j.as_u64()? as usize, false))),
+            );
+        }
         stack.extend(
             node_children(doc, id)
                 .into_iter()
@@ -404,6 +415,15 @@ pub(super) fn postorder(doc: &mut Doc) -> Result<()> {
     if let Some(animations) = doc.root.get_mut("animations").and_then(Value::as_array_mut) {
         for clip in animations {
             for channel in clip["channels"].as_array_mut().unwrap() {
+                if let Some(pointer) =
+                    channel.pointer_mut("/target/extensions/KHR_animation_pointer/pointer")
+                    && let Some(rest) = pointer.as_str().and_then(|p| p.strip_prefix("/nodes/"))
+                    && let Some((idx, tail)) = rest.split_once('/')
+                    && let Ok(idx) = idx.parse::<usize>()
+                    && let Some(id) = new.get(idx)
+                {
+                    *pointer = json!(format!("/nodes/{id}/{tail}"));
+                }
                 if let Some(n) = channel["target"].get_mut("node") {
                     replace(n);
                 }

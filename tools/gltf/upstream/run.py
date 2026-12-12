@@ -56,7 +56,7 @@ def main():
         print('FAIL', failure['fullTitle'])
 
     for kind, expected in [('export', 18), ('roundtrip', 10), ('import', 3)]:
-        # Import-only is an upstream control. It does not execute the writer.
+        # The import report inspects the scene created by Baku, not the stock importer.
         data = blender_tests / 'files' / 'io_tests' / 'gltf' / kind
         script = blender_tests / 'python' / f'io_gltf_{kind}_test.py'
         log = dest / f'{kind}.log'

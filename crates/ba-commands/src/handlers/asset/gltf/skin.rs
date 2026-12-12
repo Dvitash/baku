@@ -28,6 +28,7 @@ pub(super) struct Joint {
 /// A mesh's skin, with one joint set per mesh vertex (not per split loop vertex).
 pub(super) struct Weights {
     pub skin: usize,
+    pub matrices: Vec<f32>,
     pub influences: Vec<Vec<(u16, f32)>>,
     pub sets: usize,
 }
@@ -124,6 +125,12 @@ pub(super) fn skeleton(doc: &mut Doc, ob: R, node: usize) -> Result<Vec<Joint>> 
         };
         let mut value = json!({ "name": bone.name.as_str() });
         trs(&mut value, local);
+        if doc.opt("export_extras", false)
+            && let Some(pose) = pose_bones.named(&bone.name)?
+            && let Some(extras) = super::extras::extras(doc, pose)?
+        {
+            value["extras"] = extras;
+        }
         let joint_node = doc.push("nodes", value);
         let attach_to = match parent.and_then(|parent| placed[parent]) {
             Some(parent) => joints[parent].node,
@@ -232,16 +239,17 @@ pub(super) fn bind(doc: &mut Doc, ob: R, mesh: R, arm: &Object) -> Result<Weight
         m[11] = 0.;
         m[15] = 1.;
     }
-    let inverse_bind_matrices = doc.floats("MAT4", &matrices, false, false)?;
+
     let skin = doc.push(
         "skins",
         json!({
             "name": arm.name.as_str(),
             "joints": skin_joints,
-            "inverseBindMatrices": inverse_bind_matrices,
+
         }),
     );
     Ok(Weights {
+        matrices,
         skin,
         influences,
         sets,

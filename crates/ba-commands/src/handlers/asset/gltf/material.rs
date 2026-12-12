@@ -18,6 +18,11 @@ const MAX_DEPTH: usize = 16;
 /// Writes one material into the document, cached by material name.
 pub(super) fn write(doc: &mut Doc, mat: R) -> Result<usize> {
     let name = mat.string("name")?;
+    let name = if let Some(tile) = doc.tile {
+        format!("{name}.{tile}")
+    } else {
+        name
+    };
     let key = format!("{name}|{:?}|{}", doc.uv_names, doc.active_uv);
     if let Some(&index) = doc.materials.get(&key) {
         return Ok(index);
@@ -725,7 +730,7 @@ fn occlusion_texture(
         return Ok(());
     };
     let mut info = match metallic_roughness {
-        Some((used, info)) if used.0 == node.0 => info.clone(),
+        Some((used, info)) if used.0 == node.0 && doc.tile.is_none() => info.clone(),
         _ => texture::write(doc, node, "orm")?,
     };
     if !info.is_null() {

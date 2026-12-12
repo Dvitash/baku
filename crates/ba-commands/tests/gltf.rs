@@ -195,7 +195,53 @@ fn gltf_scenes() {
         engine
             .op_call_json("EXPORT_SCENE_OT_gltf", &options.to_string(), None)
             .unwrap();
-    } else {
+    }
+    // Decode each format through the public entry points, including the
+    // upstream codecs, then re-export to a fresh GLB for external validation.
+    for name in [
+        "hierarchy",
+        "bind",
+        "materials",
+        "texture",
+        "packed",
+        "modifier",
+        "morph",
+    ] {
+        for codec in ["native", "meshopt", "draco"] {
+            for ext in ["glb", "gltf"] {
+                engine.file_reset(320, 180, 4, 24).unwrap();
+                let source = dir.join(format!("{name}.{codec}.{ext}"));
+                let script = match codec {
+                    "meshopt" => "return (await ba.asset.load({path:params.path})).loaded_count;",
+                    "draco" => {
+                        "const status=await bpy.ops.import_scene.gltf({filepath:params.path});return status.includes('FINISHED')?C.scene.objects.length:0;"
+                    }
+                    _ => "return (await ba.asset.import({path:params.path})).loaded_count;",
+                };
+                let result =
+                    script::handle_run(&mut ctx, &json!({"code":script,"params":{"path":source}}))
+                        .unwrap_or_else(|e| panic!("{}: {e:?}", source.display()));
+                assert!(
+                    result["result"].as_u64().unwrap_or_default() > 0,
+                    "{result}"
+                );
+                let out = dir.join(format!("{name}.{codec}.{ext}.roundtrip.glb"));
+                asset::handle_export(&mut ctx, &json!({"path":out,"apply_modifiers":false}))
+                    .unwrap();
+                let bytes = std::fs::read(out).unwrap();
+                let len = u32::from_le_bytes(bytes[12..16].try_into().unwrap()) as usize;
+                let doc: Value = serde_json::from_slice(&bytes[20..20 + len]).unwrap();
+                assert!(doc["meshes"][0]["primitives"][0]["attributes"]["POSITION"].is_number());
+                if name == "bind" {
+                    assert!(doc["skins"].is_array());
+                }
+                if name == "morph" {
+                    assert!(doc["animations"].is_array());
+                }
+            }
+        }
+    }
+    if oracle.is_none() {
         std::fs::remove_dir_all(dir).unwrap();
     }
 }

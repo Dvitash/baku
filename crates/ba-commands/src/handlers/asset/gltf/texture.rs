@@ -109,7 +109,7 @@ fn info(doc: &mut Doc, node: R, source: usize) -> Result<Value> {
     let transform = transform(doc, &node)?;
     // Different texture sockets can share a source image and sampler
     // while retaining separate animation targets.
-    let texture = if doc.opt("export_pointer_animation", false) {
+    let texture = if doc.tile.is_some() || doc.opt("export_pointer_animation", false) {
         let mut value = json!({"source":source});
         if let Some(sampler) = sampler {
             value["sampler"] = json!(sampler);
@@ -243,6 +243,18 @@ fn image_index(doc: &mut Doc, image: &R, channels: Channels) -> Result<usize> {
     // The datablock name comes first: it becomes the glTF image name and the sidecar's stem.
     let name = image.string("name")?;
     let filepath = image.string("filepath")?;
+    if let Some(tile) = doc.tile
+        && image.string("source")? == "TILED"
+    {
+        let filename = filepath.replace("<UDIM>", &tile.to_string());
+        let key = format!("{filename}|{tile}");
+        if let Some(&index) = doc.images.get(&key) {
+            return Ok(index);
+        }
+        let bytes = read_file(&filename).ok_or_else(|| format!("missing tile {filename}"))?;
+        let mime = sniff(&bytes).ok_or_else(|| format!("unsupported image tile {filename}"))?;
+        return doc.image(&key, mime, bytes);
+    }
     let colorspace = colorspace_name(image)?;
     let source = Path::new(&filepath);
     let name = if source

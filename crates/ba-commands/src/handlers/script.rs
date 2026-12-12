@@ -1600,11 +1600,12 @@ export default Object.freeze({ data: __D, context: __C, ops: __ops, path: __path
         }
         // A call whose path is an input or internal scratch, not a file it wrote for the
         // caller: session.open reads a .blend, snapshot.save writes one in the RAM dir.
-        const NOT_WRITTEN: [&str; 6] = [
+        const NOT_WRITTEN: [&str; 7] = [
             "session.open",
             "snapshot.save",
             "snapshot.restore",
             "asset.library",
+            "asset.import",
             "asset.load",
             "asset.catalog",
         ];
@@ -3123,6 +3124,24 @@ export default Object.freeze({ data: __D, context: __C, ops: __ops, path: __path
         let has_override = override_value
             .as_object()
             .is_some_and(|object| !object.is_empty());
+        if matches!(op, "import_scene.gltf" | "export_scene.gltf") {
+            let path = args["filepath"]
+                .as_str()
+                .filter(|v| !v.is_empty())
+                .ok_or_else(|| {
+                    CommandError::new(ErrorCode::ValidationError, "glTF needs a filepath")
+                })?;
+            let started = Instant::now();
+            if op == "import_scene.gltf" {
+                crate::handlers::asset::import_gltf(ctx.engine, std::path::Path::new(path), &args)
+            } else {
+                crate::handlers::asset::export_gltf(ctx.engine, &args)
+            }
+            .map_err(|e| CommandError::new(ErrorCode::BlenderError, e))?;
+            return Ok(
+                json!({"op":op,"polled":true,"status":["FINISHED"],"elapsed_ms":round3(started.elapsed().as_secs_f64()*1000.)}),
+            );
+        }
         let polled = ctx.engine.op_poll(op).map_err(|e| {
             let mut mapped = crate::handlers::session::map_shim_err(e);
             mapped.message = format!("Operator '{}': {}", op, mapped.message);
@@ -3217,6 +3236,9 @@ export default Object.freeze({ data: __D, context: __C, ops: __ops, path: __path
                 .and_then(|t| serde_json::from_str(&t).ok())
         };
         if args.get(1).is_null() {
+            if matches!(op.as_str(), "import_scene.gltf" | "export_scene.gltf") {
+                return Ok(Val::bool(true));
+            }
             let polled = with_session(|ctx, _| ctx.engine.op_poll(&op));
             return match polled {
                 Some(Ok(can_run)) => Ok(Val::bool(can_run)),
