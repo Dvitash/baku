@@ -1,7 +1,7 @@
 //! A render's preview is named after its content: re-rendering an output path gives a new
 //! preview path when the pixels change and the same one when they do not, so a client can tell a
 //! fresh preview from a stale one. Each output path keeps only its latest preview in the session's
-//! RAM directory. Cycles on the CPU, on the shared engine.
+//! scratch directory. Cycles on the CPU, on the shared engine.
 #![cfg(feature = "script")]
 
 use ba_commands::{HandlerRegistry, SessionState};
@@ -107,7 +107,7 @@ fn a_preview_is_named_after_its_pixels_and_each_output_keeps_one() {
         assert_ne!(std::path::Path::new(&blue), out.as_path());
 
         // The output path keeps only its latest preview.
-        let previews: Vec<String> = std::fs::read_dir(&s.state.shm_dir)
+        let previews: Vec<String> = std::fs::read_dir(&s.state.scratch_dir)
             .unwrap()
             .flatten()
             .map(|e| e.file_name().to_string_lossy().into_owned())

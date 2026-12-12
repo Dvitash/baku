@@ -788,7 +788,7 @@ impl Daemon {
     }
 
     /// The daemon's snapshot dir: `<scratch>/<session>-<pid>`.
-    pub fn shm_dir(&self) -> PathBuf {
+    pub fn scratch_dir(&self) -> PathBuf {
         self.scratch()
             .join(format!("{}-{}", self.session, self.pid))
     }
@@ -1085,7 +1085,7 @@ mod tests {
         ] {
             let mut d = Daemon::start(&ctx(1), opts).unwrap();
             d.ping().unwrap();
-            assert!(d.shm_dir().exists());
+            assert!(d.scratch_dir().exists());
             d.finish().unwrap();
         }
     }

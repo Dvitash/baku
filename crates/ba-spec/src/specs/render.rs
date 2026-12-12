@@ -222,7 +222,7 @@ fn reference_result() -> Value {
 fn preview_result() -> Value {
     json!({
         "type": "object",
-        "description": "The image for a model to look at, which MCP attaches: a file in the session's RAM directory named after its content (a new render has a new path, the same pixels the same one; each output path keeps only its latest preview), encoded so OpenCode passes it on unchanged: the written file's bytes when it is at most 1568 px on the long side and 5 MiB as base64 and is a JPEG, or a PNG of at most 384 KiB as base64 or 256x256 px, or a transparent PNG; else downscaled to 1568 px (never up), JPEG at the highest quality that fits 5 MiB as base64, or PNG when it is transparent (over 5% of pixels with alpha below 250); an OPEN_EXR's preview is its render colour-managed with the scene's view transform, look, exposure, gamma and display, as Blender saves a PNG.",
+        "description": "The image for a model to look at, which MCP attaches: a file in the session's scratch directory named after its content (a new render has a new path, the same pixels the same one; each output path keeps only its latest preview), encoded so OpenCode passes it on unchanged: the written file's bytes when it is at most 1568 px on the long side and 5 MiB as base64 and is a JPEG, or a PNG of at most 384 KiB as base64 or 256x256 px, or a transparent PNG; else downscaled to 1568 px (never up), JPEG at the highest quality that fits 5 MiB as base64, or PNG when it is transparent (over 5% of pixels with alpha below 250); an OPEN_EXR's preview is its render colour-managed with the scene's view transform, look, exposure, gamma and display, as Blender saves a PNG.",
         "properties": {
             "path": {"type": "string"},
             "mime": {"type": "string", "enum": ["image/png", "image/jpeg"]},
@@ -386,7 +386,7 @@ pub fn specs() -> Vec<CommandSpec> {
                     "path": {
                         "type": "string",
                         "minLength": 1,
-                        "description": "Output PNG path. Defaults to a temp path in the session shm dir."
+                        "description": "Output PNG path. Defaults to a temp path in the session scratch dir."
                     }
                 },
                 "additionalProperties": false

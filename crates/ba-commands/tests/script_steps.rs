@@ -293,7 +293,7 @@ fn atomic_rollback_covers_idprops_bpy_ops_and_filepath() {
     });
 }
 
-/// A rollback reopens a copy in the RAM directory; bpy.data.filepath must name the session's
+/// A rollback reopens a copy in the scratch directory; bpy.data.filepath must name the session's
 /// own file again (empty when it never opened one), the same after snapshot.restore.
 #[test]
 fn rollback_and_restore_keep_bpy_data_filepath() {

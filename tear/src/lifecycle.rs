@@ -321,7 +321,7 @@ fn lock_held(path: &Path) -> bool {
 }
 
 /// Every `<scratch>/<session>-<pid>` snapshot dir of the daemon's session.
-fn shm_dirs(d: &Daemon) -> Vec<PathBuf> {
+fn scratch_dirs(d: &Daemon) -> Vec<PathBuf> {
     let prefix = format!("{}-", d.session());
     std::fs::read_dir(d.scratch())
         .into_iter()
@@ -508,7 +508,7 @@ impl App {
             .cloned())
     }
 
-    /// M-LIFE-3 after a stop of the daemon that had `pid`: exited, socket, shm dirs, lock gone;
+    /// M-LIFE-3 after a stop of the daemon that had `pid`: exited, socket, scratch dirs, lock gone;
     /// the record gone when the supervisor stopped it; the registry says not running.
     fn check_stopped(&mut self, pid: u32, record_too: bool) -> Result<(), Failure> {
         if !wait_gone(&self.d, pid, Duration::ZERO) {
@@ -528,7 +528,7 @@ impl App {
                 format!("{} survives the stop", socket.display()),
             ));
         }
-        let dirs = shm_dirs(&self.d);
+        let dirs = scratch_dirs(&self.d);
         if !dirs.is_empty() {
             return Err(Failure::assert(
                 "M-LIFE-3@shm",
@@ -844,7 +844,7 @@ impl Lifecycle {
             }
             app.d.refresh();
             let live = format!("{}-{}", app.d.session(), app.d.pid());
-            let stale: Vec<PathBuf> = shm_dirs(&app.d)
+            let stale: Vec<PathBuf> = scratch_dirs(&app.d)
                 .into_iter()
                 .filter(|p| p.file_name().is_some_and(|n| n.to_string_lossy() != live))
                 .collect();

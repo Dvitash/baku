@@ -627,7 +627,7 @@ impl SessionManager {
                     .map(Path::to_path_buf)
             })
             .collect();
-        for dir in session_shm_dirs(&self.scratch(), &record.session_id) {
+        for dir in session_scratch_dirs(&self.scratch(), &record.session_id) {
             if std::path::absolute(&dir).is_ok_and(|dir| !keep.contains(&dir)) {
                 remove_unowned_dir(&dir);
             }
@@ -656,8 +656,8 @@ impl SessionManager {
 
     /// Remove every snapshot dir of the session whose owner is gone; only while its lock is
     /// released.
-    fn remove_shm_dirs(&self, session_id: &str) {
-        for dir in session_shm_dirs(&self.scratch(), session_id) {
+    fn remove_scratch_dirs(&self, session_id: &str) {
+        for dir in session_scratch_dirs(&self.scratch(), session_id) {
             remove_unowned_dir(&dir);
         }
     }
@@ -1210,7 +1210,7 @@ impl SessionManager {
         if exited {
             match &record {
                 Some(record) => self.cleanup_files(record, false),
-                None => self.remove_shm_dirs(session_id),
+                None => self.remove_scratch_dirs(session_id),
             }
         }
         Ok(StopOutcome {
@@ -1677,7 +1677,7 @@ fn exchange_value(
 /// Every `<session>-<pid>` snapshot dir of this session whose owner is gone
 /// ([`crate::liveness::OwnedDir`]): a live owner's (a daemon waiting for the session's lock, an
 /// in-process session of the same name) is never adopted or removed.
-fn session_shm_dirs(scratch: &Path, session_id: &str) -> Vec<PathBuf> {
+fn session_scratch_dirs(scratch: &Path, session_id: &str) -> Vec<PathBuf> {
     let Ok(entries) = std::fs::read_dir(scratch) else {
         return Vec::new();
     };
@@ -1697,7 +1697,7 @@ fn session_shm_dirs(scratch: &Path, session_id: &str) -> Vec<PathBuf> {
 
 /// The newest snapshot a gone daemon of this session left in the scratch folder, with its mtime.
 fn newest_crash_snapshot(scratch: &Path, session_id: &str) -> Option<(PathBuf, SystemTime)> {
-    session_shm_dirs(scratch, session_id)
+    session_scratch_dirs(scratch, session_id)
         .into_iter()
         .filter_map(|dir| newest_blend(&dir))
         .max_by_key(|(_, modified)| *modified)

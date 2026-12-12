@@ -17,7 +17,7 @@ fn script_result_is_inline_or_in_a_file() {
     let handlers = HandlerRegistry::new();
     let specs = SpecRegistry::load_all();
     let mut state = SessionState::new("teartest-script-result");
-    let scratch = state.shm_dir.clone();
+    let scratch = state.scratch_dir.clone();
     let mut cfg = BaConfig {
         gpu: ba_protocol::GpuMode::Off,
         cycles_device: "CPU".into(),

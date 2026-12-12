@@ -40,7 +40,7 @@ fn a_live_owners_scratch_dir_survives_another_processs_sweep() {
     if let Ok(session) = std::env::var(OWNER_ENV) {
         // The owner: an in-process session that holds no session life lock.
         let state = SessionState::new(session);
-        println!("OWNER {}", state.shm_dir.display());
+        println!("OWNER {}", state.scratch_dir.display());
         let _ = std::io::stdin().read_line(&mut String::new());
         return;
     }

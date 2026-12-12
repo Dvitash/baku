@@ -49,10 +49,10 @@ impl<'a> Session<'a> {
             .unwrap_or_else(|e| panic!("{code} failed: {e:?}"))
     }
 
-    /// The exact save at `name` in the shm dir, from the file and from memory.
+    /// The exact save at `name` in the scratch dir, from the file and from memory.
     fn both_saves(&mut self, name: &str) -> (Vec<u8>, Vec<u8>) {
-        let path = self.state.shm_dir.join(name);
-        std::fs::create_dir_all(&self.state.shm_dir).unwrap();
+        let path = self.state.scratch_dir.join(name);
+        std::fs::create_dir_all(&self.state.scratch_dir).unwrap();
         self.eng.file_save_exact(&path).expect("file save");
         let file = std::fs::read(&path).unwrap();
         std::fs::remove_file(&path).unwrap();
@@ -155,7 +155,7 @@ fn a_rolled_back_run_restores_the_scene_from_the_copy_kept_in_memory() {
         );
         assert_eq!(s.run(probe)["result"], before);
         assert!(
-            !s.state.shm_dir.join("script-prerun.blend").exists(),
+            !s.state.scratch_dir.join("script-prerun.blend").exists(),
             "the rollback copy's file is left behind"
         );
         let _ = std::fs::remove_dir_all(&dir);

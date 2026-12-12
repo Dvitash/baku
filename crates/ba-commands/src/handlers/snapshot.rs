@@ -230,7 +230,7 @@ pub fn save(
         .to_string();
 
     let path = state
-        .shm_dir
+        .scratch_dir
         .join(format!("{}.blend", safe_filename(&name)));
     if let Some((other, _)) = state
         .snapshots
@@ -259,7 +259,7 @@ pub fn save(
     let bytes = engine.file_save_exact(&path).map_err(|e| {
         map_shim_err(e).with_hint(format!(
             "Snapshots are written to {}. Check free space and permissions there (the runtime folder's scratch dir; set BAKU_RUNTIME_DIR to move it).",
-            state.shm_dir.display()
+            state.scratch_dir.display()
         ))
     })?;
     let save_ms = t0.elapsed().as_secs_f64() * 1000.0;
@@ -476,7 +476,7 @@ fn capture_ids(
     engine: &BlenderEngine,
     state: &SessionState,
 ) -> Result<BTreeMap<(String, String), u64>, CommandError> {
-    let path = state.shm_dir.join("snapshot-diff.blend");
+    let path = state.scratch_dir.join("snapshot-diff.blend");
     let saved = engine.file_save_exact(&path).and_then(|_| {
         std::fs::read(&path).map_err(|e| blender_sys::ShimError {
             code: blender_sys::BA_ERR_INVALID_STATE,

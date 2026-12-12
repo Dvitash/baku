@@ -202,7 +202,7 @@ fn scene_digest(ctx: &CommandContext<'_>) -> Result<Value, CommandError> {
         .into_iter()
         .map(|camera| camera.name.clone())
         .collect();
-    let digest = crate::shots::scene_digest(ctx.engine, &ctx.state.shm_dir, &cameras)
+    let digest = crate::shots::scene_digest(ctx.engine, &ctx.state.scratch_dir, &cameras)
         .map_err(|message| CommandError::new(ErrorCode::BlenderError, message))?;
     let cameras: serde_json::Map<String, Value> = digest
         .cameras

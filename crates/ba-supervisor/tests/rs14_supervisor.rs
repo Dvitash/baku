@@ -849,9 +849,9 @@ fn crash_recovery_preserves_shm_snapshot() {
     let session_id = format!("shmtest{}", std::process::id());
     manager.start(&session_id).expect("start");
     let old_pid = manager.status(&session_id).unwrap().pid.unwrap();
-    let shm_dir = manager.scratch().join(format!("{session_id}-{old_pid}"));
-    fs::create_dir_all(&shm_dir).expect("create shm dir");
-    let shm_snapshot = shm_dir.join("snap-0001.blend");
+    let scratch_dir = manager.scratch().join(format!("{session_id}-{old_pid}"));
+    fs::create_dir_all(&scratch_dir).expect("create scratch dir");
+    let shm_snapshot = scratch_dir.join("snap-0001.blend");
     fs::copy(&marker, &shm_snapshot).expect("copy snapshot into shm");
     manager
         .remember_snapshot(&session_id, &shm_snapshot)
@@ -869,13 +869,13 @@ fn crash_recovery_preserves_shm_snapshot() {
         "crash cleanup must not delete tracked shm snapshots"
     );
     assert!(manager.stop(&session_id).unwrap());
-    let _ = fs::remove_dir_all(&shm_dir);
+    let _ = fs::remove_dir_all(&scratch_dir);
 }
 
 /// Plant a snapshot in the daemon's snapshot dir, as its snapshot.save would.
 fn plant_shm_snapshot(manager: &SessionManager, session_id: &str, pid: u32) -> PathBuf {
     let dir = manager.scratch().join(format!("{session_id}-{pid}"));
-    fs::create_dir_all(&dir).expect("create shm dir");
+    fs::create_dir_all(&dir).expect("create scratch dir");
     let snapshot = dir.join("snap-0001.blend");
     fs::write(&snapshot, b"BLENDER-fake").expect("write shm snapshot");
     snapshot
@@ -924,7 +924,7 @@ fn stop_removes_crashed_snapshot_dirs_and_forgets_tracked_snapshot() {
 #[test]
 fn crash_recovery_restores_untracked_shm_snapshot() {
     // snapshot.save sent straight over the socket (ba CLI, MCP) is not tracked by
-    // this manager; recovery still finds it in the crashed daemon's shm dir.
+    // this manager; recovery still finds it in the crashed daemon's scratch dir.
     let tmp = TempDir::new("shmadopt");
     let manager = test_manager(tmp.path());
     let _guard = SessionCleanup {
