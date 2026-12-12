@@ -394,8 +394,8 @@ fn unknown_parameter(spec: &CommandSpec, key: &str, supplied: &Map<String, Value
         .params_schema
         .get("properties")
         .and_then(Value::as_object);
-    // Every parameter the caller has not supplied, the closest to the unknown key first.
-    let available = ba_spec::accepted_params(key, properties, Some(supplied));
+    // Every parameter, in the schema's order (the daemon's hint and details list the same).
+    let available = ba_spec::accepted_params(properties);
     // A key of a nested object (script.run's params) passed at the top level.
     let name = key.split('.').next().unwrap_or(key);
     let owner = spec
@@ -442,14 +442,14 @@ fn unknown_parameter(spec: &CommandSpec, key: &str, supplied: &Map<String, Value
     } else if !similar.is_empty() {
         let flags: Vec<String> = similar.iter().map(|name| format!("--{name}")).collect();
         format!(
-            "--{key} is not a parameter of '{}'; did you mean {}? Available parameters: {}",
+            "--{key} is not a parameter of '{}'; did you mean {}? Its parameters: {}",
             spec.name,
             flags.join(" or "),
             available.join(", ")
         )
     } else {
         format!(
-            "--{key} is not a parameter of '{}'. Available parameters: {}",
+            "--{key} is not a parameter of '{}'. Its parameters: {}",
             spec.name,
             available.join(", ")
         )
@@ -1091,6 +1091,29 @@ mod tests {
     }
 
     #[test]
+    fn an_unknown_flag_lists_every_parameter_the_given_ones_included() {
+        let spec = ba_spec::SpecRegistry::find_command("session.open").unwrap();
+        let err = coerce_params(
+            &spec,
+            &tokens(&["--path", "/tmp/a.blend", "--allow_scripts", "true"]),
+        )
+        .unwrap_err();
+        let hint = err.fix_hint.clone().unwrap_or_default();
+        let details = err.details.clone().unwrap_or_default();
+        let accepted: Vec<&str> = details["fix"]["accepted"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|name| name.as_str().unwrap())
+            .collect();
+        assert!(accepted.contains(&"path"), "{err:?}");
+        assert!(
+            hint.ends_with(&format!("Its parameters: {}", accepted.join(", "))),
+            "{err:?}"
+        );
+    }
+
+    #[test]
     fn an_unknown_flag_does_not_suggest_a_parameter_already_given() {
         let spec = ba_spec::SpecRegistry::find_command("render.frame").unwrap();
         let err = coerce_params(
@@ -1098,9 +1121,8 @@ mod tests {
             &tokens(&["--path", "/tmp/a.png", "--pathh", "/tmp/b.png"]),
         )
         .unwrap_err();
+        // pathh is no spelling of a parameter not yet given: no "did you mean path".
         assert_eq!(err.message, "params.pathh: unknown parameter");
-        let hint = err.fix_hint.clone().unwrap_or_default();
-        assert!(!hint.contains("use one of: path,"), "{err:?}");
 
         let spec = ba_spec::SpecRegistry::find_command("scene.object_inspect").unwrap();
         let err = coerce_params(&spec, &tokens(&["--framez", "10"])).unwrap_err();

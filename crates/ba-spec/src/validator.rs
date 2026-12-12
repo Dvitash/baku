@@ -109,12 +109,11 @@ pub fn check(cmd: &str, params: &Value, schema: &Value) -> Result<(), Invalid> {
     let fix = fix_for(cmd, params, schema);
     let hint = match fix.as_ref() {
         Some(fix) if fix.get("accepted").is_some() => {
-            // The caller's own keys are not alternatives to offer back.
-            let options: Vec<String> = fix["accepted"]
+            // details.fix.accepted as it is: every parameter name, or every value of an enum.
+            let accepted: Vec<String> = fix["accepted"]
                 .as_array()
                 .into_iter()
                 .flatten()
-                .filter(|value| value.as_str().is_none_or(|name| params.get(name).is_none()))
                 .map(|value| {
                     value
                         .as_str()
@@ -123,15 +122,20 @@ pub fn check(cmd: &str, params: &Value, schema: &Value) -> Result<(), Invalid> {
                 })
                 .collect();
             let param = fix["param"].as_str().unwrap_or("the value");
-            if options.is_empty() {
-                format!(
-                    "{param} is not accepted; every other parameter is already given. Run `ba describe {cmd}` for types and defaults."
-                )
-            } else {
-                format!(
+            let declared = schema
+                .get("properties")
+                .and_then(|properties| properties.get(param.trim_start_matches("params.")))
+                .is_some();
+            match (declared, accepted.is_empty()) {
+                (true, _) => format!(
                     "{param} is not accepted; use one of: {}. Run `ba describe {cmd}` for types and defaults.",
-                    options.join(", ")
-                )
+                    accepted.join(", ")
+                ),
+                (false, true) => format!("{param} is not accepted; '{cmd}' takes no parameters."),
+                (false, false) => format!(
+                    "{param} is not a parameter of '{cmd}'; its parameters: {}. Run `ba describe {cmd}` for types and defaults.",
+                    accepted.join(", ")
+                ),
             }
         }
         Some(_) => format!(
@@ -153,8 +157,8 @@ pub fn check(cmd: &str, params: &Value, schema: &Value) -> Result<(), Invalid> {
 /// The fix for invalid `params` as data, when one can be derived from the schema:
 /// `{cmd, params}`, the corrected call, when renaming unknown keys to their closest parameter
 /// (or moving them into the nested object that declares them) makes the params valid; else
-/// `{param, accepted}` for the first unknown key (every parameter name, closest first) or the
-/// first value outside an enum (its values).
+/// `{param, accepted}` for the first unknown key (every parameter name, in the schema's order) or
+/// the first value outside an enum (its values).
 pub fn fix_for(cmd: &str, params: &Value, schema: &Value) -> Option<Value> {
     let object = params.as_object()?;
     let properties = schema.get("properties").and_then(Value::as_object);
@@ -183,7 +187,7 @@ pub fn fix_for(cmd: &str, params: &Value, schema: &Value) -> Option<Value> {
                 _ => {
                     return Some(serde_json::json!({
                         "param": format!("params.{key}"),
-                        "accepted": accepted_params(key, properties, None),
+                        "accepted": accepted_params(properties),
                     }));
                 }
             }
@@ -208,33 +212,12 @@ pub fn fix_for(cmd: &str, params: &Value, schema: &Value) -> Option<Value> {
     None
 }
 
-/// Every declared parameter name the caller has not supplied (the closest to `key` first),
-/// or every declared name when `supplied` is `None`.
-pub fn accepted_params(
-    key: &str,
-    properties: Option<&serde_json::Map<String, Value>>,
-    supplied: Option<&serde_json::Map<String, Value>>,
-) -> Vec<String> {
-    let similar = similar_params(key, properties, supplied);
-    let mut names: Vec<&String> = properties
-        .map(|properties| {
-            properties
-                .keys()
-                .filter(|name| !supplied.is_some_and(|params| params.contains_key(*name)))
-                .collect()
-        })
-        .unwrap_or_default();
-    let key = key.to_lowercase();
-    names.sort_by_key(|name| {
-        (
-            similar
-                .iter()
-                .position(|similar| similar == name)
-                .unwrap_or(similar.len()),
-            edit_distance(&key, &name.to_lowercase()),
-        )
-    });
-    names.into_iter().cloned().collect()
+/// Every declared parameter name, in the schema's order: what an unknown parameter's error
+/// lists as accepted (its hint and details.fix.accepted alike).
+pub fn accepted_params(properties: Option<&serde_json::Map<String, Value>>) -> Vec<String> {
+    properties
+        .map(|properties| properties.keys().cloned().collect())
+        .unwrap_or_default()
 }
 
 /// A value the schema accepts, for "send …" in a type error: its default, an example from its
