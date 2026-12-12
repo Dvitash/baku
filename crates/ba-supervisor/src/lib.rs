@@ -23,6 +23,7 @@ pub mod liveness;
 pub mod paths;
 pub mod process;
 pub mod session;
+pub mod tasks;
 pub mod vram;
 
 /// Re-exported so integration tests and embedders can speak the wire protocol

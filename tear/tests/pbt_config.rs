@@ -8,7 +8,7 @@
 //! - ENV_OVERRIDES lists, in order, the 15 canonical BAKU_* variables mapped by name to
 //!   gpu, default_engine, cycles_device, cache_dir, default_timeout_ms, idle_shutdown_secs,
 //!   log_level, shader_cache_size, gpu_slots, gpu_min_free_mib, gpu_slot_prefix, gpu_slots_for_cpu_renders, script_max_source_bytes
-//!   and script_module_paths (the platform's path list, empty entries dropped).
+//!   script_module_paths (the platform's path list, empty entries dropped) and tasks.
 //! - Precedence is environment over file over default. Values are trimmed first. Booleans accept
 //!   1/true/yes/on and 0/false/no/off case-insensitively; integer fields parse as integers of
 //!   their field type (Rust's FromStr: decimal digits, optional '+'); text fields reject an
@@ -110,6 +110,7 @@ const KEYS: &[KeySpec] = &[
         "script_module_paths",
         Kind::PathList,
     ),
+    key("BAKU_TASKS", "tasks", Kind::Bool),
 ];
 
 #[derive(Clone, Debug, PartialEq)]
@@ -158,6 +159,7 @@ fn reference_default(env: &str) -> RefValue {
         "BAKU_GPU_MIN_FREE_MIB" => RefValue::UInt(0),
         "BAKU_GPU_SLOT_PREFIX" => RefValue::CacheDir(None),
         "BAKU_GPU_SLOTS_FOR_CPU_RENDERS" => RefValue::Bool(false),
+        "BAKU_TASKS" => RefValue::Bool(true),
         "BAKU_SCRIPT_MAX_SOURCE_BYTES" => RefValue::UInt(64 * 1024 * 1024),
         "BAKU_SCRIPT_MODULE_PATHS" => RefValue::Paths(Vec::new()),
         other => panic!("unknown reference key {other}"),
@@ -178,6 +180,7 @@ fn field(config: &BaConfig, env: &str) -> RefValue {
         "BAKU_GPU_MIN_FREE_MIB" => RefValue::UInt(config.gpu_min_free_mib),
         "BAKU_GPU_SLOT_PREFIX" => RefValue::CacheDir(config.gpu_slot_prefix.clone()),
         "BAKU_GPU_SLOTS_FOR_CPU_RENDERS" => RefValue::Bool(config.gpu_slots_for_cpu_renders),
+        "BAKU_TASKS" => RefValue::Bool(config.tasks),
         "BAKU_SCRIPT_MAX_SOURCE_BYTES" => RefValue::UInt(config.script_max_source_bytes),
         "BAKU_SCRIPT_MODULE_PATHS" => RefValue::Paths(config.script_module_paths.clone()),
         other => panic!("unknown reference key {other}"),
@@ -392,6 +395,7 @@ fn config_gen() -> Gen<BaConfig> {
             r#gen::u64_range(0..=u64::MAX),
             path_list(),
         )),
+        r#gen::bool(),
     ))
     .map(
         |(
@@ -399,6 +403,7 @@ fn config_gen() -> Gen<BaConfig> {
             (cache_dir, default_timeout_ms, idle_shutdown_secs, log_level),
             (shader_cache_size, gpu_slots, gpu_min_free_mib, gpu_slot_prefix),
             (gpu_slots_for_cpu_renders, priority, script_max_source_bytes, script_module_paths),
+            tasks,
         )| BaConfig {
             gpu,
             gpu_env: None,
@@ -420,6 +425,7 @@ fn config_gen() -> Gen<BaConfig> {
                 .collect(),
             script_max_source_bytes,
             script_module_paths,
+            tasks,
         },
     )
 }

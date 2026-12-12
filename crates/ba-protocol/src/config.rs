@@ -30,6 +30,7 @@ pub const ENV_OVERRIDES: &[&str] = &[
     "BAKU_GPU_SLOTS_FOR_CPU_RENDERS",
     "BAKU_SCRIPT_MAX_SOURCE_BYTES",
     "BAKU_SCRIPT_MODULE_PATHS",
+    "BAKU_TASKS",
 ];
 
 /// Default number of machine-wide GPU slots (config gpu_slots).
@@ -171,6 +172,9 @@ pub struct BaConfig {
     /// Read-only directories script.run imports module files from (script.run module_paths
     /// overrides them per call).
     pub script_module_paths: Vec<PathBuf>,
+    /// The task system (`ba task`, `put`, `wait`, `status`; MCP task, put, wait, status): when
+    /// false none of it is registered and daemons record no job events.
+    pub tasks: bool,
 }
 
 impl Default for BaConfig {
@@ -192,6 +196,7 @@ impl Default for BaConfig {
             gpu_priority: std::collections::BTreeMap::new(),
             script_max_source_bytes: DEFAULT_SCRIPT_MAX_SOURCE_BYTES,
             script_module_paths: Vec::new(),
+            tasks: true,
         }
     }
 }
@@ -440,6 +445,9 @@ impl BaConfig {
         }
         if let Some(value) = clean(&mut get, "BAKU_GPU_SLOTS_FOR_CPU_RENDERS") {
             self.gpu_slots_for_cpu_renders = parse_bool("BAKU_GPU_SLOTS_FOR_CPU_RENDERS", &value)?;
+        }
+        if let Some(value) = clean(&mut get, "BAKU_TASKS") {
+            self.tasks = parse_bool("BAKU_TASKS", &value)?;
         }
         if let Some(value) = clean(&mut get, "BAKU_SCRIPT_MAX_SOURCE_BYTES") {
             self.script_max_source_bytes = parse_env("BAKU_SCRIPT_MAX_SOURCE_BYTES", &value)?;

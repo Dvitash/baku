@@ -10,8 +10,8 @@ use crate::result::{
     tool_text, validation_error,
 };
 use crate::tools::{
-    DESCRIBE_TOOL, MAX_TOOL_NAME_LEN, SESSION_TOOL, ToolIndex, check_session_name, describe_value,
-    server_tool_describe, session_tool_definition,
+    DESCRIBE_TOOL, MAX_TOOL_NAME_LEN, SESSION_TOOL, TASK_TOOLS, ToolIndex, check_session_name,
+    describe_value, server_tool_describe, session_tool_definition, task_tool_definitions,
 };
 use ba_protocol::ErrorCode;
 use ba_spec::{CommandSpec, SpecRegistry};
@@ -74,6 +74,8 @@ pub struct McpServer {
     progress: Option<ProgressSink>,
     output_schema: bool,
     sessions: Option<SessionUse>,
+    /// The task system's runtime root and config, while config `tasks` is on ([`TASK_TOOLS`]).
+    tasks: Option<(std::path::PathBuf, ba_protocol::BaConfig)>,
 }
 
 impl McpServer {
@@ -103,7 +105,17 @@ impl McpServer {
             progress: None,
             output_schema: true,
             sessions: None,
+            tasks: None,
         }
+    }
+
+    /// List and answer [`TASK_TOOLS`] over the task store of `runtime_root` (config `tasks`).
+    pub fn enable_tasks(
+        &mut self,
+        runtime_root: std::path::PathBuf,
+        config: ba_protocol::BaConfig,
+    ) {
+        self.tasks = Some((runtime_root, config));
     }
 
     /// List and answer [`SESSION_TOOL`]: the client drives session `current`; switching parks it
@@ -376,6 +388,9 @@ impl McpServer {
         if self.sessions.is_some() {
             tools.push(session_tool_definition());
         }
+        if self.tasks.is_some() {
+            tools.extend(task_tool_definitions());
+        }
         if !self.output_schema {
             for tool in &mut tools {
                 if let Some(tool) = tool.as_object_mut() {
@@ -425,6 +440,14 @@ impl McpServer {
         }
         if name == SESSION_TOOL && self.sessions.is_some() {
             return Ok(self.use_session(object.get("arguments")));
+        }
+        if self.tasks.is_some() && TASK_TOOLS.contains(&name) {
+            let token = object
+                .get("_meta")
+                .and_then(|meta| meta.get("progressToken"))
+                .filter(|token| valid_request_id(token))
+                .cloned();
+            return Ok(self.call_task(name, object.get("arguments"), token));
         }
         let entry = self.tools.resolve(name).ok_or_else(|| {
             let error = self.unknown_command(name);
@@ -542,6 +565,53 @@ impl McpServer {
             command.replace('.', "_")
         ))
         .with_details(details)
+    }
+
+    /// One of [`TASK_TOOLS`]. A blocking wait with a progressToken notifies at once and then every
+    /// [`PROGRESS_EVERY`], as a daemon command's keepalives do.
+    fn call_task(&mut self, name: &str, arguments: Option<&Value>, token: Option<Value>) -> Value {
+        let Some((root, config)) = &self.tasks else {
+            return tool_error_result(&self.unknown_command(name), None);
+        };
+        let args = arguments.cloned().unwrap_or_else(|| json!({}));
+        let store = ba_supervisor::tasks::Store::new(root);
+        let outcome = match name {
+            "task" => store.task(&args),
+            "put" => store.put(&args),
+            "wait" => {
+                let mut sequence = 0u64;
+                let mut last: Option<Instant> = None;
+                let mut sink = self.progress.as_mut().zip(token);
+                store.wait(&args, &mut || {
+                    let Some((sink, token)) = sink.as_mut() else {
+                        return;
+                    };
+                    if last.is_some_and(|at| at.elapsed() < PROGRESS_EVERY) {
+                        return;
+                    }
+                    last = Some(Instant::now());
+                    sequence += 1;
+                    sink(progress_notification(
+                        token,
+                        sequence,
+                        &ba_protocol::keepalive(),
+                    ));
+                })
+            }
+            _ => ba_supervisor::tasks::status(root, config),
+        };
+        match outcome {
+            Ok(value) => {
+                let text = serde_json::to_string(&value).unwrap_or_else(|_| "null".into());
+                json!({"content": [{"type": "text", "text": text}], "structuredContent": value, "isError": false})
+            }
+            Err(error) => {
+                let mut client = ClientError::new(error.code.as_str(), error.message);
+                client.fix_hint = error.fix_hint;
+                client.details = error.details;
+                tool_error_result(&client, Some(name))
+            }
+        }
     }
 
     /// [`SESSION_TOOL`]: report or switch the session this server drives.
