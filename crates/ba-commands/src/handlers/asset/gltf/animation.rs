@@ -15,9 +15,13 @@
 //! keep the pose left by the previously sampled action (`reset_pose_bones` is not reproduced),
 //! nor can it reset shape key values (`export_morph_reset_sk_data`).
 
+mod pointers;
 use std::collections::{HashMap, HashSet};
 
-use super::{AXIS, decompose, skin::inverse};
+use super::{
+    AXIS, decompose,
+    skin::{inverse, product},
+};
 use blender_sys::BlenderEngine;
 use glam::Mat4;
 use serde_json::{Value, json};
@@ -167,6 +171,12 @@ pub(super) fn write(
 
     let restore = Restore(saved);
     let fps = frames_per_second(scene);
+    let pointers = if doc.opt("export_pointer_animation", false) && doc.opt("export_extras", false)
+    {
+        pointers::gather(doc, objects, scene, engine, &options, fps)?
+    } else {
+        vec![]
+    };
     let bounds = range.or_else(|| options.frame_range.then(|| scene_bounds(scene)));
     let mut reference = None;
     let mut clips: Vec<Clip> = Vec::new();
@@ -179,6 +189,16 @@ pub(super) fn write(
             action_range(plan.action, bounds, &options)?.map(|range| range.aligned(&mut reference))
         else {
             continue;
+        };
+        let range = if options.animation_mode == "SCENE" {
+            let (start, end) = scene_bounds(scene);
+            Range {
+                start,
+                end,
+                ..range
+            }
+        } else {
+            range
         };
         if range.start > range.end {
             continue;
@@ -231,15 +251,23 @@ pub(super) fn write(
         };
         let clip = &mut clips[at];
         for channel in channels {
-            if clip.seen.insert((channel.node, channel.path.key())) {
+            // Action slots can overlap a driven channel. Blender merges the
+            // targets after gathering samplers, retaining the original indices.
+            if clip.seen.insert((channel.node, channel.path.key())) || channel.path == Path::Weights
+            {
                 clip.channels.push(channel);
             }
         }
     }
 
     clips.retain(|clip| !clip.channels.is_empty());
+    if !pointers.is_empty() {
+        doc.extension("KHR_animation_pointer");
+        pointers::merge(&mut clips, pointers, &options, scene)?;
+    }
+    let mut cache = Accessors::default();
     for clip in clips {
-        push_animation(doc, clip)?;
+        push_animation(doc, clip, &mut cache)?;
     }
     Ok(())
 }
@@ -253,6 +281,7 @@ struct Clip {
 
 /// A finished channel: reduced keys in seconds and flattened values.
 struct Channel {
+    pointer: Option<String>,
     node: usize,
     path: Path,
     times: Vec<f32>,
@@ -796,7 +825,12 @@ fn sample(engine: &BlenderEngine, sampling: Sampling<'_>) -> Result<Vec<Channel>
                 if let Some(bone) = &bone_pose {
                     matrix = (AXIS * bone.matrix("matrix")?).inverse() * matrix;
                 }
-                let (translation, rotation, scale) = decompose(matrix);
+                let (translation, mut rotation, scale) = decompose(matrix);
+                // Blender swizzles object quaternions (x,z,-y,w) after
+                // decomposition. Preserve negative zero in binary accessors.
+                if rotation.z == 0. && bone_pose.is_none() {
+                    rotation.z = -0.;
+                }
                 builder.add(
                     object.node,
                     Path::Translation,
@@ -1114,6 +1148,7 @@ fn direct_channel(
         }
     }
     Ok(Some(Channel {
+        pointer: None,
         node: object.node,
         path,
         times: frames,
@@ -1200,11 +1235,19 @@ impl Pose {
             .map(|bone| bone.matrix("matrix"))
             .collect::<Result<Vec<Mat4>>>()?;
         for ((joint, pose), flags) in object.joints.iter().zip(&poses).zip(&self.flags) {
-            let local = match joint.parent {
-                Some(parent) => inverse(poses[parent]) * *pose,
-                None => AXIS * *pose,
+            let (rest, delta) = match joint.parent {
+                Some(parent) => {
+                    let rest = product(inverse(object.joints[parent].rest), joint.rest);
+                    (
+                        rest,
+                        product(product(inverse(rest), inverse(poses[parent])), *pose),
+                    )
+                }
+                None => (AXIS * joint.rest, product(inverse(joint.rest), *pose)),
             };
-            let (translation, rotation, scale) = decompose(local);
+            let (t, r, scale) = decompose(delta);
+            let translation = product(rest, Mat4::from_translation(t)).w_axis.truncate();
+            let rotation = decompose(product(rest, Mat4::from_quat(r))).1;
             builder.add(
                 joint.node,
                 Path::Translation,
@@ -1330,7 +1373,9 @@ impl Builder {
                     }
                 }
                 2 => {
-                    if constant || !state.animated || state.step {
+                    if (pending.path != Path::Weights && values[..width] == values[width..])
+                        || !state.animated
+                    {
                         "STEP"
                     } else {
                         options.fallback
@@ -1345,6 +1390,7 @@ impl Builder {
                 }
             };
             channels.push(Channel {
+                pointer: None,
                 node: pending.node,
                 path: pending.path,
                 times,
@@ -1386,11 +1432,16 @@ fn is_constant(values: &[f32], width: usize) -> bool {
 }
 
 /// Packs a clip's accessors and appends the animation.
-fn push_animation(doc: &mut Doc, clip: Clip) -> Result<()> {
+#[derive(Default)]
+struct Accessors {
+    inputs: HashMap<Vec<u32>, usize>,
+    outputs: HashMap<(&'static str, Vec<u32>), usize>,
+}
+fn push_animation(doc: &mut Doc, clip: Clip, cache: &mut Accessors) -> Result<()> {
     let mut samplers: Vec<Value> = Vec::with_capacity(clip.channels.len());
     let mut channels: Vec<Value> = Vec::with_capacity(clip.channels.len());
-    let mut inputs = HashMap::new();
-    let mut outputs = HashMap::new();
+    let Accessors { inputs, outputs } = cache;
+    let mut emitted = HashSet::new();
     for channel in clip.channels {
         let key = channel
             .times
@@ -1428,10 +1479,15 @@ fn push_animation(doc: &mut Doc, clip: Clip) -> Result<()> {
             "output": output,
             "interpolation": channel.interpolation,
         }));
-        channels.push(json!({
-            "sampler": sampler,
-            "target": { "node": channel.node, "path": channel.path.gltf() },
-        }));
+        if channel.pointer.is_none() && !emitted.insert((channel.node, channel.path.key())) {
+            continue;
+        }
+        let target = if let Some(pointer) = channel.pointer {
+            json!({"path":"pointer","extensions":{"KHR_animation_pointer":{"pointer":pointer}}})
+        } else {
+            json!({"node":channel.node,"path":channel.path.gltf()})
+        };
+        channels.push(json!({"sampler":sampler,"target":target}));
     }
     doc.push(
         "animations",

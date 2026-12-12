@@ -118,7 +118,7 @@ fn used_colors(mesh: R) -> Result<Vec<String>> {
         let Some(tree) = mat.opt("node_tree").ok().flatten() else {
             continue;
         };
-        for node in tree.ptr("nodes")?.items()? {
+        for node in super::material::color_nodes(tree) {
             if !matches!(node.string("type")?.as_str(), "VERTEX_COLOR" | "ATTRIBUTE")
                 || !node
                     .ptr("outputs")?
@@ -427,6 +427,7 @@ fn primitive(
     indices: &[u32],
     skin: Option<&Weights>,
     point_only: bool,
+    alpha: bool,
 ) -> Result<Value> {
     let mut primitive = json!({"attributes":{}});
     for a in attrs.iter().filter(|a| !point_only || a.point) {
@@ -444,7 +445,11 @@ fn primitive(
             }
         }
         let mut width = a.width;
-        if a.name == "COLOR_0" && width == 4 && data.as_chunks::<4>().0.iter().all(|v| v[3] == 1.) {
+        if !alpha
+            && a.name == "COLOR_0"
+            && width == 4
+            && data.as_chunks::<4>().0.iter().all(|v| v[3] == 1.)
+        {
             data = data
                 .as_chunks::<4>()
                 .0
@@ -669,17 +674,28 @@ pub(super) fn write(
             && (slot as usize) < slots.len()?
             && let Some(mat) = slots.at(slot as usize)?.opt("material")?
             && let Some(tree) = mat.opt("node_tree")?
-            && !tree.ptr("nodes")?.items()?.iter().any(|n| {
-                matches!(
-                    n.string("type").as_deref(),
-                    Ok("VERTEX_COLOR" | "ATTRIBUTE")
-                )
-            })
+            && super::material::color_nodes(tree).is_empty()
         {
             let data = &mut attrs[i].data;
             saved = Some((i, std::mem::replace(data, vec![1.; data.len()])));
         }
-        let mut prim = primitive(doc, &attrs, &dots, &indices, skin, false)?;
+        let alpha = primary.is_some()
+            && slot >= 0
+            && (slot as usize) < slots.len()?
+            && slots
+                .at(slot as usize)?
+                .opt("material")?
+                .and_then(|m| m.opt("node_tree").ok().flatten())
+                .is_some_and(|t| {
+                    super::material::color_nodes(t).into_iter().any(|n| {
+                        n.ptr("outputs")
+                            .and_then(|c| c.named("Alpha"))
+                            .ok()
+                            .flatten()
+                            .is_some_and(|s| s.boolean("is_linked").unwrap_or(false))
+                    })
+                });
+        let mut prim = primitive(doc, &attrs, &dots, &indices, skin, false, alpha)?;
         if let Some((i, data)) = saved {
             attrs[i].data = data;
         }
@@ -743,7 +759,7 @@ pub(super) fn write(
         if !loose.is_empty() {
             let rows: Vec<_> = loose.iter().map(|&v| (v, v)).collect();
             let (dots, indices) = unique(&rows, &attrs, &[], true);
-            let mut prim = primitive(doc, &attrs, &dots, &indices, skin, true)?;
+            let mut prim = primitive(doc, &attrs, &dots, &indices, skin, true, false)?;
             prim["mode"] = json!(1);
             if slots.len()? > 0
                 && let Some(mat) = slots.at(0)?.opt("material")?
@@ -766,7 +782,7 @@ pub(super) fn write(
             .collect();
         if !points.is_empty() {
             let (dots, _) = unique(&points, &attrs, &[], true);
-            let mut prim = primitive(doc, &attrs, &dots, &[], skin, true)?;
+            let mut prim = primitive(doc, &attrs, &dots, &[], skin, true, false)?;
             prim["mode"] = json!(0);
             if slots.len()? > 0
                 && let Some(mat) = slots.at(0)?.opt("material")?

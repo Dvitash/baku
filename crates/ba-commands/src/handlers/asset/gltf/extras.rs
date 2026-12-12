@@ -50,7 +50,9 @@ fn gather(doc: &mut Doc, ob: R, extras: &mut Map<String, Value>, depth: usize) -
                 {
                     let mut group = Map::new();
                     gather(doc, R(v.num), &mut group, depth + 1)?;
-                    extras.insert(key, Value::Object(group));
+                    if !group.is_empty() {
+                        extras.insert(key, Value::Object(group));
+                    }
                     continue;
                 }
                 doc.warnings.push(format!(

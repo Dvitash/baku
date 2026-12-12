@@ -47,6 +47,18 @@ impl Serialize for Ordered<'_> {
                         "KHR_materials_dispersion",
                         "KHR_materials_ior",
                     ],
+                    "KHR_materials_clearcoat" => &[
+                        "clearcoatFactor",
+                        "clearcoatRoughnessFactor",
+                        "clearcoatTexture",
+                        "clearcoatRoughnessTexture",
+                        "clearcoatNormalTexture",
+                    ],
+                    "KHR_materials_anisotropy" => &[
+                        "anisotropyStrength",
+                        "anisotropyRotation",
+                        "anisotropyTexture",
+                    ],
                     "KHR_materials_iridescence" => &[
                         "iridescenceIor",
                         "iridescenceFactor",

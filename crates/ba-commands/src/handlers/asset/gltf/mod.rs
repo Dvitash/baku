@@ -359,6 +359,7 @@ fn gather(
     if request.export_animations.unwrap_or(true) {
         animation::write(&mut doc, engine, scene, &objects, request.frame_range)?;
         if doc.opt("export_pointer_animation", false)
+            && !doc.opt("export_extras", false)
             && doc.setting("export_animation_mode", "ACTIONS") == "SCENE"
         {
             material::animate(&mut doc, engine, scene)?;

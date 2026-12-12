@@ -27,7 +27,10 @@ pub(super) fn write(doc: &mut Doc, mat: R) -> Result<usize> {
     if let Some(&index) = doc.materials.get(&key) {
         return Ok(index);
     }
+    doc.material_start = doc.root["textures"].as_array().map_or(0, Vec::len);
+    doc.material_tree = mat.opt("node_tree")?;
     let mut value = gather(doc, mat, &name)?;
+    doc.material_tree = None;
     if doc.opt("export_extras", false)
         && let Some(extras) = super::extras::extras(doc, mat)?
     {
@@ -61,7 +64,32 @@ fn gather(doc: &mut Doc, mat: R, name: &str) -> Result<Value> {
         None => (None, None),
     };
 
-    let alpha = alpha_info(principled.and_then(|p| input(p, "Alpha")));
+    // A group input is supplied by the instance socket, including its
+    // default when there is no upstream link on the instance.
+    let group = tree
+        .and_then(active_output)
+        .and_then(|o| input(o, "Surface"))
+        .and_then(|socket| socket.links().ok())
+        .and_then(|links| links.first()?.ptr("from_node").ok())
+        .filter(|g| node_kind(*g) == "ShaderNodeGroup");
+    let socket = |key: &str| -> Option<R> {
+        let inner = principled.and_then(|p| input(p, key))?;
+        if is_linked(inner)
+            && inner
+                .links()
+                .ok()?
+                .first()?
+                .ptr("from_node")
+                .ok()?
+                .string("type")
+                .ok()?
+                == "GROUP_INPUT"
+        {
+            return group.and_then(|g| input(g, key)).or(Some(inner));
+        }
+        Some(inner)
+    };
+    let alpha = alpha_info(socket("Alpha"));
     let mut out = Map::new();
     if !name.is_empty() {
         out.insert("name".into(), json!(name));
@@ -71,7 +99,19 @@ fn gather(doc: &mut Doc, mat: R, name: &str) -> Result<Value> {
     let metallic_roughness = match principled {
         Some(p) => {
             base_color(doc, p, tree, &alpha, &mut pbr)?;
-            metal_rough(doc, p, tree, &mut pbr)?
+            let mr = metal_rough(doc, p, tree, &mut pbr)?;
+            for (field, key) in [
+                ("metallicFactor", "Metallic"),
+                ("roughnessFactor", "Roughness"),
+            ] {
+                if !pbr.contains_key(field)
+                    && let Some(f) = socket(key).and_then(unlinked_num)
+                    && f != 1.
+                {
+                    pbr.insert(field.into(), json!(f));
+                }
+            }
+            mr
         }
         None => {
             if emission.is_some() {
@@ -100,6 +140,13 @@ fn gather(doc: &mut Doc, mat: R, name: &str) -> Result<Value> {
             "KHR_materials_emissive_strength",
             json!({ "emissiveStrength": strength }),
         );
+    }
+    if let Some(group) = group
+        && input(group, "Specular").is_some()
+    {
+        // The converted legacy specular socket registers the extension
+        // before Blender removes an all-default payload.
+        doc.extension("KHR_materials_specular");
     }
     material_extensions(doc, principled, tree, name, &mut extensions)?;
     if !extensions.is_empty() {
@@ -142,7 +189,7 @@ fn active_output(tree: R) -> Option<R> {
     first
 }
 
-fn surface_shaders(tree: R) -> (Option<R>, Option<R>) {
+pub(super) fn surface_shaders(tree: R) -> (Option<R>, Option<R>) {
     let nodes = sockets(tree, "nodes");
     let surface = active_output(tree).and_then(|node| input(node, "Surface"));
     let principled = surface.and_then(|socket| find_shader(socket, "ShaderNodeBsdfPrincipled"));
@@ -193,8 +240,11 @@ struct Feed {
     socket: R,
 }
 
-fn trace_back(mut socket: R) -> Option<Feed> {
-    let mut groups: Vec<R> = Vec::new();
+fn trace_back(socket: R) -> Option<Feed> {
+    trace_in(socket, &mut vec![])
+}
+
+fn trace_in(mut socket: R, groups: &mut Vec<R>) -> Option<Feed> {
     for _ in 0..MAX_STEPS {
         if !is_linked(socket) {
             return None;
@@ -237,11 +287,13 @@ fn trace_back(mut socket: R) -> Option<Feed> {
 }
 
 fn find_texture(socket: R) -> Option<R> {
-    let mut pending = vec![socket];
+    let mut pending = vec![(socket, vec![])];
     let mut seen = HashSet::new();
     for _ in 0..MAX_STEPS {
-        let Some(socket) = pending.pop() else { break };
-        let Some(feed) = trace_back(socket) else {
+        let Some((socket, mut groups)) = pending.pop() else {
+            break;
+        };
+        let Some(feed) = trace_in(socket, &mut groups) else {
             continue;
         };
         if !seen.insert(feed.node.0.to_bits()) {
@@ -254,11 +306,67 @@ fn find_texture(socket: R) -> Option<R> {
         }
         for input in sockets(feed.node, "inputs") {
             if sock_type(input) != "SHADER" && is_linked(input) {
-                pending.push(input);
+                pending.push((input, groups.clone()));
             }
         }
     }
     None
+}
+
+pub(super) fn mapping(node: R, tree: Option<R>) -> Option<R> {
+    let vector = input(node, "Vector")?;
+    if let Some(feed) = trace_back(vector) {
+        return (node_kind(feed.node) == "ShaderNodeMapping").then_some(feed.node);
+    }
+    if !is_linked(vector) {
+        return None;
+    }
+    // Recover the path through the owning group instances. A node's
+    // Vector socket can be fed by a Mapping outside the image's tree.
+    let mut pending = vec![(tree?, vec![])];
+    let mut seen = HashSet::new();
+    while let Some((tree, mut groups)) = pending.pop() {
+        if !seen.insert(tree.0.to_bits()) {
+            continue;
+        }
+        for candidate in sockets(tree, "nodes") {
+            if candidate.0 == node.0 {
+                let feed = trace_in(vector, &mut groups)?;
+                return (node_kind(feed.node) == "ShaderNodeMapping").then_some(feed.node);
+            }
+            if node_kind(candidate) == "ShaderNodeGroup"
+                && let Ok(Some(child)) = candidate.opt("node_tree")
+            {
+                let mut path = groups.clone();
+                path.push(candidate);
+                pending.push((child, path));
+            }
+        }
+    }
+    None
+}
+
+pub(super) fn color_nodes(tree: R) -> Vec<R> {
+    let mut stack = vec![tree];
+    let mut seen = HashSet::new();
+    let mut result = vec![];
+    while let Some(tree) = stack.pop() {
+        if !seen.insert(tree.0.to_bits()) {
+            continue;
+        }
+        for node in sockets(tree, "nodes") {
+            match node_kind(node).as_str() {
+                "ShaderNodeGroup" => {
+                    if let Ok(Some(child)) = node.opt("node_tree") {
+                        stack.push(child);
+                    }
+                }
+                "ShaderNodeVertexColor" | "ShaderNodeAttribute" => result.push(node),
+                _ => (),
+            }
+        }
+    }
+    result
 }
 
 fn find_back(socket: R, want: &str) -> Option<R> {
@@ -739,7 +847,8 @@ fn occlusion_texture(
             && let Some(factor) = input_at(feed.node, 0).and_then(scalar_of)
             && factor != 1.
         {
-            info["strength"] = json!(factor);
+            let color_a = input_at(feed.node, 6).is_some_and(is_linked);
+            info["strength"] = json!(if color_a { 1. - factor } else { factor });
         }
         out.insert("occlusionTexture".into(), info);
     }
@@ -942,7 +1051,10 @@ fn volume(doc: &mut Doc, tree: Option<R>, extensions: &mut Map<String, Value>) -
         if let Some(density) = input(node, "Density").and_then(scalar_of)
             && density != 0.0
         {
-            extension.insert("attenuationDistance".into(), json!(1.0 / density));
+            extension.insert(
+                "attenuationDistance".into(),
+                json!(1.0f64 / f64::from(density)),
+            );
         }
     }
     add_extension(
@@ -1185,6 +1297,9 @@ fn clearcoat(doc: &mut Doc, principled: R, extensions: &mut Map<String, Value>) 
     let roughness = input(principled, "Coat Roughness");
     let rough_tex = roughness.and_then(find_texture);
     let packed = match (texture, rough_tex) {
+        (Some(a), Some(b)) if same_image(a, b) => {
+            Some(texture::write(doc, a, "orm")?).filter(|v| !v.is_null())
+        }
         (Some(a), Some(b)) if !same_image(a, b) => {
             Some(texture::maps(doc, &[(a, 0, 0), (b, 1, 1)])?).filter(|v| !v.is_null())
         }
@@ -1219,7 +1334,10 @@ fn clearcoat(doc: &mut Doc, principled: R, extensions: &mut Map<String, Value>) 
     if let Some(normal) = input(principled, "Coat Normal") {
         let (texture, scale, bump) = normal_of(normal);
         if !bump && let Some(node) = texture {
+            let old = doc.material_start;
+            doc.material_start = doc.root["textures"].as_array().map_or(0, Vec::len);
             let mut info = texture::write(doc, node, "normal")?;
+            doc.material_start = old;
             if !info.is_null() {
                 if let Some(scale) = scale
                     && (scale - 1.0).abs() > 1e-6
@@ -1260,7 +1378,7 @@ fn sheen(doc: &mut Doc, principled: R, extensions: &mut Map<String, Value>) -> R
             );
         }
         if let Some(node) = find_texture(tint) {
-            let info = texture::write(doc, node, "rgb")?;
+            let info = texture::write(doc, node, "rgba")?;
             if !info.is_null() {
                 extension.insert("sheenColorTexture".into(), info);
             }
@@ -1275,7 +1393,10 @@ fn sheen(doc: &mut Doc, principled: R, extensions: &mut Map<String, Value>) -> R
         if scalar_of(roughness) != Some(0.)
             && let Some(node) = find_texture(roughness)
         {
-            let info = texture::write(doc, node, "orm")?;
+            let old = doc.material_start;
+            doc.material_start = doc.root["textures"].as_array().map_or(0, Vec::len);
+            let info = texture::write(doc, node, "rgba")?;
+            doc.material_start = old;
             if !info.is_null() {
                 extension.insert("sheenRoughnessTexture".into(), info);
             }

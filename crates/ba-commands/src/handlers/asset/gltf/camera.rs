@@ -112,7 +112,7 @@ fn camera(doc: &mut Doc, data: &R, scene: R) -> Result<Option<Value>> {
 
 /// `yfov_blender_to_gltf`: Blender's field of view spans the sensor's fitted axis, glTF's
 /// `yfov` is always vertical.
-fn vertical_fov(angle: f32, width: f32, height: f32, sensor_fit: &str) -> f32 {
+pub(super) fn vertical_fov(angle: f32, width: f32, height: f32, sensor_fit: &str) -> f32 {
     let aspect = width / height;
     if width >= height {
         if sensor_fit == "VERTICAL" {

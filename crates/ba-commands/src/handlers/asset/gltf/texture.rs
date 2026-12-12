@@ -530,7 +530,7 @@ fn sampler(doc: &mut Doc, node: &R) -> Result<Option<usize>> {
 /// The texture object for this image and sampler, shared when both already exist.
 fn texture_index(doc: &mut Doc, source: usize, sampler: Option<usize>) -> usize {
     if let Some(textures) = doc.root.get("textures").and_then(Value::as_array) {
-        for (index, texture) in textures.iter().enumerate() {
+        for (index, texture) in textures.iter().enumerate().skip(doc.material_start) {
             let same_source = texture.get("source").and_then(Value::as_u64) == Some(source as u64);
             let same_sampler = texture
                 .get("sampler")
@@ -551,19 +551,9 @@ fn texture_index(doc: &mut Doc, source: usize, sampler: Option<usize>) -> usize 
 
 /// `KHR_texture_transform` from a Mapping node directly feeding the texture's Vector input.
 fn transform(doc: &mut Doc, node: &R) -> Result<Option<Value>> {
-    let inputs = node.ptr("inputs")?;
-    let Some(vector) = inputs.named("Vector")? else {
+    let Some(mapping) = super::material::mapping(*node, doc.material_tree) else {
         return Ok(None);
     };
-    let links = vector.links()?;
-    let Some(link) = links.first().copied() else {
-        return Ok(None);
-    };
-    let mapping = link.ptr("from_socket")?.ptr("node")?;
-    if mapping.string("bl_idname")? != "ShaderNodeMapping" {
-        return Ok(None);
-    }
-
     let name = node.string("name")?;
     let vector_type = mapping.string("vector_type")?;
     if !matches!(vector_type.as_str(), "POINT" | "TEXTURE" | "VECTOR") {
@@ -640,6 +630,12 @@ fn transform(doc: &mut Doc, node: &R) -> Result<Option<Value>> {
         return Ok(None);
     }
     doc.extension("KHR_texture_transform");
+    if !doc.root["extensionsRequired"]
+        .as_array()
+        .is_some_and(|v| v.contains(&json!("KHR_texture_transform")))
+    {
+        doc.push("extensionsRequired", json!("KHR_texture_transform"));
+    }
     Ok(Some(Value::Object(transform)))
 }
 

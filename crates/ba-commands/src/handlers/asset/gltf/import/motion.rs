@@ -85,7 +85,27 @@ pub(super) fn skeleton(
                 matrix = transform(&nodes[parent])? * matrix;
                 p = parents[parent];
             }
-            matrices.push(AXIS.transpose() * matrix);
+            // Blender builds the edit-bone basis from the single-precision
+            // quarter-turn quaternion, evaluating its matrix in double precision.
+            let q = f64::from(std::f32::consts::FRAC_1_SQRT_2);
+            let cos = (1. - 2. * q * q) as f32;
+            let sin = (2. * q * q) as f32;
+            let correction = glam::Mat4::from_cols(
+                glam::Vec4::X,
+                glam::Vec4::new(0., cos, sin, 0.),
+                glam::Vec4::new(0., -sin, cos, 0.),
+                glam::Vec4::W,
+            );
+            let mut edit = correction * matrix;
+            edit.w_axis = if parents[joint].is_some_and(|parent| lookup.contains_key(&parent)) {
+                // Rotate the child's offset back into its parent's edit basis.
+                let base = transform(&nodes[joint])?.w_axis.truncate();
+                let parent = matrix * transform(&nodes[joint])?.inverse();
+                correction * parent * (base * sin).extend(0.) + AXIS.transpose() * parent.w_axis
+            } else {
+                AXIS.transpose() * matrix.w_axis
+            };
+            matrices.push(edit);
             made.push(bone);
         }
         for (i, &joint) in ids.iter().enumerate() {
@@ -98,9 +118,10 @@ pub(super) fn skeleton(
                 .map(|&child| head.distance(matrices[child].w_axis.truncate()))
                 .find(|&v| v > 1e-6)
                 .unwrap_or(1.);
-            let tail = head + matrix.y_axis.truncate().try_normalize().unwrap_or(Vec3::Y) * length;
+            let tail = head + matrix.y_axis.truncate();
             bone.write("head", Arg::Array(&head.to_array()))?;
             bone.write("tail", Arg::Array(&tail.to_array()))?;
+            bone.write("length", Arg::Num(length as f64))?;
             bone.exec(
                 "align_roll",
                 &[Arg::Array(&matrix.z_axis.truncate().to_array())],

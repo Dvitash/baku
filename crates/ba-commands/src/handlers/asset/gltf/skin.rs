@@ -113,7 +113,9 @@ pub(super) fn skeleton(doc: &mut Doc, ob: R, node: usize) -> Result<Vec<Joint>> 
         // correction matrix, so rest and animated transforms agree; deeper bones are relative
         // to their parent bone.
         let local = match parent.and_then(|parent| placed[parent]) {
-            Some(parent) => inverse(joints[parent].rest) * bone.rest,
+            Some(parent) => {
+                (inverse(joints[parent].rest).as_dmat4() * bone.rest.as_dmat4()).as_mat4()
+            }
             None => super::AXIS * bone.rest,
         };
         let local = if doc.opt("export_rest_position_armature", true) {
@@ -125,6 +127,10 @@ pub(super) fn skeleton(doc: &mut Doc, ob: R, node: usize) -> Result<Vec<Joint>> 
         };
         let mut value = json!({ "name": bone.name.as_str() });
         trs(&mut value, local);
+        let (_, rotation, _) = super::decompose(local);
+        if rotation != glam::Quat::IDENTITY && rotation.w >= 0. {
+            value["rotation"] = json!(rotation.to_array());
+        }
         if doc.opt("export_extras", false)
             && let Some(pose) = pose_bones.named(&bone.name)?
             && let Some(extras) = super::extras::extras(doc, pose)?
@@ -261,6 +267,16 @@ fn too_many_bones(name: &str) -> String {
 }
 
 /// A singular matrix has no usable inverse; identity keeps whatever is bound finite.
+// mathutils multiplies matrices with a double accumulator. Rounding
+// each intermediate sum changes equality of optimized two-key samples.
+pub(super) fn product(a: Mat4, b: Mat4) -> Mat4 {
+    Mat4::from_cols_array(&std::array::from_fn(|i| {
+        let row = a.row(i % 4);
+        let col = b.col(i / 4);
+        (row * col).as_dvec4().element_sum() as f32
+    }))
+}
+
 pub(super) fn inverse(matrix: Mat4) -> Mat4 {
     if matrix.determinant() == 0.0 {
         Mat4::IDENTITY

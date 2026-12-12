@@ -26,6 +26,8 @@ const IMAGE_EXTENSIONS: [&str; 6] = ["png", "jpg", "jpeg", "webp", "ktx2", "tif"
 
 /// A glTF 2.0 document under construction.
 pub struct Doc {
+    pub material_start: usize,
+    pub material_tree: Option<super::R>,
     pub tile: Option<i32>,
     pub uv_names: Vec<String>,
     pub active_uv: usize,
@@ -60,6 +62,8 @@ impl Doc {
     }
     pub fn new() -> Self {
         Self {
+            material_start: 0,
+            material_tree: None,
             tile: None,
             uv_names: vec![],
             active_uv: 0,
@@ -472,6 +476,7 @@ impl Doc {
     pub fn write(mut self, path: &Path, glb: bool, compression: Compression) -> Result<u64> {
         self.webp()?;
         self.ktx()?;
+        order_resources(&mut self.root, &mut self.image_data);
         let khr = !glb
             && self.setting("export_meshopt_extension", "EXT_meshopt_compression")
                 == "KHR_meshopt_compression";
@@ -506,6 +511,7 @@ impl Doc {
             }
         }
 
+        align4(&mut bin);
         if !bin.is_empty() {
             root["buffers"] = json!([{"byteLength":bin.len()}]);
             match compression {
@@ -822,4 +828,146 @@ fn uri_escape(value: &str) -> String {
         }
     }
     escaped
+}
+
+/// Blender serializes texture and image references on first use during
+/// material traversal. Gatherers discover sockets in shader order instead.
+fn order_resources(root: &mut Value, images: &mut BTreeMap<usize, (String, Vec<u8>)>) {
+    fn remap(target: &mut Value, order: &mut Vec<usize>) {
+        if let Some(old) = target.as_u64().map(|v| v as usize) {
+            let index = order.iter().position(|&i| i == old).unwrap_or_else(|| {
+                order.push(old);
+                order.len() - 1
+            });
+            *target = json!(index);
+        }
+    }
+    fn reorder(list: &mut [Value], order: &mut Vec<usize>) {
+        let mut rest = vec![true; list.len()];
+        for &old in order.iter() {
+            rest[old] = false;
+        }
+        order.extend(
+            rest.into_iter()
+                .enumerate()
+                .filter_map(|(i, b)| b.then_some(i)),
+        );
+        let mut copy = order
+            .iter()
+            .map(|&old| list[old].take())
+            .collect::<Vec<_>>();
+        list.swap_with_slice(&mut copy);
+    }
+    // The add-on visits extensions before PBR fields. Some candidates
+    // are registered for every Principled material, then pruned globally.
+    let mut order = vec![];
+    for m in root["materials"].as_array().into_iter().flatten() {
+        if m["extensions"].get("KHR_materials_unlit").is_some() {
+            order.push("KHR_materials_unlit");
+            continue;
+        }
+        for ext in [
+            "KHR_materials_clearcoat",
+            "KHR_materials_transmission",
+            "KHR_materials_emissive_strength",
+            "KHR_materials_volume",
+            "KHR_materials_specular",
+            "KHR_materials_sheen",
+            "KHR_materials_anisotropy",
+            "KHR_materials_iridescence",
+            "KHR_materials_dispersion",
+            "KHR_materials_ior",
+        ] {
+            let fields = &m["extensions"][ext];
+            if fields
+                .as_object()
+                .into_iter()
+                .flatten()
+                .any(|(_, v)| v.pointer("/extensions/KHR_texture_transform").is_some())
+            {
+                order.push("KHR_texture_transform");
+            }
+            if !fields.is_null()
+                || matches!(
+                    ext,
+                    "KHR_materials_clearcoat"
+                        | "KHR_materials_transmission"
+                        | "KHR_materials_emissive_strength"
+                        | "KHR_materials_specular"
+                        | "KHR_materials_anisotropy"
+                        | "KHR_materials_ior"
+                )
+            {
+                order.push(ext);
+            }
+        }
+        if m.to_string().contains("\"KHR_texture_transform\"") {
+            order.push("KHR_texture_transform");
+        }
+    }
+    if let Some(used) = root.get_mut("extensionsUsed").and_then(Value::as_array_mut) {
+        let mut found: Vec<_> = used
+            .iter()
+            .filter(|v| order.iter().any(|&s| s == *v))
+            .cloned()
+            .collect();
+        found.sort_by_key(|v| order.iter().position(|&s| s == v));
+        let mut values = found.into_iter();
+        for v in used.iter_mut().filter(|v| order.iter().any(|&s| s == *v)) {
+            *v = values.next().unwrap();
+        }
+    }
+    let mut textures = vec![];
+    if let Some(materials) = root.get_mut("materials").and_then(Value::as_array_mut) {
+        for mat in materials {
+            for pointer in [
+                "/emissiveTexture",
+                "/extensions/KHR_materials_clearcoat/clearcoatTexture",
+                "/extensions/KHR_materials_clearcoat/clearcoatRoughnessTexture",
+                "/extensions/KHR_materials_clearcoat/clearcoatNormalTexture",
+                "/extensions/KHR_materials_transmission/transmissionTexture",
+                "/extensions/KHR_materials_volume/thicknessTexture",
+                "/extensions/KHR_materials_specular/specularTexture",
+                "/extensions/KHR_materials_specular/specularColorTexture",
+                "/extensions/KHR_materials_sheen/sheenColorTexture",
+                "/extensions/KHR_materials_sheen/sheenRoughnessTexture",
+                "/extensions/KHR_materials_anisotropy/anisotropyTexture",
+                "/extensions/KHR_materials_iridescence/iridescenceTexture",
+                "/extensions/KHR_materials_iridescence/iridescenceThicknessTexture",
+                "/normalTexture",
+                "/occlusionTexture",
+                "/pbrMetallicRoughness/baseColorTexture",
+                "/pbrMetallicRoughness/metallicRoughnessTexture",
+            ] {
+                if let Some(info) = mat.pointer_mut(pointer) {
+                    if let Some(id) = info.get_mut("index") {
+                        remap(id, &mut textures);
+                    }
+                }
+            }
+        }
+    }
+    let Some(list) = root.get_mut("textures").and_then(Value::as_array_mut) else {
+        return;
+    };
+    reorder(list, &mut textures);
+    let mut image_order = vec![];
+    for t in list {
+        for pointer in [
+            "/extensions/KHR_texture_basisu/source",
+            "/extensions/EXT_texture_webp/source",
+            "/source",
+        ] {
+            if let Some(id) = t.pointer_mut(pointer) {
+                remap(id, &mut image_order);
+            }
+        }
+    }
+    if let Some(list) = root.get_mut("images").and_then(Value::as_array_mut) {
+        reorder(list, &mut image_order);
+        let mut old = std::mem::take(images);
+        for (i, j) in image_order.into_iter().enumerate() {
+            images.insert(i, old.remove(&j).unwrap());
+        }
+    }
 }
