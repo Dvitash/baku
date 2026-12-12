@@ -202,21 +202,15 @@ fn scene_digest(ctx: &CommandContext<'_>) -> Result<Value, CommandError> {
     Ok(json!({"scene": format!("{:016x}", digest.global), "cameras": cameras}))
 }
 
-/// Daemon version/commit/date and the loaded lib with its patch hash: the release build writes
-/// "<sha256 of the patch> <commit>" to .ba-lib-patch next to the lib it installs.
+/// Daemon version/commit/date and the loaded lib with the hash of the patch it was built from, which
+/// the lib itself reports.
 fn build_info() -> Value {
     let (version, commit, date) = crate::BUILD
         .get()
         .copied()
         .unwrap_or(("unknown", "unknown", "unknown"));
     let lib = blender_sys::loaded_lib_path();
-    let lib_patch = std::fs::read_to_string(lib.with_file_name(".ba-lib-patch"))
-        .ok()
-        .and_then(|text| {
-            text.split_whitespace()
-                .next()
-                .map(|hash| hash.chars().take(12).collect::<String>())
-        });
+    let lib_patch = blender_sys::lib_patch().map(|hash| hash.chars().take(12).collect::<String>());
     json!({
         "version": version,
         "commit": commit,

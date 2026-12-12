@@ -17,6 +17,8 @@
 #
 # Overrides: BLENDER_DIR (source tree, e.g. a git worktree), BLENDER_BUILD_DIR, BLENDER_LIBDIR
 # (precompiled libs, to share one checkout between trees), CCACHE (compiler launcher),
+# BAKU_PATCH (the patch file the source tree carries, default patches/blender-5.3-ba-lib.patch: applied
+# when the tree lacks the shim, and its sha256 built into the library, which ba_lib_patch() reports),
 # BLENDER_CONFIGURE_ONLY=1 (stop after cmake).
 set -euo pipefail
 
@@ -28,6 +30,7 @@ BUILD_DIR="${BLENDER_BUILD_DIR:-${SRC_ROOT}/build-baku}"
 INSTALL_DIR="${BAKU_LIB_DIR:-$HOME/opt/baku/lib}"
 PORTABLE_BLENDER="${PORTABLE_BLENDER_DIR:-$HOME/opt/blender}"
 JOBS="${JOBS:-28}"
+PATCH_FILE="${BAKU_PATCH:-${REPO_ROOT}/patches/blender-5.3-ba-lib.patch}"
 BLENDER_TAG="v5.3.0"
 BLENDER_COMMIT="02f0899d78e374b63e7181d9061e1f7ab03419cc"
 OPTIX_TAG="v8.1.0"
@@ -96,8 +99,14 @@ if [ "${PLATFORM_LIBS}" = "linux_x64" ] && [ ! -d "${OPTIX_DIR}/.git" ]; then
 fi
 
 # Apply our C ABI shim patch idempotently
+[ -f "${PATCH_FILE}" ] || { echo "No patch file ${PATCH_FILE}: set BAKU_PATCH to the patch the source tree carries" >&2; exit 1; }
 if [ ! -f "${BLENDER_DIR}/source/creator/ba_shim.h" ]; then
-  git -C "${BLENDER_DIR}" apply "${REPO_ROOT}/patches/blender-5.3-ba-lib.patch"
+  git -C "${BLENDER_DIR}" apply "${PATCH_FILE}"
+fi
+if command -v sha256sum > /dev/null; then
+  PATCH_SHA256="$(sha256sum "${PATCH_FILE}" | cut -d ' ' -f 1)"
+else
+  PATCH_SHA256="$(shasum -a 256 "${PATCH_FILE}" | cut -d ' ' -f 1)"
 fi
 
 cmake -S "${BLENDER_DIR}" -B "${BUILD_DIR}" -G Ninja \
@@ -106,6 +115,7 @@ cmake -S "${BLENDER_DIR}" -B "${BUILD_DIR}" -G Ninja \
   -DCMAKE_INSTALL_PREFIX="${INSTALL_DIR}" \
   -DWITH_INSTALL_PORTABLE=ON \
   -DWITH_BAKU_LIB=ON \
+  -DBAKU_LIB_PATCH="${PATCH_SHA256}" \
   -DWITH_HEADLESS=ON \
   -DWITH_CODEC_FFMPEG=ON \
   -DWITH_AUDASPACE=ON \
