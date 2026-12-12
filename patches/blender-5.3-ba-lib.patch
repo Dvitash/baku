@@ -1607,6 +1607,182 @@ index 057011a3..93333843 100644
  
    VKPipelineMap<VKComputeInfo> compute_;
    VKPipelineMap<VKGraphicsInfo> graphics_;
+diff --git a/source/blender/imbuf/movie/intern/movie_write.cc b/source/blender/imbuf/movie/intern/movie_write.cc
+index 1619c284..d9e6e642 100644
+--- a/source/blender/imbuf/movie/intern/movie_write.cc
++++ b/source/blender/imbuf/movie/intern/movie_write.cc
+@@ -1511,7 +1511,18 @@ static bool start_ffmpeg_impl(MovieWriter *context,
+         &of->metadata, context->stamp_data, ffmpeg_add_metadata_callback, false);
+   }
+ 
+-  ret = avformat_write_header(of, nullptr);
++  {
++    /* MP4 edit lists count in the movie timescale (1000 by default): in samples, the audio's
++     * says where it ends to the sample, and common frame rates' frames are whole numbers. */
++    AVDictionary *header_opts = nullptr;
++    if (context->audio_stream &&
++        (STREQ(of->oformat->name, "mp4") || STREQ(of->oformat->name, "mov")))
++    {
++      av_dict_set_int(&header_opts, "movie_timescale", context->audio_codec->sample_rate, 0);
++    }
++    ret = avformat_write_header(of, &header_opts);
++    av_dict_free(&header_opts);
++  }
+   if (ret < 0) {
+     BKE_report(reports,
+                RPT_ERROR,
+@@ -1708,7 +1719,8 @@ static MovieWriter *ffmpeg_movie_open(const Scene *scene,
+   context->ffmpeg_gop_size = 12;
+   context->ffmpeg_autosplit = false;
+   context->stamp_data = nullptr;
+-  context->audio_time_total = 0.0;
++  context->audio_samples_total = 0;
++  context->audio_samples_target = 0;
+ 
+   context->ffmpeg_autosplit_count = 0;
+   context->ffmpeg_preview = preview;
+@@ -1779,6 +1791,9 @@ static void end_ffmpeg_impl(MovieWriter *context, bool is_autosplit)
+ {
+   CLOG_STR_INFO(&LOG, "ffmpeg: closing");
+ 
++  if (!is_autosplit) {
++    write_audio_tail(context);
++  }
+   movie_audio_close(context, is_autosplit);
+ 
+   if (context->video_stream) {
+diff --git a/source/blender/imbuf/movie/intern/movie_write.hh b/source/blender/imbuf/movie/intern/movie_write.hh
+index 6c720138..6a7471ce 100644
+--- a/source/blender/imbuf/movie/intern/movie_write.hh
++++ b/source/blender/imbuf/movie/intern/movie_write.hh
+@@ -77,8 +77,12 @@ struct MovieWriter {
+   uint8_t *audio_input_buffer = nullptr;
+   uint8_t *audio_deinterleave_buffer = nullptr;
+   int audio_input_samples = 0;
+-  double audio_time = 0.0;
+-  double audio_time_total = 0.0;
++  /* Samples sent to the encoder: this stream's (its next frame's pts) and the whole movie's,
++   * autosplit streams included. */
++  int64_t audio_samples = 0;
++  int64_t audio_samples_total = 0;
++  /* The movie's samples up to its last video frame: what the audio ends at. */
++  int64_t audio_samples_target = 0;
+   bool audio_deinterleave = false;
+   int audio_sample_size = 0;
+ 
+@@ -106,6 +110,9 @@ AVStream *alloc_audio_stream(MovieWriter *context,
+                              int error_maxncpy,
+                              ReportList *reports);
+ void write_audio_frames(MovieWriter *context, double to_pts);
++/* The audio up to the last video frame's end that whole encoder frames left, as one shorter last
++ * frame where the codec takes one: the audio ends where the video does. */
++void write_audio_tail(MovieWriter *context);
+ 
+ }  // namespace blender
+ 
+diff --git a/source/blender/imbuf/movie/intern/movie_write_audio.cc b/source/blender/imbuf/movie/intern/movie_write_audio.cc
+index 0ffd942e..eb46801e 100644
+--- a/source/blender/imbuf/movie/intern/movie_write_audio.cc
++++ b/source/blender/imbuf/movie/intern/movie_write_audio.cc
+@@ -42,17 +42,18 @@ static bool request_float_audio_buffer(int codec_id)
+ 
+ #  ifdef WITH_AUDASPACE
+ 
+-static int write_audio_frame(MovieWriter *context)
++/* Encodes the next `nb_samples` (at most audio_input_samples) of the mixdown. */
++static int write_audio_frame(MovieWriter *context, int nb_samples)
+ {
+   AVFrame *frame = nullptr;
+   AVCodecContext *c = context->audio_codec;
+ 
+-  bke::sound_device_read(
+-      context->audio_mixdown_device, context->audio_input_buffer, context->audio_input_samples);
++  bke::sound_device_read(context->audio_mixdown_device, context->audio_input_buffer, nb_samples);
+ 
+   frame = av_frame_alloc();
+-  frame->pts = context->audio_time / av_q2d(c->time_base);
+-  frame->nb_samples = context->audio_input_samples;
++  /* The time base is one sample. */
++  frame->pts = context->audio_samples;
++  frame->nb_samples = nb_samples;
+   frame->format = c->sample_fmt;
+ #    ifdef FFMPEG_USE_OLD_CHANNEL_VARS
+   frame->channels = c->channels;
+@@ -86,8 +87,7 @@ static int write_audio_frame(MovieWriter *context)
+                            num_channels,
+                            c->sample_fmt,
+                            context->audio_input_buffer,
+-                           context->audio_input_samples * num_channels *
+-                               context->audio_sample_size,
++                           nb_samples * num_channels * context->audio_sample_size,
+                            1);
+ 
+   int success = 1;
+@@ -135,6 +135,8 @@ static int write_audio_frame(MovieWriter *context)
+   av_packet_free(&pkt);
+   av_frame_free(&frame);
+ 
++  context->audio_samples += nb_samples;
++  context->audio_samples_total += nb_samples;
+   return success;
+ }
+ #  endif /* #ifdef WITH_AUDASPACE */
+@@ -421,7 +423,7 @@ AVStream *alloc_audio_stream(MovieWriter *context,
+         context->audio_input_samples * audio_channels * context->audio_sample_size);
+   }
+ 
+-  context->audio_time = 0.0f;
++  context->audio_samples = 0;
+ 
+   avcodec_parameters_from_context(st->codecpar, c);
+ 
+@@ -432,19 +434,41 @@ void write_audio_frames(MovieWriter *context, double to_pts)
+ {
+ #  ifdef WITH_AUDASPACE
+   AVCodecContext *c = context->audio_codec;
+-
+-  while (context->audio_stream) {
+-    if ((context->audio_time_total >= to_pts) || !write_audio_frame(context)) {
++  /* Whole frames up to the video so far, never past it: write_audio_tail ends the audio there. */
++  context->audio_samples_target = llround(to_pts * double(c->sample_rate));
++  while (context->audio_stream &&
++         context->audio_samples_total + context->audio_input_samples <=
++             context->audio_samples_target)
++  {
++    if (!write_audio_frame(context, context->audio_input_samples)) {
+       break;
+     }
+-    context->audio_time_total += double(context->audio_input_samples) / double(c->sample_rate);
+-    context->audio_time += double(context->audio_input_samples) / double(c->sample_rate);
+   }
+ #  else
+   UNUSED_VARS(context, to_pts);
+ #  endif
+ }
+ 
++void write_audio_tail(MovieWriter *context)
++{
++#  ifdef WITH_AUDASPACE
++  if (!context->audio_stream) {
++    return;
++  }
++  const int64_t rest = context->audio_samples_target - context->audio_samples_total;
++  if (rest <= 0) {
++    return;
++  }
++  /* A codec with fixed frames pads its last one, which then outlasts the video by its padding. */
++  const bool short_last_frame = context->audio_codec->codec->capabilities &
++                                (AV_CODEC_CAP_SMALL_LAST_FRAME |
++                                 AV_CODEC_CAP_VARIABLE_FRAME_SIZE);
++  write_audio_frame(context, short_last_frame ? int(rest) : context->audio_input_samples);
++#  else
++  UNUSED_VARS(context);
++#  endif
++}
++
+ }  // namespace blender
+ 
+ #endif /* WITH_FFMPEG */
 diff --git a/source/blender/python/intern/CMakeLists.txt b/source/blender/python/intern/CMakeLists.txt
 index 30ed919d..f5b3fd3c 100644
 --- a/source/blender/python/intern/CMakeLists.txt
