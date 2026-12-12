@@ -5,12 +5,12 @@
 | Number | How | Why |
 |---|---|---|
 | Build seconds, objects, drivers | time `build.py`; count `bpy.data.objects` and drivers in the build's result | Builds were 0.2–8 s; a build that grows past a few seconds is usually per-piece objects (one object per drop) |
-| First frame vs steady ms/frame | `render.sequence` result: `chunks[].first_frame_ms` and the per-frame stats; or `bkit.RenderLog` -> `timing.json` | The first frame in a process is shader compile: 106 ms against 11 ms steady (one-bit pack), 726 against 438 (path-traced), 6.5–8 s against 0.5–1 s cold (EEVEE demos), 41–181 s after a material change on a 55-material pack |
+| First frame vs steady ms/frame | `render.sequence` result: `first_frame_ms` and `steady_frame_ms`; or `bkit.RenderLog` -> `timing.json` | The first frame can include shader compilation: 106 ms against 11 ms steady (one-bit pack), 726 against 438 (path-traced), 6.5–8 s against 0.5–1 s cold (EEVEE demos), 41–181 s after a material change on a 55-material pack |
 | ms/frame per size and samples | at least review size (640x360, low samples) and final (1280x720 or 1080p) | Path-traced cost grew nearly linearly with pixels (156 ms at 640x360 -> 449 ms at 1280x720, same scene) |
 | A long scene, not just the demo | the first real production | Demos underestimate: one pack's demo was 100 ms/frame at 24 samples, its first 557-frame scene 139 ms at 32 samples |
 | One still at hero size | `render.frame` | Heroes and posters: 0.3–1.3 s |
 | GPU minutes per production | sum of review passes, sheets, finals, heroes | 1–8 min per 15–19 s film across packs; the budget a coordinator plans with |
-| Card shared or idle | `gpu_slot.free_vram_mib` and `gpu_wait_ms` of the renders; say it next to every number | Shared-card numbers were about twice the idle ones |
+| Card shared or idle | Record other jobs; `gpu_wait_ms` and `gpu_slot.free_vram_mib` (when available) give context; say it next to every number | Shared-card numbers were about twice the idle ones |
 
 Write every number with its date, machine, engine and render path.
 
@@ -36,7 +36,7 @@ Add a sentence on what you pay for ("three to four times the EEVEE packs, for li
 - **Compile, not frame, dominates small changes.** Material cost in EEVEE is compile time. Batch material changes; a recolour is a cache hit, but an input that crosses **exactly 0** is a new shader (21–71 s on a heavy group, against 1.3 s with 1e-4). Default and key animatable inputs to 1e-4, never 0, when they may move. [lab]
 - **Keep caches warm.** Blender's Vulkan pipeline and SPIR-V caches and NVIDIA's shader disk cache live in Baku's shared shader cache (`~/.baku/shader-cache`, bounded by the `shader_cache_size` config key). NVIDIA's own default is 1 GB shared with every other program and filled on a shared box, making every chunk recompile for 30–48 s. If frame 1 of a warm run takes more than ~5 s, suspect a cache bound that is too small. [lab]
 - **Render only distinct drawings.** On 2s or 3s with a static or stepped camera, render with `frame_step` = the stepping and hold each image in the encode. Prove it once: in an every-frame render, 105 of 105 even frames were pixel-identical to the odd frame before them.
-- **One warm session renders the range.** `render.sequence` renders in its own session, one chunk after another (`chunk_size` does not change the output); run a long range as a background job and do other scene work in a second session meanwhile.
+- **One warm session renders the range.** `render.sequence` runs in the current session, one chunk after another (`chunk_size` does not change the output); run a long range as a background job and do other scene work in a second session meanwhile.
 - **Opening a file can cost more than rendering it** in a cheap pack (one-bit: 150 drawings in 1.9 s). Keep one warm session per production rather than one per render.
 - **Fixed sample counts.** No sample searches, no simulation seed hunts: a rigid-body collapse search before any pack existed left 555 parameter and log files and took 11 min 44 s of Cycles for 7.5 s of film; every pack renders the same length in under 1.5 min.
 

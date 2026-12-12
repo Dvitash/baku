@@ -33,7 +33,7 @@ Each was hit while building or using a pack in Blender 5.3. Tags as in the base 
 - **A sun's -Z is the direction the light travels.** Aimed the other way, a face sat entirely in the shadow band. [lab]
 - **Lighting presets can sit outside your room:** a preset's key light at x = -2.8 behind a wall at -2.7 rendered a head black. Check light positions against the set shell. [lab]
 - **Fills with specular** turned a scalp into a glass dome; fills get `specular_factor = 0` and no shadows. Point lights put hot spots in glossy floors. [lab]
-- **A new scene's Cycles device is the CPU, and Baku never sets it:** without `scene.cycles.device = 'GPU'` a GPU session rendered on the CPU about 20x slower; the render result's `device` says which ran. [lab]
+- **A new scene's Cycles device is the CPU, and Baku never sets it:** without `scene.cycles.device = 'GPU'` a GPU session rendered on the CPU about 20x slower; check `device` and `warnings` on the frame or sequence result. [lab]
 - **Shot contact sheets default to `eevee_fast`** and show none of a Cycles look: pass `preset: 'scene'` (the default for frame sheets) to see the frame as it will render. [lab]
 - **Shared-card VRAM pressure** dropped geometry from late frames of a fixed 6-chunk render and once gave silent dark frames; set Baku's `gpu_min_free_mib` config key so a GPU render waits for free VRAM (0, the default, admits without checking). [lab]
 

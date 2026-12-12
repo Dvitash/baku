@@ -7,7 +7,7 @@ description: Build, extend or review a style pack (a "style kit" in a shared kit
 
 A **style pack** is one folder that gives any agent a finished look: build a scene in it in minutes, render it headless in under a minute, and hand the saved `.blend` to the next agent without anything silently breaking. This skill is how to build one, extend one and use one. It was distilled from six packs built in two days (three of them invented from scratch by one agent and then extended) and from an analysis of 40 agent-hours of scene building. Every rule says why; the references hold the evidence and the detail.
 
-Load your kit's base skill first (craft, kit APIs, API pitfalls, costs), and the `baku` skill for driving Blender through Baku (`ba`: sessions, scripts, renders, the GPU queue). This skill sits between them and a production skill. Paths below are relative to the kit root; module and tool names (`bkit`, `scenekit`, `tools/build_digest.py`, ...) are examples of a kit's parts: use your kit's own.
+Load your kit's base skill first (craft, kit APIs, API pitfalls, costs), and the `baku` skill for driving Blender through Baku (`ba`: sessions, scripts, renders, the GPU queue). Use a separate Blender for `build.py` and system Python for kit tools; `ba script` runs Psychoscript. Paths below are relative to the kit root; module and tool names (`bkit`, `scenekit`, `tools/build_digest.py`, ...) are examples of a kit's parts: use your kit's own.
 
 ## What a pack is, and what it is not
 
@@ -96,10 +96,10 @@ Ranked by how much time they saved or would have saved.
 The `baku` skill is how to drive Baku; these are the commands a pack's work uses. `ba describe <cmd>` prints a command's signature and an example (`--full` the full contract).
 
 - **Health after a build:** `scene.validate` (drivers, dependency cycles, missing images or materials, zero scale) and `scene.object_inspect {name, frame}`, which lists each driver's variables and targets. Keep `bkit.audit_drivers()` in the build for non-simple expressions.
-- **Markers and shots:** the build writes the cut list as timeline markers bound to cameras; `scene.inspect` lists the markers and the shots they define. `render.contact_sheet {shots: true, path}` renders one tile per shot (`per_shot: 3` for a row of three), cached per shot, so a re-run renders only the shots that changed; `render.sequence` with the shot's `frame_start`/`frame_end` re-renders one shot.
+- **Markers and shots:** the build writes the cut list as timeline markers bound to cameras; `scene.inspect` lists the markers and the shots they define. `render.contact_sheet {shots: true, preset: 'scene', path}` renders one tile per shot (`per_shot: 3` for a row of three), cached per shot, so a re-run renders only the shots that changed; `render.sequence` with the shot's `frame_start`/`frame_end` re-renders one shot.
 - **Spatial queries, no render:** `camera.project {camera, objects, frame_start, frame_end, exact: true}` (in frame, cropped edges, coverage over the shot; project mesh parts, not a rig's armature bounds), `camera.fit {objects, fill: 0.6}` (dry run; `apply: true` writes), `scene.overlaps {against, exact: true}`.
 - **GPU admission:** Baku queues every GPU render for a machine-wide slot (`gpu_wait_ms` in the result). Run renders directly, never inside a GPU gate or lock script, and don't stop and restart sessions around renders.
-- **Jobs:** `background: true` on any command returns a `job_id`; `job.wait {job_id, timeout_ms}` blocks until it ends (on `timed_out`, wait again).
+- **Jobs:** run `render.sequence` with `background: true` from the CLI or MCP. Call `job.wait {job_id}` once with the returned ID; it waits until the job ends.
 
 ## References
 
