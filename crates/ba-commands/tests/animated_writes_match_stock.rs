@@ -185,6 +185,7 @@ fn stock_steps(stock: &Path, dir: &Path, py: &str) -> Value {
     let script = dir.join("stock_steps.py");
     std::fs::write(&script, py).unwrap();
     let out = Command::new(stock)
+        .env_remove("BLENDER_SYSTEM_RESOURCES")
         .args([
             "-b",
             "--factory-startup",

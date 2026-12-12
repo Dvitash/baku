@@ -219,6 +219,7 @@ fn movies_load_and_render_as_stock_blender_does() {
         );
         let prefix = dir.join("stock_");
         let out = Command::new(&stock)
+            .env_remove("BLENDER_SYSTEM_RESOURCES")
             .args(["-b", "--factory-startup"])
             .arg(&blend)
             .arg("-o")

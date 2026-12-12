@@ -166,6 +166,7 @@ fn keyed_render_settings_match_stock_blender() {
         );
         let prefix = dir.join(format!("stock_{label}_f"));
         Command::new(&stock)
+            .env_remove("BLENDER_SYSTEM_RESOURCES")
             .args(["-b", "--factory-startup"])
             .arg(&blend)
             .arg("-o")
@@ -178,6 +179,7 @@ fn keyed_render_settings_match_stock_blender() {
         let stock_set = |frame: i32| -> PathBuf {
             let out = png(&format!("stock_{label}_set{frame}"));
             Command::new(&stock)
+                .env_remove("BLENDER_SYSTEM_RESOURCES")
                 .args(["-b", "--factory-startup"])
                 .arg(&blend)
                 .args(["--python-expr", STOCK_FRAME_SET, "--"])

@@ -1836,6 +1836,424 @@ index 8f7b3c44..7d6022c3 100644
  /* Texture cache generation. */
  
  bool CCL_resolve_texture_cache(const Image *image,
+diff --git a/intern/cycles/blender/CMakeLists.txt b/intern/cycles/blender/CMakeLists.txt
+index 50828515..4d8e7a90 100644
+--- a/intern/cycles/blender/CMakeLists.txt
++++ b/intern/cycles/blender/CMakeLists.txt
+@@ -29,7 +29,6 @@ set(SRC
+   pointcloud.cpp
+   curves.cpp
+   logging.cpp
+-  python.cpp
+   session.cpp
+   shader.cpp
+   sync.cpp
+@@ -106,8 +105,18 @@ if(WITH_MOD_FLUID)
+   add_definitions(-DWITH_FLUID)
+ endif()
+ 
++if(WITH_PYTHON)
++  list(APPEND SRC python.cpp)
++endif()
++
++if(WITH_BAKU_LIB)
++  list(APPEND SRC ba_ccl_bridge.cpp)
++endif()
++
+ blender_add_lib(bf_intern_cycles "${SRC}" "${INC}" "${INC_SYS}" "${LIB}")
+ 
+ add_dependencies(bf_intern_cycles bf_rna)
+ 
+-delayed_install(${CMAKE_CURRENT_SOURCE_DIR} "${ADDON_FILES}" ${CYCLES_INSTALL_PATH})
++if(NOT WITH_BAKU_LIB)
++  delayed_install(${CMAKE_CURRENT_SOURCE_DIR} "${ADDON_FILES}" ${CYCLES_INSTALL_PATH})
++endif()
+diff --git a/intern/cycles/blender/ba_ccl_bridge.cpp b/intern/cycles/blender/ba_ccl_bridge.cpp
+new file mode 100644
+index 00000000..d857457d
+--- /dev/null
++++ b/intern/cycles/blender/ba_ccl_bridge.cpp
+@@ -0,0 +1,379 @@
++/* SPDX-FileCopyrightText: 2026 Baku contributors
++ * SPDX-License-Identifier: Apache-2.0
++ *
++ * Thin, stateless C ABI bridge over Cycles' C++ entry points (no Python dependency), plus
++ * Baku's C++ device enumeration and Metal kernel warm-up helpers moved out of python.cpp.
++ */
++
++#include <atomic>
++#include <chrono>
++#include <cstdint>
++#include <cstring>
++#include <memory>
++#include <string>
++#include <thread>
++#include <vector>
++
++#include "blender/CCL_api.h"
++#include "blender/device.h"
++#include "blender/session.h"
++#include "blender/sync.h"
++#include "blender/util.h"
++
++#include "scene/osl.h"
++#include "util/colorspace.h"
++#include "util/debug.h"
++#include "util/guiding.h"
++#include "util/openimagedenoise.h"
++#include "util/path.h"
++#include "util/string.h"
++#include "util/task.h"
++
++#include "DNA_screen_types.h"
++#include "DNA_space_types.h"
++#include "GPU_state.hh"
++
++#ifdef WITH_METAL
++#  include "device/metal/device.h"
++#endif
++
++#if defined(_WIN32)
++#  define BA_CCL_API __declspec(dllexport)
++#else
++#  define BA_CCL_API __attribute__((visibility("default")))
++#endif
++
++std::vector<blender::CCL_DeviceEntry> blender::CCL_available_devices(const char *device_type)
++{
++  using namespace ccl;
++  std::vector<CCL_DeviceEntry> out;
++  const std::string dt = device_type ? device_type : "CPU";
++  /* The CPU is always listed, as the add-on's own device list has it. */
++  uint mask = DEVICE_MASK_CPU;
++  if (dt == "CUDA") mask |= DEVICE_MASK_CUDA;
++  else if (dt == "OPTIX") mask |= DEVICE_MASK_OPTIX;
++  else if (dt == "HIP") mask |= DEVICE_MASK_HIP;
++  else if (dt == "METAL") mask |= DEVICE_MASK_METAL;
++  else if (dt == "ONEAPI") mask |= DEVICE_MASK_ONEAPI;
++  /* AUTO asks for every type; an unknown name lists only the CPU, never every device. */
++  else if (dt == "AUTO") mask = DEVICE_MASK_ALL;
++  for (const DeviceInfo &d : ccl::Device::available_devices(mask)) {
++    /* Devices below their driver requirement are enumerated for UI reporting only. */
++    if (!d.meets_driver_requirement) {
++      continue;
++    }
++    const char *type = nullptr;
++    switch (d.type) {
++      case DEVICE_CPU: type = "CPU"; break;
++      case DEVICE_CUDA: type = "CUDA"; break;
++      case DEVICE_OPTIX: type = "OPTIX"; break;
++      case DEVICE_HIP: type = "HIP"; break;
++      case DEVICE_METAL: type = "METAL"; break;
++      case DEVICE_ONEAPI: type = "ONEAPI"; break;
++      default: continue;
++    }
++    out.push_back({std::string(d.id.c_str()), std::string(d.description.c_str()), type});
++  }
++  return out;
++}
++
++/* One background warm-up per process: the Metal kernels of the device a GPU render will use. */
++static std::atomic<int> g_warm_state{0}; /* 0 none, 1 compiling, 2 ready, 3 failed. */
++static std::atomic<bool> g_warm_stop{false};
++static std::thread *g_warm_thread = nullptr;
++
++void blender::CCL_warm_kernels(Scene *scene)
++{
++  if (g_warm_thread != nullptr || scene == nullptr) {
++    return;
++  }
++  ccl::DeviceInfo preferences_device;
++  ccl::blender_device_info(U, *scene, true, false, preferences_device);
++  ccl::DeviceInfo info;
++  if (preferences_device.type == ccl::DEVICE_METAL) {
++    info = preferences_device;
++  }
++  for (const ccl::DeviceInfo &sub : preferences_device.multi_devices) {
++    if (sub.type == ccl::DEVICE_METAL) {
++      info = sub;
++    }
++  }
++  if (info.type != ccl::DEVICE_METAL) {
++    return;
++  }
++  g_warm_state = 1;
++  g_warm_thread = new std::thread([info] {
++    ccl::Stats stats;
++    ccl::Profiler profiler;
++    std::unique_ptr<ccl::Device> device = ccl::Device::create(info, stats, profiler, true);
++    if (device->have_error() || !device->load_kernels(0)) {
++      g_warm_state = 3;
++      return;
++    }
++    ccl::string status;
++    while (!g_warm_stop && !device->is_ready(status)) {
++      std::this_thread::sleep_for(std::chrono::milliseconds(100));
++    }
++    g_warm_state = g_warm_stop ? 0 : device->have_error() ? 3 : 2;
++  });
++}
++
++const char *blender::CCL_warm_kernels_state()
++{
++  static const char *names[] = {"none", "compiling", "ready", "failed"};
++  return names[g_warm_state.load()];
++}
++
++void blender::CCL_warm_kernels_stop()
++{
++  if (g_warm_thread != nullptr && g_warm_thread->joinable()) {
++    g_warm_stop = true;
++    g_warm_thread->join();
++  }
++}
++
++extern "C" {
++
++BA_CCL_API void ba_ccl_init(const char *path, const char *user_path, int32_t headless)
++{
++  ccl::path_init(path ? path : "", user_path ? user_path : "");
++  ccl::BlenderSession::headless = (headless != 0);
++}
++
++BA_CCL_API void ba_ccl_exit(void)
++{
++#ifdef WITH_METAL
++  ccl::device_metal_exit();
++#endif
++  ccl::ColorSpaceManager::free_memory();
++  ccl::OSLManager::free_memory();
++  ccl::TaskScheduler::free_memory();
++  ccl::Device::free_memory();
++}
++
++BA_CCL_API void *ba_ccl_session_create_offline(void *engine,
++                                               void *userpref,
++                                               void *bmain,
++                                               int32_t preview_osl)
++{
++  return new ccl::BlenderSession(*static_cast<blender::RenderEngine *>(engine),
++                                 *static_cast<blender::UserDef *>(userpref),
++                                 *static_cast<blender::Main *>(bmain),
++                                 preview_osl != 0);
++}
++
++BA_CCL_API void *ba_ccl_session_create_viewport(void *engine,
++                                                void *userpref,
++                                                void *bmain,
++                                                void *screen,
++                                                void *v3d,
++                                                void *region)
++{
++  auto *b_region = static_cast<blender::ARegion *>(region);
++  auto *b_rv3d = b_region ? static_cast<blender::RegionView3D *>(b_region->regiondata) : nullptr;
++  const int width = b_region ? b_region->winx : 0;
++  const int height = b_region ? b_region->winy : 0;
++  return new ccl::BlenderSession(*static_cast<blender::RenderEngine *>(engine),
++                                 *static_cast<blender::UserDef *>(userpref),
++                                 *static_cast<blender::Main *>(bmain),
++                                 static_cast<blender::bScreen *>(screen),
++                                 static_cast<blender::View3D *>(v3d),
++                                 b_rv3d,
++                                 width,
++                                 height);
++}
++
++BA_CCL_API void ba_ccl_session_free(void *session)
++{
++  delete static_cast<ccl::BlenderSession *>(session);
++}
++
++BA_CCL_API void ba_ccl_session_reset(void *session, void *bmain, void *depsgraph)
++{
++  if (!session) return;
++  static_cast<ccl::BlenderSession *>(session)->reset_session(
++      *static_cast<blender::Main *>(bmain), *static_cast<blender::Depsgraph *>(depsgraph));
++}
++
++BA_CCL_API void ba_ccl_session_render(void *session, void *depsgraph)
++{
++  if (!session) return;
++  static_cast<ccl::BlenderSession *>(session)->render(
++      *static_cast<blender::Depsgraph *>(depsgraph));
++}
++
++BA_CCL_API void ba_ccl_session_render_frame_finish(void *session)
++{
++  if (!session) return;
++  static_cast<ccl::BlenderSession *>(session)->render_frame_finish();
++}
++
++BA_CCL_API void ba_ccl_session_bake(void *session,
++                                    void *depsgraph,
++                                    void *object,
++                                    const char *pass_type,
++                                    int32_t pass_filter,
++                                    int32_t width,
++                                    int32_t height)
++{
++  if (!session || !pass_type) return;
++  static_cast<ccl::BlenderSession *>(session)->bake(*static_cast<blender::Depsgraph *>(depsgraph),
++                                                    *static_cast<blender::Object *>(object),
++                                                    ccl::string(pass_type),
++                                                    pass_filter,
++                                                    width,
++                                                    height);
++}
++
++BA_CCL_API void ba_ccl_session_sync(void *session, void *depsgraph)
++{
++  if (!session) return;
++  static_cast<ccl::BlenderSession *>(session)->synchronize(
++      *static_cast<blender::Depsgraph *>(depsgraph));
++}
++
++BA_CCL_API void ba_ccl_session_draw(void *session, void *screen, void *space_image)
++{
++  if (!session || !screen || !space_image) return;
++  static_cast<ccl::BlenderSession *>(session)->draw(
++      *static_cast<blender::bScreen *>(screen), *static_cast<blender::SpaceImage *>(space_image));
++}
++
++BA_CCL_API void ba_ccl_session_view_draw(void *session)
++{
++  if (!session) return;
++  int viewport[4];
++  blender::GPU_viewport_size_get_i(viewport);
++  static_cast<ccl::BlenderSession *>(session)->view_draw(viewport[2], viewport[3]);
++}
++
++BA_CCL_API void ba_ccl_session_view_pause(void *session, int32_t pause)
++{
++  if (!session) return;
++  static_cast<ccl::BlenderSession *>(session)->view_pause(pause != 0);
++}
++
++BA_CCL_API void ba_ccl_debug_flags_sync(void *scene_ptr)
++{
++  using namespace ccl;
++  if (!scene_ptr) return;
++  auto &b_scene = *static_cast<blender::Scene *>(scene_ptr);
++  DebugFlagsRef flags = DebugFlags();
++  blender::PointerRNA scene_rna_ptr = blender::RNA_id_pointer_create(&b_scene.id);
++  blender::PointerRNA cscene = blender::RNA_pointer_get(&scene_rna_ptr, "cycles");
++  flags.cpu.avx2 = get_boolean(cscene, "debug_use_cpu_avx2");
++  flags.cpu.sse42 = get_boolean(cscene, "debug_use_cpu_sse42");
++  flags.cpu.bvh_layout = (BVHLayout)get_enum(cscene, "debug_bvh_layout");
++  flags.cuda.adaptive_compile = get_boolean(cscene, "debug_use_cuda_adaptive_compile");
++  flags.hip.adaptive_compile = get_boolean(cscene, "debug_use_hip_adaptive_compile");
++  flags.metal.adaptive_compile = get_boolean(cscene, "debug_use_metal_adaptive_compile");
++  flags.optix.use_debug = get_boolean(cscene, "debug_use_optix_debug");
++  flags.texture_cache.use_eviction = get_boolean(cscene, "debug_use_texture_cache_eviction");
++  flags.texture_cache.preserve_unused = get_int(cscene, "debug_texture_cache_preserve_unused");
++}
++
++BA_CCL_API void ba_ccl_debug_flags_reset(void)
++{
++  ccl::DebugFlags().reset();
++}
++
++BA_CCL_API uint32_t ba_ccl_device_types_mask(void)
++{
++  uint32_t mask = 0;
++  for (const ccl::DeviceType dt : ccl::Device::available_types()) {
++    switch (dt) {
++      case ccl::DEVICE_CUDA: mask |= (1u << 0); break;
++      case ccl::DEVICE_OPTIX: mask |= (1u << 1); break;
++      case ccl::DEVICE_HIP: mask |= (1u << 2); break;
++      case ccl::DEVICE_METAL: mask |= (1u << 3); break;
++      case ccl::DEVICE_ONEAPI: mask |= (1u << 4); break;
++      case ccl::DEVICE_HIPRT: mask |= (1u << 5); break;
++      default: break;
++    }
++  }
++  return mask;
++}
++
++BA_CCL_API int32_t ba_ccl_has_device_type(const char *type_name)
++{
++  if (!type_name || !type_name[0]) return 0;
++  for (const auto &d : blender::CCL_available_devices(type_name)) {
++    if (d.type == type_name) {
++      return 1;
++    }
++  }
++  return 0;
++}
++
++BA_CCL_API uint32_t ba_ccl_build_flags(void)
++{
++  uint32_t flags = 0;
++#ifdef WITH_OSL
++  flags |= (1u << 0);
++#endif
++  if (ccl::guiding_supported()) flags |= (1u << 1);
++#ifdef WITH_EMBREE
++  flags |= (1u << 2);
++#endif
++#ifdef WITH_EMBREE_GPU
++  flags |= (1u << 3);
++#endif
++  if (ccl::openimagedenoise_supported()) flags |= (1u << 4);
++#ifdef WITH_DLSS
++  flags |= (1u << 5);
++#endif
++#ifdef WITH_CYCLES_DEBUG
++  flags |= (1u << 6);
++#endif
++  return flags;
++}
++
++BA_CCL_API int32_t ba_ccl_osl_compile(const char *inputfile, const char *outputfile)
++{
++#ifdef WITH_OSL
++  if (!inputfile || !outputfile) return 0;
++  return ccl::OSLManager::osl_compile(inputfile, outputfile) ? 1 : 0;
++#else
++  (void)inputfile;
++  (void)outputfile;
++  return 0;
++#endif
++}
++
++BA_CCL_API void ba_ccl_enable_print_stats(void)
++{
++  ccl::BlenderSession::print_render_stats = true;
++}
++
++BA_CCL_API int32_t ba_ccl_set_device_override(const char *override_str)
++{
++  using namespace ccl;
++  if (!override_str || !override_str[0]) {
++    BlenderSession::device_override = DEVICE_MASK_ALL;
++    return 1;
++  }
++  std::string ov(override_str);
++  bool include_cpu = false;
++  const std::string cpu_suffix = "+CPU";
++  if (ov.size() > cpu_suffix.size() &&
++      ov.compare(ov.size() - cpu_suffix.size(), cpu_suffix.size(), cpu_suffix) == 0)
++  {
++    include_cpu = true;
++    ov = ov.substr(0, ov.size() - cpu_suffix.size());
++  }
++  if (ov == "CPU") BlenderSession::device_override = DEVICE_MASK_CPU;
++  else if (ov == "CUDA") BlenderSession::device_override = DEVICE_MASK_CUDA;
++  else if (ov == "OPTIX") BlenderSession::device_override = DEVICE_MASK_OPTIX;
++  else if (ov == "HIP") BlenderSession::device_override = DEVICE_MASK_HIP;
++  else if (ov == "METAL") BlenderSession::device_override = DEVICE_MASK_METAL;
++  else if (ov == "ONEAPI") BlenderSession::device_override = DEVICE_MASK_ONEAPI;
++  else if (ov == "NONE" || ov == "ALL") BlenderSession::device_override = DEVICE_MASK_ALL;
++  else return 0;
++  if (include_cpu) {
++    BlenderSession::device_override = (DeviceTypeMask)(BlenderSession::device_override |
++                                                       DEVICE_MASK_CPU);
++  }
++  return 1;
++}
++
++}  // extern "C"
+\ No newline at end of file
 diff --git a/intern/cycles/blender/geometry.cpp b/intern/cycles/blender/geometry.cpp
 index 33f84351..d523d906 100644
 --- a/intern/cycles/blender/geometry.cpp
@@ -1880,130 +2298,6 @@ index 354727e0..2d2ea724 100644
    const int frame_center = b_scene->r.cfra;
    const float subframe_center = b_scene->r.subframe;
    float frame_center_delta = 0.0f;
-diff --git a/intern/cycles/blender/python.cpp b/intern/cycles/blender/python.cpp
-index 5f9f3a04..fa53592a 100644
---- a/intern/cycles/blender/python.cpp
-+++ b/intern/cycles/blender/python.cpp
-@@ -4,6 +4,10 @@
- 
- #include <Python.h>
- 
-+#include <atomic>
-+#include <chrono>
-+#include <thread>
-+
- #include "blender/CCL_api.h"
- 
- #include "blender/device.h"
-@@ -955,6 +959,41 @@ static struct PyModuleDef module = {
- 
- CCL_NAMESPACE_END
- 
-+std::vector<blender::CCL_DeviceEntry> blender::CCL_available_devices(const char *device_type)
-+{
-+  using namespace ccl;
-+  std::vector<CCL_DeviceEntry> out;
-+  const std::string dt = device_type ? device_type : "CPU";
-+  /* The CPU is always listed, as the add-on's own device list has it. */
-+  uint mask = DEVICE_MASK_CPU;
-+  if (dt == "CUDA") mask |= DEVICE_MASK_CUDA;
-+  else if (dt == "OPTIX") mask |= DEVICE_MASK_OPTIX;
-+  else if (dt == "HIP") mask |= DEVICE_MASK_HIP;
-+  else if (dt == "METAL") mask |= DEVICE_MASK_METAL;
-+  else if (dt == "ONEAPI") mask |= DEVICE_MASK_ONEAPI;
-+  /* AUTO asks for every type; an unknown name lists only the CPU, never every device. */
-+  else if (dt == "AUTO") mask = DEVICE_MASK_ALL;
-+  for (const DeviceInfo &d : ccl::Device::available_devices(mask)) {
-+    /* Devices below their driver requirement are enumerated for UI reporting only. */
-+    if (!d.meets_driver_requirement) {
-+      continue;
-+    }
-+    const char *type = nullptr;
-+    switch (d.type) {
-+      case DEVICE_CPU: type = "CPU"; break;
-+      case DEVICE_CUDA: type = "CUDA"; break;
-+      case DEVICE_OPTIX: type = "OPTIX"; break;
-+      case DEVICE_HIP: type = "HIP"; break;
-+      case DEVICE_METAL: type = "METAL"; break;
-+      case DEVICE_ONEAPI: type = "ONEAPI"; break;
-+      /* Multi, dummy and HIP-RT devices are not add-on device entries. */
-+      default: continue;
-+    }
-+    out.push_back({std::string(d.id.c_str()), std::string(d.description.c_str()), type});
-+  }
-+  return out;
-+}
-+
- void *blender::CCL_python_module_init()
- {
-   PyObject *mod = PyModule_Create(&ccl::module);
-@@ -1022,3 +1061,66 @@ void *blender::CCL_python_module_init()
- 
-   return (void *)mod;
- }
-+
-+/* One background warm-up per process: the Metal kernels of the device a GPU render will use. */
-+static std::atomic<int> g_warm_state{0}; /* 0 none, 1 compiling, 2 ready, 3 failed. */
-+static std::atomic<bool> g_warm_stop{false};
-+/* Never destroyed: a process may exit without CCL_warm_kernels_stop (a test's shared engine is
-+ * never torn down), and destroying a joinable std::thread aborts. */
-+static std::thread *g_warm_thread = nullptr;
-+
-+void blender::CCL_warm_kernels(Scene *scene)
-+{
-+  if (g_warm_thread != nullptr || scene == nullptr) {
-+    return;
-+  }
-+  /* The preferences' devices, which a GPU render uses whatever scene.cycles.device says now. */
-+  ccl::DeviceInfo preferences_device;
-+  blender_device_info(U, *scene, true, false, preferences_device);
-+  /* Only Metal compiles its kernels from source on first use: minutes on a cold cache, once per
-+   * machine, macOS update and Blender version. CUDA loads the cubins the build installs. */
-+  ccl::DeviceInfo info;
-+  if (preferences_device.type == ccl::DEVICE_METAL) {
-+    info = preferences_device;
-+  }
-+  for (const ccl::DeviceInfo &sub : preferences_device.multi_devices) {
-+    if (sub.type == ccl::DEVICE_METAL) {
-+      info = sub;
-+    }
-+  }
-+  if (info.type != ccl::DEVICE_METAL) {
-+    return;
-+  }
-+  g_warm_state = 1;
-+  g_warm_thread = new std::thread([info] {
-+    ccl::Stats stats;
-+    ccl::Profiler profiler;
-+    std::unique_ptr<ccl::Device> device = ccl::Device::create(info, stats, profiler, true);
-+    /* The generic kernels every render loads first; the device stays alive until they are in
-+     * Cycles' caches (it cancels its requests when destroyed). A render that starts meanwhile
-+     * waits for the same pipelines. */
-+    if (device->have_error() || !device->load_kernels(0)) {
-+      g_warm_state = 3;
-+      return;
-+    }
-+    ccl::string status;
-+    while (!g_warm_stop && !device->is_ready(status)) {
-+      std::this_thread::sleep_for(std::chrono::milliseconds(100));
-+    }
-+    g_warm_state = g_warm_stop ? 0 : device->have_error() ? 3 : 2;
-+  });
-+}
-+
-+const char *blender::CCL_warm_kernels_state()
-+{
-+  static const char *names[] = {"none", "compiling", "ready", "failed"};
-+  return names[g_warm_state.load()];
-+}
-+
-+void blender::CCL_warm_kernels_stop()
-+{
-+  if (g_warm_thread != nullptr && g_warm_thread->joinable()) {
-+    g_warm_stop = true;
-+    g_warm_thread->join();
-+  }
-+}
 diff --git a/intern/cycles/blender/session.cpp b/intern/cycles/blender/session.cpp
 index 902263fa..c2d41e29 100644
 --- a/intern/cycles/blender/session.cpp
@@ -2190,7 +2484,7 @@ diff --git a/intern/cycles/device/metal/bvh.mm b/intern/cycles/device/metal/bvh.
 index 262e84dc..46b1d202 100644
 --- a/intern/cycles/device/metal/bvh.mm
 +++ b/intern/cycles/device/metal/bvh.mm
-@@ -51,17 +51,6 @@
+@@ -51,17 +51,6 @@ struct BVHMetalBuildThrottler {
    size_t safe_wired_limit = 0;
    int requests_in_flight = 0;
  
@@ -2208,7 +2502,7 @@ index 262e84dc..46b1d202 100644
    /* Block until we're safely able to wire the requested resources. */
    void acquire(const size_t bytes_to_be_wired)
    {
-@@ -70,6 +59,18 @@ void acquire(const size_t bytes_to_be_wired)
+@@ -70,6 +59,18 @@ struct BVHMetalBuildThrottler {
        {
          thread_scoped_lock lock(mutex);
  
@@ -2288,7 +2582,7 @@ diff --git a/intern/ghost/intern/GHOST_ContextMTL.mm b/intern/ghost/intern/GHOST
 index 3a30c90a..9de5e8af 100644
 --- a/intern/ghost/intern/GHOST_ContextMTL.mm
 +++ b/intern/ghost/intern/GHOST_ContextMTL.mm
-@@ -435,3 +435,8 @@ fragment float4 fragment_shader(Vertex v [[stage_in]],
+@@ -435,3 +435,8 @@ void GHOST_ContextMTL::metalSwapBuffers()
                                drawable);
    }
  }
@@ -3605,6 +3899,44 @@ index 00000000..1170aebb
 +
 +}  // namespace blender
 \ No newline at end of file
+diff --git a/scripts/modules/_bpy_internal/system_info/text_generate_runtime.py b/scripts/modules/_bpy_internal/system_info/text_generate_runtime.py
+index a6d87a09..d434d706 100644
+--- a/scripts/modules/_bpy_internal/system_info/text_generate_runtime.py
++++ b/scripts/modules/_bpy_internal/system_info/text_generate_runtime.py
+@@ -237,9 +237,9 @@ def write(output):
+         ))
+ 
+     if bpy.app.build_options.cycles:
+-        import cycles
++        import _cycles
+         output.write(title("Cycles"))
+-        output.write(cycles.engine.system_info())
++        output.write(_cycles.system_info())
+ 
+     import addon_utils
+     addon_utils.modules()
+diff --git a/scripts/modules/addon_utils.py b/scripts/modules/addon_utils.py
+index e939b2b4..a8203117 100644
+--- a/scripts/modules/addon_utils.py
++++ b/scripts/modules/addon_utils.py
+@@ -75,6 +75,8 @@ def _initialize_once():
+     for addon in _preferences.addons:
+         if (module_name := addon.module) in _addons_hidden_core:
+             continue
++        if module_name == "cycles" and "cycles" in _bpy.types.Scene.bl_rna.properties:
++            continue
+         enable(
+             module_name,
+             # Ensured by `_initialize_extensions_repos_once`.
+@@ -642,6 +644,8 @@ def reset_all(*, reload_scripts=False):
+             _bpy.utils._sys_path_ensure_append(path)
+ 
+         for mod_name, _mod_path in _bpy.path.module_names(path, package=pkg_id):
++            if mod_name == "cycles" and "cycles" in _bpy.types.Scene.bl_rna.properties:
++                continue
+             is_enabled, is_loaded = check(mod_name)
+ 
+             # first check if reload is needed before changing state.
 diff --git a/source/blender/blenkernel/BKE_bpath.hh b/source/blender/blenkernel/BKE_bpath.hh
 index 8f707265..f100c534 100644
 --- a/source/blender/blenkernel/BKE_bpath.hh
@@ -3716,6 +4048,19 @@ index fe72aae7..14094d3e 100644
  }
  
  /** \} */
+diff --git a/source/blender/blenkernel/intern/fcurve_driver.cc b/source/blender/blenkernel/intern/fcurve_driver.cc
+index dd6da0ba..b66b8689 100644
+--- a/source/blender/blenkernel/intern/fcurve_driver.cc
++++ b/source/blender/blenkernel/intern/fcurve_driver.cc
+@@ -1399,6 +1399,8 @@ static void evaluate_driver_python(PathResolvedRNA *anim_rna,
+ 
+ #else  /* WITH_PYTHON */
+     UNUSED_VARS(anim_rna, anim_eval_context);
++    driver_orig->flag |= DRIVER_FLAG_PYTHON_BLOCKED;
++    driver->curval = 0.0f;
+ #endif /* WITH_PYTHON */
+   }
+ }
 diff --git a/source/blender/blenlib/BLI_subprocess.hh b/source/blender/blenlib/BLI_subprocess.hh
 index a322defa..97cb007c 100644
 --- a/source/blender/blenlib/BLI_subprocess.hh
@@ -4829,7 +5174,7 @@ index 0ffd942e..eb46801e 100644
  
  #endif /* WITH_FFMPEG */
 diff --git a/source/blender/python/intern/CMakeLists.txt b/source/blender/python/intern/CMakeLists.txt
-index 30ed919d..87c2c34d 100644
+index 30ed919d..80a02820 100644
 --- a/source/blender/python/intern/CMakeLists.txt
 +++ b/source/blender/python/intern/CMakeLists.txt
 @@ -288,6 +288,9 @@ endif()
@@ -4842,27 +5187,760 @@ index 30ed919d..87c2c34d 100644
  endif()
  
  if(WITH_IO_WAVEFRONT_OBJ)
-@@ -363,6 +366,14 @@ if(WITH_EXPERIMENTAL_FEATURES)
-   add_definitions(-DWITH_EXPERIMENTAL_FEATURES)
+diff --git a/source/blender/python/intern/bpy_interface.cc b/source/blender/python/intern/bpy_interface.cc
+index 27f35042..113cec53 100644
+--- a/source/blender/python/intern/bpy_interface.cc
++++ b/source/blender/python/intern/bpy_interface.cc
+@@ -302,7 +302,7 @@ void BPY_context_set(bContext *C)
+   bpy_context_module->ptr->data = static_cast<void *>(C);
+ }
+ 
+-#ifdef WITH_FLUID
++#if defined(WITH_FLUID) && !defined(BA_MANTA_NO_PYTHON)
+ /* Defined in `manta` module. */
+ extern "C" PyObject *Manta_initPython();
+ #endif
+@@ -337,7 +337,7 @@ static _inittab bpy_internal_modules[] = {
+     {"bmesh.utils", BPyInit_bmesh_utils},
+     {"bmesh.utils", BPyInit_bmesh_geometry},
+ #endif
+-#ifdef WITH_FLUID
++#if defined(WITH_FLUID) && !defined(BA_MANTA_NO_PYTHON)
+     {"manta", Manta_initPython},
+ #endif
+ #ifdef WITH_AUDASPACE_PY
+@@ -525,6 +525,10 @@ void BPY_python_start(bContext *C, int argc, const char **argv)
+ 
+     /* Setting the program name is important so the 'multiprocessing' module
+      * can launch new Python instances. */
++#  ifdef WITH_BAKU_LIB
++    /* The Baku library ships no Python binary (nothing it runs starts one): `sys.executable` is
++     * None, as below when the binary is missing, without saying so on every start. */
++#  else
+     {
+       char program_path[FILE_MAX];
+       if (BKE_appdir_program_python_search(
+@@ -541,6 +545,7 @@ void BPY_python_start(bContext *C, int argc, const char **argv)
+                 "the multiprocessing module may not be functional!\n");
+       }
+     }
++#  endif
+ 
+     /* Allow to use our own included Python. `py_path_bundle` may be nullptr. */
+     {
+@@ -595,7 +600,7 @@ void BPY_python_start(bContext *C, int argc, const char **argv)
+     }
+   }
+ 
+-#  ifdef WITH_FLUID
++#  if defined(WITH_FLUID) && !defined(BA_MANTA_NO_PYTHON)
+   /* Required to prevent assertion error, see:
+    * https://stackoverflow.com/questions/27844676 */
+   Py_DECREF(PyImport_ImportModule("threading"));
+diff --git a/source/blender/render/RE_engine.h b/source/blender/render/RE_engine.h
+index 1b0ec5bf..85e5f6ae 100644
+--- a/source/blender/render/RE_engine.h
++++ b/source/blender/render/RE_engine.h
+@@ -127,6 +127,8 @@ struct RenderEngineType {
+ 
+   /* RNA integration */
+   ExtensionRNA rna_ext;
++
++  void (*free)(struct RenderEngine *engine);
+ };
+ 
+ using update_render_passes_cb_t = void (*)(void *userdata,
+diff --git a/source/blender/render/RE_pipeline.h b/source/blender/render/RE_pipeline.h
+index 07a58cb3..8940c94b 100644
+--- a/source/blender/render/RE_pipeline.h
++++ b/source/blender/render/RE_pipeline.h
+@@ -220,6 +220,7 @@ void RE_FreeAllPersistentData();
+  * Free persistent render data, optionally only for the given scene.
+  */
+ void RE_FreePersistentData(const struct Scene *scene);
++void RE_MarkHeadlessSceneMutated();
+ 
+ /**
+  * Free cached GPU textures to reduce memory usage.
+@@ -385,6 +386,14 @@ void RE_RenderAnim(struct Render *re,
+                    int sfra,
+                    int efra,
+                    int tfra);
++
++void RE_RenderFrameList(struct Render *re,
++                        struct Main *bmain,
++                        struct Scene *scene,
++                        struct ViewLayer *single_layer,
++                        struct Object *camera_override,
++                        const int *frames,
++                        int frames_len);
+ #ifdef WITH_FREESTYLE
+ void RE_RenderFreestyleStrokes(struct Render *re,
+                                struct Main *bmain,
+diff --git a/source/blender/render/intern/engine.cc b/source/blender/render/intern/engine.cc
+index df4b328c..25d1ec6f 100644
+--- a/source/blender/render/intern/engine.cc
++++ b/source/blender/render/intern/engine.cc
+@@ -6,6 +6,7 @@
+  * \ingroup render
+  */
+ 
++#include <atomic>
+ #include <cstddef>
+ #include <cstdlib>
+ #include <cstring>
+@@ -169,6 +170,9 @@ static void engine_depsgraph_free(RenderEngine *engine)
+ 
+ void RE_engine_free(RenderEngine *engine)
+ {
++  if (engine->type && engine->type->free) {
++    engine->type->free(engine);
++  }
+ #ifdef WITH_PYTHON
+   if (engine->py_instance) {
+     BPY_DECREF_RNA_INVALIDATE(engine->py_instance);
+@@ -654,8 +658,23 @@ RenderData *RE_engine_get_render_data(Render *re)
+   return &re->r;
+ }
+ 
++static std::atomic<uint64_t> g_headless_scene_mutation_gen{1};
++static uint64_t g_headless_last_eval_gen = 0;
++static Depsgraph *g_headless_last_eval_dg = nullptr;
++
++void RE_MarkHeadlessSceneMutated()
++{
++  g_headless_scene_mutation_gen.fetch_add(1, std::memory_order_release);
++}
++
+ bool RE_engine_use_persistent_data(RenderEngine *engine)
+ {
++  /* In single-threaded headless mode the offscreen GPU context lives on
++   * the main thread across renders, so EEVEE/Workbench can reuse their engine
++   * and render depsgraph safely when R_PERSISTENT_DATA is set. */
++  if (G.background) {
++    return (engine->re->r.mode & R_PERSISTENT_DATA) != 0;
++  }
+   /* Re-rendering is not supported with GPU contexts, since the GPU context
+    * is destroyed when the render thread exists. */
+   return (engine->re->r.mode & R_PERSISTENT_DATA) && !(engine->type->flag & RE_USE_GPU_CONTEXT);
+@@ -676,6 +695,7 @@ static void engine_depsgraph_init(RenderEngine *engine, ViewLayer *view_layer)
+   Main *bmain = engine->re->main;
+   Scene *scene = engine->re->scene;
+   bool reuse_depsgraph = false;
++  bool view_layer_changed = false;
+ 
+   /* Reuse depsgraph from persistent data if possible. */
+   if (engine->depsgraph) {
+@@ -690,6 +710,7 @@ static void engine_depsgraph_init(RenderEngine *engine, ViewLayer *view_layer)
+        * objects shared between view layers. */
+       DEG_graph_replace_owners(engine->depsgraph, bmain, scene, view_layer);
+       DEG_graph_tag_relations_update(engine->depsgraph);
++      view_layer_changed = true;
+     }
+ 
+     reuse_depsgraph = true;
+@@ -723,8 +744,21 @@ static void engine_depsgraph_init(RenderEngine *engine, ViewLayer *view_layer)
+     }
+   }
+   else {
+-    /* Go through update with full Python callbacks for regular render. */
+-    BKE_scene_graph_update_for_newframe_ex(engine->depsgraph, false);
++    const uint64_t cur_mut_gen = g_headless_scene_mutation_gen.load(std::memory_order_acquire);
++    const bool pure_unchanged_repeat = G.background && reuse_depsgraph && !view_layer_changed &&
++                                       engine->depsgraph != nullptr &&
++                                       g_headless_last_eval_dg == engine->depsgraph &&
++                                       g_headless_last_eval_gen == cur_mut_gen &&
++                                       DEG_get_ctime(engine->depsgraph) == BKE_scene_frame_get(scene);
++    if (pure_unchanged_repeat) {
++      BKE_scene_graph_update_tagged(engine->depsgraph, bmain);
++    }
++    else {
++      BKE_scene_graph_update_for_newframe_ex(engine->depsgraph, false);
++      g_headless_last_eval_dg = engine->depsgraph;
++      g_headless_last_eval_gen = cur_mut_gen;
++    }
++
+   }
+ 
+   engine->has_grease_pencil = DRW_render_check_grease_pencil(engine->depsgraph);
+@@ -1036,9 +1070,14 @@ bool RE_engine_render(Render *re, bool do_all)
+     }
+   }
+ 
+-  /* Create engine. */
++  /* Create engine (free previous persistent engine if switching render engines). */
+   RenderEngine *engine = re->engine;
+ 
++  if (engine && engine->type != type) {
++    RE_engine_free(engine);
++    re->engine = nullptr;
++    engine = nullptr;
++  }
+   if (!engine) {
+     engine = RE_engine_create(type);
+     re->engine = engine;
+diff --git a/source/blender/render/intern/pipeline.cc b/source/blender/render/intern/pipeline.cc
+index 293f1cd3..63f229f2 100644
+--- a/source/blender/render/intern/pipeline.cc
++++ b/source/blender/render/intern/pipeline.cc
+@@ -2719,6 +2719,106 @@ void RE_RenderAnim(Render *re,
+   G.is_rendering = false;
+ }
+ 
++void RE_RenderFrameList(Render *re,
++                        Main *bmain,
++                        Scene *scene,
++                        ViewLayer *single_layer,
++                        Object *camera_override,
++                        const int *frames,
++                        int frames_len)
++{
++  if (!frames || frames_len <= 0) {
++    return;
++  }
++
++  render_callback_exec_id(re, re->main, &scene->id, BKE_CB_EVT_RENDER_INIT);
++
++  RenderData rd = dna::shallow_copy(scene->r);
++  const int cfra_old = rd.cfra;
++  const float subframe_old = rd.subframe;
++
++  if (!render_init_from_main(re, &rd, bmain, scene, single_layer, camera_override, false, true)) {
++    return;
++  }
++
++  RenderEngineType *re_type = RE_engines_find(re->r.engine);
++  ImageFormatData image_format;
++  BKE_image_format_init_for_write(&image_format, scene, nullptr, true);
++  const int totvideos = BKE_scene_multiview_num_videos_get(&rd, &image_format);
++  const bool write_anim = (scene->r.mode & R_SAVE_OUTPUT);
++  const bool do_write_file = (!(re_type->flag & RE_USE_NO_IMAGE_SAVE) ||
++                              (re_type->flag & RE_USE_POSTPROCESS)) &&
++                             write_anim;
++
++  render_init_depsgraph(re);
++
++  G.is_rendering = true;
++  re->flag |= R_ANIMATION;
++  DEG_graph_id_tag_update(re->main, re->pipeline_depsgraph, &re->scene->id, ID_RECALC_AUDIO_MUTE);
++
++  scene->r.subframe = 0.0f;
++  for (int i = 0; i < frames_len; ++i) {
++    scene->r.cfra = frames[i];
++    if (!(rd.mode & R_PERSISTENT_DATA)) {
++      RE_FreeGPUTextureCaches();
++    }
++
++    {
++      float ctime = BKE_scene_ctime_get(scene);
++      AnimData *adt = BKE_animdata_from_id(&scene->id);
++      const AnimationEvalContext anim_eval_context = BKE_animsys_eval_context_construct(
++          re->pipeline_depsgraph, ctime);
++      BKE_animsys_evaluate_animdata(&scene->id, adt, &anim_eval_context, ADT_RECALC_ALL, false);
++    }
++
++    render_update_depsgraph(re);
++    render_init_from_main(re, &rd, bmain, scene, single_layer, camera_override, true, false);
++
++    re->r.cfra = scene->r.cfra;
++    re->r.subframe = scene->r.subframe;
++
++    render_callback_exec_id(re, re->main, &scene->id, BKE_CB_EVT_RENDER_PRE);
++    do_render_full_pipeline(re);
++
++    const bool should_write = !(re->flag & R_SKIP_WRITE) && do_write_file;
++    bool is_written = false;
++    if (re->display->test_break() == 0) {
++      if (!G.is_break && should_write) {
++        is_written = do_write_image_or_movie(re, bmain, scene, totvideos, nullptr, write_anim);
++        if (!is_written) {
++          G.is_break = true;
++        }
++      }
++    }
++    else {
++      G.is_break = true;
++    }
++
++    if (is_written || !G.is_break) {
++      render_callback_exec_id(re, re->main, &scene->id, BKE_CB_EVT_RENDER_POST);
++      if (is_written) {
++        render_callback_exec_id(re, re->main, &scene->id, BKE_CB_EVT_RENDER_WRITE);
++      }
++    }
++
++    if (G.is_break) {
++      break;
++    }
++  }
++
++  BKE_image_format_free(&image_format);
++  scene->r.cfra = cfra_old;
++  scene->r.subframe = subframe_old;
++
++  render_callback_exec_id(re,
++                          re->main,
++                          &scene->id,
++                          G.is_break ? BKE_CB_EVT_RENDER_CANCEL : BKE_CB_EVT_RENDER_COMPLETE);
++  BKE_sound_reset_scene_specs(re->pipeline_scene_eval);
++  render_pipeline_free(re);
++  G.is_rendering = false;
++}
++
+ void RE_PreviewRender(Render *re, Main *bmain, Scene *sce)
+ {
+   /* Ensure within GPU render boundary. */
+diff --git a/source/blender/windowmanager/intern/wm_init_exit.cc b/source/blender/windowmanager/intern/wm_init_exit.cc
+index 2c262d52..f9f7a90b 100644
+--- a/source/blender/windowmanager/intern/wm_init_exit.cc
++++ b/source/blender/windowmanager/intern/wm_init_exit.cc
+@@ -172,8 +172,11 @@ void WM_init_gpu_offscreen()
+     return;
+   }
+ 
+-  /* Needs to be first to have an OpenGL context bound. */
+-  DRW_gpu_context_create();
++  /* Needs to be first to have an OpenGL context bound. Without a context (the backend could not
++   * create one) the GPU stays uninitialised. */
++  if (!DRW_gpu_context_create()) {
++    return;
++  }
+ 
+   GPU_init();
+ 
+@@ -459,9 +462,16 @@ void WM_init_splash(bContext *C)
+   CTX_wm_window_set(C, prevwin);
+ }
+ 
++#ifdef WITH_BAKU_LIB
++extern "C" void ba_run_startup_hook(void);
++#endif
++
+ /** Load add-ons & app-templates once on startup. */
+ static void wm_init_scripts_extensions_once(bContext *C)
+ {
++#ifdef WITH_BAKU_LIB
++  ba_run_startup_hook();
++#endif
+ #ifdef WITH_PYTHON
+   const char *imports[] = {"bpy", nullptr};
+   BPY_run_string_eval(C, imports, "bpy.utils.load_scripts_extensions()");
+diff --git a/source/creator/CMakeLists.txt b/source/creator/CMakeLists.txt
+index 75b66379..6d9d06b1 100644
+--- a/source/creator/CMakeLists.txt
++++ b/source/creator/CMakeLists.txt
+@@ -11,10 +11,21 @@ set(INC
+   ../blender/editors/include
+   ../blender/io/usd
+   ../blender/makesrna
++  ../blender/blenloader
++  ../blender/animrig
++  ../blender/depsgraph
++  ../blender/nodes
++  ../blender/imbuf/intern/oiio
++  ../blender/io/alembic
++  ../../intern/opensubdiv
++  ../../intern/openvdb
++  ${CMAKE_BINARY_DIR}/source/blender/makesrna
+ )
+ 
+ set(LIB
+   PRIVATE bf::blenkernel
++  PRIVATE bf::blenloader
++  PRIVATE bf::animrig
+   PRIVATE bf::blenlib
+   PRIVATE bf::bmesh
+   bf_compositor
+@@ -24,6 +35,8 @@ set(LIB
+   PRIVATE bf::gpu
+   PRIVATE bf::imbuf
+   PRIVATE bf::imbuf::movie
++  PRIVATE bf::imbuf::opencolorio
++  PRIVATE bf::dependencies::optional::ffmpeg
+   PRIVATE bf::intern::clog
+   PRIVATE bf::intern::guardedalloc
+   PRIVATE bf::render
+@@ -63,6 +76,19 @@ if(WITH_CYCLES)
+   list(APPEND INC ../../intern/cycles/blender)
  endif()
  
-+if(WITH_BAKU_LIB)
-+  # bpy.app without Python, for the agent library's binding.
-+  list(APPEND SRC
-+    bpy_app_agent.cc
-+    bpy_app_agent.hh
++if(WITH_MOD_FLUID)
++  add_definitions(-DWITH_FLUID)
++  list(APPEND INC
++    ../../intern/mantaflow/extern
++    ../../intern/mantaflow/intern
++    ../../extern/mantaflow/helper/pwrapper
++  )
++  list(APPEND LIB
++    bf_intern_mantaflow
++    extern_mantaflow
 +  )
 +endif()
 +
- blender_add_lib(bf_python "${SRC}" "${INC}" "${INC_SYS}" "${LIB}")
+ if(WITH_OPENGL_BACKEND)
+   add_definitions(-DWITH_OPENGL_BACKEND)
+ endif()
+@@ -298,7 +324,167 @@ endif()
+ add_c_and_cxx_flags_custom_test(blender)
  
- # RNA_prototypes.hh
-diff --git a/source/blender/python/intern/bpy_app_agent.cc b/source/blender/python/intern/bpy_app_agent.cc
+ # message(STATUS "Configuring blender")
+-if(WITH_PYTHON_MODULE)
++if(WITH_BAKU_LIB)
++  list(APPEND SRC
++    ba_shim.cc
++    ba_shim_scene.cc
++    ba_shim_nodes.cc
++    ba_shim_anim.cc
++    ba_shim_extra.cc
++    ba_shim_spatial.cc
++    ba_shim_health.cc
++    ba_shim_library.cc
++    ba_shim_rig.cc
++    ba_shim_rna.cc
++    ba_shim_movie.cc
++    ba_shim_fluid.cc
++    ba_shim_reg.cc
++    ba_app_agent.cc
++    ba_app_agent.hh
++    ba_shim.h
++    ba_shim_internal.hh
++  )
++  set(_ba_app_defs)
++  if(WITH_BUILDINFO)
++    list(APPEND _ba_app_defs BUILD_DATE)
++  endif()
++  if(WITH_INSTALL_PORTABLE)
++    list(APPEND _ba_app_defs WITH_INSTALL_PORTABLE)
++  endif()
++  if(WITH_AUDASPACE)
++    list(APPEND _ba_app_defs WITH_AUDASPACE)
++  endif()
++  if(WITH_BULLET)
++    list(APPEND _ba_app_defs WITH_BULLET)
++  endif()
++  if(WITH_CODEC_FFMPEG)
++    list(APPEND _ba_app_defs WITH_FFMPEG)
++  endif()
++  if(WITH_CODEC_SNDFILE)
++    list(APPEND _ba_app_defs WITH_SNDFILE)
++  endif()
++  if(WITH_CYCLES)
++    list(APPEND _ba_app_defs WITH_CYCLES)
++  endif()
++  if(WITH_CYCLES_OSL)
++    list(APPEND _ba_app_defs WITH_CYCLES_OSL)
++  endif()
++  if(WITH_FREESTYLE)
++    list(APPEND _ba_app_defs WITH_FREESTYLE)
++  endif()
++  if(WITH_IMAGE_CINEON)
++    list(APPEND _ba_app_defs WITH_IMAGE_CINEON)
++  endif()
++  if(WITH_IMAGE_OPENJPEG)
++    list(APPEND _ba_app_defs WITH_IMAGE_OPENJPEG)
++  endif()
++  if(WITH_IMAGE_WEBP)
++    list(APPEND _ba_app_defs WITH_IMAGE_WEBP)
++  endif()
++  if(WITH_INPUT_NDOF)
++    list(APPEND _ba_app_defs WITH_INPUT_NDOF)
++  endif()
++  if(WITH_INTERNATIONAL)
++    list(APPEND _ba_app_defs WITH_INTERNATIONAL)
++  endif()
++  if(WITH_OPENAL)
++    list(APPEND _ba_app_defs WITH_OPENAL)
++  endif()
++  if(WITH_OPENSUBDIV)
++    list(APPEND _ba_app_defs WITH_OPENSUBDIV)
++  endif()
++  if(WITH_OPENVDB)
++    list(APPEND _ba_app_defs WITH_OPENVDB)
++  endif()
++  if(WITH_SDL)
++    list(APPEND _ba_app_defs WITH_SDL)
++  endif()
++  if(WITH_COREAUDIO)
++    list(APPEND _ba_app_defs WITH_COREAUDIO)
++  endif()
++  if(WITH_JACK)
++    list(APPEND _ba_app_defs WITH_JACK)
++  endif()
++  if(WITH_PULSEAUDIO)
++    list(APPEND _ba_app_defs WITH_PULSEAUDIO)
++  endif()
++  if(WITH_WASAPI)
++    list(APPEND _ba_app_defs WITH_WASAPI)
++  endif()
++  if(WITH_LIBMV)
++    list(APPEND _ba_app_defs WITH_LIBMV)
++  endif()
++  if(WITH_MOD_OCEANSIM)
++    list(APPEND _ba_app_defs WITH_OCEANSIM)
++  endif()
++  if(WITH_MOD_REMESH)
++    list(APPEND _ba_app_defs WITH_MOD_REMESH)
++  endif()
++  if(WITH_MOD_FLUID)
++    list(APPEND _ba_app_defs WITH_FLUID)
++  endif()
++  if(WITH_IO_WAVEFRONT_OBJ)
++    list(APPEND _ba_app_defs WITH_IO_WAVEFRONT_OBJ)
++  endif()
++  if(WITH_IO_PLY)
++    list(APPEND _ba_app_defs WITH_IO_PLY)
++  endif()
++  if(WITH_IO_SPZ)
++    list(APPEND _ba_app_defs WITH_IO_SPZ)
++  endif()
++  if(WITH_IO_STL)
++    list(APPEND _ba_app_defs WITH_IO_STL)
++  endif()
++  if(WITH_IO_FBX)
++    list(APPEND _ba_app_defs WITH_IO_FBX)
++  endif()
++  if(WITH_IO_GREASE_PENCIL)
++    list(APPEND _ba_app_defs WITH_IO_GREASE_PENCIL)
++  endif()
++  if(WITH_ALEMBIC)
++    list(APPEND _ba_app_defs WITH_ALEMBIC)
++  endif()
++  if(WITH_USD)
++    list(APPEND _ba_app_defs WITH_USD)
++  endif()
++  if(WITH_XR_OPENXR)
++    list(APPEND _ba_app_defs WITH_XR_OPENXR)
++  endif()
++  if(WITH_POTRACE)
++    list(APPEND _ba_app_defs WITH_POTRACE)
++  endif()
++  if(WITH_PUGIXML)
++    list(APPEND _ba_app_defs WITH_PUGIXML)
++  endif()
++  if(WITH_HARU)
++    list(APPEND _ba_app_defs WITH_HARU)
++  endif()
++  if(WITH_OPENTIMELINEIO)
++    list(APPEND _ba_app_defs WITH_OPENTIMELINEIO)
++  endif()
++  if(WITH_EXPERIMENTAL_FEATURES)
++    list(APPEND _ba_app_defs WITH_EXPERIMENTAL_FEATURES)
++  endif()
++  set_source_files_properties(ba_app_agent.cc PROPERTIES COMPILE_DEFINITIONS "${_ba_app_defs}")
++
++  add_library(blender SHARED ${SRC})
++  # The sha256 of the Baku patch the library is built from, which ba_lib_patch() reports
++  # (tools/build-blender.sh sets it).
++  set(BAKU_LIB_PATCH "" CACHE STRING "sha256 of the Baku patch this library is built from")
++  set_property(SOURCE ba_shim.cc APPEND PROPERTY COMPILE_DEFINITIONS "BA_LIB_PATCH=\"${BAKU_LIB_PATCH}\"")
++  if(APPLE)
++    set(_ba_origin "@loader_path")
++  else()
++    set(_ba_origin "$ORIGIN")
++  endif()
++  set_target_properties(
++    blender
++    PROPERTIES
++      OUTPUT_NAME baku
++      INSTALL_RPATH "${_ba_origin};${_ba_origin}/lib"
++      BUILD_WITH_INSTALL_RPATH FALSE
++  )
++elseif(WITH_PYTHON_MODULE)
+   add_definitions(-DWITH_PYTHON_MODULE)
+ 
+   # Creates `./bpy/__init__.so` which can be imported as a Python module.
+@@ -439,6 +625,10 @@ elseif(APPLE)
+       set(TARGETDIR_VER ${PYTHON_SITE_PACKAGES}/bpy/${BLENDER_VERSION})
+       set(TARGETDIR_LIB ${PYTHON_SITE_PACKAGES}/bpy/lib)
+     endif()
++  elseif(WITH_BAKU_LIB)
++    set(TARGETDIR_VER "${BLENDER_VERSION}")
++    set(TARGETDIR_TEXT ".")
++    set(TARGETDIR_LIB "lib")
+   else()
+     set(TARGETDIR_VER "Blender.app/Contents/Resources/${BLENDER_VERSION}")
+     set(TARGETDIR_LIB "Blender.app/Contents/Resources/lib")
+@@ -854,6 +1044,14 @@ if(UNIX AND NOT APPLE)
+       DESTINATION "."
+     )
+ 
++    if(WITH_BAKU_LIB)
++      install(FILES
++        ${CMAKE_CURRENT_SOURCE_DIR}/ba_shim.h
++        ${CMAKE_SOURCE_DIR}/intern/mantaflow/extern/manta_fluid_driver.h
++        DESTINATION "include"
++      )
++    endif()
++
+     if(WITH_CPU_CHECK)
+       install(
+         TARGETS blender_cpu_check
+@@ -1830,80 +2028,90 @@ elseif(WIN32)
+     windows_process_platform_bundled_libraries("${PLATFORM_BUNDLED_LIBRARIES}")
+   endif()
+ elseif(APPLE)
+-  if(NOT WITH_PYTHON_MODULE)
+-    # Uppercase name for app bundle.
+-    set_target_properties(blender PROPERTIES OUTPUT_NAME Blender)
+-  endif()
+-
+-  set(OSX_APP_SOURCEDIR ${CMAKE_SOURCE_DIR}/release/darwin/Blender.app)
+-
+-  # Setup `Info.plist`.
+-  execute_process(
+-    COMMAND date "+%Y-%m-%d"
+-    OUTPUT_VARIABLE BLENDER_DATE
+-    OUTPUT_STRIP_TRAILING_WHITESPACE
+-  )
++  if(WITH_BAKU_LIB)
++    # Same flat layout as the Linux portable install:
++    # the library, `lib/`, `${BLENDER_VERSION}/` and `include/ba_shim.h`.
++    install(
++      TARGETS blender
++      LIBRARY DESTINATION "."
++    )
++    install(FILES ${CMAKE_CURRENT_SOURCE_DIR}/ba_shim.h DESTINATION "include")
++  else()
++    if(NOT WITH_PYTHON_MODULE)
++      # Uppercase name for app bundle.
++      set_target_properties(blender PROPERTIES OUTPUT_NAME Blender)
++    endif()
+ 
+-  set_target_properties(blender PROPERTIES
+-    MACOSX_BUNDLE_INFO_PLIST ${OSX_APP_SOURCEDIR}/Contents/Info.plist
+-    MACOSX_BUNDLE_SHORT_VERSION_STRING "${BLENDER_VERSION}.${BLENDER_VERSION_PATCH}"
+-    MACOSX_BUNDLE_LONG_VERSION_STRING "${BLENDER_VERSION}.${BLENDER_VERSION_PATCH} ${BLENDER_DATE}"
+-  )
++    set(OSX_APP_SOURCEDIR ${CMAKE_SOURCE_DIR}/release/darwin/Blender.app)
+ 
+-  # Xcode Archiving support for distributing the application (Testflight, App Store Connect, etc...)
+-  set_target_properties(blender PROPERTIES
+-    XCODE_ATTRIBUTE_SKIP_INSTALL "NO"
+-    XCODE_ATTRIBUTE_INSTALL_PATH "$(LOCAL_APPS_DIR)"
+-  )
++    # Setup `Info.plist`.
++    execute_process(
++      COMMAND date "+%Y-%m-%d"
++      OUTPUT_VARIABLE BLENDER_DATE
++      OUTPUT_STRIP_TRAILING_WHITESPACE
++    )
+ 
+-  if(WITH_BLENDER_THUMBNAILER)
+-    set(OSX_THUMBNAILER_SOURCEDIR ${OSX_APP_SOURCEDIR}/Contents/PlugIns/blender-thumbnailer.appex)
+-    set_target_properties(blender-thumbnailer PROPERTIES
+-      BUNDLE_EXTENSION appex
+-      MACOSX_BUNDLE_INFO_PLIST ${OSX_THUMBNAILER_SOURCEDIR}/Contents/Info.plist
++    set_target_properties(blender PROPERTIES
++      MACOSX_BUNDLE_INFO_PLIST ${OSX_APP_SOURCEDIR}/Contents/Info.plist
+       MACOSX_BUNDLE_SHORT_VERSION_STRING "${BLENDER_VERSION}.${BLENDER_VERSION_PATCH}"
+       MACOSX_BUNDLE_LONG_VERSION_STRING "${BLENDER_VERSION}.${BLENDER_VERSION_PATCH} ${BLENDER_DATE}"
+     )
+-  endif()
+ 
+-  # Gather the date in finder-style.
+-  execute_process(
+-    COMMAND date "+%m/%d/%Y/%H:%M"
+-    OUTPUT_VARIABLE SETFILE_DATE
+-    OUTPUT_STRIP_TRAILING_WHITESPACE
+-  )
++    # Xcode Archiving support for distributing the application (Testflight, App Store Connect, etc...)
++    set_target_properties(blender PROPERTIES
++      XCODE_ATTRIBUTE_SKIP_INSTALL "NO"
++      XCODE_ATTRIBUTE_INSTALL_PATH "$(LOCAL_APPS_DIR)"
++    )
+ 
+-  # Give the bundle actual creation/modification date.
+-  #
+-  # Note that the directory might not yet exist, which happens when CMAKE is first run.
+-  if(NOT EXISTS ${EXECUTABLE_OUTPUT_PATH}/Blender.app)
+-    file(MAKE_DIRECTORY ${EXECUTABLE_OUTPUT_PATH}/Blender.app)
+-  endif()
+-  execute_process(
+-    COMMAND SetFile -d ${SETFILE_DATE} -m ${SETFILE_DATE} ${EXECUTABLE_OUTPUT_PATH}/Blender.app
+-  )
++    if(WITH_BLENDER_THUMBNAILER)
++      set(OSX_THUMBNAILER_SOURCEDIR ${OSX_APP_SOURCEDIR}/Contents/PlugIns/blender-thumbnailer.appex)
++      set_target_properties(blender-thumbnailer PROPERTIES
++        BUNDLE_EXTENSION appex
++        MACOSX_BUNDLE_INFO_PLIST ${OSX_THUMBNAILER_SOURCEDIR}/Contents/Info.plist
++        MACOSX_BUNDLE_SHORT_VERSION_STRING "${BLENDER_VERSION}.${BLENDER_VERSION_PATCH}"
++        MACOSX_BUNDLE_LONG_VERSION_STRING "${BLENDER_VERSION}.${BLENDER_VERSION_PATCH} ${BLENDER_DATE}"
++      )
++    endif()
+ 
+-  set(BLENDER_BIN "bin/blender")
+-  install(
+-    TARGETS blender
+-    DESTINATION "."
+-  )
++    # Gather the date in finder-style.
++    execute_process(
++      COMMAND date "+%m/%d/%Y/%H:%M"
++      OUTPUT_VARIABLE SETFILE_DATE
++      OUTPUT_STRIP_TRAILING_WHITESPACE
++    )
+ 
+-  install(
+-    FILES ${OSX_APP_SOURCEDIR}/Contents/PkgInfo
+-    DESTINATION "Blender.app/Contents"
+-  )
++    # Give the bundle actual creation/modification date.
++    #
++    # Note that the directory might not yet exist, which happens when CMAKE is first run.
++    if(NOT EXISTS ${EXECUTABLE_OUTPUT_PATH}/Blender.app)
++      file(MAKE_DIRECTORY ${EXECUTABLE_OUTPUT_PATH}/Blender.app)
++    endif()
++    execute_process(
++      COMMAND SetFile -d ${SETFILE_DATE} -m ${SETFILE_DATE} ${EXECUTABLE_OUTPUT_PATH}/Blender.app
++    )
+ 
+-  install_dir(
+-    ${OSX_APP_SOURCEDIR}/Contents/Resources
+-    "Blender.app/Contents"
+-  )
++    set(BLENDER_BIN "bin/blender")
++    install(
++      TARGETS blender
++      DESTINATION "."
++    )
+ 
+-  if(WITH_BLENDER_THUMBNAILER)
+     install(
+-      TARGETS blender-thumbnailer
+-      DESTINATION "./Blender.app/Contents/PlugIns"
++      FILES ${OSX_APP_SOURCEDIR}/Contents/PkgInfo
++      DESTINATION "Blender.app/Contents"
++    )
++
++    install_dir(
++      ${OSX_APP_SOURCEDIR}/Contents/Resources
++      "Blender.app/Contents"
+     )
++
++    if(WITH_BLENDER_THUMBNAILER)
++      install(
++        TARGETS blender-thumbnailer
++        DESTINATION "./Blender.app/Contents/PlugIns"
++      )
++    endif()
+   endif()
+ 
+   if(PLATFORM_BUNDLED_LIBRARIES AND TARGETDIR_LIB)
+@@ -1951,7 +2159,7 @@ elseif(APPLE)
+     )
+   endif()
+ 
+-  if(NOT WITH_PYTHON_MODULE AND WITH_PYTHON AND WITH_PYTHON_INSTALL)
++  if(NOT WITH_PYTHON_MODULE AND NOT WITH_BAKU_LIB AND WITH_PYTHON AND WITH_PYTHON_INSTALL)
+     cmake_path(GET PYTHON_EXECUTABLE FILENAME PYTHON_EXECUTABLE_NAME_ONLY)
+     configure_file(
+       ${CMAKE_SOURCE_DIR}/release/darwin/scripts/blender-system-info.sh.in
+diff --git a/source/creator/ba_app_agent.cc b/source/creator/ba_app_agent.cc
 new file mode 100644
-index 00000000..83dc4319
+index 00000000..7906984f
 --- /dev/null
-+++ b/source/blender/python/intern/bpy_app_agent.cc
-@@ -0,0 +1,403 @@
++++ b/source/creator/ba_app_agent.cc
+@@ -0,0 +1,628 @@
 +/* SPDX-FileCopyrightText: 2026 Blender Authors
 + *
 + * SPDX-License-Identifier: GPL-2.0-or-later */
@@ -4927,10 +6005,235 @@ index 00000000..83dc4319
 +#  include <SDL3/SDL.h>
 +#endif
 +
-+#include "bpy_app_agent.hh"
-+#include "bpy_app_build_options.hh"
++#include "BLI_vector.hh"
++#include "ba_app_agent.hh"
 +
 +namespace blender {
++
++static Vector<std::pair<StringRefNull, bool>> ba_app_build_options_items()
++{
++  static const char *names[] = {
++    "bullet", "codec_avi", "codec_ffmpeg", "codec_sndfile", "compositor_cpu",
++    "cycles", "cycles_osl", "freestyle", "image_cineon", "image_dds", "image_hdr",
++    "image_openexr", "image_openjpeg", "image_tiff", "image_webp", "input_ndof",
++    "audaspace", "international", "openal", "opensubdiv", "sdl", "coreaudio",
++    "jack", "pulseaudio", "wasapi", "libmv", "mod_oceansim", "mod_remesh",
++    "io_wavefront_obj", "io_ply", "io_spz", "io_stl", "io_fbx", "io_gpencil",
++    "opencolorio", "openmp", "openvdb", "alembic", "usd", "fluid", "xr_openxr",
++    "opentimelineio", "potrace", "pugixml", "haru", "experimental_features",
++  };
++  static const bool vals[] = {
++#ifdef WITH_BULLET
++    true,
++#else
++    false,
++#endif
++    false, /* AVI */
++#ifdef WITH_FFMPEG
++    true,
++#else
++    false,
++#endif
++#ifdef WITH_SNDFILE
++    true,
++#else
++    false,
++#endif
++    true, /* Compositor */
++#ifdef WITH_CYCLES
++    true,
++#else
++    false,
++#endif
++#ifdef WITH_CYCLES_OSL
++    true,
++#else
++    false,
++#endif
++#ifdef WITH_FREESTYLE
++    true,
++#else
++    false,
++#endif
++#ifdef WITH_IMAGE_CINEON
++    true,
++#else
++    false,
++#endif
++    true, /* DDS */
++    true, /* HDR */
++    true, /* OpenEXR */
++#ifdef WITH_IMAGE_OPENJPEG
++    true,
++#else
++    false,
++#endif
++    true, /* TIFF */
++#ifdef WITH_IMAGE_WEBP
++    true,
++#else
++    false,
++#endif
++#ifdef WITH_INPUT_NDOF
++    true,
++#else
++    false,
++#endif
++#ifdef WITH_AUDASPACE
++    true,
++#else
++    false,
++#endif
++#ifdef WITH_INTERNATIONAL
++    true,
++#else
++    false,
++#endif
++#ifdef WITH_OPENAL
++    true,
++#else
++    false,
++#endif
++#ifdef WITH_OPENSUBDIV
++    true,
++#else
++    false,
++#endif
++#ifdef WITH_SDL
++    true,
++#else
++    false,
++#endif
++#ifdef WITH_COREAUDIO
++    true,
++#else
++    false,
++#endif
++#ifdef WITH_JACK
++    true,
++#else
++    false,
++#endif
++#ifdef WITH_PULSEAUDIO
++    true,
++#else
++    false,
++#endif
++#ifdef WITH_WASAPI
++    true,
++#else
++    false,
++#endif
++#ifdef WITH_LIBMV
++    true,
++#else
++    false,
++#endif
++#ifdef WITH_OCEANSIM
++    true,
++#else
++    false,
++#endif
++#ifdef WITH_MOD_REMESH
++    true,
++#else
++    false,
++#endif
++#ifdef WITH_IO_WAVEFRONT_OBJ
++    true,
++#else
++    false,
++#endif
++#ifdef WITH_IO_PLY
++    true,
++#else
++    false,
++#endif
++#ifdef WITH_IO_SPZ
++    true,
++#else
++    false,
++#endif
++#ifdef WITH_IO_STL
++    true,
++#else
++    false,
++#endif
++#ifdef WITH_IO_FBX
++    true,
++#else
++    false,
++#endif
++#ifdef WITH_IO_GREASE_PENCIL
++    true,
++#else
++    false,
++#endif
++    true, /* OpenColorIO */
++#ifdef _OPENMP
++    true,
++#else
++    false,
++#endif
++#ifdef WITH_OPENVDB
++    true,
++#else
++    false,
++#endif
++#ifdef WITH_ALEMBIC
++    true,
++#else
++    false,
++#endif
++#ifdef WITH_USD
++    true,
++#else
++    false,
++#endif
++#ifdef WITH_FLUID
++    true,
++#else
++    false,
++#endif
++#ifdef WITH_XR_OPENXR
++    true,
++#else
++    false,
++#endif
++#ifdef WITH_OPENTIMELINEIO
++    true,
++#else
++    false,
++#endif
++#ifdef WITH_POTRACE
++    true,
++#else
++    false,
++#endif
++#ifdef WITH_PUGIXML
++    true,
++#else
++    false,
++#endif
++#ifdef WITH_HARU
++    true,
++#else
++    false,
++#endif
++#ifdef WITH_EXPERIMENTAL_FEATURES
++    true,
++#else
++    false,
++#endif
++  };
++  static_assert(ARRAY_SIZE(names) == ARRAY_SIZE(vals), "build_options mismatch");
++  Vector<std::pair<StringRefNull, bool>> items;
++  for (size_t i = 0; i < ARRAY_SIZE(names); ++i) {
++    items.append({names[i], vals[i]});
++  }
++  return items;
++}
++
 +
 +#ifdef BUILD_DATE
 +extern "C" char build_date[];
@@ -5150,7 +6453,7 @@ index 00000000..83dc4319
 +
 +  {
 +    auto options = app->append_dict("build_options");
-+    for (const auto &[name, value] : BPY_app_build_options_items()) {
++    for (const auto &[name, value] : ba_app_build_options_items()) {
 +      options->append_bool(name, value);
 +    }
 +  }
@@ -5267,11 +6570,11 @@ index 00000000..83dc4319
 +
 +}  // namespace blender
 \ No newline at end of file
-diff --git a/source/blender/python/intern/bpy_app_agent.hh b/source/blender/python/intern/bpy_app_agent.hh
+diff --git a/source/creator/ba_app_agent.hh b/source/creator/ba_app_agent.hh
 new file mode 100644
 index 00000000..c7a577af
 --- /dev/null
-+++ b/source/blender/python/intern/bpy_app_agent.hh
++++ b/source/creator/ba_app_agent.hh
 @@ -0,0 +1,33 @@
 +/* SPDX-FileCopyrightText: 2026 Blender Authors
 + *
@@ -5307,1006 +6610,12 @@ index 00000000..c7a577af
 +
 +}  // namespace blender
 \ No newline at end of file
-diff --git a/source/blender/python/intern/bpy_app_build_options.cc b/source/blender/python/intern/bpy_app_build_options.cc
-index 9ce8c924..f8c3c725 100644
---- a/source/blender/python/intern/bpy_app_build_options.cc
-+++ b/source/blender/python/intern/bpy_app_build_options.cc
-@@ -10,6 +10,8 @@
- 
- #include "../generic/python_compat.hh" /* IWYU pragma: keep. */
- 
-+#include <array>
-+
- #include "BLI_utildefines.hh"
- 
- #include "bpy_app_build_options.hh"
-@@ -77,273 +79,283 @@ static PyStructSequence_Desc app_builtopts_info_desc = {
-     /*n_in_sequence*/ ARRAY_SIZE(app_builtopts_info_fields) - 1,
- };
- 
--static PyObject *make_builtopts_info()
-+/** The values of #app_builtopts_info_fields, in their order. */
-+static std::array<bool, ARRAY_SIZE(app_builtopts_info_fields) - 1> builtopts_values()
- {
--  PyObject *builtopts_info;
--  int pos = 0;
--
--  builtopts_info = PyStructSequence_New(&BlenderAppBuildOptionsType);
--  if (builtopts_info == nullptr) {
--    return nullptr;
--  }
--
--#define SetObjIncref(item) \
--  PyStructSequence_SET_ITEM(builtopts_info, pos++, (Py_IncRef(item), item))
--
-+  return {
- #ifdef WITH_BULLET
--  SetObjIncref(Py_True);
-+    true,
- #else
--  SetObjIncref(Py_False);
-+    false,
- #endif
- 
--  /* AVI */
--  SetObjIncref(Py_False);
-+    /* AVI */
-+    false,
- 
- #ifdef WITH_FFMPEG
--  SetObjIncref(Py_True);
-+    true,
- #else
--  SetObjIncref(Py_False);
-+    false,
- #endif
- 
- #ifdef WITH_SNDFILE
--  SetObjIncref(Py_True);
-+    true,
- #else
--  SetObjIncref(Py_False);
-+    false,
- #endif
- 
--  /* Compositor. */
--  SetObjIncref(Py_True);
-+    /* Compositor. */
-+    true,
- 
- #ifdef WITH_CYCLES
--  SetObjIncref(Py_True);
-+    true,
- #else
--  SetObjIncref(Py_False);
-+    false,
- #endif
- 
- #ifdef WITH_CYCLES_OSL
--  SetObjIncref(Py_True);
-+    true,
- #else
--  SetObjIncref(Py_False);
-+    false,
- #endif
- 
- #ifdef WITH_FREESTYLE
--  SetObjIncref(Py_True);
-+    true,
- #else
--  SetObjIncref(Py_False);
-+    false,
- #endif
- 
- #ifdef WITH_IMAGE_CINEON
--  SetObjIncref(Py_True);
-+    true,
- #else
--  SetObjIncref(Py_False);
-+    false,
- #endif
- 
--  /* DDS */
--  SetObjIncref(Py_True);
-+    /* DDS */
-+    true,
- 
--  /* HDR */
--  SetObjIncref(Py_True);
-+    /* HDR */
-+    true,
- 
--  /* OpenEXR */
--  SetObjIncref(Py_True);
-+    /* OpenEXR */
-+    true,
- 
- #ifdef WITH_IMAGE_OPENJPEG
--  SetObjIncref(Py_True);
-+    true,
- #else
--  SetObjIncref(Py_False);
-+    false,
- #endif
- 
--  /* TIFF */
--  SetObjIncref(Py_True);
-+    /* TIFF */
-+    true,
- 
- #ifdef WITH_IMAGE_WEBP
--  SetObjIncref(Py_True);
-+    true,
- #else
--  SetObjIncref(Py_False);
-+    false,
- #endif
- 
- #ifdef WITH_INPUT_NDOF
--  SetObjIncref(Py_True);
-+    true,
- #else
--  SetObjIncref(Py_False);
-+    false,
- #endif
- 
- #ifdef WITH_AUDASPACE
--  SetObjIncref(Py_True);
-+    true,
- #else
--  SetObjIncref(Py_False);
-+    false,
- #endif
- 
- #ifdef WITH_INTERNATIONAL
--  SetObjIncref(Py_True);
-+    true,
- #else
--  SetObjIncref(Py_False);
-+    false,
- #endif
- 
- #ifdef WITH_OPENAL
--  SetObjIncref(Py_True);
-+    true,
- #else
--  SetObjIncref(Py_False);
-+    false,
- #endif
- 
- #ifdef WITH_OPENSUBDIV
--  SetObjIncref(Py_True);
-+    true,
- #else
--  SetObjIncref(Py_False);
-+    false,
- #endif
- 
- #ifdef WITH_SDL
--  SetObjIncref(Py_True);
-+    true,
- #else
--  SetObjIncref(Py_False);
-+    false,
- #endif
- 
- #ifdef WITH_COREAUDIO
--  SetObjIncref(Py_True);
-+    true,
- #else
--  SetObjIncref(Py_False);
-+    false,
- #endif
- 
- #ifdef WITH_JACK
--  SetObjIncref(Py_True);
-+    true,
- #else
--  SetObjIncref(Py_False);
-+    false,
- #endif
- 
- #ifdef WITH_PULSEAUDIO
--  SetObjIncref(Py_True);
-+    true,
- #else
--  SetObjIncref(Py_False);
-+    false,
- #endif
- 
- #ifdef WITH_WASAPI
--  SetObjIncref(Py_True);
-+    true,
- #else
--  SetObjIncref(Py_False);
-+    false,
- #endif
- 
- #ifdef WITH_LIBMV
--  SetObjIncref(Py_True);
-+    true,
- #else
--  SetObjIncref(Py_False);
-+    false,
- #endif
- 
- #ifdef WITH_OCEANSIM
--  SetObjIncref(Py_True);
-+    true,
- #else
--  SetObjIncref(Py_False);
-+    false,
- #endif
- 
- #ifdef WITH_MOD_REMESH
--  SetObjIncref(Py_True);
-+    true,
- #else
--  SetObjIncref(Py_False);
-+    false,
- #endif
- 
- #ifdef WITH_IO_WAVEFRONT_OBJ
--  SetObjIncref(Py_True);
-+    true,
- #else
--  SetObjIncref(Py_False);
-+    false,
- #endif
- 
- #ifdef WITH_IO_PLY
--  SetObjIncref(Py_True);
-+    true,
- #else
--  SetObjIncref(Py_False);
-+    false,
- #endif
- 
- #ifdef WITH_IO_SPZ
--  SetObjIncref(Py_True);
-+    true,
- #else
--  SetObjIncref(Py_False);
-+    false,
- #endif
- 
- #ifdef WITH_IO_STL
--  SetObjIncref(Py_True);
-+    true,
- #else
--  SetObjIncref(Py_False);
-+    false,
- #endif
- 
- #ifdef WITH_IO_FBX
--  SetObjIncref(Py_True);
-+    true,
- #else
--  SetObjIncref(Py_False);
-+    false,
- #endif
- 
- #ifdef WITH_IO_GREASE_PENCIL
--  SetObjIncref(Py_True);
-+    true,
- #else
--  SetObjIncref(Py_False);
-+    false,
- #endif
- 
--  /* OpenColorIO */
--  SetObjIncref(Py_True);
-+    /* OpenColorIO */
-+    true,
- 
- #ifdef _OPENMP
--  SetObjIncref(Py_True);
-+    true,
- #else
--  SetObjIncref(Py_False);
-+    false,
- #endif
- 
- #ifdef WITH_OPENVDB
--  SetObjIncref(Py_True);
-+    true,
- #else
--  SetObjIncref(Py_False);
-+    false,
- #endif
- 
- #ifdef WITH_ALEMBIC
--  SetObjIncref(Py_True);
-+    true,
- #else
--  SetObjIncref(Py_False);
-+    false,
- #endif
- 
- #ifdef WITH_USD
--  SetObjIncref(Py_True);
-+    true,
- #else
--  SetObjIncref(Py_False);
-+    false,
- #endif
- 
- #ifdef WITH_FLUID
--  SetObjIncref(Py_True);
-+    true,
- #else
--  SetObjIncref(Py_False);
-+    false,
- #endif
- 
- #ifdef WITH_XR_OPENXR
--  SetObjIncref(Py_True);
-+    true,
- #else
--  SetObjIncref(Py_False);
-+    false,
- #endif
- 
- #ifdef WITH_OPENTIMELINEIO
--  SetObjIncref(Py_True);
-+    true,
- #else
--  SetObjIncref(Py_False);
-+    false,
- #endif
- 
- #ifdef WITH_POTRACE
--  SetObjIncref(Py_True);
-+    true,
- #else
--  SetObjIncref(Py_False);
-+    false,
- #endif
- 
- #ifdef WITH_PUGIXML
--  SetObjIncref(Py_True);
-+    true,
- #else
--  SetObjIncref(Py_False);
-+    false,
- #endif
- 
- #ifdef WITH_HARU
--  SetObjIncref(Py_True);
-+    true,
- #else
--  SetObjIncref(Py_False);
-+    false,
- #endif
- 
- #ifdef WITH_EXPERIMENTAL_FEATURES
--  SetObjIncref(Py_True);
-+    true,
- #else
--  SetObjIncref(Py_False);
-+    false,
- #endif
-+  };
-+}
-+
-+static PyObject *make_builtopts_info()
-+{
-+  PyObject *builtopts_info;
-+  int pos = 0;
-+
-+  builtopts_info = PyStructSequence_New(&BlenderAppBuildOptionsType);
-+  if (builtopts_info == nullptr) {
-+    return nullptr;
-+  }
-+
-+#define SetObjIncref(item) \
-+  PyStructSequence_SET_ITEM(builtopts_info, pos++, (Py_IncRef(item), item))
-+
-+  for (const bool value : builtopts_values()) {
-+    SetObjIncref(value ? Py_True : Py_False);
-+  }
- 
- #undef SetObjIncref
- 
-@@ -367,4 +379,16 @@ PyObject *BPY_app_build_options_struct()
-   return ret;
- }
- 
-+#ifdef WITH_BAKU_LIB
-+Vector<std::pair<StringRefNull, bool>> BPY_app_build_options_items()
-+{
-+  const auto values = builtopts_values();
-+  Vector<std::pair<StringRefNull, bool>> items;
-+  for (const int i : IndexRange(values.size())) {
-+    items.append({app_builtopts_info_fields[i].name, values[i]});
-+  }
-+  return items;
-+}
-+#endif
-+
- }  // namespace blender
-diff --git a/source/blender/python/intern/bpy_app_build_options.hh b/source/blender/python/intern/bpy_app_build_options.hh
-index 2f7ef005..b42f98c2 100644
---- a/source/blender/python/intern/bpy_app_build_options.hh
-+++ b/source/blender/python/intern/bpy_app_build_options.hh
-@@ -10,8 +10,18 @@
- 
- #include <Python.h>
- 
-+#ifdef WITH_BAKU_LIB
-+#  include "BLI_string_ref.hh"
-+#  include "BLI_vector.hh"
-+#endif
-+
- namespace blender {
- 
- [[nodiscard]] PyObject *BPY_app_build_options_struct();
- 
-+#ifdef WITH_BAKU_LIB
-+/** bpy.app.build_options without Python: each option's name and value, in their order. */
-+Vector<std::pair<StringRefNull, bool>> BPY_app_build_options_items();
-+#endif
-+
- }  // namespace blender
-diff --git a/source/blender/python/intern/bpy_interface.cc b/source/blender/python/intern/bpy_interface.cc
-index 27f35042..113cec53 100644
---- a/source/blender/python/intern/bpy_interface.cc
-+++ b/source/blender/python/intern/bpy_interface.cc
-@@ -302,7 +302,7 @@ void BPY_context_set(bContext *C)
-   bpy_context_module->ptr->data = static_cast<void *>(C);
- }
- 
--#ifdef WITH_FLUID
-+#if defined(WITH_FLUID) && !defined(BA_MANTA_NO_PYTHON)
- /* Defined in `manta` module. */
- extern "C" PyObject *Manta_initPython();
- #endif
-@@ -337,7 +337,7 @@ static _inittab bpy_internal_modules[] = {
-     {"bmesh.utils", BPyInit_bmesh_utils},
-     {"bmesh.utils", BPyInit_bmesh_geometry},
- #endif
--#ifdef WITH_FLUID
-+#if defined(WITH_FLUID) && !defined(BA_MANTA_NO_PYTHON)
-     {"manta", Manta_initPython},
- #endif
- #ifdef WITH_AUDASPACE_PY
-@@ -525,6 +525,10 @@ void BPY_python_start(bContext *C, int argc, const char **argv)
- 
-     /* Setting the program name is important so the 'multiprocessing' module
-      * can launch new Python instances. */
-+#  ifdef WITH_BAKU_LIB
-+    /* The Baku library ships no Python binary (nothing it runs starts one): `sys.executable` is
-+     * None, as below when the binary is missing, without saying so on every start. */
-+#  else
-     {
-       char program_path[FILE_MAX];
-       if (BKE_appdir_program_python_search(
-@@ -541,6 +545,7 @@ void BPY_python_start(bContext *C, int argc, const char **argv)
-                 "the multiprocessing module may not be functional!\n");
-       }
-     }
-+#  endif
- 
-     /* Allow to use our own included Python. `py_path_bundle` may be nullptr. */
-     {
-@@ -595,7 +600,7 @@ void BPY_python_start(bContext *C, int argc, const char **argv)
-     }
-   }
- 
--#  ifdef WITH_FLUID
-+#  if defined(WITH_FLUID) && !defined(BA_MANTA_NO_PYTHON)
-   /* Required to prevent assertion error, see:
-    * https://stackoverflow.com/questions/27844676 */
-   Py_DECREF(PyImport_ImportModule("threading"));
-diff --git a/source/blender/render/RE_pipeline.h b/source/blender/render/RE_pipeline.h
-index 07a58cb3..8940c94b 100644
---- a/source/blender/render/RE_pipeline.h
-+++ b/source/blender/render/RE_pipeline.h
-@@ -220,6 +220,7 @@ void RE_FreeAllPersistentData();
-  * Free persistent render data, optionally only for the given scene.
-  */
- void RE_FreePersistentData(const struct Scene *scene);
-+void RE_MarkHeadlessSceneMutated();
- 
- /**
-  * Free cached GPU textures to reduce memory usage.
-@@ -385,6 +386,14 @@ void RE_RenderAnim(struct Render *re,
-                    int sfra,
-                    int efra,
-                    int tfra);
-+
-+void RE_RenderFrameList(struct Render *re,
-+                        struct Main *bmain,
-+                        struct Scene *scene,
-+                        struct ViewLayer *single_layer,
-+                        struct Object *camera_override,
-+                        const int *frames,
-+                        int frames_len);
- #ifdef WITH_FREESTYLE
- void RE_RenderFreestyleStrokes(struct Render *re,
-                                struct Main *bmain,
-diff --git a/source/blender/render/intern/engine.cc b/source/blender/render/intern/engine.cc
-index df4b328c..aa8e1f75 100644
---- a/source/blender/render/intern/engine.cc
-+++ b/source/blender/render/intern/engine.cc
-@@ -6,6 +6,7 @@
-  * \ingroup render
-  */
- 
-+#include <atomic>
- #include <cstddef>
- #include <cstdlib>
- #include <cstring>
-@@ -654,8 +655,23 @@ RenderData *RE_engine_get_render_data(Render *re)
-   return &re->r;
- }
- 
-+static std::atomic<uint64_t> g_headless_scene_mutation_gen{1};
-+static uint64_t g_headless_last_eval_gen = 0;
-+static Depsgraph *g_headless_last_eval_dg = nullptr;
-+
-+void RE_MarkHeadlessSceneMutated()
-+{
-+  g_headless_scene_mutation_gen.fetch_add(1, std::memory_order_release);
-+}
-+
- bool RE_engine_use_persistent_data(RenderEngine *engine)
- {
-+  /* In single-threaded headless mode the offscreen GPU context lives on
-+   * the main thread across renders, so EEVEE/Workbench can reuse their engine
-+   * and render depsgraph safely when R_PERSISTENT_DATA is set. */
-+  if (G.background) {
-+    return (engine->re->r.mode & R_PERSISTENT_DATA) != 0;
-+  }
-   /* Re-rendering is not supported with GPU contexts, since the GPU context
-    * is destroyed when the render thread exists. */
-   return (engine->re->r.mode & R_PERSISTENT_DATA) && !(engine->type->flag & RE_USE_GPU_CONTEXT);
-@@ -723,8 +739,21 @@ static void engine_depsgraph_init(RenderEngine *engine, ViewLayer *view_layer)
-     }
-   }
-   else {
--    /* Go through update with full Python callbacks for regular render. */
--    BKE_scene_graph_update_for_newframe_ex(engine->depsgraph, false);
-+    const uint64_t cur_mut_gen = g_headless_scene_mutation_gen.load(std::memory_order_acquire);
-+    const bool pure_unchanged_repeat = G.background && reuse_depsgraph &&
-+                                       engine->depsgraph != nullptr &&
-+                                       g_headless_last_eval_dg == engine->depsgraph &&
-+                                       g_headless_last_eval_gen == cur_mut_gen &&
-+                                       DEG_get_ctime(engine->depsgraph) == BKE_scene_frame_get(scene);
-+    if (pure_unchanged_repeat) {
-+      BKE_scene_graph_update_tagged(engine->depsgraph, bmain);
-+    }
-+    else {
-+      BKE_scene_graph_update_for_newframe_ex(engine->depsgraph, false);
-+      g_headless_last_eval_dg = engine->depsgraph;
-+      g_headless_last_eval_gen = cur_mut_gen;
-+    }
-+
-   }
- 
-   engine->has_grease_pencil = DRW_render_check_grease_pencil(engine->depsgraph);
-@@ -1036,9 +1065,14 @@ bool RE_engine_render(Render *re, bool do_all)
-     }
-   }
- 
--  /* Create engine. */
-+  /* Create engine (free previous persistent engine if switching render engines). */
-   RenderEngine *engine = re->engine;
- 
-+  if (engine && engine->type != type) {
-+    RE_engine_free(engine);
-+    re->engine = nullptr;
-+    engine = nullptr;
-+  }
-   if (!engine) {
-     engine = RE_engine_create(type);
-     re->engine = engine;
-diff --git a/source/blender/render/intern/pipeline.cc b/source/blender/render/intern/pipeline.cc
-index 293f1cd3..63f229f2 100644
---- a/source/blender/render/intern/pipeline.cc
-+++ b/source/blender/render/intern/pipeline.cc
-@@ -2719,6 +2719,106 @@ void RE_RenderAnim(Render *re,
-   G.is_rendering = false;
- }
- 
-+void RE_RenderFrameList(Render *re,
-+                        Main *bmain,
-+                        Scene *scene,
-+                        ViewLayer *single_layer,
-+                        Object *camera_override,
-+                        const int *frames,
-+                        int frames_len)
-+{
-+  if (!frames || frames_len <= 0) {
-+    return;
-+  }
-+
-+  render_callback_exec_id(re, re->main, &scene->id, BKE_CB_EVT_RENDER_INIT);
-+
-+  RenderData rd = dna::shallow_copy(scene->r);
-+  const int cfra_old = rd.cfra;
-+  const float subframe_old = rd.subframe;
-+
-+  if (!render_init_from_main(re, &rd, bmain, scene, single_layer, camera_override, false, true)) {
-+    return;
-+  }
-+
-+  RenderEngineType *re_type = RE_engines_find(re->r.engine);
-+  ImageFormatData image_format;
-+  BKE_image_format_init_for_write(&image_format, scene, nullptr, true);
-+  const int totvideos = BKE_scene_multiview_num_videos_get(&rd, &image_format);
-+  const bool write_anim = (scene->r.mode & R_SAVE_OUTPUT);
-+  const bool do_write_file = (!(re_type->flag & RE_USE_NO_IMAGE_SAVE) ||
-+                              (re_type->flag & RE_USE_POSTPROCESS)) &&
-+                             write_anim;
-+
-+  render_init_depsgraph(re);
-+
-+  G.is_rendering = true;
-+  re->flag |= R_ANIMATION;
-+  DEG_graph_id_tag_update(re->main, re->pipeline_depsgraph, &re->scene->id, ID_RECALC_AUDIO_MUTE);
-+
-+  scene->r.subframe = 0.0f;
-+  for (int i = 0; i < frames_len; ++i) {
-+    scene->r.cfra = frames[i];
-+    if (!(rd.mode & R_PERSISTENT_DATA)) {
-+      RE_FreeGPUTextureCaches();
-+    }
-+
-+    {
-+      float ctime = BKE_scene_ctime_get(scene);
-+      AnimData *adt = BKE_animdata_from_id(&scene->id);
-+      const AnimationEvalContext anim_eval_context = BKE_animsys_eval_context_construct(
-+          re->pipeline_depsgraph, ctime);
-+      BKE_animsys_evaluate_animdata(&scene->id, adt, &anim_eval_context, ADT_RECALC_ALL, false);
-+    }
-+
-+    render_update_depsgraph(re);
-+    render_init_from_main(re, &rd, bmain, scene, single_layer, camera_override, true, false);
-+
-+    re->r.cfra = scene->r.cfra;
-+    re->r.subframe = scene->r.subframe;
-+
-+    render_callback_exec_id(re, re->main, &scene->id, BKE_CB_EVT_RENDER_PRE);
-+    do_render_full_pipeline(re);
-+
-+    const bool should_write = !(re->flag & R_SKIP_WRITE) && do_write_file;
-+    bool is_written = false;
-+    if (re->display->test_break() == 0) {
-+      if (!G.is_break && should_write) {
-+        is_written = do_write_image_or_movie(re, bmain, scene, totvideos, nullptr, write_anim);
-+        if (!is_written) {
-+          G.is_break = true;
-+        }
-+      }
-+    }
-+    else {
-+      G.is_break = true;
-+    }
-+
-+    if (is_written || !G.is_break) {
-+      render_callback_exec_id(re, re->main, &scene->id, BKE_CB_EVT_RENDER_POST);
-+      if (is_written) {
-+        render_callback_exec_id(re, re->main, &scene->id, BKE_CB_EVT_RENDER_WRITE);
-+      }
-+    }
-+
-+    if (G.is_break) {
-+      break;
-+    }
-+  }
-+
-+  BKE_image_format_free(&image_format);
-+  scene->r.cfra = cfra_old;
-+  scene->r.subframe = subframe_old;
-+
-+  render_callback_exec_id(re,
-+                          re->main,
-+                          &scene->id,
-+                          G.is_break ? BKE_CB_EVT_RENDER_CANCEL : BKE_CB_EVT_RENDER_COMPLETE);
-+  BKE_sound_reset_scene_specs(re->pipeline_scene_eval);
-+  render_pipeline_free(re);
-+  G.is_rendering = false;
-+}
-+
- void RE_PreviewRender(Render *re, Main *bmain, Scene *sce)
- {
-   /* Ensure within GPU render boundary. */
-diff --git a/source/blender/windowmanager/intern/wm_init_exit.cc b/source/blender/windowmanager/intern/wm_init_exit.cc
-index 2c262d52..c636c42e 100644
---- a/source/blender/windowmanager/intern/wm_init_exit.cc
-+++ b/source/blender/windowmanager/intern/wm_init_exit.cc
-@@ -172,8 +172,11 @@ void WM_init_gpu_offscreen()
-     return;
-   }
- 
--  /* Needs to be first to have an OpenGL context bound. */
--  DRW_gpu_context_create();
-+  /* Needs to be first to have an OpenGL context bound. Without a context (the backend could not
-+   * create one) the GPU stays uninitialised. */
-+  if (!DRW_gpu_context_create()) {
-+    return;
-+  }
- 
-   GPU_init();
- 
-diff --git a/source/creator/CMakeLists.txt b/source/creator/CMakeLists.txt
-index 75b66379..86c9ae8f 100644
---- a/source/creator/CMakeLists.txt
-+++ b/source/creator/CMakeLists.txt
-@@ -11,10 +11,17 @@ set(INC
-   ../blender/editors/include
-   ../blender/io/usd
-   ../blender/makesrna
-+  ../blender/blenloader
-+  ../blender/animrig
-+  ../blender/depsgraph
-+  ../blender/nodes
-+  ${CMAKE_BINARY_DIR}/source/blender/makesrna
- )
- 
- set(LIB
-   PRIVATE bf::blenkernel
-+  PRIVATE bf::blenloader
-+  PRIVATE bf::animrig
-   PRIVATE bf::blenlib
-   PRIVATE bf::bmesh
-   bf_compositor
-@@ -63,6 +70,19 @@ if(WITH_CYCLES)
-   list(APPEND INC ../../intern/cycles/blender)
- endif()
- 
-+if(WITH_MOD_FLUID)
-+  add_definitions(-DWITH_FLUID)
-+  list(APPEND INC
-+    ../../intern/mantaflow/extern
-+    ../../intern/mantaflow/intern
-+    ../../extern/mantaflow/helper/pwrapper
-+  )
-+  list(APPEND LIB
-+    bf_intern_mantaflow
-+    extern_mantaflow
-+  )
-+endif()
-+
- if(WITH_OPENGL_BACKEND)
-   add_definitions(-DWITH_OPENGL_BACKEND)
- endif()
-@@ -298,7 +318,41 @@ endif()
- add_c_and_cxx_flags_custom_test(blender)
- 
- # message(STATUS "Configuring blender")
--if(WITH_PYTHON_MODULE)
-+if(WITH_BAKU_LIB)
-+  list(APPEND SRC
-+    ba_shim.cc
-+    ba_shim_scene.cc
-+    ba_shim_nodes.cc
-+    ba_shim_anim.cc
-+    ba_shim_extra.cc
-+    ba_shim_spatial.cc
-+    ba_shim_health.cc
-+    ba_shim_library.cc
-+    ba_shim_rig.cc
-+    ba_shim_rna.cc
-+    ba_shim_movie.cc
-+    ba_shim_fluid.cc
-+    ba_shim.h
-+    ba_shim_internal.hh
-+  )
-+  add_library(blender SHARED ${SRC})
-+  # The sha256 of the Baku patch the library is built from, which ba_lib_patch() reports
-+  # (tools/build-blender.sh sets it).
-+  set(BAKU_LIB_PATCH "" CACHE STRING "sha256 of the Baku patch this library is built from")
-+  set_property(SOURCE ba_shim.cc APPEND PROPERTY COMPILE_DEFINITIONS "BA_LIB_PATCH=\"${BAKU_LIB_PATCH}\"")
-+  if(APPLE)
-+    set(_ba_origin "@loader_path")
-+  else()
-+    set(_ba_origin "$ORIGIN")
-+  endif()
-+  set_target_properties(
-+    blender
-+    PROPERTIES
-+      OUTPUT_NAME baku
-+      INSTALL_RPATH "${_ba_origin};${_ba_origin}/lib"
-+      BUILD_WITH_INSTALL_RPATH FALSE
-+  )
-+elseif(WITH_PYTHON_MODULE)
-   add_definitions(-DWITH_PYTHON_MODULE)
- 
-   # Creates `./bpy/__init__.so` which can be imported as a Python module.
-@@ -439,6 +493,10 @@ elseif(APPLE)
-       set(TARGETDIR_VER ${PYTHON_SITE_PACKAGES}/bpy/${BLENDER_VERSION})
-       set(TARGETDIR_LIB ${PYTHON_SITE_PACKAGES}/bpy/lib)
-     endif()
-+  elseif(WITH_BAKU_LIB)
-+    set(TARGETDIR_VER "${BLENDER_VERSION}")
-+    set(TARGETDIR_TEXT ".")
-+    set(TARGETDIR_LIB "lib")
-   else()
-     set(TARGETDIR_VER "Blender.app/Contents/Resources/${BLENDER_VERSION}")
-     set(TARGETDIR_LIB "Blender.app/Contents/Resources/lib")
-@@ -854,6 +912,14 @@ if(UNIX AND NOT APPLE)
-       DESTINATION "."
-     )
- 
-+    if(WITH_BAKU_LIB)
-+      install(FILES
-+        ${CMAKE_CURRENT_SOURCE_DIR}/ba_shim.h
-+        ${CMAKE_SOURCE_DIR}/intern/mantaflow/extern/manta_fluid_driver.h
-+        DESTINATION "include"
-+      )
-+    endif()
-+
-     if(WITH_CPU_CHECK)
-       install(
-         TARGETS blender_cpu_check
-@@ -1830,80 +1896,90 @@ elseif(WIN32)
-     windows_process_platform_bundled_libraries("${PLATFORM_BUNDLED_LIBRARIES}")
-   endif()
- elseif(APPLE)
--  if(NOT WITH_PYTHON_MODULE)
--    # Uppercase name for app bundle.
--    set_target_properties(blender PROPERTIES OUTPUT_NAME Blender)
--  endif()
--
--  set(OSX_APP_SOURCEDIR ${CMAKE_SOURCE_DIR}/release/darwin/Blender.app)
--
--  # Setup `Info.plist`.
--  execute_process(
--    COMMAND date "+%Y-%m-%d"
--    OUTPUT_VARIABLE BLENDER_DATE
--    OUTPUT_STRIP_TRAILING_WHITESPACE
--  )
-+  if(WITH_BAKU_LIB)
-+    # Same flat layout as the Linux portable install:
-+    # the library, `lib/`, `${BLENDER_VERSION}/` and `include/ba_shim.h`.
-+    install(
-+      TARGETS blender
-+      LIBRARY DESTINATION "."
-+    )
-+    install(FILES ${CMAKE_CURRENT_SOURCE_DIR}/ba_shim.h DESTINATION "include")
-+  else()
-+    if(NOT WITH_PYTHON_MODULE)
-+      # Uppercase name for app bundle.
-+      set_target_properties(blender PROPERTIES OUTPUT_NAME Blender)
-+    endif()
- 
--  set_target_properties(blender PROPERTIES
--    MACOSX_BUNDLE_INFO_PLIST ${OSX_APP_SOURCEDIR}/Contents/Info.plist
--    MACOSX_BUNDLE_SHORT_VERSION_STRING "${BLENDER_VERSION}.${BLENDER_VERSION_PATCH}"
--    MACOSX_BUNDLE_LONG_VERSION_STRING "${BLENDER_VERSION}.${BLENDER_VERSION_PATCH} ${BLENDER_DATE}"
--  )
-+    set(OSX_APP_SOURCEDIR ${CMAKE_SOURCE_DIR}/release/darwin/Blender.app)
- 
--  # Xcode Archiving support for distributing the application (Testflight, App Store Connect, etc...)
--  set_target_properties(blender PROPERTIES
--    XCODE_ATTRIBUTE_SKIP_INSTALL "NO"
--    XCODE_ATTRIBUTE_INSTALL_PATH "$(LOCAL_APPS_DIR)"
--  )
-+    # Setup `Info.plist`.
-+    execute_process(
-+      COMMAND date "+%Y-%m-%d"
-+      OUTPUT_VARIABLE BLENDER_DATE
-+      OUTPUT_STRIP_TRAILING_WHITESPACE
-+    )
- 
--  if(WITH_BLENDER_THUMBNAILER)
--    set(OSX_THUMBNAILER_SOURCEDIR ${OSX_APP_SOURCEDIR}/Contents/PlugIns/blender-thumbnailer.appex)
--    set_target_properties(blender-thumbnailer PROPERTIES
--      BUNDLE_EXTENSION appex
--      MACOSX_BUNDLE_INFO_PLIST ${OSX_THUMBNAILER_SOURCEDIR}/Contents/Info.plist
-+    set_target_properties(blender PROPERTIES
-+      MACOSX_BUNDLE_INFO_PLIST ${OSX_APP_SOURCEDIR}/Contents/Info.plist
-       MACOSX_BUNDLE_SHORT_VERSION_STRING "${BLENDER_VERSION}.${BLENDER_VERSION_PATCH}"
-       MACOSX_BUNDLE_LONG_VERSION_STRING "${BLENDER_VERSION}.${BLENDER_VERSION_PATCH} ${BLENDER_DATE}"
-     )
--  endif()
- 
--  # Gather the date in finder-style.
--  execute_process(
--    COMMAND date "+%m/%d/%Y/%H:%M"
--    OUTPUT_VARIABLE SETFILE_DATE
--    OUTPUT_STRIP_TRAILING_WHITESPACE
--  )
-+    # Xcode Archiving support for distributing the application (Testflight, App Store Connect, etc...)
-+    set_target_properties(blender PROPERTIES
-+      XCODE_ATTRIBUTE_SKIP_INSTALL "NO"
-+      XCODE_ATTRIBUTE_INSTALL_PATH "$(LOCAL_APPS_DIR)"
-+    )
- 
--  # Give the bundle actual creation/modification date.
--  #
--  # Note that the directory might not yet exist, which happens when CMAKE is first run.
--  if(NOT EXISTS ${EXECUTABLE_OUTPUT_PATH}/Blender.app)
--    file(MAKE_DIRECTORY ${EXECUTABLE_OUTPUT_PATH}/Blender.app)
--  endif()
--  execute_process(
--    COMMAND SetFile -d ${SETFILE_DATE} -m ${SETFILE_DATE} ${EXECUTABLE_OUTPUT_PATH}/Blender.app
--  )
-+    if(WITH_BLENDER_THUMBNAILER)
-+      set(OSX_THUMBNAILER_SOURCEDIR ${OSX_APP_SOURCEDIR}/Contents/PlugIns/blender-thumbnailer.appex)
-+      set_target_properties(blender-thumbnailer PROPERTIES
-+        BUNDLE_EXTENSION appex
-+        MACOSX_BUNDLE_INFO_PLIST ${OSX_THUMBNAILER_SOURCEDIR}/Contents/Info.plist
-+        MACOSX_BUNDLE_SHORT_VERSION_STRING "${BLENDER_VERSION}.${BLENDER_VERSION_PATCH}"
-+        MACOSX_BUNDLE_LONG_VERSION_STRING "${BLENDER_VERSION}.${BLENDER_VERSION_PATCH} ${BLENDER_DATE}"
-+      )
-+    endif()
- 
--  set(BLENDER_BIN "bin/blender")
--  install(
--    TARGETS blender
--    DESTINATION "."
--  )
-+    # Gather the date in finder-style.
-+    execute_process(
-+      COMMAND date "+%m/%d/%Y/%H:%M"
-+      OUTPUT_VARIABLE SETFILE_DATE
-+      OUTPUT_STRIP_TRAILING_WHITESPACE
-+    )
- 
--  install(
--    FILES ${OSX_APP_SOURCEDIR}/Contents/PkgInfo
--    DESTINATION "Blender.app/Contents"
--  )
-+    # Give the bundle actual creation/modification date.
-+    #
-+    # Note that the directory might not yet exist, which happens when CMAKE is first run.
-+    if(NOT EXISTS ${EXECUTABLE_OUTPUT_PATH}/Blender.app)
-+      file(MAKE_DIRECTORY ${EXECUTABLE_OUTPUT_PATH}/Blender.app)
-+    endif()
-+    execute_process(
-+      COMMAND SetFile -d ${SETFILE_DATE} -m ${SETFILE_DATE} ${EXECUTABLE_OUTPUT_PATH}/Blender.app
-+    )
- 
--  install_dir(
--    ${OSX_APP_SOURCEDIR}/Contents/Resources
--    "Blender.app/Contents"
--  )
-+    set(BLENDER_BIN "bin/blender")
-+    install(
-+      TARGETS blender
-+      DESTINATION "."
-+    )
- 
--  if(WITH_BLENDER_THUMBNAILER)
-     install(
--      TARGETS blender-thumbnailer
--      DESTINATION "./Blender.app/Contents/PlugIns"
-+      FILES ${OSX_APP_SOURCEDIR}/Contents/PkgInfo
-+      DESTINATION "Blender.app/Contents"
-     )
-+
-+    install_dir(
-+      ${OSX_APP_SOURCEDIR}/Contents/Resources
-+      "Blender.app/Contents"
-+    )
-+
-+    if(WITH_BLENDER_THUMBNAILER)
-+      install(
-+        TARGETS blender-thumbnailer
-+        DESTINATION "./Blender.app/Contents/PlugIns"
-+      )
-+    endif()
-   endif()
- 
-   if(PLATFORM_BUNDLED_LIBRARIES AND TARGETDIR_LIB)
-@@ -1951,7 +2027,7 @@ elseif(APPLE)
-     )
-   endif()
- 
--  if(NOT WITH_PYTHON_MODULE AND WITH_PYTHON AND WITH_PYTHON_INSTALL)
-+  if(NOT WITH_PYTHON_MODULE AND NOT WITH_BAKU_LIB AND WITH_PYTHON AND WITH_PYTHON_INSTALL)
-     cmake_path(GET PYTHON_EXECUTABLE FILENAME PYTHON_EXECUTABLE_NAME_ONLY)
-     configure_file(
-       ${CMAKE_SOURCE_DIR}/release/darwin/scripts/blender-system-info.sh.in
 diff --git a/source/creator/ba_shim.cc b/source/creator/ba_shim.cc
 new file mode 100644
-index 00000000..7033acfb
+index 00000000..bf254fe7
 --- /dev/null
 +++ b/source/creator/ba_shim.cc
-@@ -0,0 +1,3148 @@
+@@ -0,0 +1,3150 @@
 +/* SPDX-FileCopyrightText: 2026 Baku contributors
 + * SPDX-License-Identifier: GPL-3.0-or-later
 + */
@@ -6390,7 +6699,7 @@ index 00000000..7033acfb
 +#include "DEG_depsgraph_query.hh"
 +
 +#include "../asset/ED_asset_mark_clear.hh"
-+#include "intern/bpy_app_agent.hh"
++#include "ba_app_agent.hh"
 +#include "ED_render.hh"
 +#include "ED_screen.hh"
 +#include "ED_util.hh"
@@ -7832,6 +8141,8 @@ index 00000000..7033acfb
 +#endif
 +  RE_FreePersistentData(nullptr);
 +  g_last_render_scene = nullptr;
++  extern void ba_run_exit_hook(void);
++  ba_run_exit_hook();
 +  ba_creator_exit();
 +  g_initialized = false;
 +  g_gpu_initialized = false;
@@ -9457,10 +9768,10 @@ index 00000000..7033acfb
 +}  // extern "C"
 diff --git a/source/creator/ba_shim.h b/source/creator/ba_shim.h
 new file mode 100644
-index 00000000..71a0f324
+index 00000000..28394772
 --- /dev/null
 +++ b/source/creator/ba_shim.h
-@@ -0,0 +1,429 @@
+@@ -0,0 +1,692 @@
 +/* SPDX-FileCopyrightText: 2026 Baku contributors
 + * SPDX-License-Identifier: GPL-3.0-or-later
 + *
@@ -9884,6 +10195,269 @@ index 00000000..71a0f324
 +                                           const void *fmd_opaque,
 +                                           char **out_json);
 +BA_API int32_t ba_manta_apply_pointers(void *manta_opaque, const BaFluidPointers *ptrs);
++/* --- Thin generic registration & Cycles C ABI bridge (ba_shim_reg.cc & ba_ccl_bridge.cpp) --- */
++typedef void (*ba_void_cb)(void);
++typedef void (*ba_version_update_cb)(void *bmain);
++
++typedef struct BaEnumItem {
++  int32_t value;
++  const char *identifier;
++  int32_t icon;
++  const char *name;
++  const char *description;
++} BaEnumItem;
++
++typedef const BaEnumItem *(*ba_enum_items_fn)(void *ctx,
++                                              void *ptr,
++                                              void *prop,
++                                              uint8_t *r_free);
++typedef void (*ba_prop_update_fn)(void *ctx, void *ptr, void *prop);
++
++typedef struct BaRenderEngineDesc {
++  const char *idname;
++  const char *name;
++  int32_t flag;
++  void (*update)(void *engine, void *bmain, void *depsgraph);
++  void (*render)(void *engine, void *depsgraph);
++  void (*render_frame_finish)(void *engine);
++  void (*draw)(void *engine, const void *context, void *depsgraph);
++  void (*bake)(void *engine,
++               void *depsgraph,
++               void *object,
++               int32_t pass_type,
++               int32_t pass_filter,
++               int32_t width,
++               int32_t height);
++  void (*view_update)(void *engine, const void *context, void *depsgraph);
++  void (*view_draw)(void *engine, const void *context, void *depsgraph);
++  void (*view_pause)(void *engine, const void *context);
++  void (*view_resume)(void *engine, const void *context);
++  void (*update_script_node)(void *engine, void *ntree, void *node);
++  void (*update_render_passes)(void *engine, void *scene, void *view_layer);
++  void (*update_custom_camera)(void *engine, void *cam);
++  void (*free)(void *engine);
++} BaRenderEngineDesc;
++
++typedef struct BaRnaPtr {
++  void *owner_id;
++  void *type;
++  void *data;
++} BaRnaPtr;
++
++typedef void (*ba_rnaptr_item_cb)(const BaRnaPtr *item, void *ud);
++typedef void (*ba_idprop_aov_cb)(const char *name, int32_t aov_type, void *ud);
++typedef void (*ba_id_cb)(void *id, void *ud);
++
++BA_API void ba_set_startup_hook(ba_void_cb fn);
++BA_API void ba_set_exit_hook(ba_void_cb fn);
++
++BA_API void *ba_rna_find_struct(const char *identifier);
++BA_API void *ba_rna_def_struct(const char *identifier,
++                               void *base_srna,
++                               const char *name,
++                               const char *desc);
++BA_API void *ba_rna_def_bool(void *srna,
++                             const char *id,
++                             int32_t def,
++                             const char *name,
++                             const char *desc,
++                             int32_t subtype);
++BA_API void *ba_rna_def_bool_array(void *srna,
++                                   const char *id,
++                                   int32_t len,
++                                   const uint8_t *defs,
++                                   const char *name,
++                                   const char *desc,
++                                   int32_t subtype);
++BA_API void *ba_rna_def_int(void *srna,
++                            const char *id,
++                            int32_t def,
++                            int32_t hmin,
++                            int32_t hmax,
++                            int32_t smin,
++                            int32_t smax,
++                            int32_t step,
++                            const char *name,
++                            const char *desc,
++                            int32_t subtype);
++BA_API void *ba_rna_def_int_array(void *srna,
++                                  const char *id,
++                                  int32_t len,
++                                  const int32_t *defs,
++                                  int32_t hmin,
++                                  int32_t hmax,
++                                  int32_t smin,
++                                  int32_t smax,
++                                  int32_t step,
++                                  const char *name,
++                                  const char *desc,
++                                  int32_t subtype);
++BA_API void *ba_rna_def_float(void *srna,
++                              const char *id,
++                              float def,
++                              double hmin,
++                              double hmax,
++                              double smin,
++                              double smax,
++                              double step,
++                              int32_t prec,
++                              const char *name,
++                              const char *desc,
++                              int32_t subtype);
++BA_API void *ba_rna_def_float_array(void *srna,
++                                    const char *id,
++                                    int32_t len,
++                                    const float *defs,
++                                    double hmin,
++                                    double hmax,
++                                    double smin,
++                                    double smax,
++                                    double step,
++                                    int32_t prec,
++                                    const char *name,
++                                    const char *desc,
++                                    int32_t subtype);
++BA_API void *ba_rna_def_string(void *srna,
++                               const char *id,
++                               const char *def,
++                               int32_t maxlen,
++                               const char *name,
++                               const char *desc,
++                               int32_t subtype);
++BA_API void *ba_rna_def_enum(void *srna,
++                             const char *id,
++                             const BaEnumItem *items,
++                             int32_t def,
++                             const char *name,
++                             const char *desc,
++                             int32_t is_flag);
++BA_API void *ba_rna_def_enum_dynamic(void *srna,
++                                     const char *id,
++                                     int32_t def,
++                                     ba_enum_items_fn items_fn,
++                                     const char *name,
++                                     const char *desc,
++                                     int32_t is_flag);
++BA_API void *ba_rna_def_pointer(void *srna,
++                                const char *id,
++                                void *ptype_srna,
++                                const char *name,
++                                const char *desc);
++BA_API void ba_rna_def_pointer_poll_camera(void *prop);
++BA_API void *ba_rna_def_collection(void *srna,
++                                   const char *id,
++                                   void *ptype_srna,
++                                   const char *name,
++                                   const char *desc);
++BA_API void ba_rna_prop_set_flags(void *prop,
++                                  uint32_t add_flags,
++                                  uint32_t clear_flags,
++                                  uint32_t add_override,
++                                  uint32_t clear_override);
++BA_API void ba_rna_prop_set_translation_context(void *prop, const char *ctx);
++BA_API void ba_rna_prop_set_update(void *prop, ba_prop_update_fn fn);
++BA_API void ba_rna_prop_finalize(void *srna, void *prop);
++BA_API void ba_rna_def_struct_name_prop(void *srna, void *prop);
++
++BA_API void *ba_addon_register_prefs(const char *idname, const char *struct_id);
++BA_API void *ba_engine_register(const BaRenderEngineDesc *desc);
++BA_API void ba_engine_register_pass(void *engine,
++                                    void *scene,
++                                    void *view_layer,
++                                    const char *name,
++                                    int32_t channels,
++                                    const char *chanid,
++                                    int32_t socket_type);
++BA_API int32_t ba_engine_is_preview(void *engine);
++BA_API void ba_engine_report(void *engine, int32_t type, const char *msg);
++
++BA_API void *ba_userpref_ptr(void);
++BA_API int32_t ba_userpref_cycles_debug(void);
++BA_API int32_t ba_is_background(void);
++BA_API void ba_resource_paths(char *out_cycles_dir,
++                              int32_t cycles_len,
++                              char *out_user_dir,
++                              int32_t user_len);
++BA_API const char *ba_bake_pass_type_name(int32_t pass_type);
++BA_API void *ba_depsgraph_scene(void *depsgraph);
++BA_API void ba_ctx_update_render_passes(void *ctx);
++BA_API void ba_ctx_update_render_engine(void *ctx);
++BA_API void ba_ctx_update_world(void *ctx);
++BA_API void ba_callback_add_version_update(ba_version_update_cb fn);
++
++BA_API void ba_rnaptr_id(void *id, BaRnaPtr *out);
++BA_API void ba_rnaptr_discrete(void *srna, void *data, BaRnaPtr *out);
++BA_API int32_t ba_rnaptr_get_ptr(const BaRnaPtr *ptr, const char *prop, BaRnaPtr *out);
++BA_API int32_t ba_rnaptr_get_bool(const BaRnaPtr *ptr, const char *prop);
++BA_API void ba_rnaptr_set_bool(BaRnaPtr *ptr, const char *prop, int32_t v);
++BA_API int32_t ba_rnaptr_get_int(const BaRnaPtr *ptr, const char *prop);
++BA_API void ba_rnaptr_set_int(BaRnaPtr *ptr, const char *prop, int32_t v);
++BA_API float ba_rnaptr_get_float(const BaRnaPtr *ptr, const char *prop);
++BA_API void ba_rnaptr_set_float(BaRnaPtr *ptr, const char *prop, float v);
++BA_API int32_t ba_rnaptr_get_enum(const BaRnaPtr *ptr, const char *prop);
++BA_API void ba_rnaptr_set_enum(BaRnaPtr *ptr, const char *prop, int32_t v);
++BA_API int32_t ba_rnaptr_get_str(const BaRnaPtr *ptr, const char *prop, char *buf, int32_t len);
++BA_API void ba_rnaptr_set_str(BaRnaPtr *ptr, const char *prop, const char *val);
++BA_API int32_t ba_rnaptr_is_set(const BaRnaPtr *ptr, const char *prop);
++BA_API int32_t ba_rnaptr_idprop_int(const BaRnaPtr *ptr,
++                                    const char *name,
++                                    int32_t fallback,
++                                    int32_t *out_found);
++BA_API void ba_rnaptr_idprop_set_int(BaRnaPtr *ptr, const char *name, int32_t val);
++BA_API float ba_rnaptr_idprop_float(const BaRnaPtr *ptr,
++                                    const char *name,
++                                    float fallback,
++                                    int32_t *out_found);
++BA_API void ba_rnaptr_coll_foreach(const BaRnaPtr *ptr,
++                                   const char *prop,
++                                   ba_rnaptr_item_cb cb,
++                                   void *ud);
++BA_API int32_t ba_rnaptr_coll_add(BaRnaPtr *ptr, const char *prop, BaRnaPtr *out_item);
++BA_API void ba_rnaptr_idprop_aovs_foreach(const BaRnaPtr *ptr,
++                                          const char *name,
++                                          ba_idprop_aov_cb cb,
++                                          void *ud);
++BA_API void ba_main_info(void *bmain, int32_t *out_is_saved, int32_t *out_ver, int32_t *out_subver);
++BA_API void ba_userpref_version(int32_t *out_ver, int32_t *out_subver);
++BA_API void ba_id_version(void *bmain, void *id, int32_t *out_ver, int32_t *out_subver);
++BA_API void ba_main_foreach_id(void *bmain, int32_t id_code, ba_id_cb cb, void *ud);
++
++/* Thin stateless Cycles C ABI wrappers (intern/cycles/blender/ba_ccl_bridge.cpp). */
++BA_API void ba_ccl_init(const char *path, const char *user_path, int32_t headless);
++BA_API void ba_ccl_exit(void);
++BA_API void *ba_ccl_session_create_offline(void *engine,
++                                           void *userpref,
++                                           void *bmain,
++                                           int32_t preview_osl);
++BA_API void *ba_ccl_session_create_viewport(void *engine,
++                                            void *userpref,
++                                            void *bmain,
++                                            void *screen,
++                                            void *v3d,
++                                            void *region);
++BA_API void ba_ccl_session_free(void *session);
++BA_API void ba_ccl_session_reset(void *session, void *bmain, void *depsgraph);
++BA_API void ba_ccl_session_render(void *session, void *depsgraph);
++BA_API void ba_ccl_session_render_frame_finish(void *session);
++BA_API void ba_ccl_session_bake(void *session,
++                                void *depsgraph,
++                                void *object,
++                                const char *pass_type,
++                                int32_t pass_filter,
++                                int32_t width,
++                                int32_t height);
++BA_API void ba_ccl_session_sync(void *session, void *depsgraph);
++BA_API void ba_ccl_session_draw(void *session, void *screen, void *space_image);
++BA_API void ba_ccl_session_view_draw(void *session);
++BA_API void ba_ccl_session_view_pause(void *session, int32_t pause);
++BA_API void ba_ccl_debug_flags_sync(void *scene);
++BA_API void ba_ccl_debug_flags_reset(void);
++BA_API uint32_t ba_ccl_device_types_mask(void);
++BA_API int32_t ba_ccl_has_device_type(const char *type_name);
++BA_API uint32_t ba_ccl_build_flags(void);
++BA_API int32_t ba_ccl_osl_compile(const char *inputfile, const char *outputfile);
++BA_API void ba_ccl_enable_print_stats(void);
++BA_API int32_t ba_ccl_set_device_override(const char *override_str);
 +
 +#ifdef __cplusplus
 +}
@@ -10442,10 +11016,10 @@ index 00000000..31f2d1b2
 +}  // extern "C"
 diff --git a/source/creator/ba_shim_extra.cc b/source/creator/ba_shim_extra.cc
 new file mode 100644
-index 00000000..086adefe
+index 00000000..a4d9c221
 --- /dev/null
 +++ b/source/creator/ba_shim_extra.cc
-@@ -0,0 +1,1781 @@
+@@ -0,0 +1,1790 @@
 +/* SPDX-FileCopyrightText: 2026 Baku contributors
 + * SPDX-License-Identifier: GPL-3.0-or-later
 + *
@@ -11751,8 +12325,17 @@ index 00000000..086adefe
 +      return BA_OK;
 +    }
 +
-+    /* 3. RNA Struct */
++    /* 3. RNA Struct (public map first, then runtime PropertyGroup/AddonPreferences structs) */
 +    StructRNA *srna = RNA_struct_find(target_id.c_str());
++    if (!srna) {
++      for (const std::unique_ptr<StructRNA> &u : RNA_blender_rna_get().structs) {
++        const char *sid = RNA_struct_identifier(u.get());
++        if (sid && target_id == sid) {
++          srna = u.get();
++          break;
++        }
++      }
++    }
 +    if (!srna) {
 +      set_error("Schema item not found: " + target_id);
 +      return BA_ERR_NOT_FOUND;
@@ -15102,6 +15685,835 @@ index 00000000..9da985ef
 +}
 +
 +}  // extern "C"
+diff --git a/source/creator/ba_shim_reg.cc b/source/creator/ba_shim_reg.cc
+new file mode 100644
+index 00000000..d1b11536
+--- /dev/null
++++ b/source/creator/ba_shim_reg.cc
+@@ -0,0 +1,822 @@
++/* SPDX-FileCopyrightText: 2026 Baku contributors
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ *
++ * Thin, stateless generic C ABI bridge for runtime RNA struct/property definition,
++ * RenderEngine/AddonPreferences registration, lifecycle hooks, and PointerRNA access.
++ * Contains zero Cycles-specific schema or policy; all Cycles registration lives in Rust.
++ */
++
++#include "ba_shim.h"
++
++#include <algorithm>
++#include <cstdint>
++#include <cstring>
++
++#include "BLI_path_utils.hh"
++#include "BLI_string.hh"
++#include "BLI_utildefines.hh"
++
++#include "MEM_guardedalloc.h"
++
++#include "DNA_ID.h"
++#include "DNA_layer_types.h"
++#include "DNA_node_types.h"
++#include "DNA_object_types.h"
++#include "DNA_scene_types.h"
++#include "DNA_userdef_types.h"
++#include "DNA_world_types.h"
++
++#include "RNA_types.hh"
++
++#include "BKE_addon.h"
++#include "BKE_appdir.hh"
++#include "BKE_callbacks.hh"
++#include "BKE_context.hh"
++#include "BKE_global.hh"
++#include "BKE_idprop.hh"
++#include "BKE_layer.hh"
++#include "BKE_library.hh"
++#include "BKE_main.hh"
++#include "BKE_node_tree_update.hh"
++#include "BKE_report.hh"
++
++#include "DEG_depsgraph.hh"
++#include "DEG_depsgraph_query.hh"
++
++#include "ED_render.hh"
++
++#include "RE_engine.h"
++
++#include "RNA_access.hh"
++#include "RNA_define.hh"
++#include "RNA_enum_types.hh"
++#include "RNA_prototypes.hh"
++#include "RNA_types.hh"
++
++using namespace blender;
++
++static_assert(sizeof(BaEnumItem) == sizeof(EnumPropertyItem), "BaEnumItem size mismatch");
++static_assert(offsetof(BaEnumItem, value) == offsetof(EnumPropertyItem, value), "");
++static_assert(offsetof(BaEnumItem, identifier) == offsetof(EnumPropertyItem, identifier), "");
++static_assert(offsetof(BaEnumItem, icon) == offsetof(EnumPropertyItem, icon), "");
++static_assert(offsetof(BaEnumItem, name) == offsetof(EnumPropertyItem, name), "");
++static_assert(offsetof(BaEnumItem, description) == offsetof(EnumPropertyItem, description), "");
++/* BaRnaPtr carries (owner_id, type, data) as plain pointers; PointerRNA is reconstructed via
++ * RNA_pointer_create_discrete so non-trivial PointerRNA::ancestors is never bitwise-copied. */
++
++namespace {
++
++ba_void_cb g_startup_hook = nullptr;
++ba_void_cb g_exit_hook = nullptr;
++ba_version_update_cb g_version_update_cb = nullptr;
++
++bCallbackFuncStore g_version_update_store{};
++bool g_version_update_registered = false;
++
++void version_update_trampoline(Main *bmain, PointerRNA ** /*pointers*/, int /*num*/, void * /*arg*/)
++{
++  if (g_version_update_cb) {
++    g_version_update_cb(bmain);
++  }
++}
++
++bool poll_object_is_camera(PointerRNA * /*ptr*/, PointerRNA value, PropertyRNA * /*prop*/)
++{
++  if (!value.data) {
++    return false;
++  }
++  const Object *ob = static_cast<const Object *>(value.data);
++  return ob->type == OB_CAMERA;
++}
++
++inline PointerRNA to_ptr(const BaRnaPtr *p)
++{
++  if (!p || !p->type) {
++    return PointerRNA{};
++  }
++  return RNA_pointer_create_discrete(
++      static_cast<ID *>(p->owner_id), static_cast<StructRNA *>(p->type), p->data);
++}
++
++inline void from_ptr(const PointerRNA &src, BaRnaPtr *out)
++{
++  if (!out) return;
++  out->owner_id = src.owner_id;
++  out->type = src.type;
++  out->data = src.data;
++}
++
++}  // namespace
++
++extern "C" {
++
++void ba_run_startup_hook(void)
++{
++  if (g_startup_hook) {
++    g_startup_hook();
++  }
++}
++
++void ba_run_exit_hook(void)
++{
++  if (g_exit_hook) {
++    g_exit_hook();
++  }
++}
++
++BA_API void ba_set_startup_hook(ba_void_cb fn)
++{
++  g_startup_hook = fn;
++}
++
++BA_API void ba_set_exit_hook(ba_void_cb fn)
++{
++  g_exit_hook = fn;
++}
++
++BA_API void *ba_rna_find_struct(const char *identifier)
++{
++  return identifier ? RNA_struct_find(identifier) : nullptr;
++}
++
++BA_API void *ba_rna_def_struct(const char *identifier,
++                               void *base_srna,
++                               const char *name,
++                               const char *desc)
++{
++  StructRNA *srna = RNA_def_struct_ptr(
++      &RNA_blender_rna_get(), identifier, static_cast<StructRNA *>(base_srna));
++  if (srna && (name || desc)) {
++    RNA_def_struct_ui_text(srna, name ? name : identifier, desc ? desc : "");
++  }
++  return srna;
++}
++
++BA_API void *ba_rna_def_bool(void *srna,
++                             const char *id,
++                             int32_t def,
++                             const char *name,
++                             const char *desc,
++                             int32_t subtype)
++{
++  PropertyRNA *prop = RNA_def_property(srna, id, PROP_BOOLEAN, subtype);
++  RNA_def_property_boolean_default(prop, def != 0);
++  RNA_def_property_ui_text(prop, (name && name[0]) ? name : id, desc ? desc : "");
++  return prop;
++}
++
++BA_API void *ba_rna_def_bool_array(void *srna,
++                                   const char *id,
++                                   int32_t len,
++                                   const uint8_t *defs,
++                                   const char *name,
++                                   const char *desc,
++                                   int32_t subtype)
++{
++  PropertyRNA *prop = RNA_def_property(srna, id, PROP_BOOLEAN, subtype);
++  RNA_def_property_array(prop, len);
++  if (defs && len > 0 && len <= 64) {
++    bool tmp[64];
++    for (int i = 0; i < len; ++i) tmp[i] = defs[i] != 0;
++    RNA_def_property_boolean_array_default(prop, tmp);
++  }
++  RNA_def_property_ui_text(prop, (name && name[0]) ? name : id, desc ? desc : "");
++  return prop;
++}
++
++BA_API void *ba_rna_def_int(void *srna,
++                            const char *id,
++                            int32_t def,
++                            int32_t hmin,
++                            int32_t hmax,
++                            int32_t smin,
++                            int32_t smax,
++                            int32_t step,
++                            const char *name,
++                            const char *desc,
++                            int32_t subtype)
++{
++  PropertyRNA *prop = RNA_def_property(srna, id, PROP_INT, subtype);
++  RNA_def_property_int_default(prop, def);
++  RNA_def_property_range(prop, hmin, hmax);
++  RNA_def_property_ui_range(prop, std::max(smin, hmin), std::min(smax, hmax), step, 3);
++  RNA_def_property_ui_text(prop, (name && name[0]) ? name : id, desc ? desc : "");
++  return prop;
++}
++
++BA_API void *ba_rna_def_int_array(void *srna,
++                                  const char *id,
++                                  int32_t len,
++                                  const int32_t *defs,
++                                  int32_t hmin,
++                                  int32_t hmax,
++                                  int32_t smin,
++                                  int32_t smax,
++                                  int32_t step,
++                                  const char *name,
++                                  const char *desc,
++                                  int32_t subtype)
++{
++  PropertyRNA *prop = RNA_def_property(srna, id, PROP_INT, subtype);
++  RNA_def_property_array(prop, len);
++  if (defs) {
++    RNA_def_property_int_array_default(prop, defs);
++  }
++  RNA_def_property_range(prop, hmin, hmax);
++  RNA_def_property_ui_range(prop, std::max(smin, hmin), std::min(smax, hmax), step, 3);
++  RNA_def_property_ui_text(prop, (name && name[0]) ? name : id, desc ? desc : "");
++  return prop;
++}
++
++BA_API void *ba_rna_def_float(void *srna,
++                              const char *id,
++                              float def,
++                              double hmin,
++                              double hmax,
++                              double smin,
++                              double smax,
++                              double step,
++                              int32_t prec,
++                              const char *name,
++                              const char *desc,
++                              int32_t subtype)
++{
++  PropertyRNA *prop = RNA_def_property(srna, id, PROP_FLOAT, subtype);
++  RNA_def_property_float_default(prop, def);
++  RNA_def_property_range(prop, hmin, hmax);
++  RNA_def_property_ui_range(prop, std::max(smin, hmin), std::min(smax, hmax), step, prec);
++  RNA_def_property_ui_text(prop, (name && name[0]) ? name : id, desc ? desc : "");
++  return prop;
++}
++
++BA_API void *ba_rna_def_float_array(void *srna,
++                                    const char *id,
++                                    int32_t len,
++                                    const float *defs,
++                                    double hmin,
++                                    double hmax,
++                                    double smin,
++                                    double smax,
++                                    double step,
++                                    int32_t prec,
++                                    const char *name,
++                                    const char *desc,
++                                    int32_t subtype)
++{
++  PropertyRNA *prop = RNA_def_property(srna, id, PROP_FLOAT, subtype);
++  RNA_def_property_array(prop, len);
++  if (defs) {
++    RNA_def_property_float_array_default(prop, defs);
++  }
++  RNA_def_property_range(prop, hmin, hmax);
++  RNA_def_property_ui_range(prop, std::max(smin, hmin), std::min(smax, hmax), step, prec);
++  RNA_def_property_ui_text(prop, (name && name[0]) ? name : id, desc ? desc : "");
++  return prop;
++}
++
++BA_API void *ba_rna_def_string(void *srna,
++                               const char *id,
++                               const char *def,
++                               int32_t maxlen,
++                               const char *name,
++                               const char *desc,
++                               int32_t subtype)
++{
++  PropertyRNA *prop = RNA_def_property(srna, id, PROP_STRING, subtype);
++  if (maxlen > 0) {
++    RNA_def_property_string_maxlength(prop, maxlen);
++  }
++  if (def && def[0]) {
++    RNA_def_property_string_default(prop, def);
++  }
++  RNA_def_property_ui_text(prop, (name && name[0]) ? name : id, desc ? desc : "");
++  return prop;
++}
++
++BA_API void *ba_rna_def_enum(void *srna,
++                             const char *id,
++                             const BaEnumItem *items,
++                             int32_t def,
++                             const char *name,
++                             const char *desc,
++                             int32_t is_flag)
++{
++  const auto *eitems = reinterpret_cast<const EnumPropertyItem *>(items);
++  const char *ui_name = (name && name[0]) ? name : id;
++  const char *ui_desc = desc ? desc : "";
++  return is_flag ? RNA_def_enum_flag(srna, id, eitems, def, ui_name, ui_desc) :
++                   RNA_def_enum(srna, id, eitems, def, ui_name, ui_desc);
++}
++
++BA_API void *ba_rna_def_enum_dynamic(void *srna,
++                                     const char *id,
++                                     int32_t def,
++                                     ba_enum_items_fn items_fn,
++                                     const char *name,
++                                     const char *desc,
++                                     int32_t is_flag)
++{
++  const char *ui_name = (name && name[0]) ? name : id;
++  const char *ui_desc = desc ? desc : "";
++  PropertyRNA *prop = is_flag ?
++                          RNA_def_enum_flag(srna, id, rna_enum_dummy_NULL_items, def, ui_name, ui_desc) :
++                          RNA_def_enum(srna, id, rna_enum_dummy_NULL_items, def, ui_name, ui_desc);
++  if (items_fn) {
++    RNA_def_property_enum_funcs_runtime(
++        prop, nullptr, nullptr, reinterpret_cast<EnumPropertyItemFunc>(items_fn), nullptr, nullptr);
++  }
++  return prop;
++}
++
++BA_API void *ba_rna_def_pointer(void *srna,
++                                const char *id,
++                                void *ptype_srna,
++                                const char *name,
++                                const char *desc)
++{
++  auto *owner = static_cast<StructRNA *>(srna);
++  auto *ptype = static_cast<StructRNA *>(ptype_srna);
++  PropertyRNA *prop = RNA_def_pointer_runtime(
++      owner, id, ptype, (name && name[0]) ? name : id, desc ? desc : "");
++  if (RNA_struct_idprops_contains_datablock(ptype) && RNA_struct_is_a(owner, RNA_PropertyGroup)) {
++    RNA_def_struct_flag(owner, STRUCT_CONTAINS_DATABLOCK_IDPROPERTIES);
++  }
++  return prop;
++}
++
++BA_API void ba_rna_def_pointer_poll_camera(void *prop)
++{
++  if (prop) {
++    RNA_def_property_poll_runtime(static_cast<PropertyRNA *>(prop),
++                                  reinterpret_cast<const void *>(poll_object_is_camera));
++  }
++}
++
++BA_API void *ba_rna_def_collection(void *srna,
++                                   const char *id,
++                                   void *ptype_srna,
++                                   const char *name,
++                                   const char *desc)
++{
++  auto *owner = static_cast<StructRNA *>(srna);
++  auto *ptype = static_cast<StructRNA *>(ptype_srna);
++  PropertyRNA *prop = RNA_def_collection_runtime(
++      owner, id, ptype, (name && name[0]) ? name : id, desc ? desc : "");
++  if (RNA_struct_idprops_contains_datablock(ptype) && RNA_struct_is_a(owner, RNA_PropertyGroup)) {
++    RNA_def_struct_flag(owner, STRUCT_CONTAINS_DATABLOCK_IDPROPERTIES);
++  }
++  return prop;
++}
++
++BA_API void ba_rna_prop_set_flags(void *prop,
++                                  uint32_t add_flags,
++                                  uint32_t clear_flags,
++                                  uint32_t add_override,
++                                  uint32_t clear_override)
++{
++  auto *p = static_cast<PropertyRNA *>(prop);
++  if (!p) return;
++  if (add_flags) RNA_def_property_flag(p, PropertyFlag(add_flags));
++  if (clear_flags) RNA_def_property_clear_flag(p, PropertyFlag(clear_flags));
++  if (add_override) RNA_def_property_override_flag(p, PropertyOverrideFlag(add_override));
++  if (clear_override) RNA_def_property_override_clear_flag(p, PropertyOverrideFlag(clear_override));
++}
++
++BA_API void ba_rna_prop_set_translation_context(void *prop, const char *ctx)
++{
++  if (prop && ctx) {
++    RNA_def_property_translation_context(static_cast<PropertyRNA *>(prop), ctx);
++  }
++}
++
++BA_API void ba_rna_prop_set_update(void *prop, ba_prop_update_fn fn)
++{
++  if (prop && fn) {
++    RNA_def_property_update_runtime_with_context_and_property(
++        static_cast<PropertyRNA *>(prop),
++        reinterpret_cast<RNAPropertyUpdateFuncWithContextAndProperty>(fn));
++  }
++}
++
++BA_API void ba_rna_prop_finalize(void *srna, void *prop)
++{
++  if (srna && prop) {
++    RNA_def_property_duplicate_pointers(srna, static_cast<PropertyRNA *>(prop));
++  }
++}
++
++BA_API void ba_rna_def_struct_name_prop(void *srna, void *prop)
++{
++  if (srna && prop) {
++    RNA_def_struct_name_property(
++        static_cast<StructRNA *>(srna), static_cast<PropertyRNA *>(prop), true);
++  }
++}
++
++BA_API void *ba_addon_register_prefs(const char *idname, const char *struct_id)
++{
++  if (!idname || !struct_id) return nullptr;
++  bAddonPrefType *apt = BKE_addon_pref_type_find(idname, true);
++  if (!apt) {
++    apt = MEM_new_zeroed<bAddonPrefType>("ba_addonpreftype");
++    STRNCPY(apt->idname, idname);
++    BKE_addon_pref_type_add(apt);
++  }
++  StructRNA *srna = RNA_def_struct_ptr(&RNA_blender_rna_get(), struct_id, RNA_AddonPreferences);
++  apt->rna_ext.srna = srna;
++  RNA_struct_blender_type_set(srna, apt);
++  BKE_addon_ensure(&U.addons, idname);
++  return srna;
++}
++
++BA_API void *ba_engine_register(const BaRenderEngineDesc *desc)
++{
++  if (!desc || !desc->idname) return nullptr;
++  auto *et = MEM_new_zeroed<RenderEngineType>("ba_render_engine");
++  STRNCPY(et->idname, desc->idname);
++  STRNCPY(et->name, desc->name ? desc->name : desc->idname);
++  et->flag = desc->flag;
++  et->update = reinterpret_cast<decltype(et->update)>(desc->update);
++  et->render = reinterpret_cast<decltype(et->render)>(desc->render);
++  et->render_frame_finish = reinterpret_cast<decltype(et->render_frame_finish)>(
++      desc->render_frame_finish);
++  et->draw = reinterpret_cast<decltype(et->draw)>(desc->draw);
++  et->bake = reinterpret_cast<decltype(et->bake)>(desc->bake);
++  et->view_update = reinterpret_cast<decltype(et->view_update)>(desc->view_update);
++  et->view_draw = reinterpret_cast<decltype(et->view_draw)>(desc->view_draw);
++  et->view_pause = reinterpret_cast<decltype(et->view_pause)>(desc->view_pause);
++  et->view_resume = reinterpret_cast<decltype(et->view_resume)>(desc->view_resume);
++  et->update_script_node = reinterpret_cast<decltype(et->update_script_node)>(
++      desc->update_script_node);
++  et->update_render_passes = reinterpret_cast<decltype(et->update_render_passes)>(
++      desc->update_render_passes);
++  et->update_custom_camera = reinterpret_cast<decltype(et->update_custom_camera)>(
++      desc->update_custom_camera);
++  et->free = reinterpret_cast<decltype(et->free)>(desc->free);
++
++  et->rna_ext.srna = RNA_def_struct_ptr(&RNA_blender_rna_get(), et->idname, RNA_RenderEngine);
++  RNA_struct_blender_type_set(et->rna_ext.srna, et);
++  RE_engines_register(et);
++  return et->rna_ext.srna;
++}
++
++BA_API void ba_engine_register_pass(void *engine,
++                                    void *scene,
++                                    void *view_layer,
++                                    const char *name,
++                                    int32_t channels,
++                                    const char *chanid,
++                                    int32_t socket_type)
++{
++  RE_engine_register_pass(static_cast<RenderEngine *>(engine),
++                          static_cast<Scene *>(scene),
++                          static_cast<ViewLayer *>(view_layer),
++                          name,
++                          channels,
++                          chanid,
++                          eNodeSocketDatatype(socket_type));
++}
++
++BA_API int32_t ba_engine_is_preview(void *engine)
++{
++  return (engine && (static_cast<RenderEngine *>(engine)->flag & RE_ENGINE_PREVIEW) != 0) ? 1 : 0;
++}
++
++BA_API void ba_engine_report(void *engine, int32_t type, const char *msg)
++{
++  if (engine && msg) {
++    RE_engine_report(static_cast<RenderEngine *>(engine), type, msg);
++  }
++}
++
++BA_API void *ba_userpref_ptr(void) { return &U; }
++
++BA_API int32_t ba_userpref_cycles_debug(void)
++{
++  return (U.experimental.use_cycles_debug && (U.flag & USER_DEVELOPER_UI) != 0) ? 1 : 0;
++}
++
++BA_API int32_t ba_is_background(void) { return G.background ? 1 : 0; }
++
++BA_API void ba_resource_paths(char *out_cycles_dir,
++                              int32_t cycles_len,
++                              char *out_user_dir,
++                              int32_t user_len)
++{
++  if (out_cycles_dir && cycles_len > 0) {
++    out_cycles_dir[0] = '\0';
++    if (auto p = BKE_appdir_folder_id(BLENDER_SYSTEM_SCRIPTS, "addons_core/cycles")) {
++      BLI_strncpy(out_cycles_dir, p->c_str(), size_t(cycles_len));
++    }
++    else if (auto s = BKE_appdir_folder_id(BLENDER_SYSTEM_SCRIPTS, nullptr)) {
++      std::string joined = *s + "/addons_core/cycles";
++      BLI_strncpy(out_cycles_dir, joined.c_str(), size_t(cycles_len));
++    }
++  }
++  if (out_user_dir && user_len > 0) {
++    out_user_dir[0] = '\0';
++    if (auto u = BKE_appdir_resource_path_id(BLENDER_RESOURCE_PATH_USER, false)) {
++      BLI_strncpy(out_user_dir, u->c_str(), size_t(user_len));
++    }
++  }
++}
++
++BA_API const char *ba_bake_pass_type_name(int32_t pass_type)
++{
++  const char *id = nullptr;
++  if (RNA_enum_identifier(rna_enum_bake_pass_type_items, pass_type, &id)) {
++    return id;
++  }
++  return "COMBINED";
++}
++
++BA_API void *ba_depsgraph_scene(void *depsgraph)
++{
++  return depsgraph ? DEG_get_evaluated_scene(static_cast<Depsgraph *>(depsgraph)) : nullptr;
++}
++
++BA_API void ba_ctx_update_render_passes(void *ctx)
++{
++  auto *C = static_cast<bContext *>(ctx);
++  if (!C) return;
++  Main *bmain = CTX_data_main(C);
++  Scene *scene = CTX_data_scene(C);
++  if (!bmain || !scene) return;
++  BKE_ntree_update_tag_id_changed(bmain, &scene->id);
++  BKE_ntree_update(*bmain);
++  RenderEngineType *et = RE_engines_find(scene->r.engine);
++  if (et && et->update_render_passes) {
++    RenderEngine *engine = RE_engine_create(et);
++    if (engine) {
++      for (ViewLayer &vl : scene->view_layers) {
++        BKE_view_layer_verify_aov(engine, scene, &vl);
++      }
++      RE_engine_free(engine);
++    }
++  }
++}
++
++BA_API void ba_ctx_update_render_engine(void *ctx)
++{
++  auto *C = static_cast<bContext *>(ctx);
++  if (C && CTX_data_main(C)) {
++    ED_render_engine_changed(CTX_data_main(C), true);
++  }
++}
++
++BA_API void ba_ctx_update_world(void *ctx)
++{
++  auto *C = static_cast<bContext *>(ctx);
++  if (C && CTX_data_scene(C) && CTX_data_scene(C)->world) {
++    DEG_id_tag_update(&CTX_data_scene(C)->world->id, 0);
++  }
++}
++
++BA_API void ba_callback_add_version_update(ba_version_update_cb fn)
++{
++  g_version_update_cb = fn;
++  if (!g_version_update_registered && fn) {
++    g_version_update_store.func = version_update_trampoline;
++    g_version_update_store.arg = nullptr;
++    g_version_update_store.alloc = 0;
++    BKE_callback_add(&g_version_update_store, BKE_CB_EVT_VERSION_UPDATE);
++    g_version_update_registered = true;
++  }
++}
++
++BA_API void ba_rnaptr_id(void *id, BaRnaPtr *out)
++{
++  from_ptr(id ? RNA_id_pointer_create(static_cast<ID *>(id)) : PointerRNA{}, out);
++}
++
++BA_API void ba_rnaptr_discrete(void *srna, void *data, BaRnaPtr *out)
++{
++  from_ptr(RNA_pointer_create_discrete(nullptr, static_cast<StructRNA *>(srna), data), out);
++}
++
++BA_API int32_t ba_rnaptr_get_ptr(const BaRnaPtr *ptr, const char *prop, BaRnaPtr *out)
++{
++  PointerRNA p = to_ptr(ptr);
++  if (!p.type || !prop) return 0;
++  PointerRNA sub = RNA_pointer_get(&p, prop);
++  from_ptr(sub, out);
++  return sub.data != nullptr ? 1 : 0;
++}
++
++BA_API int32_t ba_rnaptr_get_bool(const BaRnaPtr *ptr, const char *prop)
++{
++  PointerRNA p = to_ptr(ptr);
++  return (p.type && prop && RNA_boolean_get(&p, prop)) ? 1 : 0;
++}
++
++BA_API void ba_rnaptr_set_bool(BaRnaPtr *ptr, const char *prop, int32_t v)
++{
++  PointerRNA p = to_ptr(ptr);
++  if (p.type && prop) RNA_boolean_set(&p, prop, v != 0);
++}
++
++BA_API int32_t ba_rnaptr_get_int(const BaRnaPtr *ptr, const char *prop)
++{
++  PointerRNA p = to_ptr(ptr);
++  return (p.type && prop) ? RNA_int_get(&p, prop) : 0;
++}
++
++BA_API void ba_rnaptr_set_int(BaRnaPtr *ptr, const char *prop, int32_t v)
++{
++  PointerRNA p = to_ptr(ptr);
++  if (p.type && prop) RNA_int_set(&p, prop, v);
++}
++
++BA_API float ba_rnaptr_get_float(const BaRnaPtr *ptr, const char *prop)
++{
++  PointerRNA p = to_ptr(ptr);
++  return (p.type && prop) ? RNA_float_get(&p, prop) : 0.0f;
++}
++
++BA_API void ba_rnaptr_set_float(BaRnaPtr *ptr, const char *prop, float v)
++{
++  PointerRNA p = to_ptr(ptr);
++  if (p.type && prop) RNA_float_set(&p, prop, v);
++}
++
++BA_API int32_t ba_rnaptr_get_enum(const BaRnaPtr *ptr, const char *prop)
++{
++  PointerRNA p = to_ptr(ptr);
++  return (p.type && prop) ? RNA_enum_get(&p, prop) : 0;
++}
++
++BA_API void ba_rnaptr_set_enum(BaRnaPtr *ptr, const char *prop, int32_t v)
++{
++  PointerRNA p = to_ptr(ptr);
++  if (p.type && prop) RNA_enum_set(&p, prop, v);
++}
++
++BA_API int32_t ba_rnaptr_get_str(const BaRnaPtr *ptr, const char *prop, char *buf, int32_t len)
++{
++  if (!buf || len <= 0) return 0;
++  buf[0] = '\0';
++  PointerRNA p = to_ptr(ptr);
++  if (!p.type || !prop) return 0;
++  std::string s = RNA_string_get(&p, prop);
++  BLI_strncpy(buf, s.c_str(), size_t(len));
++  return int32_t(s.size());
++}
++
++BA_API void ba_rnaptr_set_str(BaRnaPtr *ptr, const char *prop, const char *val)
++{
++  PointerRNA p = to_ptr(ptr);
++  if (p.type && prop && val) RNA_string_set(&p, prop, val);
++}
++
++BA_API int32_t ba_rnaptr_is_set(const BaRnaPtr *ptr, const char *prop)
++{
++  PointerRNA p = to_ptr(ptr);
++  if (!p.type || !prop) return 0;
++  PropertyRNA *rprop = RNA_struct_find_property(&p, prop);
++  return (rprop && RNA_property_is_set(&p, rprop)) ? 1 : 0;
++}
++
++BA_API int32_t ba_rnaptr_idprop_int(const BaRnaPtr *ptr,
++                                    const char *name,
++                                    int32_t fallback,
++                                    int32_t *out_found)
++{
++  if (out_found) *out_found = 0;
++  PointerRNA p = to_ptr(ptr);
++  IDProperty *group = p.type ? RNA_struct_idprops(&p, false) : nullptr;
++  IDProperty *idp = group ? IDP_GetPropertyFromGroup(group, name) : nullptr;
++  if (!idp) return fallback;
++  if (out_found) *out_found = 1;
++  if (idp->type == IDP_INT) return IDP_int_get(idp);
++  if (idp->type == IDP_BOOLEAN) return IDP_bool_get(idp) ? 1 : 0;
++  return fallback;
++}
++
++BA_API void ba_rnaptr_idprop_set_int(BaRnaPtr *ptr, const char *name, int32_t val)
++{
++  PointerRNA p = to_ptr(ptr);
++  if (!p.type || !name) return;
++  IDProperty *group = RNA_struct_idprops(&p, true);
++  if (!group) return;
++  if (IDProperty *existing = IDP_GetPropertyFromGroup(group, name)) {
++    IDP_FreeFromGroup(group, existing);
++  }
++  IDPropertyTemplate t = {0};
++  t.i = val;
++  IDP_AddToGroup(group, IDP_New(IDP_INT, &t, name));
++}
++
++BA_API float ba_rnaptr_idprop_float(const BaRnaPtr *ptr,
++                                    const char *name,
++                                    float fallback,
++                                    int32_t *out_found)
++{
++  if (out_found) *out_found = 0;
++  PointerRNA p = to_ptr(ptr);
++  IDProperty *group = p.type ? RNA_struct_idprops(&p, false) : nullptr;
++  IDProperty *idp = group ? IDP_GetPropertyFromGroup(group, name) : nullptr;
++  if (!idp) return fallback;
++  if (out_found) *out_found = 1;
++  if (idp->type == IDP_FLOAT) return IDP_float_get(idp);
++  if (idp->type == IDP_DOUBLE) return float(IDP_double_get(idp));
++  if (idp->type == IDP_INT) return float(IDP_int_get(idp));
++  return fallback;
++}
++
++BA_API void ba_rnaptr_coll_foreach(const BaRnaPtr *ptr,
++                                   const char *prop,
++                                   ba_rnaptr_item_cb cb,
++                                   void *ud)
++{
++  if (!cb || !prop) return;
++  PointerRNA p = to_ptr(ptr);
++  if (!p.type) return;
++  CollectionPropertyIterator iter;
++  for (RNA_collection_begin(&p, prop, &iter); iter.valid; RNA_property_collection_next(&iter)) {
++    BaRnaPtr item{};
++    from_ptr(iter.ptr, &item);
++    cb(&item, ud);
++  }
++  RNA_property_collection_end(&iter);
++}
++
++BA_API int32_t ba_rnaptr_coll_add(BaRnaPtr *ptr, const char *prop, BaRnaPtr *out_item)
++{
++  PointerRNA p = to_ptr(ptr);
++  if (!p.type || !prop) return 0;
++  if (p.type == RNA_ViewLayer && STREQ(prop, "aovs") && p.data) {
++    ViewLayerAOV *aov = BKE_view_layer_add_aov(static_cast<ViewLayer *>(p.data));
++    if (!aov) return 0;
++    PointerRNA item = RNA_pointer_create_discrete(p.owner_id, RNA_AOV, aov);
++    from_ptr(item, out_item);
++    return 1;
++  }
++  PropertyRNA *rprop = RNA_struct_find_property(&p, prop);
++  if (!rprop) return 0;
++  PointerRNA item{};
++  RNA_property_collection_add(&p, rprop, &item);
++  from_ptr(item, out_item);
++  return item.data != nullptr ? 1 : 0;
++}
++
++BA_API void ba_rnaptr_idprop_aovs_foreach(const BaRnaPtr *ptr,
++                                          const char *name,
++                                          ba_idprop_aov_cb cb,
++                                          void *ud)
++{
++  if (!cb || !name) return;
++  PointerRNA p = to_ptr(ptr);
++  IDProperty *group = p.type ? RNA_struct_idprops(&p, false) : nullptr;
++  IDProperty *arr = group ? IDP_GetPropertyFromGroup(group, name) : nullptr;
++  if (!arr || arr->type != IDP_IDPARRAY) return;
++  IDProperty *items = IDP_property_array_get(arr);
++  for (int i = 0; i < arr->len; ++i) {
++    IDProperty *item = &items[i];
++    if (item->type != IDP_GROUP) continue;
++    IDProperty *n = IDP_GetPropertyFromGroup(item, "name");
++    IDProperty *t = IDP_GetPropertyFromGroup(item, "type");
++    const char *aov_name = (n && n->type == IDP_STRING) ? IDP_string_get(n) : "AOV";
++    const int32_t aov_type = (t && t->type == IDP_INT) ? IDP_int_get(t) : 1;
++    cb(aov_name, aov_type, ud);
++  }
++}
++
++BA_API void ba_main_info(void *bmain_ptr, int32_t *out_is_saved, int32_t *out_ver, int32_t *out_subver)
++{
++  auto *bmain = static_cast<Main *>(bmain_ptr);
++  if (out_is_saved) *out_is_saved = (bmain && bmain->filepath[0] != '\0') ? 1 : 0;
++  if (out_ver) *out_ver = bmain ? bmain->versionfile : 0;
++  if (out_subver) *out_subver = bmain ? bmain->subversionfile : 0;
++}
++
++BA_API void ba_userpref_version(int32_t *out_ver, int32_t *out_subver)
++{
++  if (out_ver) *out_ver = U.versionfile;
++  if (out_subver) *out_subver = U.subversionfile;
++}
++
++BA_API void ba_id_version(void *bmain_ptr, void *id_ptr, int32_t *out_ver, int32_t *out_subver)
++{
++  auto *bmain = static_cast<Main *>(bmain_ptr);
++  auto *id = static_cast<ID *>(id_ptr);
++  if (id && id->lib) {
++    if (out_ver) *out_ver = id->lib->runtime->versionfile;
++    if (out_subver) *out_subver = id->lib->runtime->subversionfile;
++  }
++  else {
++    if (out_ver) *out_ver = bmain ? bmain->versionfile : 0;
++    if (out_subver) *out_subver = bmain ? bmain->subversionfile : 0;
++  }
++}
++
++BA_API void ba_main_foreach_id(void *bmain_ptr, int32_t id_code, ba_id_cb cb, void *ud)
++{
++  if (!bmain_ptr || !cb) return;
++  ListBaseT<ID> *lb = which_libbase(static_cast<Main *>(bmain_ptr), short(id_code));
++  if (!lb) return;
++  for (ID &id : *lb) {
++    cb(&id, ud);
++  }
++}
++
++}  // extern "C"
+\ No newline at end of file
 diff --git a/source/creator/ba_shim_rig.cc b/source/creator/ba_shim_rig.cc
 new file mode 100644
 index 00000000..bbef78dc

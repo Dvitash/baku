@@ -174,6 +174,7 @@ fn encode_mp4_matches_stock_blenders_movie() {
         json!({"path": blend.to_string_lossy(), "copy": true}),
     );
     let out = Command::new(&stock)
+        .env_remove("BLENDER_SYSTEM_RESOURCES")
         .args(["-b", "--factory-startup"])
         .arg(&blend)
         .arg("-a")

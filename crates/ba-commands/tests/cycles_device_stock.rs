@@ -53,6 +53,7 @@ fn stock_devices(dir: &Path) -> Option<Value> {
         .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join("opt/blender/blender")))
         .filter(|path| path.is_file())?;
     let out = Command::new(&stock)
+        .env_remove("BLENDER_SYSTEM_RESOURCES")
         .args(["-b", "--factory-startup", "--python-expr", STOCK_PY, "--"])
         .arg(dir.join("stock.blend"))
         .output()
