@@ -4,7 +4,8 @@
 //! (config.gpu_min_free_mib), so a GPU process ba doesn't run (stock Blender in a benchmark)
 //! queues behind other sessions' renders and they behind it. The command gets BA_GPU_SLOT_HELD,
 //! the held slot's lock file; with gpu_slots 0 nothing is held and the variable is empty. Exits
-//! with the command's status.
+//! with the command's status. It queues as session BAKU_SESSION (default hold-gpu-slot), at that
+//! name's config.gpu_priority, so a benchmark's renders can wait behind everyone else's.
 
 use ba_protocol::BaConfig;
 use ba_supervisor::gpu_slot::{self, SlotRequest};
@@ -24,8 +25,13 @@ fn main() {
     let mut command = Command::new(program);
     command.args(args);
     let admission = (config.gpu_slots > 0).then(|| {
+        let holder = std::env::var("BAKU_SESSION")
+            .ok()
+            .filter(|name| !name.is_empty())
+            .unwrap_or_else(|| "hold-gpu-slot".into());
         let request = SlotRequest {
-            holder: Some("hold-gpu-slot".into()),
+            priority: config.gpu_priority_of(&holder),
+            holder: Some(holder),
             ..SlotRequest::new(config.gpu_slots, config.gpu_min_free_mib, &prefix)
         };
         let waiting = |waiting: gpu_slot::Waiting| {
