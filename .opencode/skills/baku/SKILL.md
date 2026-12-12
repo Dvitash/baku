@@ -42,7 +42,7 @@ return {result, result_file, truncated, warnings, problems};
 - `EOF` stands alone on its line, and an empty line comes before `END`. The shell's `workdir` must already exist; on another machine, prefix `workdir` and the preview paths with its name.
 - `ba script` is the CLI form of the `script.run` command (`ba describe script.run`). Its flags follow `script`: `--timeout_ms`, `--root` (absolute work directory for `fs`), `--module_paths`, `--params '{"n": 3}'` (the program reads `params.n`).
 - Operators take their keyword arguments as one object: `bpy.ops.mesh.primitive_uv_sphere_add({radius: 1, location: [0, 0, 1]})`, not `f(k=v)`. `references/js.md` lists the other differences from bpy.
-- Return names, counts and paths. Past 32 KiB of JSON, `result` is `null`: read `result_file` in session scratch (`result_bytes` is its size) before shutdown. If `truncated` is true, logs or the result hit `max_output_bytes` (default 4 MiB); return less.
+- Return names, counts and paths. Past 32 KiB of JSON, `result` is `null`: read `result_file` in session scratch (`result_bytes` is its size) before shutdown. If `truncated` is true, logs hit `max_output_bytes` (default 4 MiB); a result over `max_result_mb` (default 64 MiB) fails the run. Return less.
 - Check `warnings` and `problems` for writes that did not hold, scene issues and what a reopen loses.
 - Through the `baku` MCP server (`ba mcp`) send the program as `code` to `script_run`; renders arrive attached. For long calls send `_meta.progressToken` and reset the client timeout on progress.
 

@@ -37,6 +37,15 @@ pub fn max_heap_mb(params: &Value) -> u64 {
         .max(1)
 }
 
+/// The cap on the JSON of the program's result in MiB.
+pub fn max_result_mb(params: &Value) -> u64 {
+    params
+        .get("max_result_mb")
+        .and_then(Value::as_u64)
+        .unwrap_or(64)
+        .max(1)
+}
+
 /// The cap on the objects the program holds live at once.
 pub fn max_objects(params: &Value) -> u64 {
     engine_cap(params, "max_objects", 2_000_000)
@@ -61,7 +70,7 @@ fn engine_cap(params: &Value, key: &str, default: u64) -> u64 {
         .clamp(1, u64::from(u32::MAX))
 }
 
-/// The cap on the bytes of logs and result kept.
+/// The cap on the bytes of logs kept.
 pub fn max_output_bytes(params: &Value) -> u64 {
     params
         .get("max_output_bytes")
@@ -110,8 +119,8 @@ mod vm {
     use crate::handlers::script_modules::{self, Roots};
     use blender_sys::{app, rna};
     use psychoscript::{
-        Args, CompiledModule, DiagnosticKind, HostCtx, HostError, HostFunction, HostValue, Limits,
-        Outcome, RunOutcome, Runtime, Suspender, TypedArray, TypedKind, Val,
+        Args, CompiledModule, DiagnosticKind, HostCtx, HostError, HostFunction, HostValue,
+        LimitNames, Limits, Outcome, RunOutcome, Runtime, Suspender, TypedArray, TypedKind, Val,
     };
     use psychoscript_std::modules::{ModuleError, Modules, PreparedEntry};
     use serde_json::{Map, json};
@@ -1259,8 +1268,16 @@ export default Object.freeze({ data: __D, context: __C, ops: __ops, path: __path
             max_strings: Some(super::max_strings(params) as usize),
             max_array_length: Some(super::max_array_length(params) as usize),
             max_output_bytes: Some(super::max_output_bytes(params) as usize),
+            max_result_bytes: Some((super::max_result_mb(params) << 20) as usize),
             max_value_depth: Some(MAX_VALUE_DEPTH),
             max_source_bytes: Some(max_source.max(prepared.code().len())),
+            // A limit stop's message names the setting that raises it.
+            names: LimitNames {
+                max_objects: Some("max_objects"),
+                max_strings: Some("max_strings"),
+                max_heap_bytes: Some("max_heap_mb"),
+                max_result_bytes: Some("max_result_mb"),
+            },
             ..Limits::default()
         };
         // Every command with a handler, except those that need the socket or would recurse.
@@ -3763,17 +3780,17 @@ export default Object.freeze({ data: __D, context: __C, ops: __ops, path: __path
                 let site = error_site(&message, diagnostic.location, shape);
                 let hint = match (&diagnostic.kind, hint) {
                     (_, Some(hint)) => Some(hint),
-                    (DiagnosticKind::MemoryLimitExceeded, None) => {
-                        Some("Raise max_heap_mb, or keep less data live at once.".to_string())
-                    }
+                    // The message names the setting that raises a limit; a hint adds only another way.
                     (DiagnosticKind::ObjectLimitExceeded, None) => Some(
-                        "Raise script.run's max_objects, or keep bulk data in typed arrays (one object each) and build meshes with bulk.mesh_upload."
+                        "Keep bulk data in typed arrays (one object each) and build meshes with bulk.mesh_upload."
                             .to_string(),
                     ),
-                    (DiagnosticKind::StringLimitExceeded, None) => Some(
-                        "Raise script.run's max_strings, or keep fewer strings live at once."
-                            .to_string(),
-                    ),
+                    (
+                        DiagnosticKind::MemoryLimitExceeded
+                        | DiagnosticKind::StringLimitExceeded
+                        | DiagnosticKind::ResultLimitExceeded,
+                        None,
+                    ) => None,
                     (_, None) if site.is_none() && code == ErrorCode::ScriptError => Some(
                         "The failure has no line in the program; details carry its logs and calls."
                             .to_string(),

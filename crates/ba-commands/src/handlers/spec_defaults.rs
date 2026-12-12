@@ -19,6 +19,7 @@ fn effective_default(command: &str, param: &str, config: &BaConfig) -> Option<Va
         ("schema.search", "limit") => json!(schema::search_limit(&none).unwrap()),
         ("script.run", "timeout_ms") => json!(script::timeout_ms(&none, config)),
         ("script.run", "max_heap_mb") => json!(script::max_heap_mb(&none)),
+        ("script.run", "max_result_mb") => json!(script::max_result_mb(&none)),
         ("script.run", "max_objects") => json!(script::max_objects(&none)),
         ("script.run", "max_strings") => json!(script::max_strings(&none)),
         ("script.run", "max_array_length") => json!(script::max_array_length(&none)),
