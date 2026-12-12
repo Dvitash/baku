@@ -116,6 +116,22 @@ impl Actor {
         !limit.is_zero() && self.is_idle(shared) && shared.idle_for() >= limit
     }
 
+    /// A session started eagerly for a caller that has not used it (`BAKU_UNCLAIMED`) is not
+    /// kept: the lease promises to start work at once, not to warm a worker nobody asked for.
+    /// Any real operation claims it (`Shared::claim`), so an unclaimed session that expires here
+    /// never had one; no job is ever expired, since a queued or running job keeps the daemon
+    /// through [`Self::is_idle`]. A caller that leaves does not end a session either (EOF only
+    /// closes its connection): that ownership decision is the client's.
+    fn unclaimed_exit(&self, shared: &Shared) -> Option<&'static str> {
+        if Instant::now() < shared.unclaimed()?
+            || !self.is_idle(shared)
+            || shared.idle_for() < shared.lease?
+        {
+            return None;
+        }
+        Some("unclaimed: its start lease ended before its first operation")
+    }
+
     /// Give back the GPU render data earlier renders left (the next render here rebuilds it) when
     /// a render elsewhere waits for VRAM it would free: only while idle ([`Self::is_idle`], so
     /// never inside a command, between the renders of one script), only by the daemon idle longest,
@@ -342,11 +358,21 @@ fn handle_msg(actor: &mut Actor, shared: &Shared, msg: ActorMsg) {
             admitted,
             reply,
             gone,
+            scene_replace,
         } => {
             actor.refresh_config(shared);
+            // It has started: a job submitted from here is queued after it (server::submit_job
+            // refuses jobs while it waits in the channel).
+            if scene_replace {
+                shared.end_scene_replace();
+            }
             // Jobs queued before this request was accepted run first (documented order),
-            // even when their Wake is still behind other messages in the channel.
-            drain_jobs(actor, shared);
+            // even when their Wake is still behind other messages in the channel. A
+            // scene-replacing open/reset is the exception: it was admitted while no job was
+            // queued, so every job queued since belongs after it, never before it.
+            if !scene_replace {
+                drain_jobs(actor, shared);
+            }
             // A stopping daemon runs nothing more; the client starts a fresh one for it.
             if stopping(actor, shared) {
                 let _ = reply.send(refused(&req));
@@ -456,6 +482,9 @@ pub(crate) fn run(
             break "session.shutdown";
         }
         actor.release_under_pressure(&shared);
+        if let Some(reason) = actor.unclaimed_exit(&shared) {
+            break reason;
+        }
         if actor.should_idle_shutdown(&shared) {
             break "idle timeout";
         }

@@ -17,10 +17,16 @@
 //! `daemon.selftest` exists only as a GPU-free job-pipeline exercise (diagnostics
 //! and tests): it sleeps in small steps, publishes progress and honours cancel,
 //! exactly like a render would, without touching Blender or the GPU.
+//!
+//! Ids are `job-<incarnation>-<sequence>`: opaque, colon-free and unique to this daemon process,
+//! so a `job.wait` or a `job.cancel` cannot match a job of an earlier boot. Reads stay plain
+//! record lookups, so the old `job-<sequence>` ids still read; an id of another boot is
+//! `NOT_FOUND`, and a malformed one says what an id looks like.
 
 use ba_commands::handlers::jobs as cmd_jobs;
 use ba_protocol::error::ErrorBody;
 use ba_protocol::{CommandError, ErrorCode, ProgressEvent};
+use ba_supervisor::tasks::valid_job_id;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -157,6 +163,9 @@ struct Inner {
     order: Vec<String>,
     /// Queued job ids in submission order.
     pending: VecDeque<String>,
+    /// This boot's id prefix, see [`incarnation`].
+    incarnation: String,
+    /// Per-boot sequence; it never restarts.
     next_id: u64,
     next_seq: u64,
     cancel_flags: BTreeMap<String, Arc<AtomicBool>>,
@@ -186,18 +195,47 @@ fn round3(value: f64) -> f64 {
 }
 
 fn not_found(job_id: &str) -> CommandError {
-    CommandError::new(ErrorCode::NotFound, format!("Unknown job '{}'", job_id))
-        .with_hint("Call job.list to see queued, running and finished jobs.")
-        .with_details(json!({ "job_id": job_id }))
+    let error = CommandError::new(ErrorCode::NotFound, format!("Unknown job '{}'", job_id))
+        .with_details(json!({ "job_id": job_id }));
+    if valid_job_id(job_id) {
+        // Well formed, so it is another daemon's: ids are unique per boot, never reused.
+        error.with_hint(
+            "Call job.list to see this session's jobs; ids are unique to the daemon that issued them.",
+        )
+    } else {
+        error.with_hint(
+            "A job id looks like job-3f9a1c2d5b7e-000003; job.list shows this session's ids.",
+        )
+    }
+}
+
+/// Salt the counter independently for each queue, including after a restart.
+fn incarnation() -> String {
+    use std::hash::{BuildHasher, RandomState};
+    format!(
+        "{:016x}",
+        RandomState::new().hash_one(std::time::SystemTime::now())
+    )
+}
+
+/// The stage of a terminal [`ProgressEvent`]; `finish` and a queued `cancel` each write theirs once.
+fn is_terminal_stage(stage: &str) -> bool {
+    matches!(stage, "succeeded" | "failed" | "cancelled")
 }
 
 impl JobQueue {
     pub fn new(cap: usize) -> Self {
+        Self::with_incarnation(cap, incarnation())
+    }
+
+    /// [`Self::new`] with a chosen incarnation (tests read exact ids).
+    fn with_incarnation(cap: usize, incarnation: String) -> Self {
         Self {
             inner: Mutex::new(Inner {
                 jobs: BTreeMap::new(),
                 order: Vec::new(),
                 pending: VecDeque::new(),
+                incarnation,
                 next_id: 0,
                 next_seq: 0,
                 cancel_flags: BTreeMap::new(),
@@ -219,7 +257,7 @@ impl JobQueue {
         let mut g = self.lock();
         g.next_id += 1;
         g.next_seq += 1;
-        let id = format!("job-{:06}", g.next_id);
+        let id = format!("job-{}-{:06}", g.incarnation, g.next_id);
         let seq = g.next_seq;
         let record = JobRecord {
             id: id.clone(),
@@ -266,6 +304,11 @@ impl JobQueue {
 
     fn push_locked(g: &mut Inner, event: &ProgressEvent) {
         if let Some(job) = g.jobs.get_mut(&event.job_id) {
+            // A job has exactly one terminal event. A frame that arrives after it (a render
+            // callback racing the actor's outcome) is dropped, never reopening a finished job.
+            if job.state.is_terminal() && !is_terminal_stage(&event.stage) {
+                return;
+            }
             job.progress = event.progress.clamp(0.0, 1.0);
             job.frames_done = event.frames_done;
             if event.total_frames > 0 {
@@ -425,6 +468,8 @@ impl JobQueue {
         let _ = self.on_end.set(hook);
     }
 
+    /// Call the end hook once per job: [`JobQueue::finish`] and a queued [`JobQueue::cancel`] are
+    /// the only terminal transitions, and each is a no-op on a job that is already terminal.
     fn ended(&self, job_id: &str, state: &str) {
         if let Some(hook) = self.on_end.get() {
             hook(job_id, state);
@@ -1071,5 +1116,132 @@ mod tests {
         assert_eq!(view["error"]["message"], "boom");
         assert!(view["progress"].as_f64().unwrap() < 1.0);
         assert!(queue.status("job-999999").is_err());
+    }
+
+    #[test]
+    fn ids_are_unique_to_the_incarnation_and_old_shapes_stay_readable() {
+        let this = JobQueue::with_incarnation(8, "3f9a1c2d5b7e".to_string());
+        let next_boot = JobQueue::with_incarnation(8, "8c1d0e2f4a6b".to_string());
+        let first = this.submit(new_job("render.frame"));
+        let second = this.submit(new_job("render.frame"));
+        assert_eq!(first.id, "job-3f9a1c2d5b7e-000001");
+        assert_eq!(second.id, "job-3f9a1c2d5b7e-000002");
+        let later = next_boot.submit(new_job("render.frame"));
+        assert_eq!(
+            later.id, "job-8c1d0e2f4a6b-000001",
+            "each boot has its own sequence"
+        );
+        assert!(!later.id.contains(':'), "an id never carries a session");
+        // Another boot's job is unknown here rather than replayed, and the old shape reads as a
+        // plain record lookup always did: both are NOT_FOUND, not malformed.
+        let earlier = this.status("job-000001").unwrap_err();
+        assert_eq!(earlier.code, ErrorCode::NotFound);
+        assert!(
+            earlier
+                .fix_hint
+                .as_deref()
+                .unwrap_or_default()
+                .contains("unique"),
+            "{earlier:?}"
+        );
+        let typo = this.status("nope").unwrap_err();
+        assert_eq!(typo.code, ErrorCode::NotFound);
+        assert!(
+            typo.fix_hint
+                .as_deref()
+                .unwrap_or_default()
+                .contains("job-3f9a"),
+            "{typo:?}"
+        );
+        assert!(valid_job_id(&first.id) && valid_job_id("job-000001"));
+        for bad in [
+            "",
+            "job-",
+            "job--1",
+            "jobs-000001",
+            "shots:job-000001",
+            "job-0001:2",
+            "job-0 1",
+        ] {
+            assert!(!valid_job_id(bad), "{bad}");
+        }
+        assert_eq!(incarnation().len(), 16);
+    }
+
+    #[test]
+    fn the_terminal_event_is_written_once_and_late_frames_are_ignored() {
+        let queue = Arc::new(JobQueue::new(32));
+        let ends = Arc::new(Mutex::new(Vec::new()));
+        let seen = Arc::clone(&ends);
+        queue.on_end(Box::new(move |id, state| {
+            seen.lock().unwrap().push(format!("{id} {state}"));
+        }));
+        let job = queue.submit(new_job("render.frame"));
+        queue.take_next().expect("running");
+        queue.finish(
+            &job.id,
+            JobOutcome::Succeeded(json!({"frames_rendered": 1})),
+        );
+        // A second outcome is a no-op: the first terminal transition is the job's result.
+        queue.finish(
+            &job.id,
+            JobOutcome::Failed(ErrorBody {
+                code: ErrorCode::BlenderError,
+                message: "late".to_string(),
+                fix_hint: None,
+                details: None,
+            }),
+        );
+        // A frame racing the outcome must not reopen the job.
+        queue.progress_event(ProgressEvent {
+            job_id: job.id.clone(),
+            frame: 9,
+            frames_done: 9,
+            total_frames: 10,
+            progress: 0.9,
+            stage: "render".to_string(),
+        });
+        let view = queue.status(&job.id).unwrap();
+        assert_eq!(view["state"], "succeeded");
+        assert_eq!(view["stage"], "succeeded");
+        assert_eq!(view["progress"], 1.0);
+        assert_eq!(view["result"]["frames_rendered"], 1);
+        let stages: Vec<String> = queue
+            .subscribe(&job.id)
+            .unwrap()
+            .0
+            .iter()
+            .map(|event| event.stage.clone())
+            .collect();
+        assert_eq!(
+            stages
+                .iter()
+                .filter(|stage| stage.as_str() == "succeeded")
+                .count(),
+            1,
+            "{stages:?}"
+        );
+        assert!(!stages.iter().any(|stage| stage == "render"), "{stages:?}");
+        assert_eq!(ends.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn a_queued_cancel_ends_the_job_once() {
+        let queue = Arc::new(JobQueue::new(32));
+        let ends = Arc::new(Mutex::new(Vec::new()));
+        let seen = Arc::clone(&ends);
+        queue.on_end(Box::new(move |id, state| {
+            seen.lock().unwrap().push(format!("{id} {state}"));
+        }));
+        let job = queue.submit(new_job("render.sequence"));
+        queue.cancel(&job.id).unwrap();
+        let (_, info) = queue.cancel(&job.id).unwrap();
+        assert!(info.already_terminal);
+        queue.finish(&job.id, JobOutcome::Cancelled("late".to_string()));
+        assert_eq!(
+            ends.lock().unwrap().clone(),
+            vec![format!("{} cancelled", job.id)]
+        );
+        assert!(queue.take_next().is_none(), "a cancelled job never runs");
     }
 }

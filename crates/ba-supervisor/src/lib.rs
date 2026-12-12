@@ -17,11 +17,14 @@
 
 pub mod boot;
 pub mod cache;
+pub mod durable;
 pub mod error;
 pub mod gpu_slot;
 pub mod liveness;
+pub mod logical;
 pub mod paths;
 pub mod process;
+pub mod receipt;
 pub mod session;
 pub mod tasks;
 pub mod vram;
