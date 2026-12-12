@@ -83,25 +83,6 @@ pub fn begin(
         if record["input"] != input {
             return Err("INVALID_STATE: request key already used for different arguments".into());
         }
-        // Older builds also persisted definite refusals. Migrate those
-        // under the same key lock, never an ambiguous post-send failure.
-        if let Some(code) = record.pointer("/result/Err/code").and_then(Value::as_str)
-            && matches!(
-                code,
-                "SERVER_BUSY"
-                    | "JOB_CANCELLED"
-                    | "SESSION_CAPACITY"
-                    | "DAEMON_ERROR"
-                    | "SESSION_STOPPING"
-            )
-        {
-            remove_file(&path).map_err(|e| e.to_string())?;
-            return Ok(Receipt::Fresh(Pending {
-                _lock: lock,
-                path,
-                record: json!({"input":input,"expires":now+RETENTION}),
-            }));
-        }
         let id = record["session"]
             .as_str()
             .ok_or("invalid operation target")?;

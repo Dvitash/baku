@@ -10,7 +10,7 @@ use serde_json::{Value, json};
 use std::path::Path;
 
 pub const LIST: &str = "session_list";
-pub const GUIDE: &str = r#"No current session. Start with session_reset({session:"film7-shot04"}) or session_open({session:"film7-shot04",path:"/film/04.blend"}). Both create that name or discard its current scene; omit session for a new id. An unnamed foreground reset starts Blender on first use and expires after 10 minutes unused. Pass the returned session to every Blender tool (schema tools may use any running worker). Example: script_run({session,code:"C.scene.frame_set(24); return C.scene.frame_current"}). Inner ba calls inherit the session. Reconnect with session_list({}) and the same id, never open/reset. Use absolute paths. Keep {session,job_id} for job_wait. Reuse request_key only for retries of the same open/reset within 24 h. Save before session_shutdown; close only your own sessions."#;
+pub const GUIDE: &str = r#"No current session. Start with session_reset({session:"film7-shot04"}) or session_open({session:"film7-shot04",path:"/film/04.blend"}). Both create that name or discard its current scene; omit session for a new id. An unnamed foreground reset starts Blender on first use and expires after 10 minutes unused. Pass the returned session to every Blender tool. Example: script_run({session,code:"C.scene.frame_set(24); return C.scene.frame_current"}). Inner ba calls inherit the session. Reconnect with session_list({}) and the same id, never open/reset. Use absolute paths. Keep {session,job_id} for job_wait. Reuse request_key only for retries of the same open/reset within 24 h. Save before session_shutdown."#;
 pub const ATTACH_GUIDE: &str = "Attach only. Call session_list({}) and pass a running session to each Blender tool. Schema tools can use any running worker. session_open and session_reset replace the current scene; never use them to reconnect. Inside script_run, ba calls inherit its session.";
 
 pub fn list_definition(modern: bool) -> Value {
@@ -33,7 +33,12 @@ fn state(message: String) -> ClientError {
         Some((code, text))
             if matches!(
                 code,
-                "INVALID_STATE" | "OUTCOME_UNKNOWN" | "VALIDATION_ERROR" | "NOT_FOUND"
+                "SERVER_BUSY"
+                    | "JOB_CANCELLED"
+                    | "INVALID_STATE"
+                    | "OUTCOME_UNKNOWN"
+                    | "VALIDATION_ERROR"
+                    | "NOT_FOUND"
             ) =>
         {
             ClientError::new(code, text)
@@ -141,7 +146,7 @@ pub(crate) fn call(
             Some(id)
         }
         None if !creator => return Err(invalid(format!(
-            "{} needs session. Pass the ID from session_open/session_reset or call session_list.",
+            "{} needs session. Pass the id from session_open/session_reset or call session_list.",
             spec.mcp_tool_name()
         ))
         .with_hint(

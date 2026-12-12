@@ -146,12 +146,16 @@ pub fn list(root: &Path) -> Result<Value, String> {
 /// A materialization lock for `id`, separate from the supervisor's per-session lock so a worker
 /// can be brought up while other logical operations proceed.
 pub fn lock(root: &Path, id: &str) -> Result<FileLock, String> {
+    let path = lock_path(root, id)?;
+    FileLock::acquire(&path)
+        .map_err(|e| format!("acquire materialization lock {}: {e}", path.display()))
+}
+
+pub(crate) fn lock_path(root: &Path, id: &str) -> Result<PathBuf, String> {
     validate_id(id)?;
     let dir = state_dir(root).join(MATERIALIZE_LOCKS);
     ensure_private_dir(&dir).map_err(|error| format!("create {}: {error}", dir.display()))?;
-    let path = dir.join(format!("{id}.lock"));
-    FileLock::acquire(&path)
-        .map_err(|error| format!("acquire materialization lock {}: {error}", path.display()))
+    Ok(dir.join(format!("{id}.lock")))
 }
 
 // -- allocation ------------------------------------------------------------------------------
@@ -316,7 +320,13 @@ fn gc_pending(root: &Path, now: u64) -> Result<(), String> {
         };
         validate_id(id)?;
         if read_json(&path)?.is_some_and(|v| expires_at(&v) <= now) {
-            let _guard = lock(root, id)?;
+            // Never hold up unrelated allocations behind a boot. The
+            // next sweep can collect this descriptor once it is free.
+            let Some(_guard) =
+                FileLock::try_acquire(&lock_path(root, id)?).map_err(|e| e.to_string())?
+            else {
+                continue;
+            };
             // Materialization could have claimed it before we took the lock.
             if read_json(&path)?.is_some_and(|v| expires_at(&v) <= now) {
                 crate::receipt::close_locked(root, id)?;
@@ -580,6 +590,17 @@ mod tests {
                 .is_empty()
         );
         assert!(pending_path(&dir, &id).exists(), "listing must not collect");
+        let guard = lock(&dir, &id).unwrap();
+        let other = dir.clone();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let worker = std::thread::spawn(move || tx.send(reserve(&other, None)).unwrap());
+        let next = rx
+            .recv_timeout(std::time::Duration::from_secs(3))
+            .expect("a busy descriptor blocked an unrelated allocation");
+        assert_eq!(next.unwrap(), "s2");
+        worker.join().unwrap();
+        assert!(pending_path(&dir, &id).exists());
+        drop(guard);
         reserve(&dir, None).unwrap();
         assert!(!pending_path(&dir, &id).exists());
         assert!(generated(&dir, &id).unwrap());

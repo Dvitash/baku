@@ -31,7 +31,7 @@ pub const CODE_OUTCOME_UNKNOWN: &str = "OUTCOME_UNKNOWN";
 /// socket, which makes the daemon cancel the work of a peer that disconnected.
 #[derive(Clone, Debug, Default)]
 pub struct Cancellation {
-    flag: Arc<AtomicBool>,
+    pub(crate) flag: Arc<AtomicBool>,
     socket: Arc<std::sync::Mutex<Option<Stream>>>,
 }
 
@@ -690,6 +690,14 @@ impl SessionClient {
         let outcome = mgr
             .ensure_running_outcome(&self.options.session_id)
             .map_err(|error| {
+                if self.cancelled() {
+                    return ClientError::new("JOB_CANCELLED", "Cancelled before startup completed");
+                }
+                if let ba_supervisor::SupervisorError::Io { source, .. } = &error
+                    && source.kind() == io::ErrorKind::WouldBlock
+                {
+                    return ClientError::new("SERVER_BUSY", error.to_string());
+                }
                 let mut details = json!({"session_id": self.options.session_id});
                 if let (Some(map), Some(Value::Object(boot))) =
                     (details.as_object_mut(), error.details())

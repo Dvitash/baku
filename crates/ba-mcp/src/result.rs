@@ -430,6 +430,11 @@ pub fn error_catalog() -> Value {
             "Read the message and the daemon log; check the Blender library path and config.",
         ),
         (
+            "SERVER_BUSY",
+            "The pooled startup or lock wait budget is full.",
+            "Retry after another startup or wait completes.",
+        ),
+        (
             "OUTCOME_UNKNOWN",
             "The request may have run but its result could not be confirmed.",
             "Check session_info or job_list. Do not repeat a mutation blindly.",
@@ -474,7 +479,7 @@ pub use ba_protocol::error::{
 pub fn retryable(code: &str) -> bool {
     match serde_json::from_value::<ErrorCode>(json!(code)) {
         Ok(code) => code.is_retryable(),
-        Err(_) => code == CODE_TIMEOUT || code == CODE_CONNECTION_ERROR,
+        Err(_) => code == CODE_TIMEOUT || code == CODE_CONNECTION_ERROR || code == "SERVER_BUSY",
     }
 }
 

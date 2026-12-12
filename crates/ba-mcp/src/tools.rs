@@ -306,7 +306,7 @@ fn address(spec: &mut CommandSpec, attach_only: bool) {
     let text = match route {
         ToolPolicy::AnyLive => "Optional; defaults to any running worker.",
         ToolPolicy::CreateOrReplace if attach_only => "Running session to replace.",
-        ToolPolicy::CreateOrReplace => "Name to create or replace; omit for a new id.",
+        ToolPolicy::CreateOrReplace => "Name to create or replace.",
         _ => "Existing id from session_open, session_reset or session_list.",
     };
     session["description"] = json!(text);
@@ -384,7 +384,7 @@ fn request_key_schema() -> Value {
     json!({
         "type": "string",
         "minLength": 1,
-        "title":"Reuse only for retries of this exact call (24 h).",
+        "title":"Unique retry id (24 h).",
         "maxLength": ba_supervisor::receipt::MAX_KEY_BYTES,
         "description": "Stable id for this logical call: a retry with the same key and arguments returns the first receipt (pending or done) instead of opening or resetting again.",
     })

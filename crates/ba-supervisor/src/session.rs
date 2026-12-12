@@ -754,6 +754,8 @@ impl SessionManager {
         socket_path: &Path,
         log_file: &Path,
     ) -> Result<()> {
+        let wait = crate::process::Wait::begin()
+            .map_err(|e| SupervisorError::io("wait for daemon startup", e))?;
         let program = self.resolve_daemon_program()?;
         self.shader_cache.ensure()?;
         if let Some(parent) = socket_path.parent() {
@@ -833,17 +835,24 @@ impl SessionManager {
         let mut child = command
             .spawn()
             .map_err(|e| SupervisorError::io(format!("spawn {}", program.display()), e))?;
-        boot::wait_ready(&mut child, log_file, log_start, self.boot_stall, || {
-            socket_path.exists()
-                && exchange_value(
-                    socket_path,
-                    token,
-                    "session.ping",
-                    json!({}),
-                    Duration::from_secs(1),
-                )
-                .is_ok()
-        })?;
+        boot::wait_cancellable(
+            &wait,
+            &mut child,
+            log_file,
+            log_start,
+            self.boot_stall,
+            || {
+                socket_path.exists()
+                    && exchange_value(
+                        socket_path,
+                        token,
+                        "session.ping",
+                        json!({}),
+                        Duration::from_secs(1),
+                    )
+                    .is_ok()
+            },
+        )?;
         // Reap the daemon when it exits, so a long-lived supervisor (ba mcp) keeps no zombie. Its
         // liveness is its lock, not this handle.
         std::thread::spawn(move || child.wait());

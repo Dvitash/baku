@@ -100,6 +100,19 @@ pub fn wait_ready(
     log: &Path,
     log_start: u64,
     stall: Duration,
+    ready: impl FnMut() -> bool,
+) -> Result<(), SupervisorError> {
+    let wait = crate::process::Wait::begin()
+        .map_err(|e| SupervisorError::io("wait for daemon startup", e))?;
+    wait_cancellable(&wait, child, log, log_start, stall, ready)
+}
+
+pub(crate) fn wait_cancellable(
+    wait: &crate::process::Wait,
+    child: &mut Child,
+    log: &Path,
+    log_start: u64,
+    stall: Duration,
     mut ready: impl FnMut() -> bool,
 ) -> Result<(), SupervisorError> {
     let pid = child.id();
@@ -119,6 +132,11 @@ pub fn wait_ready(
         }
         if ready() {
             return Ok(());
+        }
+        if let Err(e) = wait.check() {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(SupervisorError::io("cancel daemon startup", e));
         }
         let used = cpu_time(pid);
         if boot_log.advance() || used != cpu {

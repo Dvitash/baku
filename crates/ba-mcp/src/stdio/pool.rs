@@ -32,8 +32,10 @@ use std::time::{Duration, Instant};
 /// `server::MAX_MESSAGE_BYTES`).
 pub(crate) const MAX_FRAME_BYTES: usize = 32 * 1024 * 1024;
 
-/// Scene work: sessions run at most one call at a time, 8 sessions at once.
-const WORK_SLOTS: usize = 8;
+/// Keep eight workers available for live sessions even when all
+/// startup waits are occupied. One work call at a time per session.
+const START_WAITS: usize = 8;
+const WORK_SLOTS: usize = 8 + START_WAITS;
 /// Control answers (list, status, cancel, describe, task/put): reserved so they never
 /// queue behind a scene call.
 const QUICK_SLOTS: usize = 4;
@@ -195,6 +197,7 @@ pub struct Pool {
     done: Arc<(Mutex<bool>, Condvar)>,
     error: Arc<Mutex<Option<io::Error>>>,
     started: std::sync::Once,
+    waits: ba_supervisor::process::WaitBudget,
 }
 
 impl Pool {
@@ -216,6 +219,7 @@ impl Pool {
             done,
             error,
             started: std::sync::Once::new(),
+            waits: ba_supervisor::process::WaitBudget::new(START_WAITS),
         }
     }
 
@@ -286,7 +290,10 @@ impl Pool {
         let cancel = Cancellation::default();
         let mut fork = server.fork(cancel.clone());
         fork.set_progress_sink(Some(self.sink(Some(cancel.clone()))));
-        let run: Run = Box::new(move |message| fork.handle_message(message));
+        let waits = self.waits.clone();
+        let flag = cancel.flag.clone();
+        let run: Run =
+            Box::new(move |message| waits.run(flag.clone(), || fork.handle_message(message)));
         self.admit_with(message, bytes, lane, session, cancel, run)
     }
 
@@ -455,6 +462,16 @@ impl Pool {
         // Outside the lock: dropping a fork closes its daemon client.
         drop(jobs);
         self.shared.ready.notify_all();
+        // Reap a cancelled boot and let the owner release its key before
+        // process exit. The writer may be gone, so keep this bounded.
+        drop(
+            self.shared
+                .ready
+                .wait_timeout_while(self.shared.inner.lock().unwrap(), WRITER_GRACE, |inner| {
+                    !inner.running.is_empty()
+                })
+                .unwrap(),
+        );
         // Never wait for a writer the client stopped reading from.
         let _ = self.out.try_send(Msg::Close);
         let (lock, ready) = &*self.done;
