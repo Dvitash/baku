@@ -3239,16 +3239,17 @@ index 2c262d52..c636c42e 100644
    GPU_init();
  
 diff --git a/source/creator/CMakeLists.txt b/source/creator/CMakeLists.txt
-index 75b66379..32c76d55 100644
+index 75b66379..3d34ca22 100644
 --- a/source/creator/CMakeLists.txt
 +++ b/source/creator/CMakeLists.txt
-@@ -11,10 +11,17 @@ set(INC
+@@ -11,10 +11,18 @@ set(INC
    ../blender/editors/include
    ../blender/io/usd
    ../blender/makesrna
 +  ../blender/blenloader
 +  ../blender/animrig
 +  ../blender/depsgraph
++  ../blender/draw
 +  ../blender/nodes
 +  ${CMAKE_BINARY_DIR}/source/blender/makesrna
  )
@@ -3260,7 +3261,7 @@ index 75b66379..32c76d55 100644
    PRIVATE bf::blenlib
    PRIVATE bf::bmesh
    bf_compositor
-@@ -298,7 +305,40 @@ endif()
+@@ -298,7 +306,40 @@ endif()
  add_c_and_cxx_flags_custom_test(blender)
  
  # message(STATUS "Configuring blender")
@@ -3302,7 +3303,7 @@ index 75b66379..32c76d55 100644
    add_definitions(-DWITH_PYTHON_MODULE)
  
    # Creates `./bpy/__init__.so` which can be imported as a Python module.
-@@ -439,6 +479,10 @@ elseif(APPLE)
+@@ -439,6 +480,10 @@ elseif(APPLE)
        set(TARGETDIR_VER ${PYTHON_SITE_PACKAGES}/bpy/${BLENDER_VERSION})
        set(TARGETDIR_LIB ${PYTHON_SITE_PACKAGES}/bpy/lib)
      endif()
@@ -3313,7 +3314,7 @@ index 75b66379..32c76d55 100644
    else()
      set(TARGETDIR_VER "Blender.app/Contents/Resources/${BLENDER_VERSION}")
      set(TARGETDIR_LIB "Blender.app/Contents/Resources/lib")
-@@ -854,6 +898,10 @@ if(UNIX AND NOT APPLE)
+@@ -854,6 +899,10 @@ if(UNIX AND NOT APPLE)
        DESTINATION "."
      )
  
@@ -3324,7 +3325,7 @@ index 75b66379..32c76d55 100644
      if(WITH_CPU_CHECK)
        install(
          TARGETS blender_cpu_check
-@@ -1830,80 +1878,90 @@ elseif(WIN32)
+@@ -1830,80 +1879,90 @@ elseif(WIN32)
      windows_process_platform_bundled_libraries("${PLATFORM_BUNDLED_LIBRARIES}")
    endif()
  elseif(APPLE)
@@ -3475,7 +3476,7 @@ index 75b66379..32c76d55 100644
    endif()
  
    if(PLATFORM_BUNDLED_LIBRARIES AND TARGETDIR_LIB)
-@@ -1951,7 +2009,7 @@ elseif(APPLE)
+@@ -1951,7 +2010,7 @@ elseif(APPLE)
      )
    endif()
  
@@ -3486,10 +3487,10 @@ index 75b66379..32c76d55 100644
        ${CMAKE_SOURCE_DIR}/release/darwin/scripts/blender-system-info.sh.in
 diff --git a/source/creator/ba_shim.cc b/source/creator/ba_shim.cc
 new file mode 100644
-index 00000000..d89206cb
+index 00000000..12c3d2e8
 --- /dev/null
 +++ b/source/creator/ba_shim.cc
-@@ -0,0 +1,3215 @@
+@@ -0,0 +1,3244 @@
 +/* SPDX-FileCopyrightText: 2026 Baku contributors
 + * SPDX-License-Identifier: GPL-3.0-or-later
 + */
@@ -3553,6 +3554,7 @@ index 00000000..d89206cb
 +#include "BKE_global.hh"
 +#include "BKE_idprop.hh"
 +#include "BKE_image.hh"
++#include "BKE_image_gpu.hh"
 +#include "BKE_idtype.hh"
 +#include "BKE_image_format.hh"
 +#include "BKE_lib_id.hh"
@@ -3580,6 +3582,7 @@ index 00000000..d89206cb
 +
 +#include "GPU_context.hh"
 +#include "GPU_init_exit.hh"
++#include "GPU_state.hh"
 +#include "GPU_platform.hh"
 +
 +#include "IMB_colormanagement.hh"
@@ -3592,6 +3595,8 @@ index 00000000..d89206cb
 +#include "RNA_types.hh"
 +
 +#include "RE_pipeline.h"
++
++#include "DRW_engine.hh"
 +#ifdef WITH_CYCLES
 +#  include "CCL_api.h"
 +#endif
@@ -5193,6 +5198,31 @@ index 00000000..d89206cb
 +  *out_bytes = BPY_app_agent_memory_usage_undo();
 +  return BA_OK;
 +}
++BA_API int32_t ba_gpu_release(void)
++{
++  bContext *C = require_ctx();
++  if (!C) return BA_ERR_NOT_INIT;
++  if (!g_gpu_initialized) return BA_OK;
++  /* What a render keeps for the next one: the persistent render engines with their render
++   * depsgraphs (EEVEE's buffers, mesh batches, GPU materials; Cycles' device data), as Blender frees
++   * them when persistent data is switched off, and every image's GPU textures. The scene, the GPU
++   * context and the compiled shaders stay. */
++  RE_FreePersistentData(nullptr);
++  g_last_render_scene = nullptr;
++  DRW_gpu_context_enable();
++  BKE_image_free_all_gpu_texture_caches(CTX_data_main(C));
++  /* Vulkan destroys a freed resource only once the GPU has passed the work that used it: hand the
++   * discarded resources over as the end of a render does, then wait for the GPU, so the memory is
++   * back with the driver now rather than at the next render. */
++  GPU_render_begin();
++  GPU_render_step(true);
++  GPU_render_end();
++  GPU_finish();
++  GPU_finish();
++  DRW_gpu_context_disable();
++  return BA_OK;
++}
++
 +BA_API int32_t ba_gpu_info_json(char **out_json)
 +{
 +  if (!out_json) {
@@ -6707,10 +6737,10 @@ index 00000000..d89206cb
 +}  // extern "C"
 diff --git a/source/creator/ba_shim.h b/source/creator/ba_shim.h
 new file mode 100644
-index 00000000..93ff1a5c
+index 00000000..d1e54fce
 --- /dev/null
 +++ b/source/creator/ba_shim.h
-@@ -0,0 +1,406 @@
+@@ -0,0 +1,410 @@
 +/* SPDX-FileCopyrightText: 2026 Baku contributors
 + * SPDX-License-Identifier: GPL-3.0-or-later
 + *
@@ -6809,6 +6839,10 @@ index 00000000..93ff1a5c
 +BA_API void ba_free_string(char *s);
 +BA_API void ba_free_bytes(uint8_t *buf);
 +BA_API int32_t ba_gpu_info_json(char **out_json);
++/* Give back the GPU memory renders keep for the next one (persistent render engines and their
++ * render depsgraphs, image GPU textures) and wait until the driver has it back; the scene, the GPU
++ * context and compiled shaders stay. No-op before the GPU is initialised. */
++BA_API int32_t ba_gpu_release(void);
 +/* Blender's session temp directory (bpy.app.tempdir), which ba_shutdown removes; *out_path is
 + * freed with ba_free_string. */
 +BA_API int32_t ba_tempdir_session(char **out_path);
