@@ -2924,10 +2924,10 @@ index 75b66379..69a7d2a3 100644
        ${CMAKE_SOURCE_DIR}/release/darwin/scripts/blender-system-info.sh.in
 diff --git a/source/creator/ba_shim.cc b/source/creator/ba_shim.cc
 new file mode 100644
-index 00000000..b0370953
+index 00000000..bdb6db26
 --- /dev/null
 +++ b/source/creator/ba_shim.cc
-@@ -0,0 +1,3115 @@
+@@ -0,0 +1,3135 @@
 +/* SPDX-FileCopyrightText: 2026 Baku contributors
 + * SPDX-License-Identifier: GPL-3.0-or-later
 + */
@@ -3057,6 +3057,22 @@ index 00000000..b0370953
 +static std::string g_last_error;
 +static bool g_initialized = false;
 +static bool g_gpu_initialized = false;
++
++/* Bring the GPU module up once, when a GPU backend initialises. Blender's detection settles on its
++ * dummy backend (GPU_BACKEND_NONE) when none does (no Vulkan driver, or a container without the
++ * GPU's device nodes) and counts that one as supported, so WM_init_gpu_offscreen would go on to
++ * activate a GPU context that was never created and crash. Such a process stays GPU-free. */
++static bool ensure_gpu()
++{
++  if (!g_gpu_initialized) {
++    if (!GPU_backend_type_selection_detect()) {
++      return false;
++    }
++    WM_init_gpu_offscreen();
++    g_gpu_initialized = true;
++  }
++  return true;
++}
 +
 +static uint64_t file_size_bytes(const char *path)
 +{
@@ -4411,11 +4427,15 @@ index 00000000..b0370953
 +   * a GPU context up front, which would switch SUBSURF to GPU subdivision and change
 +   * EEVEE/Workbench pixels; headless there is no viewport for it to speed up. */
 +  U.gpu_flag &= ~USER_GPU_FLAG_SUBDIVISION_EVALUATION;
-+  if (init_gpu && !g_gpu_initialized) {
-+    WM_init_gpu_offscreen();
-+    g_gpu_initialized = true;
++  if (init_gpu) {
++    ensure_gpu();
 +  }
 +  return BA_OK;
++}
++
++BA_API int32_t ba_gpu_initialized(void)
++{
++  return g_gpu_initialized ? 1 : 0;
 +}
 +
 +BA_API void ba_shutdown(void)
@@ -4543,9 +4563,9 @@ index 00000000..b0370953
 +  if (!require_ctx()) {
 +    return BA_ERR_NOT_INIT;
 +  }
-+  if (!g_gpu_initialized) {
-+    WM_init_gpu_offscreen();
-+    g_gpu_initialized = true;
++  if (!ensure_gpu()) {
++    set_error("no GPU backend could be initialised");
++    return BA_ERR_INVALID_STATE;
 +  }
 +  const char *backend = "UNKNOWN";
 +  switch (GPU_backend_get_type()) {
@@ -6045,10 +6065,10 @@ index 00000000..b0370953
 +}  // extern "C"
 diff --git a/source/creator/ba_shim.h b/source/creator/ba_shim.h
 new file mode 100644
-index 00000000..9fa53032
+index 00000000..28e78231
 --- /dev/null
 +++ b/source/creator/ba_shim.h
-@@ -0,0 +1,391 @@
+@@ -0,0 +1,393 @@
 +/* SPDX-FileCopyrightText: 2026 Baku contributors
 + * SPDX-License-Identifier: GPL-3.0-or-later
 + *
@@ -6134,6 +6154,8 @@ index 00000000..9fa53032
 +
 +/* --- Lifecycle & diagnostics --- */
 +BA_API int32_t ba_init(const char *program_path, int32_t init_gpu);
++/* 1 when ba_init brought up a GPU backend (asked to, and one initialised), else 0. */
++BA_API int32_t ba_gpu_initialized(void);
 +BA_API void ba_shutdown(void);
 +BA_API const char *ba_version(void);
 +BA_API const char *ba_last_error(void);

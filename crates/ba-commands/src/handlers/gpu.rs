@@ -86,7 +86,8 @@ pub fn set_reason(reason: impl Into<String>) {
     let _ = REASON.set(reason.into());
 }
 
-/// Record a failed GPU initialisation for later [`state`] reports.
+/// Record a failed GPU initialisation for later [`state`] reports (in reason when the daemon then runs
+/// GPU-free).
 pub fn remember_init_error(message: impl Into<String>) {
     let _ = INIT_ERROR.set(message.into());
 }
@@ -108,6 +109,12 @@ pub fn state(enabled: bool, compact: bool) -> Value {
         });
     }
     if !enabled {
+        if let Some(error) = INIT_ERROR.get() {
+            reason = Some(match reason {
+                Some(before) => format!("{before}; {error}"),
+                None => error.clone(),
+            });
+        }
         let mut out = json!({"enabled": false, "backend": "NONE", "cycles_device": "CPU"});
         if let Some(reason) = reason {
             out["reason"] = json!(reason);
