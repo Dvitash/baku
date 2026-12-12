@@ -7,9 +7,7 @@
 //! entry point. GPU-free; reads the file, loads nothing.
 
 fn contains(haystack: &[u8], needle: &[u8]) -> bool {
-    haystack
-        .windows(needle.len())
-        .any(|window| window == needle)
+    memchr::memmem::find(haystack, needle).is_some()
 }
 
 #[test]

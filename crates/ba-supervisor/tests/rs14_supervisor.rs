@@ -1067,31 +1067,28 @@ fn runtime_root_is_the_override_as_given_else_one_home_folder() {
         resolve_runtime_root(Some(Path::new("/tmp/example"))),
         PathBuf::from("/tmp/example")
     );
-    let old_agent = std::env::var_os("BAKU_RUNTIME_DIR");
-    let old_xdg = std::env::var_os("XDG_RUNTIME_DIR");
+    // Change the environment of a child only: sibling tests are spawning their own daemons.
+    const CASE: &str = "BA_TEST_RUNTIME_CASE";
     let home = std::env::var_os("HOME").map(PathBuf::from).expect("HOME");
-    unsafe {
-        std::env::set_var("BAKU_RUNTIME_DIR", "/tmp/example-rt");
-    }
-    let from_env = resolve_runtime_root(None);
-    unsafe {
-        std::env::remove_var("BAKU_RUNTIME_DIR");
-        // XDG_RUNTIME_DIR is per-process environment: it never decides the root.
-        std::env::set_var("XDG_RUNTIME_DIR", "/tmp/elsewhere");
-    }
-    let from_home = resolve_runtime_root(None);
-    unsafe {
-        match old_xdg {
-            Some(value) => std::env::set_var("XDG_RUNTIME_DIR", value),
-            None => std::env::remove_var("XDG_RUNTIME_DIR"),
+    match std::env::var(CASE).as_deref() {
+        Ok("override") => assert_eq!(resolve_runtime_root(None), PathBuf::from("/tmp/example-rt")),
+        Ok("home") => assert_eq!(resolve_runtime_root(None), home.join(".baku")),
+        _ => {
+            for case in ["override", "home"] {
+                let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+                child
+                    .args(["--exact", std::thread::current().name().unwrap()])
+                    .env(CASE, case)
+                    .env("XDG_RUNTIME_DIR", "/tmp/elsewhere")
+                    .env_remove("BAKU_RUNTIME_DIR");
+                if case == "override" {
+                    child.env("BAKU_RUNTIME_DIR", "/tmp/example-rt");
+                }
+                let out = child.output().unwrap();
+                assert!(out.status.success(), "{out:?}");
+            }
         }
-        match old_agent {
-            Some(value) => std::env::set_var("BAKU_RUNTIME_DIR", value),
-            None => std::env::remove_var("BAKU_RUNTIME_DIR"),
-        }
     }
-    assert_eq!(from_env, PathBuf::from("/tmp/example-rt"));
-    assert_eq!(from_home, home.join(".baku"));
 }
 
 #[test]

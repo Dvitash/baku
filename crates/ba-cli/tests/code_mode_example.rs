@@ -332,6 +332,9 @@ fn run_example(script: &str, shell: bool, label: &str) -> Option<Value> {
         .env("PATH", &path)
         .env("BA", ba)
         .env("BAKU_SESSION", &session)
+        .env("HOME", &runtime)
+        .env("BAKU_CONFIG", runtime.join("config.json"))
+        .env("BAKU_GPU", "0")
         .env("BAKU_RUNTIME_DIR", &runtime);
     // After env_clear: it drops what is set before it.
     forward_lib_env(&mut command);
@@ -340,6 +343,9 @@ fn run_example(script: &str, shell: bool, label: &str) -> Option<Value> {
     stop.args(["daemon", "stop", "--session", &session])
         .env_clear()
         .env("PATH", &path)
+        .env("HOME", &runtime)
+        .env("BAKU_CONFIG", runtime.join("config.json"))
+        .env("BAKU_GPU", "0")
         .env("BAKU_RUNTIME_DIR", &runtime);
     // After env_clear: it drops what is set before it.
     forward_lib_env(&mut stop);

@@ -24,7 +24,7 @@ pub use framing::{
 };
 pub use messages::{
     JobStatus, KEEPALIVE_INTERVAL, PROTOCOL_VERSION, ProgressEvent, Request, Response,
-    SILENCE_LIMIT, keepalive,
+    SILENCE_LIMIT, keepalive, silence_limit,
 };
 pub use shm::{
     MeshBuffers, ShmError, mesh_shm_path, read_mesh_shm, remove_mesh_shm, scratch_dir,

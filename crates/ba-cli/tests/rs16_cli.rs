@@ -7,6 +7,9 @@
 //! The CLI never passes --init-gpu, so even a real auto-started daemon would
 //! initialise Blender without a GPU backend.
 
+#[path = "fixtures/silence.rs"]
+mod silence;
+
 use ba_protocol::{CommandError, ErrorCode, Request, Response, read_frame, write_frame};
 use serde_json::{Value, json};
 use std::io::Write;
@@ -1283,7 +1286,8 @@ fn stub_runner_owned_by(runtime: &Path, owner: u32) -> impl Fn(&[&str]) -> Outpu
     let stub = compile_recovery_stub(runtime);
     let runtime = runtime.to_path_buf();
     move |args: &[&str]| {
-        Command::new(env!("CARGO_BIN_EXE_ba"))
+        let mut command = Command::new(env!("CARGO_BIN_EXE_ba"));
+        command
             .args(args)
             .env_clear()
             .env("PATH", "/usr/bin:/bin")
@@ -1293,9 +1297,11 @@ fn stub_runner_owned_by(runtime: &Path, owner: u32) -> impl Fn(&[&str]) -> Outpu
             // gone (killed before its guard could run), whatever thread of it is left.
             .env("BA_TEST_OWNER_PID", owner.to_string())
             .env("BAKU_IDLE_SHUTDOWN_SECS", "60")
-            .stdin(Stdio::null())
-            .output()
-            .expect("run ba")
+            .stdin(Stdio::null());
+        if args.starts_with(&["daemon", "stop"]) {
+            silence::shorten(&mut command);
+        }
+        command.output().expect("run ba")
     }
 }
 
@@ -1582,19 +1588,20 @@ fn a_silent_daemon_is_reported_and_a_mutating_command_not_retried() {
     let listener = UnixListener::bind(&socket).expect("bind");
     // A daemon that takes a request and then says nothing, not even a keepalive.
     let silent = std::thread::spawn(move || listener.incoming().take(1).collect::<Vec<_>>());
-    let save = Command::new(env!("CARGO_BIN_EXE_ba"))
+    let mut command = Command::new(env!("CARGO_BIN_EXE_ba"));
+    command
         .args(["--socket", socket.to_str().unwrap(), "snapshot.save"])
         .env_clear()
         .env("PATH", "/usr/bin:/bin")
-        .env("BAKU_RUNTIME_DIR", runtime.path())
-        .output()
-        .expect("run ba");
+        .env("BAKU_RUNTIME_DIR", runtime.path());
+    silence::shorten(&mut command);
+    let save = command.output().expect("run ba");
     assert_eq!(error_code(&save), "CONNECTION_ERROR");
     let error = &stderr_json(&save)["error"];
     assert_eq!(error["retryable"], false, "{error}");
     assert_eq!(
         error["details"]["silent_ms"],
-        ba_protocol::SILENCE_LIMIT.as_millis() as u64,
+        silence::LIMIT.as_millis() as u64,
         "{error}"
     );
     assert_eq!(error["details"]["command"], "snapshot.save", "{error}");
@@ -1670,7 +1677,6 @@ fn daemon_stop_reports_stopped_only_once_the_process_is_gone() {
     raw_call(runtime.path(), &session, "test.ignore_shutdown");
     let started = Instant::now();
     let stop = ok_json(&run(&["daemon", "stop", "--session", &session]));
-    // daemon stop waits up to 15 s for the exit.
     assert!(
         started.elapsed() < Duration::from_secs(30),
         "the wait is bounded"

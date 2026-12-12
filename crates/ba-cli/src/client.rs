@@ -2,7 +2,7 @@
 
 use crate::error::CliError;
 use ba_protocol::transport::{self, Stream};
-use ba_protocol::{Request, Response, SILENCE_LIMIT, write_frame};
+use ba_protocol::{Request, Response, silence_limit, write_frame};
 use serde_json::Value;
 use std::io;
 use std::path::Path;
@@ -34,7 +34,7 @@ impl Client {
     /// Like call, but tells apart a request that never reached the daemon from one whose
     /// connection dropped, or whose daemon went silent, before any reply.
     pub fn exchange(&mut self, request: &Request) -> Result<Response, CallError> {
-        self.exchange_within(request, SILENCE_LIMIT)
+        self.exchange_within(request, silence_limit())
     }
 
     /// [`Self::exchange`], taking the daemon for stopped after `silence` without a frame.
@@ -111,7 +111,7 @@ pub enum CallError {
     /// The request was written but the connection was reset or closed before any
     /// reply: the daemon may or may not have run it.
     NoReply(CliError),
-    /// The daemon sent nothing for [`SILENCE_LIMIT`], not even a keepalive: it stopped (hung,
+    /// The daemon sent nothing for [`silence_limit`], not even a keepalive: it stopped (hung,
     /// killed, or the socket is half-dead). The command may or may not have run.
     Silent(CliError),
     /// Anything else (malformed replies).

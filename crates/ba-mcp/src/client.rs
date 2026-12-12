@@ -7,7 +7,7 @@
 
 use ba_protocol::error::ErrorBody;
 use ba_protocol::transport::{self, Stream};
-use ba_protocol::{BaConfig, ErrorCode, Request, Response, SILENCE_LIMIT, write_frame};
+use ba_protocol::{BaConfig, ErrorCode, Request, Response, silence_limit, write_frame};
 use ba_supervisor::SessionManager;
 use serde_json::{Value, json};
 use std::fmt;
@@ -126,13 +126,14 @@ impl BlenderClient {
         token: Option<String>,
     ) -> Result<Self, ClientError> {
         // A working daemon sends keepalives: only silence this long means it stopped.
-        stream.set_read_timeout(Some(SILENCE_LIMIT)).map_err(|e| {
+        let silence = silence_limit();
+        stream.set_read_timeout(Some(silence)).map_err(|e| {
             ClientError::new(
                 CODE_CONNECTION_ERROR,
                 format!("cannot set read timeout: {e}"),
             )
         })?;
-        stream.set_write_timeout(Some(SILENCE_LIMIT)).map_err(|e| {
+        stream.set_write_timeout(Some(silence)).map_err(|e| {
             ClientError::new(
                 CODE_CONNECTION_ERROR,
                 format!("cannot set write timeout: {e}"),
@@ -215,10 +216,10 @@ fn io_error_to_client(error: io::Error) -> ClientError {
     ) {
         ClientError::connection(format!(
             "the daemon stopped responding: nothing for {} s, not even a keepalive",
-            SILENCE_LIMIT.as_secs()
+            silence_limit().as_secs()
         ))
         .with_hint("It is hung or gone; the command may or may not have run. The next call replaces the daemon; check the scene before repeating a change.")
-        .with_details(json!({"silent_ms": SILENCE_LIMIT.as_millis() as u64}))
+        .with_details(json!({"silent_ms": silence_limit().as_millis() as u64}))
     } else {
         ClientError::connection(format!("lost connection to daemon: {error}"))
     }

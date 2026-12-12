@@ -5,6 +5,9 @@
 //! command on the session name runs on a fresh daemon; and a request on another wire protocol
 //! is refused unrun.
 
+#[path = "fixtures/silence.rs"]
+mod silence;
+
 use serde_json::{Value, json};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -34,6 +37,7 @@ impl Runtime {
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
+        silence::shorten(&mut command);
         command
     }
 
@@ -128,7 +132,7 @@ const FOREVER: &str = "while (true) {}\n";
 
 /// A program that runs two seconds past the client's silence limit, then returns 'done'.
 fn past_the_silence_limit() -> String {
-    let ms = ba_protocol::SILENCE_LIMIT.as_millis() + 2000;
+    let ms = silence::LIMIT.as_millis() + 2000;
     format!("const t = Date.now() + {ms};\nwhile (Date.now() < t) {{}}\nreturn 'done';\n")
 }
 

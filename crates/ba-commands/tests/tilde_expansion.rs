@@ -222,10 +222,10 @@ fn assert_expanded(text: &str, expected: &str) {
 
 #[test]
 fn dispatch_expands_home_for_every_path_parameter() {
-    let probe = Probe::new();
     let specs = SpecRegistry::load_all();
     let handlers = HandlerRegistry::new();
     shared_engine(move |engine| {
+        let probe = Probe::new();
         engine.file_reset(8, 8, 1, 24).expect("file_reset");
         let mut state = SessionState::new("ba-tilde-probe");
         let mut cfg = BaConfig::default();
@@ -514,10 +514,10 @@ fn dispatch_expands_home_for_every_path_parameter() {
 /// With no .blend open or saved there is nothing to resolve against, and the error says so.
 #[test]
 fn dispatch_resolves_blender_relative_paths_against_the_saved_file() {
-    let probe = Probe::new();
     let specs = SpecRegistry::load_all();
     let handlers = HandlerRegistry::new();
     shared_engine(move |engine| {
+        let probe = Probe::new();
         engine.file_reset(8, 8, 1, 24).expect("file_reset");
         let mut state = SessionState::new("ba-tilde-relative");
         let mut cfg = BaConfig::default();

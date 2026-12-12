@@ -40,7 +40,11 @@ fn manager(root: &Path) -> SessionManager {
     };
     config.apply_env_overrides().unwrap();
     let mut manager = SessionManager::new(Some(root.join("rt")), config);
-    manager.set_daemon_launcher(DaemonLauncher::new(env!("CARGO_BIN_EXE_ba-daemon")));
+    // Fake only the session GPU probe. Letting Cycles enumerate the real compute
+    // backends here can open a GPU or append an unrelated fallback reason on CPU-only hosts.
+    manager.set_daemon_launcher(
+        DaemonLauncher::new(env!("CARGO_BIN_EXE_ba-daemon")).env("BAKU_CYCLES_DEVICE", "CPU"),
+    );
     manager
 }
 

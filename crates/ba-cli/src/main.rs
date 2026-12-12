@@ -216,7 +216,7 @@ fn run_command(globals: &Globals, command: &str, tokens: &[String]) -> i32 {
                     "session": resolved.session_id,
                     "pid": resolved.pid,
                     "command": command,
-                    "silent_ms": ba_protocol::SILENCE_LIMIT.as_millis() as u64,
+                    "silent_ms": ba_protocol::silence_limit().as_millis() as u64,
                 }))
                 .with_retryable(false);
             out::print_error(&error, globals.pretty);
