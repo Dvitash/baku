@@ -121,12 +121,13 @@ pub fn specs() -> Vec<CommandSpec> {
                         "type": "object",
                         "description": "Which daemon build and shim are running.",
                         "properties": {
+                            "version": {"type": "string", "description": "The daemon build's version: BAKU_VERSION at build time when set (a CI build), else the release's."},
                             "commit": {"type": "string", "description": "Git commit of the daemon build, with a '-dirty' suffix when it was built from uncommitted changes."},
                             "date": {"type": "string"},
                             "lib": {"type": "string", "description": "Path of the loaded libbaku."},
                             "lib_patch": {"type": ["string", "null"], "description": "First 12 hex digits of the sha256 of the shim patch; null when the lib dir has no .ba-lib-patch record."}
                         },
-                        "required": ["commit", "date", "lib", "lib_patch"]
+                        "required": ["version", "commit", "date", "lib", "lib_patch"]
                     },
                     "digest": {
                         "type": "object",

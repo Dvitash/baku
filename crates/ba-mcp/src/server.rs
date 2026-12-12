@@ -20,7 +20,7 @@ use std::collections::HashMap;
 use std::io::{self, BufRead, Write};
 
 pub const SERVER_NAME: &str = "baku";
-pub const SERVER_VERSION: &str = env!("CARGO_PKG_VERSION");
+pub const SERVER_VERSION: &str = env!("BA_BUILD_VERSION");
 
 /// Latest initialize-handshake revision (2025-11-25). Newer stateless MCP
 /// revisions are out of scope for this package; older handshake revisions are

@@ -273,7 +273,7 @@ fn version_names_the_build_commit_and_date() {
     let text = stdout_text(&output);
     let inner = text
         .trim()
-        .strip_prefix(&format!("ba {} (", env!("CARGO_PKG_VERSION")))
+        .strip_prefix(&format!("ba {} (", env!("BA_BUILD_VERSION")))
         .and_then(|rest| rest.strip_suffix(')'))
         .unwrap_or_else(|| panic!("unexpected version line: {text}"));
     let (commit, date) = inner.split_once(' ').expect("commit and date");

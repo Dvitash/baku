@@ -632,8 +632,10 @@ fn client_scenario(socket: &Path, config_path: &Path) {
         info["registered_commands"].as_u64().unwrap() >= 10,
         "session handlers + config/job handlers must be registered"
     );
-    // The daemon reports the commit it was built from and the loaded lib's patch record.
+    // The daemon reports its version and the commit it was built from, and the loaded lib's patch
+    // record.
     let build = &info["build"];
+    assert_eq!(build["version"], env!("BA_BUILD_VERSION"), "{build}");
     let commit = build["commit"].as_str().unwrap();
     assert!(
         commit.trim_end_matches("-dirty").len() >= 7

@@ -36,7 +36,7 @@ fn usage() {
            --max-jobs N             Finished jobs kept for job.list (default 256)\n\
            --log-level LEVEL        trace|debug|info|warn|error\n\
            -h, --help               Show this help\n",
-        env!("CARGO_PKG_VERSION")
+        env!("BA_BUILD_VERSION")
     );
 }
 

@@ -16,9 +16,10 @@ use std::collections::BTreeMap;
 
 pub use state::SessionState;
 
-/// The daemon binary's build identity (git commit, build date), set once at startup;
+/// The daemon binary's build identity (version, git commit, build date), set once at startup;
 /// session.info reports it ("unknown" when unset, e.g. in-process tests).
-pub static BUILD: std::sync::OnceLock<(&'static str, &'static str)> = std::sync::OnceLock::new();
+pub static BUILD: std::sync::OnceLock<(&'static str, &'static str, &'static str)> =
+    std::sync::OnceLock::new();
 
 pub struct CommandContext<'a> {
     pub engine: &'a BlenderEngine,
