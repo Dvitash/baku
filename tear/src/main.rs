@@ -15,6 +15,7 @@
 #![allow(dead_code, unused_imports)]
 
 mod authoring;
+mod export;
 mod frontdoors;
 mod harness;
 mod jobs;
@@ -28,6 +29,7 @@ fn tests() -> Vec<Box<dyn tear_host::ErasedTest>> {
     let mut tests: Vec<Box<dyn tear_host::ErasedTest>> = Vec::new();
     // Each test module adds itself here: tests.extend(<module>::tests());
     tests.extend(authoring::tests());
+    tests.extend(export::tests());
     tests.extend(frontdoors::tests());
     tests.extend(lifecycle::tests());
     tests.extend(render::tests());
