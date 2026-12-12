@@ -33,4 +33,6 @@ psychoscript-std = { version = "=0.6.1", default-features = false, features = ["
 script = ["dep:psychoscript", "dep:psychoscript-std"]
 
 [dev-dependencies]
+ba-fluid = { path = "../ba-fluid" }
+flate2 = "1"
 ba-mcp = { path = "../ba-mcp" }

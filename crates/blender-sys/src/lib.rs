@@ -430,8 +430,12 @@ impl BlenderEngine {
             }
             EngineLife::Fresh => {}
         }
+        ba_fluid::register();
         let c_prog = cstr(&program_path.as_ref().to_string_lossy())?;
-        check(unsafe { ba_init(c_prog.as_ptr(), if init_gpu { 1 } else { 0 }) })?;
+        if let Err(err) = check(unsafe { ba_init(c_prog.as_ptr(), if init_gpu { 1 } else { 0 }) }) {
+            ba_fluid::unregister();
+            return Err(err);
+        }
         *life = EngineLife::Live;
         // Asked for the GPU, a machine without a usable backend (no Vulkan driver or device) still
         // comes up, GPU-free.
@@ -1100,6 +1104,7 @@ impl Drop for BlenderEngine {
     fn drop(&mut self) {
         let mut life = engine_life();
         unsafe { ba_shutdown() };
+        ba_fluid::unregister();
         *life = EngineLife::ShutDown;
     }
 }
