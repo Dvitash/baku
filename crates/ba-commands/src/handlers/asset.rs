@@ -7,7 +7,7 @@
 //! mapped to that exporter's own option names here (exporter_options).
 //!
 //! Parameter contract assumed for the RS-05 specs:
-//!   asset.export: {path: string (required), format: enum(auto|...), objects: [string],
+//!   asset.export: {path: string (required), format: enum(GLB|GLTF|...), objects: [string],
 //!                  selected_only: bool, apply_modifiers: bool, export_animations: bool,
 //!                  frame_start/frame_end: int}
 
@@ -19,7 +19,8 @@ use serde_json::{Map, Value, json};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
-const FORMATS: &str = "glb, gltf, usd, usdz, abc, obj, stl, fbx";
+/// The extensions asset.export writes; each sets its format.
+const EXTENSIONS: &str = ".glb, .gltf, .usd, .usda, .usdc, .usdz, .abc, .obj, .stl, .fbx";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum AssetFormat {
@@ -47,18 +48,57 @@ impl AssetFormat {
         }
     }
 
-    fn from_token(token: &str) -> Option<Self> {
-        match token.trim().to_ascii_lowercase().as_str() {
-            "glb" => Some(Self::Glb),
-            "gltf" => Some(Self::Gltf),
-            "usd" | "usda" | "usdc" => Some(Self::Usd),
-            "usdz" => Some(Self::Usdz),
-            "abc" | "alembic" => Some(Self::Abc),
-            "obj" | "wavefront" => Some(Self::Obj),
-            "stl" => Some(Self::Stl),
-            "fbx" => Some(Self::Fbx),
-            _ => None,
+    /// The spec's format name (format's enum); USD covers .usdz too.
+    fn spec_name(self) -> &'static str {
+        match self {
+            Self::Glb => "GLB",
+            Self::Gltf => "GLTF",
+            Self::Usd | Self::Usdz => "USD",
+            Self::Abc => "ALEMBIC",
+            Self::Obj => "OBJ",
+            Self::Stl => "STL",
+            Self::Fbx => "FBX",
         }
+    }
+
+    /// What the format writes, for an error.
+    fn what(self) -> &'static str {
+        match self {
+            Self::Glb => "binary glTF",
+            Self::Gltf => "separate files (.gltf + .bin)",
+            Self::Usd | Self::Usdz => "USD",
+            Self::Abc => "Alembic",
+            Self::Obj => "OBJ",
+            Self::Stl => "STL",
+            Self::Fbx => "FBX",
+        }
+    }
+
+    /// The path endings the format writes, for an error.
+    fn extensions(self) -> &'static str {
+        match self {
+            Self::Glb => ".glb",
+            Self::Gltf => ".gltf",
+            Self::Usd | Self::Usdz => ".usd, .usda, .usdc or .usdz",
+            Self::Abc => ".abc",
+            Self::Obj => ".obj",
+            Self::Stl => ".stl",
+            Self::Fbx => ".fbx",
+        }
+    }
+
+    fn from_spec_name(name: &str) -> Option<Self> {
+        [
+            Self::Glb,
+            Self::Gltf,
+            Self::Usd,
+            Self::Abc,
+            Self::Obj,
+            Self::Stl,
+            Self::Fbx,
+        ]
+        .into_iter()
+        .find(|format| format.spec_name().eq_ignore_ascii_case(name.trim()))
     }
 
     fn from_path(path: &Path) -> Option<Self> {
@@ -301,28 +341,59 @@ fn string_list(params: &Value, keys: &[&str]) -> Result<Vec<String>, CommandErro
     Ok(out)
 }
 
+/// The format the path's extension sets. An explicit format must be that one: a .glb path with
+/// format GLTF would otherwise write .gltf + .bin beside it.
 fn resolve_format(params: &Value, path: &Path) -> Result<AssetFormat, CommandError> {
-    let requested = opt_string(params, "format")?.unwrap_or_else(|| "auto".to_string());
-    if requested.eq_ignore_ascii_case("auto") {
-        return AssetFormat::from_path(path).ok_or_else(|| {
+    let from_path = AssetFormat::from_path(path);
+    let Some(requested) = opt_string(params, "format")? else {
+        return from_path.ok_or_else(|| {
             invalid(
                 format!(
-                    "Cannot determine asset format from '{}'",
+                    "Cannot tell the export format from '{}': the path must end in one of {EXTENSIONS}",
                     path.display()
                 ),
-                format!(
-                    "Supported formats: {}. Use a matching extension or pass format explicitly, e.g. \"obj\".",
-                    FORMATS
-                ),
+                "Use one of those extensions; the format follows from it.",
             )
         });
-    }
-    AssetFormat::from_token(&requested).ok_or_else(|| {
+    };
+    let requested = AssetFormat::from_spec_name(&requested).ok_or_else(|| {
         invalid(
-            format!("Unsupported asset format '{}'", requested),
-            format!("Supported formats: {}.", FORMATS),
+            format!("Unsupported asset format '{requested}'"),
+            "Omit format: the path's extension sets it.",
         )
-    })
+    })?;
+    match from_path {
+        Some(format) if format.spec_name() == requested.spec_name() => Ok(format),
+        Some(format) => {
+            let ext = path
+                .extension()
+                .and_then(|ext| ext.to_str())
+                .unwrap_or_default()
+                .to_ascii_lowercase();
+            Err(invalid(
+                format!(
+                    "path ends in .{ext}; use format: '{}' for {} or a {} path for {}",
+                    format.spec_name(),
+                    format.what(),
+                    requested.extensions(),
+                    requested.what()
+                ),
+                "Omit format: the path's extension sets it.",
+            ))
+        }
+        None => Err(invalid(
+            format!(
+                "path '{}' does not end in {}, which format '{}' writes",
+                path.display(),
+                requested.extensions(),
+                requested.spec_name()
+            ),
+            format!(
+                "Use a {} path, or omit format and let the extension set it.",
+                requested.extensions()
+            ),
+        )),
+    }
 }
 
 fn scene_object_names(engine: &blender_sys::BlenderEngine) -> Vec<String> {
@@ -524,6 +595,65 @@ mod tests {
 
     fn options(request: &ExportRequest) -> Value {
         Value::Object(exporter_options(request, (1, 250), 7).unwrap())
+    }
+
+    fn format_of(path: &str, format: Option<&str>) -> Result<AssetFormat, CommandError> {
+        let params = match format {
+            Some(format) => json!({"path": path, "format": format}),
+            None => json!({"path": path}),
+        };
+        resolve_format(&params, Path::new(path))
+    }
+
+    #[test]
+    fn the_extension_sets_the_format_and_an_explicit_one_must_match_it() {
+        for (path, format) in [
+            ("/t/a.glb", AssetFormat::Glb),
+            ("/t/a.GLTF", AssetFormat::Gltf),
+            ("/t/a.usda", AssetFormat::Usd),
+            ("/t/a.usdz", AssetFormat::Usdz),
+            ("/t/a.abc", AssetFormat::Abc),
+            ("/t/a.obj", AssetFormat::Obj),
+            ("/t/a.stl", AssetFormat::Stl),
+            ("/t/a.fbx", AssetFormat::Fbx),
+        ] {
+            assert_eq!(format_of(path, None).unwrap(), format, "{path}");
+            assert_eq!(
+                format_of(path, Some(format.spec_name())).unwrap(),
+                format,
+                "{path}"
+            );
+        }
+        let message = |path, format| format_of(path, Some(format)).unwrap_err().message;
+        assert_eq!(
+            message("/t/a.glb", "GLTF"),
+            "path ends in .glb; use format: 'GLB' for binary glTF or a .gltf path for separate files (.gltf + .bin)"
+        );
+        assert_eq!(
+            message("/t/a.gltf", "GLB"),
+            "path ends in .gltf; use format: 'GLTF' for separate files (.gltf + .bin) or a .glb path for binary glTF"
+        );
+        assert_eq!(
+            message("/t/a.obj", "FBX"),
+            "path ends in .obj; use format: 'OBJ' for OBJ or a .fbx path for FBX"
+        );
+        assert_eq!(
+            message("/t/a.glb", "USD"),
+            "path ends in .glb; use format: 'GLB' for binary glTF or a .usd, .usda, .usdc or .usdz path for USD"
+        );
+        assert_eq!(
+            message("/t/a.txt", "GLB"),
+            "path '/t/a.txt' does not end in .glb, which format 'GLB' writes"
+        );
+        let err = format_of("/t/a.txt", None).unwrap_err();
+        assert_eq!(err.code, ErrorCode::ValidationError);
+        assert!(
+            err.message.ends_with(
+                "the path must end in one of .glb, .gltf, .usd, .usda, .usdc, .usdz, .abc, .obj, .stl, .fbx"
+            ),
+            "{err:?}"
+        );
+        assert!(format_of("/t/noext", None).is_err());
     }
 
     #[test]

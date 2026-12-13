@@ -285,11 +285,12 @@ fn rs05_asset_export_formats_match_contract() {
         .and_then(|v| v.as_array())
         .expect("format enum");
     let listed: Vec<&str> = listed.iter().filter_map(|v| v.as_str()).collect();
-    for f in ["AUTO", "GLTF", "USD", "ALEMBIC", "OBJ", "STL", "FBX"] {
+    for f in ["GLB", "GLTF", "USD", "ALEMBIC", "OBJ", "STL", "FBX"] {
         assert!(listed.contains(&f), "asset.export: missing format {f}");
     }
     assert!(!listed.contains(&"BLEND"), "asset.export writes no .blend");
-    assert_eq!(format.get("default"), Some(&serde_json::json!("AUTO")));
+    // Omitted, the path's extension sets the format: no default to disagree with it.
+    assert_eq!(format.get("default"), None);
     assert!(param_property(export, "path").get("minLength").is_some());
     assert_eq!(
         param_property(export, "apply_modifiers").get("type"),
