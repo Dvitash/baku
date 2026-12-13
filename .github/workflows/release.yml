@@ -678,7 +678,8 @@ jobs:
           $name = "baku-$env:RELEASE_VERSION-windows-x64"
           $check = Join-Path $env:RUNNER_TEMP check
           Expand-Archive -LiteralPath "C:\dist\$name.zip" -DestinationPath $check
-          $bin = Join-Path $check "$name\bin"
+          # The zip holds the install's tree at its root, as install.ps1 unpacks it.
+          $bin = Join-Path $check bin
           if ($env:SIGNED -eq 'true') {
             $files = foreach ($file in 'ba.exe', 'ba-daemon.exe', 'baku.dll') { Get-Item (Join-Path $bin $file) }
             foreach ($file in $files) {
