@@ -26,10 +26,10 @@ use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
-use std::io::{Cursor, Write};
+use std::io::{BufReader, Cursor, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 const PNG_B64: &str =
@@ -432,19 +432,41 @@ fn check_modern_catalog(
 }
 
 /// The stdout of the stdio transport: the writer moves into the pool, the test keeps a
-/// handle to everything it wrote.
+/// handle to everything it wrote and can wait for lines to arrive.
 #[derive(Clone, Default)]
-struct SharedWriter(Arc<Mutex<Vec<u8>>>);
+struct SharedWriter(Arc<(Mutex<Vec<u8>>, Condvar)>);
+
+/// How long a reply may take before the test calls it lost: failure detection, not a timing
+/// check.
+const REPLY_DEADLINE: Duration = Duration::from_secs(120);
 
 impl SharedWriter {
     fn text(&self) -> String {
-        String::from_utf8(self.0.lock().unwrap().clone()).expect("stdout is UTF-8")
+        String::from_utf8(self.0.0.lock().unwrap().clone()).expect("stdout is UTF-8")
+    }
+
+    /// Block until `count` complete lines were written.
+    fn wait_lines(&self, count: usize) {
+        let (bytes, written) = &*self.0;
+        let deadline = Instant::now() + REPLY_DEADLINE;
+        let mut bytes = bytes.lock().unwrap();
+        while bytes.iter().filter(|b| **b == b'\n').count() < count {
+            let now = Instant::now();
+            assert!(
+                now < deadline,
+                "{count} replies expected, got: {}",
+                String::from_utf8_lossy(&bytes)
+            );
+            bytes = written.wait_timeout(bytes, deadline - now).unwrap().0;
+        }
     }
 }
 
 impl Write for SharedWriter {
     fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-        self.0.lock().unwrap().extend_from_slice(bytes);
+        let (buffer, written) = &*self.0;
+        buffer.lock().unwrap().extend_from_slice(bytes);
+        written.notify_all();
         Ok(bytes.len())
     }
 
@@ -462,11 +484,30 @@ fn roundtrip(server: &mut McpServer, messages: &[Value]) -> Vec<Value> {
         .collect()
 }
 
-/// Framing only: the real stdio transport over raw bytes, and the frames it read.
-fn serve_bytes(server: &mut McpServer, input: &[u8]) -> (Vec<Value>, usize) {
+/// The real stdio transport for a client that sends `input` and leaves only after it has read
+/// `replies` reply lines. Its stdin is a connection the client closes then, not a buffer that
+/// ends at once: closing stdin means the client left, and work still running gets only
+/// EOF_GRACE, so a reply that takes longer to build under load would be dropped.
+fn serve_client(server: &mut McpServer, input: &[u8], replies: usize) -> (SharedWriter, usize) {
+    let (mut client, stdin) = ba_protocol::transport::pair().expect("a connected pair");
     let output = SharedWriter::default();
-    let handled = ba_mcp::stdio::serve(server, Cursor::new(input.to_vec()), output.clone())
-        .expect("serve over memory never fails");
+    let (watch, input) = (output.clone(), input.to_vec());
+    let reader = std::thread::spawn(move || {
+        client.write_all(&input).expect("send the requests");
+        watch.wait_lines(replies);
+        // Dropping the client's end is its EOF, after every reply arrived.
+    });
+    let handled = ba_mcp::stdio::serve(server, BufReader::new(stdin), output.clone())
+        .expect("serve over a connected pair never fails");
+    reader
+        .join()
+        .expect("every reply arrived before the client left");
+    (output, handled)
+}
+
+/// Framing only: the real stdio transport over raw bytes, and the frames it read.
+fn serve_bytes(server: &mut McpServer, input: &[u8], replies: usize) -> (Vec<Value>, usize) {
+    let (output, handled) = serve_client(server, input, replies);
     let replies = output
         .text()
         .lines()
@@ -476,8 +517,9 @@ fn serve_bytes(server: &mut McpServer, input: &[u8]) -> (Vec<Value>, usize) {
     (replies, handled)
 }
 
+/// One frame, one reply.
 fn serve_text(server: &mut McpServer, input: &str) -> Vec<Value> {
-    serve_bytes(server, input.as_bytes()).0
+    serve_bytes(server, input.as_bytes(), 1).0
 }
 
 /// A tool result's structuredContent, checked against its text block: the same
@@ -2285,12 +2327,12 @@ fn reply_to(lines: &[String], id: i64) -> Value {
         .unwrap_or_else(|| panic!("no reply to {id}"))
 }
 
-/// Every line the real stdio transport writes for `messages`, verbatim.
+/// Every line the real stdio transport writes for `messages`, verbatim, to a client that reads
+/// the reply to each request before it leaves.
 fn serve_lines(server: &mut McpServer, messages: &[Value]) -> Vec<String> {
     let input: String = messages.iter().map(|m| format!("{m}\n")).collect();
-    let output = SharedWriter::default();
-    ba_mcp::stdio::serve(server, Cursor::new(input.into_bytes()), output.clone())
-        .expect("serve over memory never fails");
+    let requests = messages.iter().filter(|m| m.get("id").is_some()).count();
+    let (output, _) = serve_client(server, input.as_bytes(), requests);
     output
         .text()
         .lines()
@@ -2754,14 +2796,14 @@ fn framing_skips_blank_lines_and_counts_messages() {
     let fake = FakeClient::ok(json!({}));
     let mut mcp = server(fake, vec![test_spec("session.ping", false, false)]);
     let input = "\n\n{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}\n\n";
-    let (responses, handled) = serve_bytes(&mut mcp, input.as_bytes());
+    let (responses, handled) = serve_bytes(&mut mcp, input.as_bytes(), 1);
     assert_eq!(
         responses,
         vec![json!({"jsonrpc": "2.0", "id": 1, "result": {}})]
     );
     assert_eq!(handled, 1, "blank frames are not messages");
 
-    let (invalid, handled) = serve_bytes(&mut mcp, b"\xff\n");
+    let (invalid, handled) = serve_bytes(&mut mcp, b"\xff\n", 1);
     assert_eq!(handled, 1);
     assert_eq!(invalid[0]["error"]["code"], -32700);
     assert_eq!(invalid[0]["id"], Value::Null);
