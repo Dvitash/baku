@@ -71,8 +71,8 @@ pub fn specs() -> Vec<CommandSpec> {
                     "type": "integer",
                     "minimum": 1,
                     "maximum": 4294967295u64,
-                    "default": 10000000,
-                    "description": "Longest array (and typed array) the program may make; an ArrayBuffer holds at most 8 times as many bytes. Longer throws a RangeError."
+                    "default": 67108864,
+                    "description": "Longest array (and typed array) the program may make; the default fits a 4K RGBA image's pixels. An ArrayBuffer holds at most 8 times as many bytes. Longer throws a RangeError."
                 },
                 "max_output_bytes": {
                     "type": "integer",

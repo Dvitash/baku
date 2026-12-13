@@ -619,13 +619,13 @@ fn max_strings_and_max_array_length_raise_their_caps() {
         );
         assert_eq!(out["result"], json!(4500000), "{out}");
 
-        let typed = "return new Float64Array(16000000).length;";
+        let typed = "return new Float64Array(70000000).length;";
         assert!(s.call("script.run", json!({"code": typed})).is_err());
         let out = s.ok(
             "script.run",
-            json!({"code": typed, "max_array_length": 20000000}),
+            json!({"code": typed, "max_array_length": 80000000, "max_heap_mb": 2048}),
         );
-        assert_eq!(out["result"], json!(16000000), "{out}");
+        assert_eq!(out["result"], json!(70000000), "{out}");
     });
 }
 
@@ -717,5 +717,62 @@ fn a_result_over_4_mib_comes_back_whole_in_its_file() {
             "{err:?}"
         );
         assert!(err.message.contains("raise max_result_mb."), "{err:?}");
+    });
+}
+
+/// At the default settings a 2K RGBA image's pixels (2048 x 2048 x 4 = 16,777,216 floats) are one
+/// Float32Array: allocated, filled, written with foreach_set and read back with foreach_get.
+#[test]
+fn a_2k_rgba_float32_array_writes_an_image_at_the_defaults() {
+    shared_engine(|eng| {
+        let mut s = Session::new(eng);
+        let code = "const n = 2048;\n\
+            const image = D.images.new('Rgba2k', n, n, {alpha: true, float_buffer: true});\n\
+            const px = new Float32Array(n * n * 4);\n\
+            for (let i = 0; i < px.length; i += 4) { px[i] = (i % 1024) / 1024; px[i + 1] = 0.5; px[i + 2] = 0.25; px[i + 3] = 1; }\n\
+            image.pixels.foreach_set(px);\n\
+            const back = new Float32Array(image.pixels.length);\n\
+            image.pixels.foreach_get(back);\n\
+            let same = back.length === px.length;\n\
+            for (let i = 0; same && i < px.length; i += 4099) same = back[i] === px[i];\n\
+            D.images.remove(image);\n\
+            return [px.length, same, back[1], back[px.length - 1]];";
+        let out = s.ok("script.run", json!({"code": code}));
+        assert_eq!(out["result"], json!([16777216, true, 0.5, 1]), "{out}");
+    });
+}
+
+/// A 4K RGBA buffer (4096 x 4096 x 4 = 67,108,864 elements) fits the default array length: a
+/// Uint8Array of it (64 MiB), and a Float32Array (256 MiB) written to a 4K image, both under the
+/// default 1024 MiB heap, which still stops a fourth.
+#[test]
+fn a_4k_rgba_buffer_fits_the_default_array_length() {
+    shared_engine(|eng| {
+        let mut s = Session::new(eng);
+        let bytes = "const px = new Uint8Array(4096 * 4096 * 4); px.fill(255); return [px.length, px[px.length - 1]];";
+        let out = s.ok("script.run", json!({"code": bytes}));
+        assert_eq!(out["result"], json!([67108864, 255]), "{out}");
+        let floats = "const n = 4096;\n\
+            const image = D.images.new('Rgba4k', n, n, {alpha: true, float_buffer: true});\n\
+            const px = new Float32Array(n * n * 4);\n\
+            px.fill(0.5);\n\
+            image.pixels.foreach_set(px);\n\
+            const back = new Float32Array(px.length);\n\
+            image.pixels.foreach_get(back);\n\
+            D.images.remove(image);\n\
+            return [back.length, back[0], back[back.length - 1]];";
+        let out = s.ok("script.run", json!({"code": floats}));
+        assert_eq!(out["result"], json!([67108864, 0.5, 0.5]), "{out}");
+        let over = "return new Uint8Array(4096 * 4096 * 4 + 1).length;";
+        let err = s.call("script.run", json!({"code": over})).unwrap_err();
+        assert!(err.message.contains("RangeError"), "{err:?}");
+        // max_heap_mb still bounds the memory: four 256 MiB buffers are past 1024 MiB.
+        let heavy = "const keep = []; for (let i = 0; i < 4; i++) keep.push(new Float32Array(4096 * 4096 * 4)); return keep.length;";
+        let err = s.call("script.run", json!({"code": heavy})).unwrap_err();
+        assert_eq!(
+            err.details.as_ref().unwrap()["kind"],
+            "MemoryLimitExceeded",
+            "{err:?}"
+        );
     });
 }
