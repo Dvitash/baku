@@ -275,7 +275,7 @@ impl Roots {
 
 /// `path` with its existing leading part canonicalised, so a path through a symlinked
 /// directory (/tmp -> /private/tmp) still matches a canonical base.
-fn resolved_prefix(path: &Path) -> PathBuf {
+pub(super) fn resolved_prefix(path: &Path) -> PathBuf {
     let mut rest: Vec<std::ffi::OsString> = Vec::new();
     let mut current = path;
     loop {

@@ -695,12 +695,15 @@ pub fn save_keeps_base(eng: &BlenderEngine, params: &Value) -> bool {
     if !copy && !same_file(&eng.file_path(), path) {
         return false;
     }
-    let autopack = eng
-        .rna_get_json("data.use_autopack")
+    !may_autopack(eng) && with_scope(|| Ok(save_side_effects())).ok().flatten() == Some(false)
+}
+
+/// A normal save can pack files into the live scene, including on a Save Copy.
+pub(crate) fn may_autopack(eng: &BlenderEngine) -> bool {
+    eng.rna_get_json("data.use_autopack")
         .ok()
-        .and_then(|raw| serde_json::from_str::<Value>(&raw).ok());
-    autopack == Some(Value::Bool(false))
-        && with_scope(|| Ok(save_side_effects())).ok().flatten() == Some(false)
+        .and_then(|raw| serde_json::from_str::<bool>(&raw).ok())
+        != Some(false)
 }
 
 /// The same saved file: a non-empty name in the same existing directory.

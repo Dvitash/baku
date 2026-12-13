@@ -1133,6 +1133,42 @@ fn modern_fixed_and_no_start_refuse_implicit_creation() {
     let _ = std::fs::remove_dir_all(root);
 }
 
+/// Legacy selection is connection state. Switching or reconnecting under
+/// another name must not change a single byte of the model's cached prefix.
+#[test]
+fn a_session_name_never_enters_the_mcp_prefix() {
+    let prefix = |name: &str| {
+        let mut server = raw_registry(FakeClient::ok(json!({})));
+        server.set_output_schema(false);
+        server.enable_session_use(name, Box::new(|_| Box::new(FakeClient::ok(json!({})))));
+        let init = roundtrip(&mut server, &[initialize_message("2025-11-25")]);
+        let listing = legacy_list(&mut server);
+        let call = |id, args| {
+            json!({"jsonrpc":"2.0","method":"tools/call","id":id,
+            "params":{"name":"ba_session_use","arguments":args}})
+        };
+        let replies = roundtrip(
+            &mut server,
+            &[
+                call(2, json!({})),
+                call(3, json!({"name":"alternate"})),
+                call(4, json!({})),
+            ],
+        );
+        assert_eq!(text_payload(&replies[0])["session"], name);
+        assert_eq!(text_payload(&replies[2])["session"], "alternate");
+        assert_eq!(legacy_list(&mut server), listing);
+        (
+            init[0]["result"]["instructions"].clone(),
+            serde_json::to_vec(&listing).unwrap(),
+        )
+    };
+    let (instructions, listing) = prefix("shot-a");
+    let (other, other_listing) = prefix("different-shot");
+    assert_eq!(instructions, other);
+    assert_eq!(listing, other_listing);
+}
+
 /// Legacy keeps connection selection and gains the read-only logical list.
 #[test]
 fn legacy_catalog_has_no_routing_keys() {
@@ -2482,6 +2518,35 @@ fn stateless_lines(tag: &str, reply: Value) -> Vec<String> {
     fake.finish();
     let _ = std::fs::remove_dir_all(root);
     lines
+}
+
+#[test]
+fn posted_review_skips_only_the_trials_on_both_mcp_routes() {
+    let dir = temp_dir("post-images");
+    let trial = dir.join("trial.jpg");
+    let selected = dir.join("take.png");
+    std::fs::write(&trial, [0xff, 0xd8, 0xff, 0xd9]).unwrap();
+    std::fs::write(&selected, png_bytes()).unwrap();
+    // The missing trial must not even be opened: that would add another warning.
+    let result = json!({
+        "previews":[dir.join("missing.png"),trial,selected],
+        "post":{"preview":{"trials_omitted":2}},
+        "warnings":["Two trials not attached"]
+    });
+    let spec = SpecRegistry::find_command("script.run").unwrap();
+    let mut legacy = server(FakeClient::ok(result.clone()), vec![spec]);
+    for lines in [
+        serve_lines(&mut legacy, &[legacy_script_call(), legacy_ping()]),
+        stateless_lines("post-images-modern", result.clone()),
+    ] {
+        let reply = reply_to(&lines, 1);
+        let payload = &reply["result"];
+        assert_eq!(payload["structuredContent"]["previews"], result["previews"]);
+        assert_eq!(payload["structuredContent"]["warnings"], result["warnings"]);
+        assert_eq!(payload["content"].as_array().unwrap().len(), 2);
+        assert_eq!(payload["content"][1]["data"], PNG_B64);
+    }
+    let _ = std::fs::remove_dir_all(dir);
 }
 
 /// L2/9: one script rendered 20 distinct 512² comparisons. Their images are bounded together,

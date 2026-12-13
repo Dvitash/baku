@@ -228,7 +228,7 @@ pub(crate) fn ensure_private_dir(path: &Path) -> io::Result<()> {
 
 /// A path as text to show and store: on Windows, without the `\\?\` prefix
 /// `canonicalize` adds, which is not a path users type or other tools accept.
-pub(crate) fn display_path(path: &Path) -> String {
+pub fn display_path(path: &Path) -> String {
     let text = path.display().to_string();
     #[cfg(windows)]
     {

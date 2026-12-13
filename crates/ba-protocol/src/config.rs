@@ -177,8 +177,8 @@ pub struct BaConfig {
     pub idle_shutdown_secs: u64,
     /// Daemon log filter (error, warn, info, debug, trace).
     pub log_level: String,
-    /// Bound in bytes for everything in the shader cache: NVIDIA's driver gets half, Blender's
-    /// least recently used SPIR-V entries are dropped to fit the rest (0 = no shader cache).
+    /// Startup budget in bytes: half GL/Vulkan, one eighth each OptiX and CUDA,
+    /// the rest Blender SPIR-V. Zero bypasses persistent caching.
     pub shader_cache_size: u64,
     /// Machine-wide GPU slots: at most this many processes using the same slot prefix render on
     /// the GPU at once; the others queue (0 = no admission).

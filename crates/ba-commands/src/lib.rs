@@ -168,8 +168,10 @@ impl HandlerRegistry {
         // script.run marks the session dirty itself when the program writes (prepare before the
         // first change, rna::end for the binding's writes, bulk.mesh_upload and bulk.vertex_groups):
         // a program that only reads leaves the flag as it found it.
-        let manages_dirty = cmd == "script.run";
-        if spec.writes_scene(&clean_params) && !manages_dirty {
+        // session.save owns its dirty flag too, including Save Copy with autopack.
+        // The separate renderer guard below decides whether to keep the base.
+        let script = cmd == "script.run";
+        if spec.writes_scene(&clean_params) && !script && cmd != "session.save" {
             state.dirty = true;
         }
         let simple_fit = cmd == "camera.fit"
@@ -209,7 +211,7 @@ impl HandlerRegistry {
         };
         let result = handlers::gpu::run_command(gpu, || handler(&mut ctx, &clean_params));
         if spec.writes_scene(&clean_params)
-            && (!manages_dirty || !result.as_ref().is_ok_and(|v| v.get("changed").is_none()))
+            && (!script || !result.as_ref().is_ok_and(|v| v.get("changed").is_none()))
         {
             ctx.state.producer_generation = ctx.state.producer_generation.wrapping_add(1);
         }
@@ -275,7 +277,7 @@ impl Default for HandlerRegistry {
 /// Every command parameter that names a filesystem path: the one list `~` expansion walks,
 /// so no handler expands a path of its own.
 ///
-/// `config.set` entries use a dot for its `values` map (its flat form uses the bare name).
+/// A dot descends one level (script.run's post.save). Post previews go through render.frame.
 /// `render.contact_sheet`'s `images` is a string, an array of strings or an array of
 /// `{path, frame}` rows; `script.run`'s `module_paths` and `config.set`'s
 /// `script_module_paths` are arrays of directories. All are expanded item by item.
@@ -296,11 +298,13 @@ pub const PATH_PARAMS: &[(&str, &str)] = &[
     ("render.contact_sheet", "images"),
     ("render.contact_sheet", "path"),
     ("render.frame", "path"),
+    ("render.frame", "reference"),
     ("render.sequence", "audio"),
     ("render.sequence", "encode_mp4"),
     ("render.sequence", "out_dir"),
     ("script.run", "module_paths"),
     ("script.run", "path"),
+    ("script.run", "post.save"),
     ("script.run", "root"),
     ("session.open", "path"),
     ("session.save", "path"),
@@ -411,10 +415,15 @@ pub fn expand_path_params(
     };
     // config holds machine-wide paths, not paths inside the open .blend: "//" stays as written.
     let blend = (cmd != "config.set").then_some(blend_file);
-    for (name, key) in PATH_PARAMS {
-        if *name == cmd
-            && let Some(value) = map.get_mut(*key)
-        {
+    for &(name, key) in PATH_PARAMS {
+        if name != cmd {
+            continue;
+        }
+        let value = match key.split_once('.') {
+            Some((outer, inner)) => map.get_mut(outer).and_then(|v| v.get_mut(inner)),
+            None => map.get_mut(key),
+        };
+        if let Some(value) = value {
             expand_value_in_place(value, blend)?;
         }
     }
