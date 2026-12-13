@@ -1,8 +1,9 @@
 //! The supervisors' per-session serialization lock.
 
+use ba_protocol::platform::OwnerOnly;
 use std::cell::RefCell;
 use std::io;
-use std::os::fd::AsRawFd;
+#[cfg(unix)]
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 use std::sync::{
@@ -86,7 +87,12 @@ impl Drop for Wait {
     }
 }
 
-/// An exclusive, advisory flock on a lock file. Dropping releases the lock.
+/// An exclusive, advisory lock on a lock file. Dropping releases the lock.
+///
+/// The lock is the standard library's, which is `flock(2)` (LOCK_EX) on Unix and `LockFileEx` on
+/// Windows, released by the system when the process exits however it exits. It is held for the
+/// duration of one start/stop/call setup, so a second supervisor of the same session waits instead
+/// of racing it.
 #[derive(Debug)]
 pub struct FileLock {
     file: std::fs::File,
@@ -126,44 +132,63 @@ impl FileLock {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)?;
         }
-        let file = std::fs::OpenOptions::new()
+        let mut options = std::fs::OpenOptions::new();
+        options
             .read(true)
             .write(true)
             .create(true)
             .truncate(false)
-            .mode(0o600)
-            .custom_flags(libc::O_NOFOLLOW)
-            .open(path)?;
-        let fd = file.as_raw_fd();
-        loop {
-            let rc = unsafe {
-                libc::flock(
-                    fd,
-                    libc::LOCK_EX | if nonblocking { libc::LOCK_NB } else { 0 },
-                )
-            };
-            if rc == 0 {
-                break;
+            .owner_only();
+        let file = open_no_follow(&mut options, path)?;
+        if nonblocking {
+            match file.try_lock() {
+                Ok(()) => {}
+                Err(std::fs::TryLockError::WouldBlock) => return Ok(None),
+                Err(std::fs::TryLockError::Error(error)) => return Err(error),
             }
-            let err = io::Error::last_os_error();
-            if err.raw_os_error() == Some(libc::EINTR) {
-                continue;
+        } else {
+            loop {
+                match file.lock() {
+                    Ok(()) => break,
+                    Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                    Err(error) => return Err(error),
+                }
             }
-            if nonblocking && err.kind() == io::ErrorKind::WouldBlock {
-                return Ok(None);
-            }
-            return Err(err);
         }
         Ok(Some(Self { file }))
     }
 }
 
+pub(crate) fn open_no_follow(
+    options: &mut std::fs::OpenOptions,
+    path: &Path,
+) -> io::Result<std::fs::File> {
+    #[cfg(unix)]
+    options.custom_flags(libc::O_NOFOLLOW);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT;
+        options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+    }
+    let file = options.open(path)?;
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
+        if file.metadata()?.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "refusing a reparse point",
+            ));
+        }
+    }
+    Ok(file)
+}
+
 impl Drop for FileLock {
     fn drop(&mut self) {
-        let fd = self.file.as_raw_fd();
-        unsafe {
-            libc::flock(fd, libc::LOCK_UN);
-        }
+        let _ = self.file.unlock();
     }
 }
 

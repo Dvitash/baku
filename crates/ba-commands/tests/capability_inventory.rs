@@ -1850,7 +1850,8 @@ fn inspect_snapshot_schema_and_cpu_render() {
             "session.info.file: {out}"
         );
         assert!(
-            text(&out["info"][4], "loaded library").contains("libbaku"),
+            std::path::Path::new(text(&out["info"][4], "loaded library"))
+                .ends_with(blender_sys::lib_file_name()),
             "{out}"
         );
 

@@ -84,10 +84,12 @@ fn library_paths_survive_a_rollback_and_a_restore(s: &mut Session<'_>, dir: &std
         lib.to_string_lossy()
     ));
     let saved = s.script(LIBRARY_STATE);
-    assert_eq!(
-        saved[0]["filepath"], "//../../../assets/crate.blend",
-        "{saved}"
+    // Blender keeps the // marker and uses native separators for the relative part.
+    let relative = format!(
+        "//{}",
+        "../../../assets/crate.blend".replace('/', std::path::MAIN_SEPARATOR_STR)
     );
+    assert_eq!(saved[0]["filepath"], relative, "{saved}");
     assert_eq!(saved[0]["missing"], false, "{saved}");
 
     // A failed run reopens the pre-run copy from the scratch dir.
@@ -111,11 +113,7 @@ fn library_paths_survive_a_rollback_and_a_restore(s: &mut Session<'_>, dir: &std
     let paths = s.script(
         "bpy.ops.file.make_paths_relative();\nreturn [...D.libraries].map((l) => l.filepath);",
     );
-    assert_eq!(
-        paths,
-        json!(["//../../../assets/crate.blend"]),
-        "make_paths_relative"
-    );
+    assert_eq!(paths, json!([relative]), "make_paths_relative");
 
     // An unsaved scene's absolute paths stay absolute through a rollback.
     s.ok("session.reset", json!({}));

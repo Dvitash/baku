@@ -2,7 +2,7 @@
 //! (every residency slot held by a pinned worker) must not be replayed from the request_key
 //! cache; the same key retried once a slot is free creates the scene.
 //!
-//! The worker is the real ba-daemon behind a wrapper that adds --residency (manage residency
+//! The worker is the real ba-daemon launched with --residency (manage residency
 //! without a GPU), so this needs no GPU: the first boot stops at the permit, the second one
 //! runs CPU-only.
 
@@ -10,7 +10,9 @@ use ba_mcp::{SessionClientOptions, logical_call};
 use ba_supervisor::SessionManager;
 use ba_supervisor::residency::Permit;
 use serde_json::json;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
+
+mod common;
 
 const SESSION: &str = "cap-retry";
 const KEY: &str = "capacity-then-retry";
@@ -19,11 +21,7 @@ struct Tmp(PathBuf);
 
 impl Tmp {
     fn new(tag: &str) -> Self {
-        // /tmp: socket paths must fit in 100 bytes (macOS's $TMPDIR alone is 53).
-        let dir = Path::new("/tmp").join(format!("ba-receipt-{tag}-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        Self(dir)
+        Self(common::root(&format!("receipt-{tag}")))
     }
 }
 
@@ -81,7 +79,8 @@ fn a_capacity_refusal_is_not_replayed_from_the_request_key() {
     let options = SessionClientOptions {
         session_id: SESSION.to_string(),
         runtime_dir: Some(root.clone()),
-        daemon_bin: Some(residency_wrapper(&tmp.0, &config)),
+        daemon_bin: Some(PathBuf::from(env!("CARGO_BIN_EXE_ba-daemon"))),
+        daemon_args: vec!["--residency".into()],
         respect_env: false,
         ..SessionClientOptions::default()
     };
@@ -118,25 +117,6 @@ fn a_capacity_refusal_is_not_replayed_from_the_request_key() {
             )
         });
     assert_eq!(created["session"], SESSION);
-}
-
-/// The real daemon, told to manage residency without a GPU. The flag is explicit, so a
-/// release build runs the same code path as a debug one.
-fn residency_wrapper(dir: &Path, config: &Path) -> PathBuf {
-    use std::os::unix::fs::PermissionsExt;
-    let path = dir.join("ba-daemon-residency.sh");
-    let daemon = env!("CARGO_BIN_EXE_ba-daemon");
-    std::fs::write(
-        &path,
-        format!(
-            "#!/bin/sh\nexport BAKU_CONFIG='{}'\nexport BAKU_GPU=0\nexec '{}' --residency \"$@\"\n",
-            config.display(),
-            daemon
-        ),
-    )
-    .unwrap();
-    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
-    path
 }
 
 fn log_tail(manager: &SessionManager) -> String {

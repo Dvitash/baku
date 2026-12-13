@@ -1,5 +1,6 @@
-//! Unix-socket server: multi-client connections, auth, job control fast-path and
-//! `job.wait` progress streaming (RS-15).
+//! Local-socket server: multi-client connections, auth, job control fast-path and
+//! `job.wait` progress streaming (RS-15). The transport (`ba_protocol::transport`) is a
+//! Unix-domain socket on Unix and Windows.
 //!
 //! Each connection runs on its own thread; it can only *ask* the main-thread actor
 //! to execute Blender work. Control-plane commands (`CommandPlane::Control` in the
@@ -73,7 +74,7 @@ pub(crate) struct Shared {
     park_closed: Mutex<bool>,
     /// Monotone count of admitted work (see [`Shared::work_sequence`]).
     work_seq: AtomicU64,
-    pub streams: Mutex<BTreeMap<u64, Stream>>,
+    pub streams: Mutex<BTreeMap<u64, Arc<Stream>>>,
     pub next_conn: AtomicU64,
     pub session_id: String,
     /// The daemon is stopping (session.shutdown was answered on the control plane, or the
@@ -528,7 +529,7 @@ pub(crate) fn accept_loop(
 }
 
 /// Whether the client end of `stream` hung up (a read would return end of file); a pipelined
-/// next request (data waiting) is not a hangup.
+/// next request (data waiting) is not a hangup. Both branches peek without consuming a frame.
 #[cfg(unix)]
 fn peer_closed(stream: &Stream) -> bool {
     use std::os::fd::AsRawFd;
@@ -544,14 +545,28 @@ fn peer_closed(stream: &Stream) -> bool {
     n == 0
 }
 
-#[cfg(not(unix))]
+/// Windows has no `peek` on its socket type: Winsock's `recv` with `MSG_PEEK` reports the
+/// hangup (0 bytes) without taking a pipelined request. The socket is switched to non-blocking
+/// for the peek, so a silent client does not stall the wait, and back afterwards.
+#[cfg(windows)]
 fn peer_closed(stream: &Stream) -> bool {
-    stream.set_nonblocking(true).is_ok() && {
-        let mut byte = [0u8; 1];
-        let closed = matches!(stream.peek(&mut byte), Ok(0));
-        let _ = stream.set_nonblocking(false);
-        closed
+    use std::os::windows::io::AsRawSocket;
+
+    use windows_sys::Win32::Networking::WinSock::{MSG_PEEK, recv};
+
+    if stream.set_nonblocking(true).is_err() {
+        return false;
     }
+    let mut byte = 0u8;
+    // SAFETY: byte is one writable byte and the socket handle is the stream's own.
+    let read = unsafe { recv(stream.as_raw_socket() as usize, &mut byte, 1, MSG_PEEK) };
+    let _ = stream.set_nonblocking(false);
+    read == 0
+}
+
+#[cfg(not(any(unix, windows)))]
+fn peer_closed(_stream: &Stream) -> bool {
+    false
 }
 
 fn connection_loop(
@@ -563,24 +578,22 @@ fn connection_loop(
     shared.connections.fetch_add(1, Ordering::SeqCst);
     let _ = writer.set_write_timeout(Some(Duration::from_secs(30)));
 
-    let mut reader = match writer.try_clone() {
-        Ok(reader) => reader,
+    let reader = match writer.try_clone() {
+        Ok(reader) => Arc::new(reader),
         Err(_) => {
             shared.connections.fetch_sub(1, Ordering::SeqCst);
             return;
         }
     };
     let conn_id = shared.next_conn.fetch_add(1, Ordering::SeqCst);
-    if let Ok(registry_clone) = writer.try_clone() {
-        shared
-            .streams
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(conn_id, registry_clone);
-    }
+    shared
+        .streams
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(conn_id, Arc::clone(&reader));
 
     while !shared.shutdown.load(Ordering::SeqCst) {
-        let mut req: Request = match read_frame(&mut reader) {
+        let mut req: Request = match read_frame(&mut reader.as_ref()) {
             Ok(Some(req)) => req,
             Ok(None) => break,
             // A frame that is not a valid request envelope (malformed JSON,
@@ -1278,15 +1291,48 @@ pub(crate) fn shutdown_streams(shared: &Shared) {
     let streams = shared.streams.lock().unwrap_or_else(|e| e.into_inner());
     for stream in streams.values() {
         // Reads only: a reply being written still reaches its client.
-        let _ = stream.shutdown(Shutdown::Read);
+        ba_protocol::transport::interrupt(stream, Shutdown::Read);
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ba_protocol::{Request, write_frame};
+    use serde_json::json;
     use std::path::PathBuf;
     use std::sync::Barrier;
+    use std::thread;
+    use std::time::{Duration, Instant};
+
+    /// A client that closed is seen as gone (the connection thread cancels its request); one
+    /// with a pipelined request waiting is not. Covers the Unix `recv` and the Windows
+    /// `MSG_PEEK` branch of `peer_closed`.
+    #[test]
+    fn peer_closed_sees_a_hangup_and_not_a_waiting_frame() {
+        let (open, waiting) = ba_protocol::transport::pair().unwrap();
+        assert!(!peer_closed(&waiting), "an open peer has not hung up");
+        drop(open);
+
+        let (closed, hung_up) = ba_protocol::transport::pair().unwrap();
+        drop(closed);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !peer_closed(&hung_up) {
+            assert!(
+                Instant::now() < deadline,
+                "peer_closed never saw the hangup"
+            );
+            thread::sleep(Duration::from_millis(10));
+        }
+
+        let (mut pipelined, next) = ba_protocol::transport::pair().unwrap();
+        write_frame(&mut pipelined, &Request::new("session.ping", json!({}))).unwrap();
+        assert!(!peer_closed(&next), "a waiting frame is not a hangup");
+        // Data before end of file is still a frame, not a closed client.
+        drop(pipelined);
+        thread::sleep(Duration::from_millis(50));
+        assert!(!peer_closed(&next), "buffered data is not a hangup");
+    }
 
     fn shared() -> Arc<Shared> {
         Arc::new(Shared::new(

@@ -133,6 +133,7 @@ pub fn wait_ready(
 /// Stop only our own unreaped child. Give a cooperative launcher a
 /// bounded chance to exit, without making EOF wait on a stuck driver.
 /// The caller still reaps and retires the waiter's filesystem state.
+#[cfg(unix)]
 pub(crate) fn terminate(child: &mut Child) -> bool {
     // SAFETY: the child handle is exclusive and its pid cannot be
     // recycled before we reap it.
@@ -145,6 +146,12 @@ pub(crate) fn terminate(child: &mut Child) -> bool {
             std::thread::sleep(Duration::from_millis(5));
         }
     }
+    child.kill().is_ok()
+}
+
+/// Windows has no catchable shutdown signal for a windowless daemon.
+#[cfg(windows)]
+pub(crate) fn terminate(child: &mut Child) -> bool {
     child.kill().is_ok()
 }
 
@@ -282,7 +289,11 @@ fn cpu_time(pid: u32) -> Option<Duration> {
         };
         (read == size).then(|| Duration::from_nanos(info.pti_total_user + info.pti_total_system))
     }
-    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    #[cfg(windows)]
+    {
+        crate::liveness::cpu_time(pid)
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
     {
         let _ = pid;
         None
@@ -294,6 +305,7 @@ mod tests {
     use super::*;
     use std::io::Write;
 
+    #[cfg(unix)]
     #[test]
     fn cancellation_terminates_before_forcing_a_kill() {
         use std::os::unix::process::ExitStatusExt;
@@ -339,13 +351,28 @@ mod tests {
         (dir, log)
     }
 
-    /// A child that writes `script`'s output to `log`, as a daemon writes its stages.
-    fn spawning_into(log: &Path, script: &str) -> Child {
-        let out = std::fs::File::create(log).unwrap();
-        std::process::Command::new("sh")
-            .arg("-c")
-            .arg(script)
-            .stdout(out)
+    /// Simulate a silent worker or a residency wait in a real child without a shell.
+    #[test]
+    fn boot_log_writer() {
+        let Some(log) = std::env::var_os("BA_TEST_BOOT_LOG") else {
+            return;
+        };
+        let mut file = std::fs::File::create(log).unwrap();
+        let stage = std::env::var("BA_TEST_BOOT_STAGE").unwrap();
+        writeln!(file, "{LINE_PREFIX}{stage}").unwrap();
+        if stage == "residency" {
+            std::thread::sleep(Duration::from_secs(1));
+            writeln!(file, "{LINE_PREFIX}socket").unwrap();
+        }
+        std::thread::sleep(Duration::from_secs(5));
+    }
+
+    fn spawning_into(log: &Path, stage: Stage) -> Child {
+        std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "boot::tests::boot_log_writer"])
+            .env("BA_TEST_BOOT_LOG", log)
+            .env("BA_TEST_BOOT_STAGE", stage.as_str())
+            .stdout(std::process::Stdio::null())
             .spawn()
             .unwrap()
     }
@@ -370,12 +397,7 @@ mod tests {
     #[test]
     fn a_boot_waiting_for_a_permit_is_waited_for_past_the_stall_interval() {
         let (dir, path) = log_at("residency");
-        let mut child = spawning_into(
-            &path,
-            &format!(
-                "printf '{LINE_PREFIX}residency\\n'; sleep 1; printf '{LINE_PREFIX}socket\\n'; sleep 5"
-            ),
-        );
+        let mut child = spawning_into(&path, Stage::Residency);
         let ready = || std::fs::read_to_string(&path).is_ok_and(|log| log.contains("boot: socket"));
         // A permit wait uses no CPU: only the residency stage's budget keeps this boot alive.
         wait_ready(&mut child, &path, 0, Duration::from_millis(250), ready)
@@ -388,7 +410,7 @@ mod tests {
     #[test]
     fn a_boot_that_silences_outside_the_residency_stage_is_stopped_at_the_stall_interval() {
         let (dir, path) = log_at("setup");
-        let mut child = spawning_into(&path, &format!("printf '{LINE_PREFIX}setup\\n'; sleep 5"));
+        let mut child = spawning_into(&path, Stage::Setup);
         let error = wait_ready(&mut child, &path, 0, Duration::from_millis(250), || false)
             .expect_err("setup makes no progress");
         let SupervisorError::BootStalled { stage, stalled, .. } = error else {

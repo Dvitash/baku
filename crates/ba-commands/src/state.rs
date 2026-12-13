@@ -279,7 +279,7 @@ impl SessionState {
                     )
                 })?;
                 let (destination, _) = unique_path(&self.scratch_dir, &stored_file_name(source))?;
-                std::fs::rename(&staged_path, &destination).map_err(|e| {
+                ba_protocol::platform::replace_file(&staged_path, &destination).map_err(|e| {
                     format!(
                         "move snapshot '{}' to {}: {e}",
                         snapshot.name,
@@ -460,14 +460,38 @@ fn unique_path(dir: &Path, base: &str) -> Result<(PathBuf, String), String> {
     ))
 }
 
+/// Whether `name` is one plain file name: no directory part, and on Windows no drive, no NTFS
+/// stream ('name:stream') and no device name (`NUL`, `COM1`), which open something else.
+pub(crate) fn plain_file_name(name: &str) -> bool {
+    #[cfg(windows)]
+    {
+        if name.contains(':') || name.ends_with([' ', '.']) {
+            return false;
+        }
+        let stem = name
+            .split('.')
+            .next()
+            .unwrap_or_default()
+            .trim_end()
+            .to_ascii_uppercase();
+        let numbered = stem.len() == 4
+            && (stem.starts_with("COM") || stem.starts_with("LPT"))
+            && matches!(stem.as_bytes()[3], b'1'..=b'9');
+        if matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL") || numbered {
+            return false;
+        }
+    }
+    let path = Path::new(name);
+    path.file_name() == Some(path.as_os_str())
+}
+
 fn resolve_blob(dir: &Path, file: &str) -> Result<PathBuf, String> {
-    let path = Path::new(file);
-    if path.file_name() != Some(path.as_os_str()) {
+    if !plain_file_name(file) {
         return Err(format!(
             "snapshot manifest file '{file}' is not a plain relative path"
         ));
     }
-    Ok(dir.join(path))
+    Ok(dir.join(file))
 }
 
 fn digest_rows(digest: &BTreeMap<(String, String), u64>) -> Vec<Value> {

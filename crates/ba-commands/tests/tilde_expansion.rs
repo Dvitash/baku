@@ -4,7 +4,7 @@
 //! that is not covered; the behavior test dispatches every covered parameter with `~/...`.
 //!
 //! GPU-free: `shared_engine(..)` and Cycles CPU renders at 8x8, one sample. Every file
-//! goes into a short-lived probe directory under `$HOME` that the RAII guard deletes.
+//! goes into a short-lived probe directory under the home directory that the RAII guard deletes.
 
 use ba_commands::handlers::config::{control, set_config_path_override};
 use ba_commands::{CommandContext, HandlerRegistry, PATH_PARAMS, SessionState};
@@ -157,8 +157,10 @@ fn every_spec_path_parameter_is_in_the_single_expansion_list() {
     }
 }
 
+/// The home directory `~` expands against (HOME, or USERPROFILE on Windows), read the way
+/// `ba_protocol::platform::expand_home` reads it.
 fn home() -> PathBuf {
-    PathBuf::from(std::env::var("HOME").expect("HOME"))
+    ba_protocol::platform::home_dir().expect("a home directory")
 }
 
 /// A probe directory under `$HOME` for real files, deleted when dropped (also on panic);
@@ -181,7 +183,8 @@ impl Probe {
     }
 
     fn abs(&self, relative: &str) -> PathBuf {
-        self.dir.join(relative)
+        self.dir
+            .join(relative.replace('/', std::path::MAIN_SEPARATOR_STR))
     }
 
     /// The expanded path of `relative`, as handlers report it.
@@ -193,6 +196,15 @@ impl Probe {
     fn tilde(&self, relative: &str) -> String {
         format!(
             "~/{}/{relative}",
+            self.dir.file_name().unwrap().to_string_lossy()
+        )
+    }
+
+    /// `~\<probe>\relative`: the Win32 spelling of [`tilde`](Self::tilde).
+    #[cfg(windows)]
+    fn tilde_backslash(&self, relative: &str) -> String {
+        format!(
+            "~\\{}\\{relative}",
             self.dir.file_name().unwrap().to_string_lossy()
         )
     }
@@ -208,7 +220,7 @@ impl Drop for Probe {
 /// The error alone (not the params, which keep the caller's raw tilde): what a handler
 /// reported.
 fn shown(cmd: &str, _params: &Value, error: &CommandError) -> String {
-    format!("{cmd}: {error:?}")
+    format!("{cmd}: {}", error.message)
 }
 
 /// `text` holds the expanded path and no raw `~/` is left.
@@ -463,6 +475,15 @@ fn dispatch_expands_home_for_every_path_parameter() {
             set["config"]["cache_dir"],
             json!(home().to_string_lossy().to_string())
         );
+        // Windows spells a home path with backslashes too.
+        #[cfg(windows)]
+        {
+            let set = ok!(
+                "config.set",
+                json!({"cache_dir": probe.tilde_backslash("win-cache"), "persist": false})
+            );
+            assert_eq!(set["config"]["cache_dir"], json!(probe.home("win-cache")));
+        }
 
         // The daemon runs config.set on its control plane, not through dispatch: it expands too.
         {

@@ -11,7 +11,6 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::fs;
 use std::io::{self, Read};
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -155,7 +154,8 @@ fn commit_with(
         let checkpoints = dir.join("checkpoints");
         private_dir(&checkpoints)?;
         remove_tree(&target)?;
-        fs::rename(&staging, &target).map_err(|e| format!("publish {}: {e}", target.display()))?;
+        ba_protocol::platform::replace_file(&staging, &target)
+            .map_err(|e| format!("publish {}: {e}", target.display()))?;
         sync(&checkpoints)?;
         durable::write_atomic(
             &dir.join(GENERATION_FILE),
@@ -256,11 +256,7 @@ pub fn document(root: &Path, id: &str) -> Result<Option<(PathBuf, Value)>, Strin
         return Ok(None);
     };
     let path = dir.join("state.json");
-    let file = fs::OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NOFOLLOW)
-        .open(path)
-        .map_err(|e| format!("SESSION_RESTORE_FAILED: {e}"))?;
+    let file = open_no_follow(&path, false).map_err(|e| format!("SESSION_RESTORE_FAILED: {e}"))?;
     let meta = serde_json::from_reader(std::io::BufReader::new(file))
         .map_err(|e| format!("SESSION_RESTORE_FAILED: {e}"))?;
     Ok(Some((dir, meta)))
@@ -279,11 +275,8 @@ fn job_document(root: &Path, id: &str) -> Res<(PathBuf, Value)> {
         .find(|f| f.path == "state.json")
         .ok_or_else(|| integrity(id, "missing state.json"))?;
     let checkpoint = checkpoint_dir(&dir, id, &manifest)?;
-    let mut file = fs::OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NOFOLLOW)
-        .open(checkpoint.join("state.json"))
-        .map_err(|e| integrity(id, e))?;
+    let mut file =
+        open_no_follow(&checkpoint.join("state.json"), false).map_err(|e| integrity(id, e))?;
     let mut bytes = Vec::new();
     file.read_to_end(&mut bytes).map_err(|e| integrity(id, e))?;
     if bytes.len() as u64 != expected.size
@@ -655,6 +648,44 @@ fn private_dir(path: &Path) -> Res<()> {
         .map_err(|e| format!("cannot create private directory {}: {e}", path.display()))
 }
 
+/// Whether `meta` belongs to this user. Windows ACLs inherit from the per-user runtime folder,
+/// and std exposes no owner uid to compare.
+fn user_owns(meta: &fs::Metadata) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        meta.uid() == crate::paths::effective_uid()
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = meta;
+        true
+    }
+}
+
+fn is_owner_private(meta: &fs::Metadata) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        meta.permissions().mode() & 0o077 == 0
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = meta;
+        true
+    }
+}
+
+/// Open the file itself, never the target of a symlink or Windows reparse point.
+fn open_no_follow(path: &Path, write: bool) -> io::Result<fs::File> {
+    let mut options = fs::OpenOptions::new();
+    options.read(true);
+    if write {
+        options.write(true);
+    }
+    crate::process::open_no_follow(&mut options, path)
+}
+
 // -- locks -------------------------------------------------------------------
 
 fn locks_dir(root: &Path) -> Res<PathBuf> {
@@ -749,11 +780,7 @@ fn read_generation(dir: &Path) -> Res<u64> {
 }
 
 fn read_bounded(path: &Path) -> Res<Option<Vec<u8>>> {
-    let mut file = match fs::OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NOFOLLOW)
-        .open(path)
-    {
+    let mut file = match open_no_follow(path, false) {
         Ok(file) => file,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(format!("cannot open {}: {e}", path.display())),
@@ -767,7 +794,7 @@ fn read_bounded(path: &Path) -> Res<Option<Vec<u8>>> {
             path.display()
         ));
     }
-    if meta.uid() != crate::paths::effective_uid() || meta.mode() & 0o077 != 0 {
+    if !user_owns(&meta) || !is_owner_private(&meta) {
         return Err(format!(
             "INVALID_STATE: {} is not owner-private",
             path.display()
@@ -859,7 +886,7 @@ fn walk_tree(
                 sync(&path)?;
             }
         } else if kind.is_file() {
-            if meta.uid() != crate::paths::effective_uid() {
+            if !user_owns(&meta) {
                 return Err(format!(
                     "INVALID_STATE: checkpoint file {} is not owned by this user",
                     path.display()
@@ -899,19 +926,22 @@ fn check_component(name: &str) -> Res<()> {
 }
 
 fn set_mode(path: &Path, mode: u32) -> Res<()> {
-    fs::set_permissions(path, fs::Permissions::from_mode(mode))
-        .map_err(|e| format!("cannot make {} owner-private: {e}", path.display()))
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(path, fs::Permissions::from_mode(mode))
+            .map_err(|e| format!("cannot make {} owner-private: {e}", path.display()))
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (path, mode);
+        Ok(())
+    }
 }
 
 fn hash_file(path: &Path, sync: bool) -> Res<(u64, String)> {
-    let mut options = fs::OpenOptions::new();
-    options.read(true).custom_flags(libc::O_NOFOLLOW);
-    if sync {
-        options.write(true);
-    }
-    let mut file = options
-        .open(path)
-        .map_err(|e| format!("cannot open {}: {e}", path.display()))?;
+    let mut file =
+        open_no_follow(path, sync).map_err(|e| format!("cannot open {}: {e}", path.display()))?;
     let mut hash = FNV_OFFSET;
     let mut size: u64 = 0;
     let mut buffer = [0u8; IO_CHUNK];
@@ -1246,7 +1276,9 @@ mod tests {
         commit_with(root, id, limits, protected, |dir| scene(dir, bytes)).unwrap();
     }
 
+    #[cfg(unix)]
     fn mode(path: &Path) -> u32 {
+        use std::os::unix::fs::PermissionsExt;
         fs::metadata(path).unwrap().permissions().mode() & 0o777
     }
 
@@ -1288,10 +1320,14 @@ mod tests {
         assert_eq!(fs::read(checkpoint.join("sidecar.bin")).unwrap(), b"px");
         assert_eq!(list(&root).unwrap(), vec!["shot04".to_string()]);
 
+        #[cfg(unix)]
         let dir = session(&root, "shot04");
-        assert_eq!(mode(&dir), 0o700);
-        assert_eq!(mode(&dir.join("manifest.json")), 0o600);
-        assert_eq!(mode(&checkpoint.join("scene.blend")), 0o600);
+        #[cfg(unix)]
+        {
+            assert_eq!(mode(&dir), 0o700);
+            assert_eq!(mode(&dir.join("manifest.json")), 0o600);
+            assert_eq!(mode(&checkpoint.join("scene.blend")), 0o600);
+        }
         assert!(manifest(&root, "shot04")["protected"].as_bool().unwrap());
         assert_eq!(usage(&root, &BaConfig::default()).unwrap().bytes, 7);
         fs::remove_dir_all(root).unwrap();
@@ -1471,25 +1507,28 @@ mod tests {
         assert!(err.contains("no checkpoint files"), "{err}");
         assert!(parked(&root, "empty").unwrap().is_none());
 
-        let err = commit_with(&root, "linked", limits(u64::MAX, 0), false, |dir| {
-            std::os::unix::fs::symlink("/etc/hostname", dir.join("scene.blend")).unwrap();
-            Ok(json!({"file": "/tmp/x.blend"}))
-        })
-        .unwrap_err();
-        assert!(err.contains("symlink"), "{err}");
-        assert!(parked(&root, "linked").unwrap().is_none());
-        let leftovers = fs::read_dir(session(&root, "linked"))
-            .unwrap()
-            .flatten()
-            .filter(|entry| {
-                entry
-                    .file_name()
-                    .to_str()
-                    .map(|name| name.starts_with(".staging-"))
-                    .unwrap_or(false)
+        #[cfg(unix)]
+        {
+            let err = commit_with(&root, "linked", limits(u64::MAX, 0), false, |dir| {
+                std::os::unix::fs::symlink("/etc/hostname", dir.join("scene.blend")).unwrap();
+                Ok(json!({"file": "/tmp/x.blend"}))
             })
-            .count();
-        assert_eq!(leftovers, 0);
+            .unwrap_err();
+            assert!(err.contains("symlink"), "{err}");
+            assert!(parked(&root, "linked").unwrap().is_none());
+            let leftovers = fs::read_dir(session(&root, "linked"))
+                .unwrap()
+                .flatten()
+                .filter(|entry| {
+                    entry
+                        .file_name()
+                        .to_str()
+                        .map(|name| name.starts_with(".staging-"))
+                        .unwrap_or(false)
+                })
+                .count();
+            assert_eq!(leftovers, 0);
+        }
         fs::remove_dir_all(root).unwrap();
     }
 
