@@ -119,6 +119,16 @@ impl Default for ServerOptions {
     }
 }
 
+/// A runtime-folder operation that failed - the folder isn't writable, as in a sandbox - with the
+/// way out.
+fn runtime_dir_error(op: &str, path: &Path, error: impl std::fmt::Display) -> String {
+    format!(
+        "cannot {op} {}: {error}. {}",
+        path.display(),
+        ba_protocol::platform::RUNTIME_DIR_HINT
+    )
+}
+
 /// Bind the session's socket. The caller holds the session's life lock, which makes it the owner
 /// of the path: whatever a gone daemon left there is removed. On Unix the socket and its folder
 /// are made owner-only (0700 / 0600); on Windows the per-user runtime folder's ACL is the outer
@@ -127,8 +137,7 @@ fn bind_socket(path: &Path) -> Result<(transport::Listener, (u64, u64)), String>
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
     {
-        std::fs::create_dir_all(parent)
-            .map_err(|e| format!("cannot create {}: {}", parent.display(), e))?;
+        std::fs::create_dir_all(parent).map_err(|e| runtime_dir_error("create", parent, e))?;
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
@@ -322,7 +331,7 @@ pub fn serve_with_residency(mut opts: ServerOptions, manage_cpu: bool) -> Result
     }
     let life = Arc::new(
         ba_supervisor::LifeLock::acquire(&lock_path)
-            .map_err(|e| format!("cannot lock {}: {}", lock_path.display(), e))?,
+            .map_err(|e| runtime_dir_error("lock", &lock_path, e))?,
     );
     let runtime_fs = ba_supervisor::runtime_fs_network(&opts.runtime_root);
     if let Some(fs) = &runtime_fs {
@@ -344,7 +353,7 @@ pub fn serve_with_residency(mut opts: ServerOptions, manage_cpu: bool) -> Result
         &opts.session_id,
     );
     let scratch = ba_supervisor::OwnedDir::create(&scratch)
-        .map_err(|e| format!("cannot create {}: {}", scratch.display(), e))?;
+        .map_err(|e| runtime_dir_error("create", &scratch, e))?;
     // Acquire in the process that owns the context, before the first Blender
     // call, including on direct daemon launches. The kernel releases a dead
     // owner's permit; no parent/child transfer window exists.

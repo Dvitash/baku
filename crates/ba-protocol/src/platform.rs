@@ -12,6 +12,25 @@ use std::path::{Path, PathBuf};
 /// Environment variable naming the runtime folder, used exactly as given.
 pub const ENV_RUNTIME_DIR: &str = "BAKU_RUNTIME_DIR";
 
+/// The way out when the runtime folder can't hold a session - it isn't writable (a sandbox's
+/// read-only home), or it is so deep that a session's socket path is over the platform's limit - and
+/// the one hint every such error gives.
+pub const RUNTIME_DIR_HINT: &str = if cfg!(windows) {
+    "Set BAKU_RUNTIME_DIR to a short folder you can write, e.g. BAKU_RUNTIME_DIR=C:\\baku."
+} else {
+    "Set BAKU_RUNTIME_DIR to a short folder you can write, e.g. BAKU_RUNTIME_DIR=/tmp/baku."
+};
+
+/// The message of a socket path over the limit of the transport that binds it.
+pub fn socket_path_too_long(path: &Path, limit: usize, runtime_root: &Path) -> String {
+    format!(
+        "the socket path {} is {} bytes, over the {limit}-byte local socket path limit: the runtime folder {} is too long",
+        path.display(),
+        path.as_os_str().as_encoded_bytes().len(),
+        runtime_root.display()
+    )
+}
+
 /// Environment variable overriding the directory for persistent local state (the python.* call
 /// log); tests point it at a temp dir.
 pub const ENV_STATE_DIR: &str = "BAKU_STATE_DIR";

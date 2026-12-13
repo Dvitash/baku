@@ -17,6 +17,8 @@ Runs on Linux x86_64 and macOS on Apple silicon. For Windows x64, see the [sourc
 curl -fsSL https://anoma.ly/release/baku/cli/stable/install | sh
 ```
 
+In a sandbox where `~/.baku` isn't writable, run `ba` with `BAKU_RUNTIME_DIR=/tmp/baku`.
+
 ## Set up your agent
 
 Paste this to your agent:

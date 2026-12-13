@@ -154,6 +154,11 @@ fn main() {
     // Without --socket, the session's socket is where a supervisor would put it.
     opts.socket_path = socket
         .unwrap_or_else(|| ba_supervisor::socket_path_for(&opts.runtime_root, &opts.session_id));
+    // A socket path the platform can't bind is refused here, as the supervisor refuses it.
+    if let Err(error) = ba_supervisor::check_socket_path(&opts.socket_path, &opts.runtime_root) {
+        eprintln!("daemon error: {error}. {}", error.hint());
+        std::process::exit(1);
+    }
 
     // Still single-threaded: set the NVIDIA shader cache budget before Blender loads the GPU
     // driver (only when an NVIDIA driver is installed).
