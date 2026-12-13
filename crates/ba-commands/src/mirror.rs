@@ -665,6 +665,53 @@ impl Delta {
     }
 }
 
+/// Whether a `session.save` leaves the acknowledged base the scene a render reads.
+///
+/// Besides writing a file, the shim's save (`file_save`, as wm_files.cc) changes the live scene:
+/// asset metadata and library-override operations (records, not render data; the exact copy a
+/// full sync stages skips both), autopack (packs external files into the scene) and
+/// `ED_editors_flush_edits` (Edit Mode and sculpt buffers into the object data). Path remapping
+/// is undone for a copy, and is a no-op for a file saved where it already is (writefile.cc: same
+/// directory, nothing to rebase); any other save moves the base that relative paths resolve
+/// against, and a first save makes every path relative. Keep the base only when none of these
+/// can change what a render reads.
+pub fn save_keeps_base(eng: &BlenderEngine, params: &Value) -> bool {
+    let copy = params.get("copy").and_then(Value::as_bool) == Some(true);
+    let path = params.get("path").and_then(Value::as_str).unwrap_or("");
+    if !copy && !same_file(&eng.file_path(), path) {
+        return false;
+    }
+    let autopack = eng
+        .rna_get_json("data.use_autopack")
+        .ok()
+        .and_then(|raw| serde_json::from_str::<Value>(&raw).ok());
+    autopack == Some(Value::Bool(false))
+        && with_scope(|| Ok(live_edit_buffers())).ok().flatten() == Some(false)
+}
+
+/// The same saved file: a non-empty name in the same existing directory.
+fn same_file(old: &str, new: &str) -> bool {
+    let (old, new) = (std::path::Path::new(old), std::path::Path::new(new));
+    let dir = |p: &std::path::Path| p.parent().and_then(|d| std::fs::canonicalize(d).ok());
+    old.file_name().is_some() && old.file_name() == new.file_name() && {
+        let at = dir(old);
+        at.is_some() && at == dir(new)
+    }
+}
+
+/// Whether any object holds buffers a save flushes: every mode but Object and Pose keeps them.
+/// None when the objects cannot be read.
+fn live_edit_buffers() -> Option<bool> {
+    let objects = rna::coll_items(collection("objects")?, |items| items.to_vec()).ok()?;
+    for object in objects {
+        let mode = rna::get(object, prop(object, "mode")?).ok()?;
+        if !matches!(mode.text().as_ref(), "OBJECT" | "POSE") {
+            return Some(true);
+        }
+    }
+    Some(false)
+}
+
 /// A constant-size guard over settings temporarily owned by render
 /// handlers. In particular the shot digest intentionally omits the active
 /// frame, subframe and camera. Do not save/digest a .blend on the hot path.
