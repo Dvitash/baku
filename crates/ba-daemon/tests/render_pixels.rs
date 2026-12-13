@@ -20,6 +20,9 @@
 //! `patched_loops_match_a_forced_exact_sync` covers the loop the review measured: a UV
 //! foreach_set, a BMesh scale, an in-script render and a keyed frame_set, each patched onto the
 //! one warm renderer and equal to an exact full sync of the same author scene.
+//! `a_copy_save_keeps_the_warm_renderer_patching` covers a light edit and a `copy: true` save
+//! before the frame (top-level, in a script, and inline): still one patched ID, equal to an exact
+//! reload.
 
 use ba_imaging::{PixelDiff, PixelTolerance, diff_rgba8};
 use ba_supervisor::{SessionClient, SessionManager};
@@ -1102,4 +1105,81 @@ fn staged_position_reaches_the_warm_renderer() {
         "{result}"
     );
     assert_eq!(worker(&client), warm);
+}
+
+/// v0.6.0 bench A4:63–64: one light's energy and a `copy: true` save, then a frame. A copy save
+/// changes nothing a render reads, so the warm renderer keeps its base and applies one patched
+/// ID, top-level and inside a script, and every patched frame equals a forced exact reload.
+#[test]
+#[ignore = "needs the GPU"]
+fn a_copy_save_keeps_the_warm_renderer_patching() {
+    let root = common::root("save-copy");
+    std::fs::create_dir_all(root.join("home")).unwrap();
+    let manager = manager(&root, &root.join("slots/gpu-slot"));
+    let pids = Arc::new(Mutex::new(Vec::new()));
+    let _guard = Guard {
+        root: root.clone(),
+        manager: manager.clone(),
+        pids: pids.clone(),
+    };
+    let client = manager.ensure_running(SESSION).expect("author");
+    remember(&pids, manager.liveness(SESSION).unwrap().pid().unwrap());
+    call(
+        &client,
+        "session.reset",
+        json!({"width":WIDTH,"height":HEIGHT,"samples":4}),
+    );
+    script(
+        &client,
+        r#"
+        const sc=C.scene;
+        sc.render.engine='BLENDER_EEVEE'; sc.eevee.taa_render_samples=4;
+        sc.render.dither_intensity=0;
+        if(sc.world) sc.world.color=[0,0,0];
+        bpy.ops.mesh.primitive_cube_add({size:1.5}); C.object.name='P';
+        const lamp=D.objects.new('Lamp',D.lights.new('Lamp','AREA'));
+        sc.collection.objects.link(lamp); lamp.location=[0,0,4]; lamp.data.energy=100;
+        const cam=D.objects.new('Cam',D.cameras.new('Cam'));
+        sc.collection.objects.link(cam); sc.camera=cam;
+        cam.location.z=10; cam.data.type='ORTHO'; cam.data.ortho_scale=8;
+        return true;
+    "#,
+    );
+    let base = render_current(&client, &root.join("base.png"));
+    let warm = worker(&client);
+    remember(&pids, warm);
+
+    // Top-level: the edit, then session.save {copy: true}, then a direct frame.
+    script(&client, "D.lights.get('Lamp').energy = 1000; return true;");
+    call(
+        &client,
+        "session.save",
+        json!({"path": root.join("top.blend"), "copy": true}),
+    );
+    let top = patched_loop("save-top", &client, &base, &root);
+
+    // The bench's script: the edit and the copy save together, then a direct frame.
+    call(
+        &client,
+        "script.run",
+        json!({"code": "D.lights.get('Lamp').energy = 10;
+                        await ba.session.save({path: params.path, copy: true});
+                        return true;",
+               "params": {"path": root.join("script.blend")}}),
+    );
+    let direct = patched_loop("save-direct", &client, &top, &root);
+
+    // Inline: the same, with the frame rendered inside the saving script.
+    let path = root.join("save-inline.png");
+    call(
+        &client,
+        "script.run",
+        json!({"code": "D.lights.get('Lamp').energy = 400;
+                        await ba.session.save({path: params.save, copy: true});
+                        return await ba.render.frame({path: params.path});",
+               "params": {"save": root.join("inline.blend"), "path": path}}),
+    );
+    let inline = Shot::read(&path);
+    assert_patched("save-inline", &client, &direct, &inline, &root);
+    assert_eq!(worker(&client), warm, "one warm renderer throughout");
 }

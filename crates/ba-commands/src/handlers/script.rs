@@ -1239,6 +1239,13 @@ export default Object.freeze({ data: __D, context: __C, ops: __ops, path: __path
         .unwrap_or(Ok(()))
     }
 
+    /// A save keeps the rollback image (a failed run restores the scene) but is not itself a
+    /// write the journal must fence: HandlerRegistry::run keeps the base only for a save that
+    /// changes nothing a render reads (mirror::save_keeps_base), and fences any other.
+    fn prepare_save() -> Result<(), CommandError> {
+        with_run(materialize).unwrap_or(Ok(()))
+    }
+
     /// After the program: on success the digest is added; on failure the scene is rolled back
     /// (atomic) or what was kept is reported.
     fn after_run(
@@ -1662,12 +1669,9 @@ export default Object.freeze({ data: __D, context: __C, ops: __ops, path: __path
         };
         // Still inside the RNA table: a restore re-checks the program's handles.
         let result = after_run(ctx, &mut run, result);
-        // No successful exit may strand an unsealed write on an acknowledged base.
-        if result.is_err()
-            || !run.saved.is_empty()
-            || run.since_checkpoint
-            || !run.mirrored.is_empty()
-        {
+        // No successful exit may strand an unsealed write on an acknowledged base. A failed run
+        // restored the pre-run scene, which no base describes. A save alone is not a write.
+        if result.is_err() || run.since_checkpoint || !run.mirrored.is_empty() {
             ctx.state.mirror.invalidate();
         }
         if rna::end() {
@@ -2523,7 +2527,15 @@ export default Object.freeze({ data: __D, context: __C, ops: __ops, path: __path
                     .is_none_or(|spec| spec.writes_scene(&params));
                 Ok(writes)
             })
-            .map(|ready| ready.and_then(prepare))
+            .map(|ready| {
+                ready.and_then(|writes| {
+                    if cmd == "session.save" {
+                        prepare_save()
+                    } else {
+                        prepare(writes)
+                    }
+                })
+            })
             .and_then(|ready| {
                 if ready.is_ok()
                     && crate::render_executor::enabled()

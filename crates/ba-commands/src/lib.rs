@@ -150,6 +150,8 @@ impl HandlerRegistry {
         config: &mut BaConfig,
         specs: &SpecRegistry,
     ) -> Result<Value, CommandError> {
+        // A render's elapsed_ms is the whole call: the editor's sync and dispatch too.
+        let started = std::time::Instant::now();
         let cmd = admitted.cmd();
         let spec = specs.get(cmd).expect("admitted commands have a spec");
         let handler = self.handlers[cmd];
@@ -175,7 +177,15 @@ impl HandlerRegistry {
                 .any(|k| clean_params.get(k).is_some());
         let fit_guard =
             (simple_fit && state.mirror.active()).then(|| mirror::RenderState::capture(engine));
+        // A save that changes nothing a render reads keeps the acknowledged base: pending
+        // patches stay pending (mirror::save_keeps_base). Any other save fences.
+        let keeps_base = cmd == "session.save"
+            && state.mirror.active()
+            && mirror::save_keeps_base(engine, &clean_params);
+        let save_guard =
+            keeps_base.then(|| (mirror::RenderState::capture(engine), engine.file_path()));
         if !simple_fit
+            && !keeps_base
             && !matches!(cmd, "script.run" | "mesh.bmesh_ops" | "config.set")
             && (spec.writes_scene(&clean_params)
                 || matches!(
@@ -209,6 +219,20 @@ impl HandlerRegistry {
                 {
                     ctx.state.mirror.invalidate();
                 }
+                if let Some((render, file)) = save_guard
+                    && (render != mirror::RenderState::capture(engine)
+                        || file != engine.file_path())
+                {
+                    ctx.state.mirror.invalidate();
+                }
+                if matches!(
+                    cmd,
+                    "render.frame" | "render.sequence" | "render.contact_sheet"
+                ) && let Some(elapsed) = val.get_mut("elapsed_ms")
+                {
+                    let ms = started.elapsed().as_secs_f64() * 1000.0;
+                    *elapsed = Value::from((ms * 100.0).round() / 100.0);
+                }
                 if render_executor::enabled() {
                     let sources = &mut ctx.state.inputs;
                     let inspection = match cmd {
@@ -231,7 +255,7 @@ impl HandlerRegistry {
                 Ok(val)
             }
             Err(e) => {
-                if simple_fit || cmd == "mesh.bmesh_ops" {
+                if simple_fit || keeps_base || cmd == "mesh.bmesh_ops" {
                     ctx.state.mirror.invalidate();
                 }
                 ctx.state.dirty = prev_dirty;

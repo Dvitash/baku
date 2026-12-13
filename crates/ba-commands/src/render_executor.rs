@@ -6,7 +6,7 @@ use crate::{CommandContext, mirror::Delta};
 use ba_protocol::{BaConfig, CommandError, ErrorCode};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::{cell::RefCell, path::PathBuf};
+use std::{cell::RefCell, path::PathBuf, time::Instant};
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize)]
 pub enum Operation {
@@ -108,11 +108,52 @@ fn cleanup(result: std::io::Result<()>) {
     }
 }
 
+/// Milliseconds of each dispatch phase, for the daemon log; the result's elapsed_ms is the
+/// whole call (HandlerRegistry::run).
+#[derive(Default)]
+struct Phases {
+    inputs: f64,
+    reserve: f64,
+    patch: Option<f64>,
+    stage: Option<f64>,
+    worker: Option<f64>,
+}
+
+fn since(start: Instant) -> f64 {
+    start.elapsed().as_secs_f64() * 1000.0
+}
+
 pub fn dispatch(
     ctx: &mut CommandContext<'_>,
     op: Operation,
     params: &Value,
 ) -> Result<Value, CommandError> {
+    let mut phases = Phases::default();
+    let result = dispatch_timed(ctx, op, params, &mut phases);
+    let fmt = |ms: Option<f64>| ms.map_or_else(|| "-".to_owned(), |ms| format!("{ms:.2}"));
+    eprintln!(
+        "[baku] render {op:?} {}: inputs {:.2} reserve {:.2} patch {} stage {} worker {} ms",
+        match (&result, phases.stage) {
+            (Err(_), _) => "failed",
+            (Ok(_), Some(_)) => "exact",
+            (Ok(_), None) => "patch",
+        },
+        phases.inputs,
+        phases.reserve,
+        fmt(phases.patch),
+        fmt(phases.stage),
+        fmt(phases.worker),
+    );
+    result
+}
+
+fn dispatch_timed(
+    ctx: &mut CommandContext<'_>,
+    op: Operation,
+    params: &Value,
+    phases: &mut Phases,
+) -> Result<Value, CommandError> {
+    let started = Instant::now();
     // Every operation that can introduce a cache fences the journal.
     // Re-inspect cache-bearing scenes before each dispatch: a formerly
     // baked simulation can become outdated after a parameter change.
@@ -121,12 +162,16 @@ pub fn dispatch(
         state.mirror.invalidate();
         state.inputs.refresh(ctx.engine)?;
     }
-    if let Err(error) = state.inputs.verify_render() {
+    let verified = state.inputs.verify_render();
+    phases.inputs = since(started);
+    if let Err(error) = verified {
         state.mirror.invalidate();
         return Err(error);
     }
     let result = using(|executor| {
+        let started = Instant::now();
         let same = executor.reserve(ctx.config)?;
+        phases.reserve = since(started);
         let scratch = ctx.state.scratch_dir.clone();
         let task = |scene| Task {
             op,
@@ -135,13 +180,16 @@ pub fn dispatch(
             scratch: scratch.clone(),
             config: ctx.config.clone(),
         };
-        if same
-            && let Some(delta) = ctx.state.mirror.delta()
-            && let Some(reply) = executor.execute(task(Scene::Patch(delta)))?.reply()
-        {
-            return Ok(reply);
+        if same && let Some(delta) = ctx.state.mirror.delta() {
+            let started = Instant::now();
+            let outcome = executor.execute(task(Scene::Patch(delta)));
+            phases.patch = Some(since(started));
+            if let Some(reply) = outcome?.reply() {
+                return Ok(reply);
+            }
         }
         ctx.state.mirror.invalidate();
+        let started = Instant::now();
         let path = scratch.join(".render.blend");
         let pixels = scratch.join(".render-pixels");
         let staged = (|| {
@@ -159,15 +207,16 @@ pub fn dispatch(
             })?;
             crate::render_bake::capture_scoped(&pixels)?;
             ctx.state.inputs.verify_render()?;
-            executor
-                .execute(task(Scene::Exact {
-                    revision: ctx.state.mirror.revision(),
-                    digest,
-                }))?
-                .reply()
-                .ok_or_else(|| {
-                    CommandError::new(ErrorCode::InternalError, "Renderer refused exact scene")
-                })
+            phases.stage = Some(since(started));
+            let started = Instant::now();
+            let outcome = executor.execute(task(Scene::Exact {
+                revision: ctx.state.mirror.revision(),
+                digest,
+            }));
+            phases.worker = Some(since(started));
+            outcome?.reply().ok_or_else(|| {
+                CommandError::new(ErrorCode::InternalError, "Renderer refused exact scene")
+            })
         })();
         cleanup(std::fs::remove_file(&path));
         cleanup(std::fs::remove_dir_all(&pixels));
