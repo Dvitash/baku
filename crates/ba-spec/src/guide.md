@@ -16,7 +16,8 @@ Model
   preview uses render.frame; with save, it defaults to a sibling PNG at scene settings and
   attaches the current view up to 512 px. Use attach:"full" for render | reference | difference.
   Optional log appends a JSON object with the output paths under root after all steps succeed.
-  New files need a filesystem with hard links. A throw rolls back scene edits by default.
+  New files need a filesystem with hard links. By default a throw undoes scene edits,
+  fs.write and image.save. Posted copies, renders and log entries persist across restores.
   Check post.error: the edit and completed files stand; retry only missing work.
   Inspect post.preview.reference.guide. Offsets move the render toward the reference; match
   pose first. ev_approx is display-based, positive to brighten. A large detail8 on the render
@@ -215,7 +216,7 @@ MCP primer
   {root:"//",code:"D.objects.get('Hero').location=[1,0,0]",post:{save:"//take01.blend",preview:{reference:"//target.png"},log:{path:"takes.jsonl",entry:{round:1,rationale:"shift right"}}}}
   post.save: new name each round (take02…); existing paths are refused. Copy + sibling PNG at scene settings,
   current view attached. Optional log adds absolute blend and png on success.
-  On post.error edits and files stand. Throws roll back edits by default, not files.
+  On post.error edits and outputs stand. Throws undo edits, fs.write and image.save by default.
   Compare post.preview.reference.guide (inline: result.reference.guide), stats.mean_luma,
   stats.clipped_pct and detail8 [render,target]. Check samples vs texture.
   Trials: await ba.render.frame({reference:params.target,attach:"none"}); attach:"full" shows the diff.

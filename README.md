@@ -136,7 +136,9 @@ With a file open, put the edit in `script_run` and its outputs in `post`:
 renders `take01.png`, and appends the absolute paths to the optional log.
 Use a new name each round on a filesystem with hard links. Parent folders
 can be symlinks; outputs must be new and the log must stay under `root`.
-On `post.error` earlier steps stand; retry only the missing work.
+On `post.error` earlier steps stand; retry only the missing work. These
+copies, rendered images and append-only log entries are published after
+commit, outside the file journal. Restoring a snapshot leaves them intact.
 
 Inspect the new view and `post.preview.reference.guide`. The saved frame
 stays full size. Set `preview.attach` to `full` for the comparison image,

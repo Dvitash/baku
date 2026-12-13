@@ -291,6 +291,8 @@ fn an_invalid_destination_or_log_rejects_the_edit_before_it_runs() {
             json!({"save":s.state.scratch_dir.join(".render-pixels/take.blend")}),
             // Even without post.checkpoint, snapshot.diff reuses and deletes this name.
             json!({"save":s.state.scratch_dir.join("snapshot-diff.blend")}),
+            json!({"save":s.state.scratch_dir.join("file-preimages/take.blend")}),
+            json!({"save":copy,"preview":{"path":s.state.scratch_dir.join("file-preimages/take.png")}}),
             json!({"save":s.state.scratch_dir.join("snap-0001.blend")}),
             json!({"preview":{},"log":{"path":"rounds.jsonl","entry":{}}}),
             json!({"save":copy,"log":{"path":"../escape.jsonl","entry":{}}}),
@@ -418,6 +420,48 @@ fn posted_outputs_follow_real_parent_directories_but_not_alias_leaves() {
             fs::read_to_string(s.dir.join("records/takes.jsonl")).unwrap(),
             rows
         );
+    });
+}
+
+#[test]
+fn snapshot_restore_tracks_program_writes_but_not_published_takes() {
+    shared_engine(|engine| {
+        let mut s = Session::new(engine);
+        let dir = s.dir.clone();
+        let note = dir.join("note.txt");
+        let log = dir.join("takes.jsonl");
+        let take = dir.join("published/take.blend");
+        let frame = take.with_extension("png");
+        fs::write(&note, "before").unwrap();
+        fs::write(&log, "{\"round\":0}\n").unwrap();
+        s.ok("snapshot.save", json!({"name":"before"}));
+        let run = s.ok(
+            "script.run",
+            json!({
+                "root":dir,
+                "code":"fs.write('note.txt','after');
+                C.scene.render.engine='CYCLES'; C.scene.cycles.samples=1;
+                const cam=D.objects.new('Cam',D.cameras.new('Cam'));
+                C.scene.collection.objects.link(cam); C.scene.camera=cam;",
+                "post":{"save":take,"preview":{},"log":{"path":"takes.jsonl","entry":{"round":1}}}
+            }),
+        );
+        assert!(run["post"]["error"].is_null(), "{run}");
+        assert_eq!(fs::read_to_string(&note).unwrap(), "after");
+        assert_eq!(fs::read_to_string(&log).unwrap().lines().count(), 2);
+        let outputs = [&take, &frame, &log];
+        let published = outputs.map(|path| fs::read(path).unwrap());
+        let restored = s.ok("snapshot.restore", json!({"name":"before"}));
+        assert_eq!(fs::read_to_string(&note).unwrap(), "before");
+        assert_eq!(restored["files"], json!({"restored":[note]}));
+        assert!(dir.join("published").is_dir());
+        for (path, bytes) in outputs.into_iter().zip(published) {
+            assert!(
+                fs::read(path).unwrap() == bytes,
+                "restore changed {}",
+                path.display()
+            );
+        }
     });
 }
 

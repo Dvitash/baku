@@ -4,8 +4,10 @@
 //! Tracked writes: image.save (also the way a bake reaches disk: Blender 5.3's object.bake writes
 //! into image buffers only, even with save_mode 'EXTERNAL', object_bake_api.cc bake_init_api_data)
 //! and script.run's fs.write. Rendered images, asset.export, session.save, bake.physics caches and
-//! the config file are outputs that persist; files changed by anything other than Baku are not
-//! tracked.
+//! the config file persist. After commit, post.save copies, post.preview renders and append-only
+//! post.log entries are also persistent and untracked. Publication directories and `.ba-*`
+//! staging siblings stay outside the journal too; the publisher cleans up its own temporaries.
+//! Files changed outside Baku are not tracked.
 //!
 //! A restore point is a snapshot or a running atomic script.run: the journal's next sequence number
 //! when it was made. A tracked write keeps the file's previous state (its bytes, or that it was

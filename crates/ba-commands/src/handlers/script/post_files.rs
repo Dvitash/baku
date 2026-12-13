@@ -99,7 +99,10 @@ fn check_scratch(path: &Path, scratch: &Path) -> Result<(), CommandError> {
             || name.starts_with("preview-")
             || matches!(
                 name.as_ref(),
-                ".render-pixels" | ".baked-pixels" | "shader-cache"
+                ".render-pixels"
+                    | ".baked-pixels"
+                    | "shader-cache"
+                    | crate::file_rollback::STORE_DIR
             )
             || name.ends_with(".blend")
         {
