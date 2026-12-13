@@ -1806,9 +1806,11 @@ pub fn not_exited(session_id: &str, pid: Option<u32>, wait: &ExitWait) -> Value 
         "alive": pid.is_some(),
         "reason": wait.reason,
         "running": wait.running,
-        "action": format!(
-            "ba daemon stop --session {session_id} --kill (ends what it runs)"
-        ),
+        "action": if cfg!(windows) {
+            format!("ba daemon stop --session {session_id} --kill (TerminateProcess; ends what it runs)")
+        } else {
+            format!("ba daemon stop --session {session_id} --kill (SIGTERM, then SIGKILL; ends what it runs)")
+        },
     })
 }
 
@@ -2007,4 +2009,26 @@ fn now_unix() -> f64 {
 
 fn round_ms(ms: f64) -> f64 {
     (ms * 1000.0).round() / 1000.0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// --kill names how it ends the processes on this platform.
+    #[test]
+    fn the_forced_stop_says_how_it_ends_a_session() {
+        let wait = ExitWait {
+            exited: false,
+            reason: None,
+            running: None,
+        };
+        let action = not_exited("shot", Some(7), &wait)["action"].to_string();
+        let how = if cfg!(windows) {
+            "TerminateProcess"
+        } else {
+            "SIGTERM, then SIGKILL"
+        };
+        assert!(action.contains(how), "{action}");
+    }
 }

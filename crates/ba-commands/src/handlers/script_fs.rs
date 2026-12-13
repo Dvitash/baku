@@ -163,25 +163,25 @@ impl Roots {
 
     /// Write text atomically (a temporary file renamed over the target), creating parent
     /// directories. Returns the file's absolute path.
-    pub fn write(&self, path: &str, text: &str) -> Result<PathBuf, String> {
+    pub fn write(&self, path: &str, text: &str) -> Result<PathBuf, CommandError> {
         if text.len() as u64 > self.max_bytes {
-            return Err(format!(
+            return Err(invalid(format!(
                 "fs.write '{path}': {} bytes, over config.script_max_source_bytes ({})",
                 text.len(),
                 self.max_bytes
-            ));
+            )));
         }
-        let full = self.resolve("write", path, true)?;
+        let full = self.resolve("write", path, true).map_err(invalid)?;
         if full.is_dir() {
-            return Err(format!("fs.write '{path}' is a directory"));
+            return Err(invalid(format!("fs.write '{path}' is a directory")));
         }
         let dir = full
             .parent()
-            .ok_or_else(|| format!("fs.write '{path}': no file name"))?;
-        std::fs::create_dir_all(dir).map_err(|e| format!("fs.write '{path}': {e}"))?;
+            .ok_or_else(|| invalid(format!("fs.write '{path}': no file name")))?;
+        std::fs::create_dir_all(dir).map_err(|e| io_error("write", path, e))?;
         // A directory created through a symlink would have escaped: check again.
         let root = self.root.as_ref().expect("resolve checked the root");
-        confined("write", path, root, &full, true)?;
+        confined("write", path, root, &full, true).map_err(invalid)?;
         static SEQ: AtomicU64 = AtomicU64::new(0);
         let name = full.file_name().and_then(|n| n.to_str()).unwrap_or("file");
         let tmp = dir.join(format!(
@@ -192,8 +192,10 @@ impl Roots {
         let written = std::fs::write(&tmp, text)
             .and_then(|()| ba_protocol::platform::replace_file(&tmp, &full));
         if let Err(e) = written {
+            // The write's own error is the one to report; a temporary file that is already
+            // gone needs no removal.
             let _ = std::fs::remove_file(&tmp);
-            return Err(format!("fs.write '{path}': {e}"));
+            return Err(io_error("write", path, e));
         }
         Ok(full)
     }
@@ -217,8 +219,11 @@ impl Roots {
         Ok(names)
     }
 
-    pub fn exists(&self, path: &str) -> Result<bool, String> {
-        Ok(self.resolve("exists", path, false)?.exists())
+    pub fn exists(&self, path: &str) -> Result<bool, CommandError> {
+        Ok(self
+            .resolve("exists", path, false)
+            .map_err(invalid)?
+            .exists())
     }
 
     /// What a path is, for any file (a .blend included): its absolute path, kind ("file" or
@@ -323,11 +328,14 @@ mod tests {
         };
         for name in ["NUL", "con.txt", "COM1", "aux.log"] {
             let err = roots.write(name, "x").expect_err(name);
-            assert!(err.contains("device"), "{name}: {err}");
+            assert!(err.message.contains("device"), "{name}: {err:?}");
         }
         for name in ["notes.txt:stream", "x.txt:"] {
             let err = roots.write(name, "x").expect_err(name);
-            assert!(err.contains("alternate data stream"), "{name}: {err}");
+            assert!(
+                err.message.contains("alternate data stream"),
+                "{name}: {err:?}"
+            );
         }
         // A real file still reads and writes.
         roots.write("notes.txt", "text").unwrap();
@@ -360,12 +368,12 @@ mod tests {
         let err = roots
             .write(r"D:\outside.txt", "x")
             .expect_err("another drive");
-        assert!(err.contains("outside the root"), "{err}");
+        assert!(err.message.contains("outside the root"), "{err:?}");
         // A drive-relative path is not the relative path it looks like.
         let err = roots
             .write("C:relative.txt", "x")
             .expect_err("drive-relative");
-        assert!(err.contains("leaves the root"), "{err}");
+        assert!(err.message.contains("leaves the root"), "{err:?}");
         let _ = std::fs::remove_dir_all(&dir);
         let _ = std::fs::remove_dir_all(&elsewhere);
     }

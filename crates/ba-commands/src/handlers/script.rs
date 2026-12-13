@@ -3031,8 +3031,9 @@ export default Object.freeze({ data: __D, context: __C, ops: __ops, path: __path
         ) -> Result<String, HostValue> {
             // The VM cannot suspend a synchronous host call. A tight fs.exists
             // loop can spend nearly all its time in the filesystem on Windows.
+            // Cancellation ends the run as at any other call: uncatchable, with no fs hint.
             if crate::handlers::jobs::is_cancelled() {
-                return Err(report(op, cancelled()));
+                return Err(HostValue::Interrupt);
             }
             text(args, 0)
                 .or(default.map(String::from))
@@ -3059,7 +3060,7 @@ export default Object.freeze({ data: __D, context: __C, ops: __ops, path: __path
             };
             let full = write_roots
                 .write(&path, &body)
-                .map_err(|m| thrown("write", m))?;
+                .map_err(|e| report("write", e))?;
             let full = full.to_string_lossy().into_owned();
             let mut list = written.lock().unwrap_or_else(|e| e.into_inner());
             if !list.contains(&full) {
@@ -3081,7 +3082,7 @@ export default Object.freeze({ data: __D, context: __C, ops: __ops, path: __path
             exists_roots
                 .exists(&path)
                 .map(|b| HostValue::from_json(&json!(b)))
-                .map_err(|m| thrown("exists", m))
+                .map_err(|e| report("exists", e))
         });
         let stat = HostFunction::new(move |args, _| {
             let path = path_arg("stat", &args, None)?;
