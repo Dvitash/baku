@@ -5,6 +5,9 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+ba-frames = { path = "../ba-frames" }
+sha2.workspace = true
+anyhow.workspace = true
 blender-sys = { path = "../blender-sys" }
 ba-protocol = { path = "../ba-protocol" }
 ba-spec = { path = "../ba-spec" }
@@ -33,6 +36,8 @@ test-hooks = []
 windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Storage_FileSystem"] }
 
 [dev-dependencies]
+ba-frames = { path = "../ba-frames", features = ["test-hooks"] }
+tempfile.workspace = true
 ba-commands = { path = ".", features = ["test-hooks"] }
 ba-mcp = { path = "../ba-mcp" }
 image = { workspace = true }

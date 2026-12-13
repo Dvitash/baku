@@ -25,8 +25,18 @@
 //!   anything but its parent collections and scenes; its name in no scripted driver
 //!   expression), together with camera data and actions used only by such cameras. Each one
 //!   gets its own digest, so editing one shot's camera keeps the other shots' tiles.
+//!
+//! Two strengths share this canonical form. The caches keep the 64-bit `DefaultHasher` digests
+//! above: cheap, and only ever compared with themselves. A whole take's persistent identity
+//! (`sequence_digest`) hashes the same canonical bytes with SHA-256, keeps scene routing
+//! (camera, markers including the timeline markers that switch cameras, frame), every camera
+//! and every render setting, and writes each reference and nested IDProperty group in full
+//! (names, ordinals, 32-byte digests) instead of a 64-bit hash, so the value can be persisted
+//! and compared across saves, runs and machines. The requested frame and the output path are
+//! left out: they belong to the request, not to what it shows.
 
 use blender_sys::ExactSave;
+use sha2::{Digest as _, Sha256};
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::hash::{DefaultHasher, Hasher};
@@ -387,15 +397,162 @@ const EVALUATION_FIELDS: [(&str, &str, u8); 12] = [
 /// Structs whose texture space bounds are computed when texflag has the "auto" bit (1).
 const AUTO_TEXSPACE: [&str; 3] = ["Mesh", "Curve", "MetaBall"];
 
-/// A datablock as a stable value: its name, and for a linked ID its library's name.
-fn id_hash(groups: &[Group], gi: usize) -> u64 {
-    let mut h = DefaultHasher::new();
-    h.write(groups[gi].name.as_bytes());
-    if let Some(lib) = groups[gi].library {
-        h.write_u8(0);
-        h.write(groups[lib].name.as_bytes());
+/// What a pointer refers to, as a stable value: never a saved address, which follows allocation
+/// order rather than content.
+#[derive(Debug, Clone, Copy)]
+enum Ref<'a> {
+    /// Points at nothing saved (runtime data): reads back as null.
+    Null,
+    /// Sub-data of the same datablock, by its position in it.
+    Ordinal(usize),
+    /// A datablock, by its name and, for a linked one, its library's name.
+    Id {
+        name: &'a str,
+        library: Option<&'a str>,
+    },
+}
+
+/// One pointer-sized field of a block: a reference, or the nested digest of an inline
+/// IDProperty.
+#[derive(Clone, Copy)]
+enum Slot<'a, H> {
+    Ref(Ref<'a>),
+    Hash(H),
+}
+
+/// Where a digest accumulates: the caches' `DefaultHasher` or the take digest's SHA-256.
+trait Sink {
+    fn write(&mut self, bytes: &[u8]);
+    /// A count or a length, in the bytes the caches have always hashed.
+    fn write_usize(&mut self, value: usize);
+}
+
+impl Sink for DefaultHasher {
+    fn write(&mut self, bytes: &[u8]) {
+        Hasher::write(self, bytes);
     }
-    h.finish() | (1 << 62)
+
+    fn write_usize(&mut self, value: usize) {
+        Hasher::write_usize(self, value);
+    }
+}
+
+impl Sink for Sha256 {
+    fn write(&mut self, bytes: &[u8]) {
+        self.update((bytes.len() as u64).to_le_bytes());
+        self.update(bytes);
+    }
+
+    fn write_usize(&mut self, value: usize) {
+        self.update((value as u64).to_le_bytes());
+    }
+}
+
+/// One digest strength: the same canonical bytes, kept in 64 bits or in SHA-256.
+trait Mode {
+    type Sink: Sink;
+    /// A finished datablock or IDProperty digest.
+    type Hash: Copy + Default + Ord;
+
+    fn sink() -> Self::Sink;
+    fn finish(sink: Self::Sink) -> Self::Hash;
+    fn inline(_slot: Slot<'_, Self::Hash>) -> Option<[u8; 8]> {
+        None
+    }
+    /// Write a reference so that two different targets never produce the same bytes.
+    fn write_ref(sink: &mut Self::Sink, reference: Ref<'_>);
+    fn write_hash(sink: &mut Self::Sink, hash: Self::Hash);
+}
+
+/// The caches' 64-bit digest: cheap, and only compared within one process run.
+struct Fast;
+
+impl Mode for Fast {
+    type Sink = DefaultHasher;
+    type Hash = u64;
+
+    fn sink() -> Self::Sink {
+        DefaultHasher::new()
+    }
+
+    fn finish(sink: Self::Sink) -> Self::Hash {
+        sink.finish()
+    }
+
+    fn inline(slot: Slot<'_, u64>) -> Option<[u8; 8]> {
+        // Tag bits keep a datablock reference apart from a sub-block ordinal and from null.
+        let reference = match slot {
+            Slot::Hash(h) => return Some(h.to_le_bytes()),
+            Slot::Ref(r) => r,
+        };
+        let value = match reference {
+            Ref::Null => 0,
+            Ref::Ordinal(ordinal) => (1 << 63) | ordinal as u64,
+            Ref::Id { name, library } => {
+                let mut h = DefaultHasher::new();
+                Hasher::write(&mut h, name.as_bytes());
+                if let Some(library) = library {
+                    Hasher::write_u8(&mut h, 0);
+                    Hasher::write(&mut h, library.as_bytes());
+                }
+                h.finish() | (1 << 62)
+            }
+        };
+        Some(value.to_le_bytes())
+    }
+    fn write_ref(sink: &mut Self::Sink, reference: Ref<'_>) {
+        Hasher::write(sink, &Self::inline(Slot::Ref(reference)).unwrap());
+    }
+
+    fn write_hash(sink: &mut Self::Sink, hash: Self::Hash) {
+        Hasher::write_u64(sink, hash);
+    }
+}
+
+/// The whole take's digest: SHA-256, with every reference and nested digest written in full.
+struct Strong;
+
+impl Mode for Strong {
+    type Sink = Sha256;
+    type Hash = [u8; 32];
+
+    fn sink() -> Self::Sink {
+        Sha256::new()
+    }
+
+    fn finish(sink: Self::Sink) -> Self::Hash {
+        let mut out = [0u8; 32];
+        out.copy_from_slice(sink.finalize().as_slice());
+        out
+    }
+
+    fn write_ref(sink: &mut Self::Sink, reference: Ref<'_>) {
+        match reference {
+            Ref::Null => sink.update([0u8]),
+            Ref::Ordinal(ordinal) => {
+                sink.update([1u8]);
+                sink.update((ordinal as u64).to_le_bytes());
+            }
+            Ref::Id { name, library } => {
+                sink.update([2u8]);
+                sink.update((name.len() as u64).to_le_bytes());
+                sink.update(name.as_bytes());
+                match library {
+                    Some(library) => {
+                        sink.update([1u8]);
+                        sink.update((library.len() as u64).to_le_bytes());
+                        sink.update(library.as_bytes());
+                    }
+                    None => sink.update([0u8]),
+                }
+            }
+        }
+    }
+
+    fn write_hash(sink: &mut Self::Sink, hash: Self::Hash) {
+        sink.update([3]);
+        sink.update(hash);
+    }
 }
 
 /// IDProperty member offsets.
@@ -460,24 +617,28 @@ struct Canon<'a> {
     include_scene_routing: bool,
 }
 
-impl Canon<'_> {
+impl<'a> Canon<'a> {
     /// What a pointer stored in datablock `gi` refers to, as a stable value.
-    fn pointer(&mut self, gi: usize, v: u64, record: bool) -> u64 {
+    fn pointer(&mut self, gi: usize, v: u64, record: bool) -> Ref<'a> {
         if v == 0 {
-            return 0;
+            return Ref::Null;
         }
         if let Some(&(ordinal, _)) = self.local_by_old[gi].get(&v) {
-            return (1 << 63) | ordinal as u64;
+            return Ref::Ordinal(ordinal);
         }
         match self.id_by_old.get(&v) {
             Some(&target) => {
                 if record {
                     self.referrers[target].insert(gi);
                 }
-                id_hash(self.groups, target)
+                let groups = self.groups;
+                Ref::Id {
+                    name: groups[target].name.as_str(),
+                    library: groups[target].library.map(|lib| groups[lib].name.as_str()),
+                }
             }
             // Points at nothing saved (runtime data): reads back as null.
-            None => 0,
+            None => Ref::Null,
         }
     }
 
@@ -497,7 +658,7 @@ impl Canon<'_> {
     /// Hash of one IDProperty (element `k` of block `bi`): its own fields, its value data, and
     /// for groups its children in an order-independent way (Blender reorders group members,
     /// e.g. when add-on properties are re-registered, without changing their meaning).
-    fn idprop(
+    fn idprop<M: Mode>(
         &mut self,
         gi: usize,
         bi: usize,
@@ -505,9 +666,9 @@ impl Canon<'_> {
         record: bool,
         seen: &mut BTreeSet<usize>,
         depth: u32,
-    ) -> u64 {
+    ) -> M::Hash {
         let Some(idp) = &self.idp else {
-            return 0;
+            return <M::Hash as Default>::default();
         };
         let (size, kind_off, subtype_off, pointer_off, first_off, next_off) = (
             idp.size,
@@ -519,17 +680,17 @@ impl Canon<'_> {
         );
         let data = &self.blocks[bi].data;
         let Some(raw) = data.get(k * size..(k + 1) * size) else {
-            return 0;
+            return <M::Hash as Default>::default();
         };
         seen.insert(bi);
         let mut own = raw.to_vec();
         for (off, len) in &idp.ignored {
             own[*off..off + len].fill(0);
         }
-        let mut h = DefaultHasher::new();
+        let mut h = M::sink();
         h.write(&own);
         if depth > 64 {
-            return h.finish();
+            return M::finish(h);
         }
         let (kind, subtype) = (raw[kind_off], raw[subtype_off]);
         if kind == IDP_GROUP {
@@ -539,28 +700,30 @@ impl Canon<'_> {
                 if seen.contains(&cbi) {
                     break;
                 }
-                children.push(self.idprop(gi, cbi, 0, record, seen, depth + 1));
+                children.push(self.idprop::<M>(gi, cbi, 0, record, seen, depth + 1));
                 child = read_u64(&self.blocks[cbi].data, next_off).unwrap_or(0);
             }
             children.sort_unstable();
-            children.iter().for_each(|c| h.write_u64(*c));
+            for child in &children {
+                M::write_hash(&mut h, *child);
+            }
         }
         let value = read_u64(raw, pointer_off).unwrap_or(0);
         if kind == IDP_ID {
             let p = self.pointer(gi, value, record);
-            h.write_u64(p);
+            M::write_ref(&mut h, p);
         } else if let Some(vbi) = self.local_block(gi, value) {
             seen.insert(vbi);
             let vb = &self.blocks[vbi];
             if kind == IDP_IDPARRAY {
                 for j in 0..vb.nr {
-                    let e = self.idprop(gi, vbi, j, record, seen, depth + 1);
-                    h.write_u64(e);
+                    let e = self.idprop::<M>(gi, vbi, j, record, seen, depth + 1);
+                    M::write_hash(&mut h, e);
                 }
             } else if kind == IDP_ARRAY && subtype == IDP_ID {
                 for w in vb.data.as_chunks::<8>().0 {
                     let p = self.pointer(gi, u64::from_le_bytes(*w), record);
-                    h.write_u64(p);
+                    M::write_ref(&mut h, p);
                 }
             } else {
                 h.write(&vb.data);
@@ -579,12 +742,13 @@ impl Canon<'_> {
                 }
             }
         }
-        h.finish()
+        M::finish(h)
     }
 
-    fn hash_group(&mut self, gi: usize, scan: bool) -> u64 {
+    /// Digest of one datablock: its identity, then each block's struct and canonicalised data.
+    fn hash_group<M: Mode>(&mut self, gi: usize, scan: bool) -> M::Hash {
         let g = &self.groups[gi];
-        let mut h = DefaultHasher::new();
+        let mut h = M::sink();
         h.write(&g.code);
         h.write(g.name.as_bytes());
         let mut seen: BTreeSet<usize> = BTreeSet::new();
@@ -612,6 +776,9 @@ impl Canon<'_> {
             }
             let record = scan && !MEMBERSHIP_STRUCTS.contains(&st);
             let mut data = b.data.to_vec();
+            // Each pointer-sized field, with what it hashes as: the data between them is
+            // written byte for byte, so a pointer is never a saved address.
+            let mut slots: Vec<(usize, Slot<'_, M::Hash>)> = Vec::new();
             for k in 0..b.nr {
                 let base = k * size;
                 for p in pointers {
@@ -628,13 +795,19 @@ impl Canon<'_> {
                         continue;
                     };
                     let target = self.local_block(gi, v);
-                    let canon = match target {
+                    let slot = match target {
                         Some(t) if self.dna.struct_name(self.blocks[t].sdna) == "IDProperty" => {
-                            self.idprop(gi, t, 0, record, &mut seen, 0)
+                            Slot::Hash(self.idprop::<M>(gi, t, 0, record, &mut seen, 0))
                         }
-                        _ => self.pointer(gi, v, record),
+                        _ => Slot::Ref(self.pointer(gi, v, record)),
                     };
-                    data[at..at + 8].copy_from_slice(&canon.to_le_bytes());
+                    if let Some(word) = M::inline(slot) {
+                        // Ordinary mirror and shot digests still rewrite in
+                        // place: no slot allocations or per-field hash calls.
+                        data[at..at + 8].copy_from_slice(&word);
+                    } else {
+                        slots.push((at, slot));
+                    }
                 }
                 for (off, len, keep) in masks {
                     if let Some(s) = data.get_mut(base + off..base + off + len) {
@@ -667,9 +840,19 @@ impl Canon<'_> {
                     }
                 }
             }
-            h.write(&data);
+            // The data between pointers, then each pointer's canonical value.
+            let mut from = 0;
+            for (at, slot) in slots {
+                h.write(&data[from..at]);
+                match slot {
+                    Slot::Ref(reference) => M::write_ref(&mut h, reference),
+                    Slot::Hash(hash) => M::write_hash(&mut h, hash),
+                }
+                from = at + 8;
+            }
+            h.write(&data[from..]);
         }
-        h.finish()
+        M::finish(h)
     }
 }
 
@@ -757,6 +940,30 @@ fn is_ui(g: &Group) -> bool {
     UI_CODES.iter().any(|c| **c == g.code)
 }
 
+/// Why a saved scene has no content digest at all, if it has none: it depends on caches or
+/// media outside the .blend, or on evaluation history.
+fn uncacheable(blocks: &[Block<'_>], dna: &Sdna) -> Option<String> {
+    let node_idname = dna.member("bNode", &["idname"]);
+    let node_size = dna.struct_size("bNode");
+    for b in blocks {
+        let st = dna.struct_name(b.sdna);
+        if let Some((_, why)) = UNCACHEABLE_STRUCTS.iter().find(|(s, _)| *s == st) {
+            return Some(format!("the scene uses {why}"));
+        }
+        if st == "bNode"
+            && let (Some((off, len)), Some(size)) = (node_idname, node_size)
+            && size > 0
+            && let Some(node) = (0..b.nr).find_map(|k| {
+                let idname = c_str(b.data.get(k * size + off..k * size + off + len)?);
+                UNCACHEABLE_NODES.iter().find(|n| idname == n.as_bytes())
+            })
+        {
+            return Some(format!("the scene uses {node} nodes"));
+        }
+    }
+    None
+}
+
 /// Digest a saved .blend (see the module docs). `cameras` are the shot camera object names.
 pub fn digest_blend(bytes: &[u8], cameras: &[String]) -> Result<SceneDigest, String> {
     digest_scene(bytes, cameras, false)
@@ -786,27 +993,7 @@ fn digest_scene(
         local_by_old,
     } = parse_scene(&bytes)?;
 
-    let mut uncacheable = None;
-    let node_idname = dna.member("bNode", &["idname"]);
-    let node_size = dna.struct_size("bNode");
-    for b in &blocks {
-        let st = dna.struct_name(b.sdna);
-        if let Some((_, why)) = UNCACHEABLE_STRUCTS.iter().find(|(s, _)| *s == st) {
-            uncacheable = Some(format!("the scene uses {why}"));
-            break;
-        }
-        if st == "bNode"
-            && let (Some((off, len)), Some(size)) = (node_idname, node_size)
-            && size > 0
-            && let Some(node) = (0..b.nr).find_map(|k| {
-                let idname = c_str(b.data.get(k * size + off..k * size + off + len)?);
-                UNCACHEABLE_NODES.iter().find(|n| idname == n.as_bytes())
-            })
-        {
-            uncacheable = Some(format!("the scene uses {node} nodes"));
-            break;
-        }
-    }
+    let uncacheable = uncacheable(&blocks, &dna);
 
     // Active camera, markers and the current frame are not part of the scene digest.
     let scene_zero: Vec<(usize, usize)> = [
@@ -841,7 +1028,7 @@ fn digest_scene(
     };
     let mut group_hash = vec![0u64; groups.len()];
     for (gi, g) in groups.iter().enumerate() {
-        group_hash[gi] = canon.hash_group(gi, !is_ui(g));
+        group_hash[gi] = canon.hash_group::<Fast>(gi, !is_ui(g));
     }
     let referrers = canon.referrers;
 
@@ -1005,6 +1192,83 @@ fn digest_scene(
     })
 }
 
+/// SHA-256 of one take's whole render-relevant content: every datablock that can reach a
+/// render (scene and render settings, colour management, worlds, lights, cameras, meshes,
+/// materials, node trees, actions, drivers), the scene's camera and marker routing, including
+/// the timeline markers that switch cameras, and every camera, isolated or not. UI datablocks
+/// are left out, and so are the frame a request asks for and the render output path: both are
+/// the request's, not the take's.
+///
+/// The canonical form is [`producer_digest`]'s, but references, IDProperty members and nested
+/// IDProperty groups are written in full (names, ordinals, 32-byte digests) instead of 64-bit
+/// hashes, and datablocks are hashed in name order, so this identity can be persisted and
+/// compared across saves, runs and machines rather than only within one process.
+///
+/// A scene that depends on caches, bakes or strips outside the .blend, or on evaluation
+/// history, has no whole-take identity and is rejected. External files (textures, caches,
+/// fonts) are not visible here: checking them is the caller's job.
+pub(crate) fn sequence_digest(bytes: &[u8]) -> Result<[u8; 32], String> {
+    let save = ExactSave::from(bytes);
+    let scene = parse_scene(&save)?;
+    if let Some(why) = uncacheable(&scene.blocks, &scene.dna) {
+        return Err(format!("Cannot identify a take: {why}"));
+    }
+    Ok(strong_scene_hash(&scene))
+}
+
+/// SHA-256 over every render-relevant datablock in name order, with scene routing included.
+fn strong_scene_hash(scene: &Parsed<'_>) -> [u8; 32] {
+    let Parsed {
+        blocks,
+        dna,
+        groups,
+        id_by_old,
+        local_by_old,
+        ..
+    } = scene;
+    let mut canon = Canon {
+        blocks: blocks.as_slice(),
+        dna,
+        groups: groups.as_slice(),
+        id_by_old,
+        local_by_old: local_by_old.as_slice(),
+        layouts: HashMap::new(),
+        idp: IdpLayout::new(dna),
+        // The whole take is the unit here: no membership scan, no per-camera split.
+        referrers: Vec::new(),
+        // Camera, markers and timeline markers are routing and stay in. The frame a request
+        // asks for and where its frames are written are the request's, not the take's.
+        scene_zero: [
+            &["r", "cfra"][..],
+            &["r", "subframe"][..],
+            &["r", "pic"][..],
+            &["r", "filepath"][..],
+        ]
+        .iter()
+        .filter_map(|path| dna.member("Scene", path))
+        .collect(),
+        include_scene_routing: true,
+    };
+    // Name order, not save order, so a re-save that reorders datablocks digests the same.
+    let library = |gi: usize| groups[gi].library.map(|lib| groups[lib].name.as_str());
+    let mut order: Vec<usize> = (0..groups.len())
+        .filter(|&gi| !is_ui(&groups[gi]))
+        .collect();
+    order.sort_by(|a, b| {
+        (groups[*a].code, groups[*a].name.as_str(), library(*a)).cmp(&(
+            groups[*b].code,
+            groups[*b].name.as_str(),
+            library(*b),
+        ))
+    });
+    let mut h = Strong::sink();
+    h.write(b"baku.take.v1");
+    for gi in order {
+        Strong::write_hash(&mut h, canon.hash_group::<Strong>(gi, false));
+    }
+    Strong::finish(h)
+}
+
 /// What changed between two [`digest_blend_ids`] maps, grouped by datablock kind.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct IdDigestDiff {
@@ -1139,7 +1403,7 @@ fn id_digests(scene: &Parsed<'_>, unchanged: &[bool]) -> BTreeMap<(String, Strin
         let hash = if unchanged.get(gi) == Some(&true) {
             0
         } else {
-            canon.hash_group(gi, false)
+            canon.hash_group::<Fast>(gi, false)
         };
         out.insert((code, name), hash);
     }
@@ -1199,6 +1463,66 @@ mod tests {
         assert_eq!(dna.member("Thing", &["value"]), Some((14, 4)));
         assert_eq!(dna.member("Thing", &["func"]), None);
         assert_eq!(dna.member("Thing", &["missing"]), None);
+    }
+
+    #[test]
+    fn fast_references_keep_their_encoding() {
+        // The caches' digests must not change: a datablock reference is the 64-bit hash of its
+        // name (and library) with bit 62, a sub-block ordinal bit 63, both written as 8 bytes.
+        let mut named = DefaultHasher::new();
+        Hasher::write(&mut named, b"OBCam");
+        Hasher::write_u8(&mut named, 0);
+        Hasher::write(&mut named, b"lib.blend");
+        let mut expected = DefaultHasher::new();
+        Hasher::write(&mut expected, &(named.finish() | (1 << 62)).to_le_bytes());
+        let mut got = DefaultHasher::new();
+        Fast::write_ref(
+            &mut got,
+            Ref::Id {
+                name: "OBCam",
+                library: Some("lib.blend"),
+            },
+        );
+        assert_eq!(got.finish(), expected.finish());
+
+        let mut expected = DefaultHasher::new();
+        Hasher::write(&mut expected, &((1 << 63) | 7u64).to_le_bytes());
+        let mut got = DefaultHasher::new();
+        Fast::write_ref(&mut got, Ref::Ordinal(7));
+        assert_eq!(got.finish(), expected.finish());
+    }
+
+    #[test]
+    fn strong_references_never_share_a_digest() {
+        let digest = |reference: Ref<'_>| {
+            let mut h = Strong::sink();
+            Strong::write_ref(&mut h, reference);
+            Strong::finish(h)
+        };
+        let references = [
+            Ref::Null,
+            Ref::Ordinal(0),
+            Ref::Ordinal(1),
+            Ref::Id {
+                name: "OBCam",
+                library: None,
+            },
+            Ref::Id {
+                name: "OBCam",
+                library: Some("lib.blend"),
+            },
+            Ref::Id {
+                name: "OB",
+                library: Some("Cam"),
+            },
+        ];
+        let mut seen = BTreeSet::new();
+        for reference in references {
+            assert!(
+                seen.insert(digest(reference)),
+                "{reference:?} shares another reference's digest"
+            );
+        }
     }
 
     #[test]

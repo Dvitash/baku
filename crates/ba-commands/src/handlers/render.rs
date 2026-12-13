@@ -4031,7 +4031,7 @@ fn cache_report(sr: &ShotRender, cache: &crate::shots::TileCache) -> Value {
 // --------------------------------------------------------------------------- //
 
 fn frame_png_path(out_dir: &Path, frame: i32) -> PathBuf {
-    out_dir.join(format!("frame_{:04}.png", frame))
+    ba_frames::path(out_dir, frame)
 }
 
 /// Split a frame list into contiguous render chunks, returning (first, last) per chunk.
@@ -4100,10 +4100,10 @@ fn render_chunks(
     chunks: &mut Vec<Value>,
     chunk_intervals: &mut Vec<Vec<f64>>,
     total_frames: &mut i32,
+    span: &ProgressSpan,
 ) -> Result<(), CommandError> {
     let guard = SceneFormatGuard::capture(eng);
     let pattern = out_dir.join("frame_####");
-    let span = ProgressSpan::of(frames.len() as i32);
     let render_result: Result<(), CommandError> = (|| {
         set_use_file_extension(eng, true)?;
         for (chunk_start, chunk_end) in chunk_ranges(frames, chunk_size) {
@@ -4135,9 +4135,119 @@ fn render_chunks(
         }
         Ok(())
     })();
-    drop(span);
     drop(guard);
     render_result
+}
+
+#[cfg(feature = "test-hooks")]
+pub static SEQUENCE_FREEZES: AtomicU64 = AtomicU64::new(0);
+
+/// Entire, canonical evaluated take. Do this on the actual rendering actor,
+/// after the device override. Unsealed inputs must never authorize a hit.
+fn freeze_sequence(
+    ctx: &mut CommandContext<'_>,
+    size: [u32; 2],
+    resolution: [i32; 3],
+    samples: Option<i32>,
+    device: &str,
+) -> anyhow::Result<ba_frames::Frozen> {
+    #[cfg(feature = "test-hooks")]
+    SEQUENCE_FREEZES.fetch_add(1, Ordering::Relaxed);
+    let eng = ctx.engine;
+    crate::render_flush::prepare(eng)?;
+    ctx.state.inputs.refresh(eng)?;
+    ctx.state.inputs.verify_render()?;
+    anyhow::ensure!(
+        ctx.state.inputs.is_empty(),
+        "external inputs are not sealed; pack them to reuse frames"
+    );
+    anyhow::ensure!(
+        !crate::render_bake::dirty_pixels()?,
+        "unsaved pixel buffers"
+    );
+    let ocio = sequence_color()?;
+    anyhow::ensure!(
+        !rna_bool(eng, "scene.render.use_stamp").unwrap_or(true),
+        "render stamp may include wall time"
+    );
+    let active = rna_str(eng, "scene.name").ok_or_else(|| anyhow::anyhow!("no active scene"))?;
+    let snapshot = eng
+        .file_save_exact_bytes(ctx.state.scratch_dir.join("sequence.blend"))
+        .map_err(map_err)?;
+    let scene = crate::blend_digest::sequence_digest(&snapshot).map_err(anyhow::Error::msg)?;
+    let gpu = if eng.gpu_enabled() && device != "CPU" {
+        Some(renderer_identity(eng).map_err(anyhow::Error::msg)?)
+    } else {
+        None
+    };
+    let cohort = (
+        crate::BUILD.get(),
+        eng.version(),
+        blender_sys::lib_patch(),
+        ocio,
+        device,
+        gpu,
+        std::env::consts::OS,
+        std::env::consts::ARCH,
+        PNG_COMPRESSION,
+    );
+    // Match the settings, not only the raster: a driver can distinguish
+    // 1920 at 50 percent from 960 at 100 percent.
+    ba_frames::Frozen::new(size, &(scene, active, resolution, samples), &cohort)
+}
+
+/// Blender sets OCIO to the installed profile at initialization. Fingerprint
+/// its tables once per loaded, immutable SDK. A custom search path may refer
+/// to arbitrary outside LUTs, so that case stays on the cold path.
+fn sequence_color() -> anyhow::Result<String> {
+    use std::{collections::BTreeMap, fs, sync::OnceLock};
+    static PROFILE: OnceLock<String> = OnceLock::new();
+    if let Some(digest) = PROFILE.get() {
+        return Ok(digest.clone());
+    }
+    let config = PathBuf::from(std::env::var_os("OCIO").unwrap_or_default()).canonicalize()?;
+    let lib = blender_sys::loaded_lib_path();
+    let root = lib.parent().ok_or_else(|| anyhow::anyhow!("missing SDK"))?;
+    anyhow::ensure!(
+        config.starts_with(root) && config.ends_with("colormanagement/config.ocio"),
+        "unsealed OCIO profile"
+    );
+    let mut hashes = BTreeMap::new();
+    let mut todo = vec![config.parent().unwrap().to_owned()];
+    while let Some(dir) = todo.pop() {
+        for entry in fs::read_dir(dir)? {
+            let e = entry?;
+            let kind = e.file_type()?;
+            if kind.is_dir() {
+                todo.push(e.path());
+            } else {
+                anyhow::ensure!(kind.is_file(), "unsealed LUT");
+                hashes.insert(
+                    e.path().strip_prefix(root)?.to_owned(),
+                    ba_frames::file_hash(&e.path())?,
+                );
+            }
+        }
+    }
+    let vars: BTreeMap<_, _> = std::env::vars_os()
+        .filter_map(|(k, v)| {
+            let k = k.to_str()?;
+            k.starts_with("OCIO_")
+                .then(|| (k.to_owned(), v.as_encoded_bytes().to_vec()))
+        })
+        .collect();
+    let digest = ba_frames::key("color:v1", &(hashes, vars))?;
+    Ok(PROFILE.get_or_init(|| digest).clone())
+}
+
+fn sequence_error(error: anyhow::Error) -> CommandError {
+    match error.downcast::<CommandError>() {
+        Ok(cmd) => cmd,
+        Err(err) => CommandError::new(
+            ErrorCode::BlenderError,
+            format!("Sequence verification: {err:#}"),
+        ),
+    }
 }
 
 /// Where a render with `engine` ran: Cycles' compute backend (CPU in a GPU-free session or when the
@@ -4284,33 +4394,7 @@ pub fn handle_sequence(
     // requested device (the result's device says which).
     let _device = DeviceOverride::apply(ctx, params, engine.as_deref(), "the scene's engine")?;
 
-    let mut chunks = Vec::new();
-    let mut chunk_intervals: Vec<Vec<f64>> = Vec::new();
-    let mut total_frames = 0i32;
-    render_chunks(
-        eng,
-        &engine,
-        &frames,
-        chunk_size,
-        step,
-        [width, height, percentage, samples, simplify],
-        &out_dir,
-        &mut chunks,
-        &mut chunk_intervals,
-        &mut total_frames,
-    )?;
-    // Every frame is rendered: the image statistics and the MP4 encode need no GPU.
-    super::gpu::release_slot();
-    let engine_name = engine
-        .clone()
-        .unwrap_or_else(|| rna_str(eng, "scene.render.engine").unwrap_or_default());
-    let (timing, first_render_in_session) = (
-        frame_timing(&chunk_intervals),
-        note_engine_render(&engine_name),
-    );
-    note_gpu_backend(eng);
-    let (first_frame_ms, steady_frame_ms, warmup_ms) = timing_fields(timing);
-    // The settings the frames rendered with: overrides, else the scene's own.
+    let engine_name = rna_str(eng, "scene.render.engine").unwrap_or_default();
     let or_scene = |value: i32, path: &str, default: i32| {
         if value != 0 {
             value
@@ -4330,47 +4414,81 @@ pub fn handle_sequence(
     };
     let (device, cpu_warning) = render_device_report(eng, &engine_name);
     warnings.extend(cpu_warning);
+    let scale = |v: i32| (i64::from(v) * i64::from(resolution[2]) / 100).max(1) as u32;
+    let crop = rna_bool(eng, "scene.render.use_border") == Some(true)
+        && rna_bool(eng, "scene.render.use_crop_to_border") == Some(true);
+    let size = (!crop).then(|| [scale(resolution[0]), scale(resolution[1])]);
+    let cache = ba_frames::Store::from_env()
+        .zip(size)
+        .and_then(|(store, size)| {
+            match freeze_sequence(ctx, size, resolution, effective_samples, &device) {
+                Ok(proof) => Some((store, proof)),
+                Err(e) => {
+                    warnings.push(format!("No frame reuse: {e:#}"));
+                    None
+                }
+            }
+        });
 
-    let mut frame_files = Vec::with_capacity(frames.len());
-    let mut missing = Vec::new();
-    for frame in &frames {
-        let exact = frame_png_path(&out_dir, *frame);
-        let resolved = if exact.is_file() {
-            Some(exact)
-        } else {
-            find_anim_file(&out_dir, "frame_", *frame)
-        };
-        match resolved {
-            Some(path) => frame_files.push(path.to_string_lossy().into_owned()),
-            None => missing.push(
-                frame_png_path(&out_dir, *frame)
-                    .to_string_lossy()
-                    .into_owned(),
-            ),
-        }
-    }
-    if !missing.is_empty() {
-        return Err(CommandError::new(
-            ErrorCode::BlenderError,
-            format!(
-                "Sequence render finished with {} missing frame file(s)",
-                missing.len()
-            ),
+    let mut chunks = Vec::new();
+    let mut chunk_intervals = Vec::new();
+    let mut total_frames = 0;
+    let span = ProgressSpan::of(frames.len() as i32);
+    let render = |run: &[i32], stage: &Path| -> anyhow::Result<()> {
+        render_chunks(
+            eng,
+            &engine,
+            run,
+            chunk_size,
+            step,
+            [width, height, percentage, samples, simplify],
+            stage,
+            &mut chunks,
+            &mut chunk_intervals,
+            &mut total_frames,
+            &span,
         )
-        .with_hint("Check the Blender render log; a frame may have failed to write.")
-        .with_details(json!({"missing": missing, "out_dir": out_dir.to_string_lossy()})));
-    }
-
-    let mut frame_rows = Vec::with_capacity(frames.len());
-    for (frame, path) in frames.iter().zip(&frame_files) {
-        let mut row = json!({"frame": frame, "path": path});
-        if let Ok(s) = ba_imaging::compute_image_stats(Path::new(path)) {
-            row["mean_luma"] = json!(s.mean_luma);
-            row["clipped_pct"] = json!(s.clipped_pct);
-            row["is_blank"] = json!(s.is_blank);
+        .map_err(|mut error| {
+            // Native write failures should identify the public frame, not a
+            // transient staging file which has already been cleaned up.
+            error.message = error.message.replace(
+                stage.to_string_lossy().as_ref(),
+                out_dir.to_string_lossy().as_ref(),
+            );
+            error
+        })?;
+        // Blender's sign padding for negative frame numbers differs by build.
+        for &f in run {
+            let dst = frame_png_path(stage, f);
+            if !dst.exists()
+                && let Some(src) = find_anim_file(stage, "frame_", f)
+            {
+                std::fs::rename(src, dst)?;
+            }
         }
-        frame_rows.push(row);
-    }
+        Ok(())
+    };
+    let receipts = match cache {
+        Some((store, proof)) => {
+            store
+                .resolve(&proof, &frames, step, chunk_size, Some(&out_dir), render)
+                .map_err(sequence_error)?
+                .0
+                .frames
+        }
+        None => ba_frames::render_once(&out_dir, size, &frames, step, chunk_size, render)
+            .map_err(sequence_error)?,
+    };
+    drop(span);
+    super::gpu::release_slot();
+    let first_render_in_session = total_frames > 0 && note_engine_render(&engine_name);
+    note_gpu_backend(eng);
+    let (first_frame_ms, steady_frame_ms, warmup_ms) =
+        timing_fields(frame_timing(&chunk_intervals));
+    let frame_rows:Vec<_> = receipts.iter().map(|r|json!({
+        "frame":r.frame, "path":frame_png_path(&out_dir,r.frame).to_string_lossy(),
+        "mean_luma":r.stats.mean_luma, "clipped_pct":r.stats.clipped_pct, "is_blank":r.stats.is_blank,
+    })).collect();
 
     let video_path = match get_str(params, "encode_mp4")? {
         None => Value::Null,
