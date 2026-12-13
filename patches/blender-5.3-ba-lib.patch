@@ -8025,10 +8025,10 @@ index 00000000..31f2d1b2
 +}  // extern "C"
 diff --git a/source/creator/ba_shim_extra.cc b/source/creator/ba_shim_extra.cc
 new file mode 100644
-index 00000000..352297d0
+index 00000000..ed2405b7
 --- /dev/null
 +++ b/source/creator/ba_shim_extra.cc
-@@ -0,0 +1,2031 @@
+@@ -0,0 +1,2035 @@
 +/* SPDX-FileCopyrightText: 2026 Baku contributors
 + * SPDX-License-Identifier: GPL-3.0-or-later
 + *
@@ -9786,8 +9786,12 @@ index 00000000..352297d0
 +   * call whatever status it returned (bpy raises RuntimeError with them). */
 +  ReportList reports;
 +  BKE_reports_init(&reports, RPT_STORE | RPT_OP_HOLD | RPT_PRINT_HANDLED_BY_OWNER);
++  char py_idname[OP_MAX_TYPENAME];
++  WM_operator_py_idname(py_idname, ot->idname);
++  rna_running(std::string("bpy.ops.") + py_idname + "()");
 +  wmOperatorStatus st = WM_operator_call_py(
 +      C, ot, wm::OpCallContext::ExecDefault, &props, &reports, false);
++  rna_running("");
 +  WM_operator_properties_free(&props);
 +  ba_mark_scene_mutated(true);
 +  char *error_reports = BKE_reports_string(&reports, RPT_ERROR);
@@ -10680,10 +10684,10 @@ index 00000000..d3037770
 +}  // namespace blender::ba_internal
 diff --git a/source/creator/ba_shim_internal.hh b/source/creator/ba_shim_internal.hh
 new file mode 100644
-index 00000000..58f5073a
+index 00000000..56baefbc
 --- /dev/null
 +++ b/source/creator/ba_shim_internal.hh
-@@ -0,0 +1,135 @@
+@@ -0,0 +1,140 @@
 +/* SPDX-FileCopyrightText: 2026 Baku contributors
 + * SPDX-License-Identifier: GPL-3.0-or-later
 + */
@@ -10813,6 +10817,11 @@ index 00000000..58f5073a
 +  bContext *C_;
 +  std::vector<Object *> enabled_;
 +};
++
++/** What a script is running, by the name it calls it (`depsgraph.update()`,
++ * `bpy.ops.object.mode_set()`); empty when it returns. The error for evaluated data that a depsgraph
++ * evaluation freed names the call that ran it. */
++void rna_running(std::string what);
 +
 +/** While a movie is open (ba_movie_begin), appends the frame the scene's render just wrote. */
 +void ba_movie_append_rendered(Scene *scene);
@@ -12729,10 +12738,10 @@ index 00000000..bbef78dc
 +}  // extern "C"
 diff --git a/source/creator/ba_shim_rna.cc b/source/creator/ba_shim_rna.cc
 new file mode 100644
-index 00000000..abd103c5
+index 00000000..45effb3c
 --- /dev/null
 +++ b/source/creator/ba_shim_rna.cc
-@@ -0,0 +1,4781 @@
+@@ -0,0 +1,4961 @@
 +/* SPDX-FileCopyrightText: 2026 Baku contributors
 + * SPDX-License-Identifier: GPL-3.0-or-later
 + *
@@ -12756,6 +12765,7 @@ index 00000000..abd103c5
 +
 +#include <algorithm>
 +#include <cmath>
++#include <cctype>
 +#include <deque>
 +#include <iomanip>
 +#include <limits>
@@ -12769,9 +12779,11 @@ index 00000000..abd103c5
 +
 +#include "DNA_anim_types.h"
 +#include "DNA_collection_types.h"
++#include "DNA_curve_types.h"
 +#include "DNA_layer_types.h"
 +#include "DNA_light_types.h"
 +#include "DNA_material_types.h"
++#include "DNA_mesh_types.h"
 +#include "BKE_node_runtime.hh"
 +#include "DNA_node_types.h"
 +#include "DNA_scene_types.h"
@@ -12835,6 +12847,21 @@ index 00000000..abd103c5
 +  bool evaluated = false;
 +  /** An ID outside Main a function made (Object.to_mesh): valid while its parent holds it. */
 +  bool temp = false;
++  /** An evaluated result outside Main (an evaluated object's data with its modifiers applied),
++   * which the next evaluation that changes it frees: valid while the parent's pointer `via` still
++   * holds it. */
++  bool eval_result = false;
++  /** For temp and eval_result: the ID's own session_uid, so an ID made later at the same address
++   * is not taken for it. */
++  uint32_t id_uid = 0;
++  /** For temp and eval_result: the ID's type, and g_freeing_seq when it was last found alive. */
++  short id_code = 0;
++  uint32_t freeing_seen = 0;
++  /** Set when the temp or eval_result ID this handle is (or is inside) was freed: the call that
++   * freed it, the ID's type and whether it was a to_mesh result, for the error. */
++  std::string freed_by;
++  short freed_code = 0;
++  bool freed_temp = false;
 +  /** Inherited from Preferences: no writes, mutating calls or foreach_set through this handle. */
 +  bool readonly = false;
 +};
@@ -12857,6 +12884,60 @@ index 00000000..abd103c5
 + * into the old file then say so instead of "has been removed". */
 +uint32_t g_file_epoch = 1;
 +uint32_t g_live_epoch = 0;
++
++/** A call that may have freed evaluated data (an evaluation it ran) or a to_mesh result
++ * (to_mesh_clear, to_mesh again): what the script called, in order (seq). */
++struct FreeingCall {
++  uint32_t seq;
++  std::string what;
++  bool temp;
++};
++std::deque<FreeingCall> g_freeing;
++uint32_t g_freeing_seq = 0;
++/** What the script is running: an RNA function (its name is made only when a call is noted), or
++ * an operator (rna_running). */
++StructRNA *g_running_srna = nullptr;
++FunctionRNA *g_running_fn = nullptr;
++std::string g_running;
++
++/** "Depsgraph.update" as a script calls it: "depsgraph.update()", "view_layer.update()". */
++std::string script_call_name(const std::string &fname)
++{
++  std::string out;
++  for (size_t i = 0; i < fname.size(); i++) {
++    const unsigned char c = fname[i];
++    if (std::isupper(c) && i > 0 && std::islower(static_cast<unsigned char>(fname[i - 1]))) {
++      out += '_';
++    }
++    out += char(std::tolower(c));
++  }
++  return out + "()";
++}
++
++std::string running_name()
++{
++  if (g_running_fn) {
++    return script_call_name(std::string(g_running_srna ? RNA_struct_identifier(g_running_srna) : "") +
++                            "." + RNA_function_identifier(g_running_fn));
++  }
++  return g_running.empty() ? "a depsgraph evaluation" : g_running;
++}
++
++void note_freeing(std::string what, bool temp)
++{
++  if (g_freeing.size() >= 256) {
++    g_freeing.pop_front();
++  }
++  g_freeing.push_back({++g_freeing_seq, std::move(what), temp});
++}
++
++/** Both evaluations that can free evaluated data: an update of what was tagged, a frame change. */
++void note_evaluation(Main * /*bmain*/, PointerRNA ** /*pointers*/, int /*num*/, void * /*arg*/)
++{
++  note_freeing(running_name(), false);
++}
++bCallbackFuncStore g_eval_note_frame_cb = {nullptr, nullptr, note_evaluation, nullptr, 0};
++bCallbackFuncStore g_eval_note_update_cb = {nullptr, nullptr, note_evaluation, nullptr, 0};
 +/** g_epoch when the live set was last rebuilt: an ID missing from it is looked for once per epoch. */
 +uint32_t g_live_seen = 0;
 +/** IDs in Main by session_uid, which Blender never reuses (addresses it does). */
@@ -13352,7 +13433,19 @@ index 00000000..abd103c5
 +  }
 +  else if (id && (id->tag & ID_TAG_NO_MAIN) && !(id->flag & ID_FLAG_EMBEDDED_DATA)) {
 +    h.parent = parent;
-+    h.temp = true;
++    h.id_uid = id->session_uid;
++    /* Object.to_mesh's result is held by its object until to_mesh_clear; anything else outside
++     * Main reached from evaluated data is an evaluation's result. */
++    const Handle *p = (parent >= 0 && uint64_t(parent) < g_handles.size()) ? &g_handles[parent] :
++                                                                              nullptr;
++    const Object *ob = (p && !p->coll && p->ptr.type && RNA_struct_is_a(p->ptr.type, RNA_Object)) ?
++                           static_cast<const Object *>(p->ptr.data) :
++                           nullptr;
++    h.temp = ob && (static_cast<const void *>(ob->runtime->object_as_temp_mesh) == id ||
++                    static_cast<const void *>(ob->runtime->object_as_temp_curve) == id);
++    h.eval_result = !h.temp;
++    h.id_code = GS(id->name);
++    h.freeing_seen = g_freeing_seq;
 +  }
 +  else if (is_main_id(np)) {
 +    h.owner = id;
@@ -13394,6 +13487,54 @@ index 00000000..abd103c5
 +  return h.ptr;
 +}
 +
++/** Marks `h`, a temp or eval_result handle whose ID is gone, with the call that freed it: the
++ * first one since it was last found alive (a to_mesh result is freed by to_mesh_clear or another
++ * to_mesh, evaluated data by an evaluation). */
++void mark_freed(Handle &h)
++{
++  h.freed_temp = h.temp;
++  h.freed_code = h.id_code;
++  h.freed_by = h.temp ? "a later call" : "a depsgraph evaluation";
++  for (const FreeingCall &call : g_freeing) {
++    if (call.seq > h.freeing_seen && call.temp == h.temp) {
++      h.freed_by = call.what;
++      break;
++    }
++  }
++}
++
++/** `h`, inside the freed ID of `parent`, says so too. */
++void inherit_freed(Handle &h, const Handle &parent)
++{
++  if (h.freed_by.empty() && !parent.freed_by.empty()) {
++    h.freed_by = parent.freed_by;
++    h.freed_code = parent.freed_code;
++    h.freed_temp = parent.freed_temp;
++  }
++}
++
++/** The error for a handle into evaluated data (or a to_mesh result) that was freed: which call
++ * freed it and how to get it again. */
++std::string freed_message(const Handle &h)
++{
++  const IDTypeInfo *info = BKE_idtype_get_info_from_idcode(h.freed_code);
++  std::string noun = info ? info->name : "data";
++  std::transform(noun.begin(), noun.end(), noun.begin(), [](unsigned char c) { return std::tolower(c); });
++  const std::string read = info ? std::string(" or read D.") + info->name_plural + "[...]" : "";
++  const bool is_id = (h.temp || h.eval_result) && !h.coll;
++  const std::string inside = h.coll ? std::string("the ") + (h.freed_temp ? "" : "evaluated ") +
++                                          noun + " these " + RNA_property_identifier(h.coll) +
++                                          " belong to" :
++                                      std::string("the ") + (h.freed_temp ? "" : "evaluated ") +
++                                          noun + " this " + type_name(h) + " belongs to";
++  if (h.freed_temp) {
++    return h.freed_by + " freed " + (is_id ? "this " + noun : inside) +
++           " from ob.to_mesh(); call ob.to_mesh() again" + read;
++  }
++  return h.freed_by + " invalidated " + (is_id ? "this evaluated " + noun : inside) +
++         "; reacquire it via ob.evaluated_get(depsgraph)" + (is_id ? "" : ".data") + read;
++}
++
 +/** The handle, checked for this epoch; nullptr (error set) when it is gone. */
 +Handle *resolve(uint64_t hi)
 +{
@@ -13409,7 +13550,10 @@ index 00000000..abd103c5
 +  auto removed = [&]() -> Handle * {
 +    h = &g_handles[hi];
 +    h->dead = true;
-+    if (h->file_epoch != g_file_epoch) {
++    if (!h->freed_by.empty()) {
++      fail_code("RNA_REMOVED", freed_message(*h));
++    }
++    else if (h->file_epoch != g_file_epoch) {
 +      fail_code("RNA_REMOVED",
 +                "StructRNA of type " + type_name(*h) +
 +                    " is stale: session.open or session.reset replaced the file; re-read C.scene "
@@ -13443,17 +13587,40 @@ index 00000000..abd103c5
 +    h->epoch = g_epoch;
 +    return h;
 +  }
-+  if (h->temp) {
-+    Handle *p = h->parent >= 0 ? resolve(uint64_t(h->parent)) : nullptr;
++  if (h->temp || h->eval_result) {
++    /* What holds the ID now (the object's to_mesh result, or the parent's pointer), compared by
++     * address and session_uid: the old ID is never read, and one made later at its address is not
++     * taken for it. */
++    const int64_t parent = h->parent;
++    Handle *p = parent >= 0 ? resolve(uint64_t(parent)) : nullptr;
 +    h = &g_handles[hi];
-+    const Object *ob = (p && !p->coll && p->ptr.type && RNA_struct_is_a(p->ptr.type, RNA_Object)) ?
-+                           static_cast<const Object *>(p->ptr.data) :
-+                           nullptr;
-+    if (!ob || (static_cast<const void *>(ob->runtime->object_as_temp_mesh) != h->ptr.data &&
-+                static_cast<const void *>(ob->runtime->object_as_temp_curve) != h->ptr.data))
-+    {
++    if (!p) {
++      if (parent >= 0) {
++        inherit_freed(*h, g_handles[parent]);
++      }
 +      return removed();
 +    }
++    const ID *now = nullptr;
++    if (h->temp) {
++      const Object *ob = (!p->coll && p->ptr.type && RNA_struct_is_a(p->ptr.type, RNA_Object)) ?
++                             static_cast<const Object *>(p->ptr.data) :
++                             nullptr;
++      if (ob && static_cast<const void *>(ob->runtime->object_as_temp_mesh) == h->ptr.data) {
++        now = &ob->runtime->object_as_temp_mesh->id;
++      }
++      else if (ob && static_cast<const void *>(ob->runtime->object_as_temp_curve) == h->ptr.data) {
++        now = &ob->runtime->object_as_temp_curve->id;
++      }
++    }
++    else if (h->via && !p->coll) {
++      PointerRNA owner = target_ptr(*p);
++      now = static_cast<const ID *>(RNA_property_pointer_get(&owner, h->via).data);
++    }
++    if (!now || now != h->ptr.data || now->session_uid != h->id_uid) {
++      mark_freed(*h);
++      return removed();
++    }
++    h->freeing_seen = g_freeing_seq;
 +    h->epoch = g_epoch;
 +    return h;
 +  }
@@ -13465,6 +13632,7 @@ index 00000000..abd103c5
 +      Handle *p = resolve(uint64_t(parent));
 +      h = &g_handles[hi];
 +      if (!p) {
++        inherit_freed(*h, g_handles[parent]);
 +        return removed();
 +      }
 +      if (h->coll) {
@@ -15082,11 +15250,17 @@ index 00000000..abd103c5
 +  g_pending_anim_writes.clear();
 +  g_replaced_anim_writes.clear();
 +  g_clobbered_keys.clear();
++  g_freeing.clear();
++  g_running.clear();
++  g_running_srna = nullptr;
++  g_running_fn = nullptr;
 +  if (!g_anim_eval_cbs_added) {
 +    BKE_callback_add(&g_frame_change_pre_cb, BKE_CB_EVT_FRAME_CHANGE_PRE);
 +    BKE_callback_add(&g_depsgraph_update_pre_cb, BKE_CB_EVT_DEPSGRAPH_UPDATE_PRE);
 +    BKE_callback_add(&g_frame_change_cb, BKE_CB_EVT_FRAME_CHANGE_POST);
 +    BKE_callback_add(&g_depsgraph_update_cb, BKE_CB_EVT_DEPSGRAPH_UPDATE_POST);
++    BKE_callback_add(&g_eval_note_frame_cb, BKE_CB_EVT_FRAME_CHANGE_POST);
++    BKE_callback_add(&g_eval_note_update_cb, BKE_CB_EVT_DEPSGRAPH_UPDATE_POST);
 +    g_anim_eval_cbs_added = true;
 +  }
 +  return BA_OK;
@@ -15485,7 +15659,17 @@ index 00000000..abd103c5
 +  if (ok) {
 +    ReportList reports;
 +    BKE_reports_init(&reports, RPT_STORE);
++    g_running_srna = ti.srna;
++    g_running_fn = fn;
 +    RNA_function_call(C, &reports, &self, fn, &parms);
++    if (ti.srna == RNA_Object &&
++        STR_ELEM(RNA_function_identifier(fn), "to_mesh", "to_mesh_clear", "to_curve", "to_curve_clear"))
++    {
++      /* Object.to_mesh frees the result of the one before, to_mesh_clear frees it. */
++      note_freeing(running_name(), true);
++    }
++    g_running_srna = nullptr;
++    g_running_fn = nullptr;
 +    char *err = BKE_reports_string(&reports, RPT_ERROR);
 +    if (err) {
 +      fail_code("RNA_CALL", fname + "(): " + err);
@@ -17514,6 +17698,11 @@ index 00000000..abd103c5
 +}
 +
 +/** \} */
++
++void blender::ba_internal::rna_running(std::string what)
++{
++  g_running = std::move(what);
++}
 diff --git a/source/creator/ba_shim_scene.cc b/source/creator/ba_shim_scene.cc
 new file mode 100644
 index 00000000..a33e4d74
