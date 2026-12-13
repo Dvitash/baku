@@ -723,10 +723,13 @@ jobs:
         name: Download verified artifacts
         uses: ./.github/release/download
         with:
+          # A brace pattern needs two names or more: {build-linux-x64} alone would match nothing.
           pattern: >-
-            ${{ format('{{build-linux-x64{0}{1}}}',
+            ${{ (needs.sign-macos.outputs.signed == 'true' || needs.sign-windows.outputs.signed == 'true')
+            && format('{{build-linux-x64{0}{1}}}',
             needs.sign-macos.outputs.signed == 'true' && ',sign-darwin-arm64' || '',
-            needs.sign-windows.outputs.signed == 'true' && ',build-windows-x64' || '') }}
+            needs.sign-windows.outputs.signed == 'true' && ',build-windows-x64' || '')
+            || 'build-linux-x64' }}
           digests: >-
             build-linux-x64=${{ needs.build-linux-x64.outputs.digest }}
             sign-darwin-arm64=${{ needs.sign-macos.outputs.digest }}
