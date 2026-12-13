@@ -572,7 +572,7 @@ jobs:
           retention-days: 7
           if-no-files-found: error
 
-  # ---- Publish: release environment; only .github/release/ is checked out -----
+  # ---- Publish: release environment; only .github/release/ and changelog/ are checked out
 
   # The only job that publishes: to the release service (its OIDC token is the credential) and,
   # for stable, to GitHub Releases, whose publishing creates the tag v<version> on the released
@@ -597,7 +597,17 @@ jobs:
       NOTES_URL: ${{ needs.plan.outputs.notes-url }}
       PLATFORMS: ${{ format('linux-x64{0}{1}', needs.sign-macos.outputs.signed == 'true' && ' darwin-arm64' || '', needs.sign-windows.outputs.signed == 'true' && ' windows-x64' || '') }}
     steps:
-      - *checkout-release
+      # The release scripts, and the release notes (changelog/<version>.md) as data for the
+      # GitHub release; nothing else from the repository.
+      - name: Check out the release scripts and notes
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          sparse-checkout: |
+            /.github/release/
+            /changelog/
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
       - name: A stable release holds every platform
         if: needs.plan.outputs.channel == 'stable'
         run: '[ "$PLATFORMS" = "linux-x64 darwin-arm64 windows-x64" ] || { echo "::error::Stable releases need every platform, not $PLATFORMS."; exit 1; }'
