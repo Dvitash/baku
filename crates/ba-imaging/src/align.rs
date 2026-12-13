@@ -1389,29 +1389,41 @@ pub fn compare_with_reference(
     let source = read_reference(reference)?;
     let (fitted, fit) = fit_reference(&source, width, height);
     let mut comparison = compare(&render, &fitted, REFERENCE_GRID);
-    // The interpolation filter attenuates local contrast. Never turn
-    // that loss of resolution into an instruction to change the scene.
-    if fit.scale > 1.0 {
-        comparison.guide.contrast_x = None;
-    }
-    let g = &comparison.guide;
+    let g = &mut comparison.guide;
     // Grain can coexist with a coherent lighting error. Check for twice
     // the detail energy even when it isn't the dominant residual.
     let fine = g.residual == Residual::Fine;
-    let detail8 = if !fit.aspect_differs
-        && width.min(height).min(source.width()).min(source.height()) >= 16
+    let [x, y, cw, ch] = fit.crop;
+    let enough_pixels = width.min(height).min(cw).min(ch) >= 16;
+    let check_detail = !fit.aspect_differs
+        && enough_pixels
         && (fine
             || (g.residual != Residual::Same
-                && matches!(g.geometry, Geometry::Aligned | Geometry::Offset)))
-    {
-        let [a, b] = if fit.scale > 1.0 {
-            let small = imageops::resize(
-                &render,
-                source.width(),
-                source.height(),
-                imageops::FilterType::Triangle,
-            );
-            [guide::detail8(&small), guide::detail8(&source)]
+                && matches!(g.geometry, Geometry::Aligned | Geometry::Offset)));
+    // Compare at the coarser resolution: upsampling the target blurs
+    // contrast. Share the downsample with the fine-detail check.
+    let check_contrast =
+        enough_pixels && g.geometry == Geometry::Aligned && !fine && g.residual != Residual::Same;
+    let small = (fit.scale > 1.0 && (check_detail || check_contrast))
+        .then(|| imageops::resize(&render, cw, ch, imageops::FilterType::Triangle));
+    if fit.scale > 1.0 {
+        g.contrast_x = if check_contrast && let Some(small) = &small {
+            let crop = fit
+                .aspect_differs
+                .then(|| imageops::crop_imm(&source, x, y, cw, ch).to_image());
+            guide::native_contrast(
+                small,
+                crop.as_ref().unwrap_or(&source),
+                REFERENCE_GRID,
+                fit.scale,
+            )
+        } else {
+            None
+        };
+    }
+    let detail8 = if check_detail {
+        let [a, b] = if let Some(small) = &small {
+            [guide::detail8(small), guide::detail8(&source)]
         } else {
             [guide::detail8(&render), guide::detail8(&fitted)]
         };

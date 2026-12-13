@@ -146,23 +146,28 @@ pub(super) fn detail8(img: &RgbImage) -> f64 {
     0.0
 }
 
-// Compare the RGB residual with its 4x4 box average: fine, alternating differences
+// Compare the RGB residual with its box average: fine, alternating differences
 // cancel; coherent changes survive. Sum *absolute* block errors so that two patches
 // of opposite sign in a cell don't hide each other.
-fn cell(render: &RgbImage, reference: &RgbImage, [x, y, right, bottom]: [u32; 4]) -> Cell {
+fn cell(
+    render: &RgbImage,
+    reference: &RgbImage,
+    [x, y, right, bottom]: [u32; 4],
+    block: u32,
+) -> Cell {
     let mut c = Cell {
         crop: [x, y, right - x, bottom - y],
         pixels: f64::from(right - x) * f64::from(bottom - y),
         ..Cell::default()
     };
-    // Detrend the 4x4 block means using their best-fitting plane. On
+    // Detrend the block means using their best-fitting plane. On
     // this rectangular grid the centred x and y columns are orthogonal,
     // including when the last row/column has partial blocks.
     let mut slope = [[0.0; 2]; 2];
     let mut norm = [0.0; 2];
-    for by in (y..bottom).step_by(4) {
-        for bx in (x..right).step_by(4) {
-            let (end_x, end_y) = ((bx + 4).min(right), (by + 4).min(bottom));
+    for by in (y..bottom).step_by(block as usize) {
+        for bx in (x..right).step_by(block as usize) {
+            let (end_x, end_y) = ((bx + block).min(right), (by + block).min(bottom));
             let n = f64::from((end_x - bx) * (end_y - by));
             let mut sums = [[0u32; 3]; 2];
             let mut absolute = 0u32;
@@ -218,26 +223,68 @@ fn cell(render: &RgbImage, reference: &RgbImage, [x, y, right, bottom]: [u32; 4]
 
 // Medians resist a local edit. Only suggest a global correction when a majority
 // of the usable cells agree on its direction, with at least half the grid usable.
-fn photometry(cells: &[Cell], guide: &mut Guide) {
-    let supported = |neutral: f64, margin: f64, value: &dyn Fn(&Cell) -> Option<f64>| {
-        let mut v: Vec<_> = cells.iter().filter_map(value).collect();
-        let n = v.len();
-        if n == 0 || n * 2 < cells.len() {
+fn supported(
+    cells: &[Cell],
+    neutral: f64,
+    margin: f64,
+    value: impl Fn(&Cell) -> Option<f64>,
+) -> Option<f64> {
+    let mut v: Vec<_> = cells.iter().filter_map(value).collect();
+    let n = v.len();
+    if n == 0 || n * 2 < cells.len() {
+        return None;
+    }
+    v.sort_by(f64::total_cmp);
+    let (lower, upper) = (v[(n - 1) / 2], v[n / 2]);
+    (lower > neutral + margin || upper < neutral - margin).then_some((lower + upper) / 2.0)
+}
+
+fn gain(c: &Cell) -> Option<f64> {
+    let [a, b] = c.luma;
+    (a.min(b) >= 5.0 && a.max(b) <= 250.0).then(|| b / a)
+}
+
+fn contrast(cells: &[Cell]) -> Option<f64> {
+    supported(cells, 1.0, 0.05, |c| {
+        let [a, b] = c.spread;
+        if a.min(b) < 5.0 {
             return None;
         }
-        v.sort_by(f64::total_cmp);
-        let (lower, upper) = (v[(n - 1) / 2], v[n / 2]);
-        (lower > neutral + margin || upper < neutral - margin).then_some((lower + upper) / 2.0)
-    };
-    let gain = |c: &Cell| {
-        let [a, b] = c.luma;
-        (a.min(b) >= 5.0 && a.max(b) <= 250.0).then(|| b / a)
-    };
+        Some(b / a / gain(c)?)
+    })
+}
+
+/// Reuse the fitted pose. Only the block statistics need recomputing
+/// when contrast would otherwise measure interpolation blur.
+pub(super) fn native_contrast(
+    render: &RgbImage,
+    reference: &RgbImage,
+    grid: u32,
+    scale: f64,
+) -> Option<f64> {
+    let (w, h) = render.dimensions();
+    // Match the footprint of four render pixels, down to one native
+    // pixel. Four *more* pixels of blur here would hide real changes.
+    let block = (4.0 / scale).round().max(1.0) as u32;
+    let cells: Vec<_> = (0..grid * grid)
+        .map(|i| {
+            cell(
+                render,
+                reference,
+                cell_rect([i % grid, i / grid], w, h, grid),
+                block,
+            )
+        })
+        .collect();
+    contrast(&cells)
+}
+
+fn photometry(cells: &[Cell], guide: &mut Guide) {
     // Display luma is not scene linear. This is a gamma-2.2 approximation, not an
     // inversion of the renderer's view transform.
-    guide.ev_approx = supported(0.0, 0.05, &|c| Some(2.2 * gain(c)?.log2()));
+    guide.ev_approx = supported(cells, 0.0, 0.05, |c| Some(2.2 * gain(c)?.log2()));
     let cast = std::array::from_fn(|k| {
-        supported(0.0, 2.0, &|c| {
+        supported(cells, 0.0, 2.0, |c| {
             let scaled = c.rgb_sum[0][k] * gain(c)?;
             (scaled <= 255.0 * c.pixels).then(|| (c.rgb_sum[1][k] - scaled) / c.pixels)
         })
@@ -249,13 +296,7 @@ fn photometry(cells: &[Cell], guide: &mut Guide) {
     if guide.residual == Residual::Fine {
         return;
     }
-    guide.contrast_x = supported(1.0, 0.05, &|c| {
-        let [a, b] = c.spread;
-        if a.min(b) < 5.0 {
-            return None;
-        }
-        Some(b / a / gain(c)?)
-    });
+    guide.contrast_x = contrast(cells);
 }
 
 pub(super) fn measure(
@@ -271,7 +312,7 @@ pub(super) fn measure(
         .iter()
         .map(|m| cell_rect(m.cell, w, h, grid))
         .filter(|[x, y, right, bottom]| x < right && y < bottom)
-        .map(|rect| cell(render, reference, rect))
+        .map(|rect| cell(render, reference, rect, 4))
         .collect();
     let (geometry, inliers) = geometry(matches, &cells, transform, w, h, edge_overlap);
     // Also supply the original comparison means, saving a separate RGB pass.

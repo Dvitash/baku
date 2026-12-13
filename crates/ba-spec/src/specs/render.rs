@@ -182,7 +182,7 @@ fn reference_result() -> Value {
                     "cw_deg": {"type": "number", "description": "Rotate render content clockwise by this many degrees."},
                     "ev_approx": {"type": "number", "description": "Approximate stops, positive to brighten. Median 2.2 log2(reference/render display luma), not a calibrated scene exposure."},
                     "cast_rgb8": {"type": "array", "items": {"type": "integer"}, "minItems": 3, "maxItems": 3, "description": "Signed RGB8 to add after matching brightness; median over cells."},
-                    "contrast_x": {"type": "number", "description": "Multiply contrast: median ratio of brightness-normalized luma spreads on 4x4 pixel averages. Omitted for an upscaled reference."}
+                    "contrast_x": {"type": "number", "description": "Multiply contrast: median ratio of brightness-normalized luma spreads. Uses 4x4 render-pixel blocks, measured on the native crop when the reference is smaller."}
                 },
                 "additionalProperties": false
             },
@@ -295,7 +295,7 @@ pub fn specs() -> Vec<CommandSpec> {
                     "path": {
                         "type": "string",
                         "minLength": 1,
-                        "description": "Output image file or directory. Defaults to an auto-named file in the session's scratch directory."
+                        "description": "Output image file or directory. JPEG and EXR still paths cannot contain #. Defaults to an auto-named file in the session's scratch directory."
                     },
                     "width": {"type": "integer", "minimum": 4, "maximum": 65536, "description": "Width override in pixels."},
                     "height": {"type": "integer", "minimum": 4, "maximum": 65536, "description": "Height override in pixels."},

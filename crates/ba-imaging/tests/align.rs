@@ -194,15 +194,35 @@ fn fitting_a_small_target_does_not_prescribe_a_contrast_change() {
         Rgb([64 + 2 * tile as u8; 3])
     });
     let path = std::env::temp_dir().join(format!("ba-contrast-{}.png", std::process::id()));
-    resize(&render, 64, 64, FilterType::Triangle)
-        .save(&path)
-        .unwrap();
+    let mut small = resize(&render, 64, 64, FilterType::Triangle);
+    small.save(&path).unwrap();
     let rgba = image::DynamicImage::ImageRgb8(render).into_rgba8();
     let result = compare_with_reference(256, 256, &rgba, false, &path, false).unwrap();
-    std::fs::remove_file(path).unwrap();
     assert_eq!(result.fit.scale, 4.0);
     let g = result.comparison.guide;
     assert!(g.contrast_x.is_none(), "{g:?}");
+    for pixel in small.pixels_mut() {
+        pixel.0 = pixel
+            .0
+            .map(|v| (127.0 + 0.6 * (f64::from(v) - 127.0)).round() as u8);
+    }
+    small.save(&path).unwrap();
+    let result = compare_with_reference(256, 256, &rgba, false, &path, false).unwrap();
+    let g = result.comparison.guide;
+    assert!(
+        g.contrast_x.is_some_and(|x| (x - 0.6).abs() < 0.05),
+        "{g:?}"
+    );
+
+    // Only the native crop is relevant; unrelated side bars must not
+    // change the result.
+    let mut wide = RgbImage::new(96, 64);
+    image::imageops::replace(&mut wide, &small, 16, 0);
+    wide.save(&path).unwrap();
+    let cropped = compare_with_reference(256, 256, &rgba, false, &path, false).unwrap();
+    std::fs::remove_file(path).unwrap();
+    assert_eq!(cropped.fit.crop, [16, 0, 64, 64]);
+    assert_eq!(cropped.comparison.guide.contrast_x, g.contrast_x);
 }
 
 #[test]
