@@ -590,6 +590,8 @@ fn max_objects_raises_the_live_object_cap() {
         assert!(err.message.contains("raise max_objects"), "{err:?}");
         let hint = err.to_body().fix_hint.unwrap_or_default();
         assert!(hint.contains("bulk.mesh_upload"), "{err:?}");
+        // Per-loop UV writes are what usually blows the limit: foreach_set takes them as one array.
+        assert!(hint.contains("per-loop data with foreach_set"), "{err:?}");
         assert!(
             !hint.contains("max_objects"),
             "one remedy names the setting: {err:?}"
