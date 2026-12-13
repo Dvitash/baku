@@ -199,59 +199,72 @@ fn main() {
         &opts.session_id,
         ba_supervisor::life_lock_path(&opts.runtime_root, &opts.session_id),
     );
-    let session_dir = ba_commands::state::session_dir(
-        &ba_protocol::platform::scratch_dir_in(&opts.runtime_root),
-        &opts.session_id,
-    );
-    // An unusable mount changes the location, not the user's cache policy.
-    // Renderer restarts can still reuse compiled kernels for this session.
-    let mut shader_cache = ba_supervisor::ShaderCache::resolve(&config, &opts.runtime_root);
+    let shader_cache = ba_supervisor::ShaderCache::resolve(&config, &opts.runtime_root);
     let size = config.shader_cache_size;
     let failure = trim_shader_cache(&shader_cache, size).err();
     let persistent = size > 0 && failure.is_none();
-    if !persistent {
-        shader_cache.root = session_dir.join("shader-cache");
-    }
-    if let Some(error) = failure {
-        eprintln!(
-            "shader cache: {error}; using session scratch {}",
-            shader_cache.root.display()
-        );
-        ba_commands::handlers::session::set_cache_fallback(&shader_cache.root, error.to_string());
-    } else if ba_supervisor::ShaderCache::driver_paths(&shader_cache.root)
-        .iter()
-        .any(|(key, path)| std::env::var_os(key).is_some_and(|v| v != path.as_os_str()))
-    {
-        // A direct launch. The supervisor already logs overrides it makes before exec.
-        eprintln!(
-            "shader cache: overriding launcher cache paths with {}",
-            shader_cache.root.display()
-        );
-    }
-    for (name, value) in ba_daemon::shader_cache_env(
-        &shader_cache.root,
-        size,
-        ba_protocol::platform::gpu_vendor_present(ba_protocol::platform::GpuVendor::Nvidia),
-    ) {
-        // SAFETY: no other threads exist yet, so nothing reads the environment concurrently.
-        unsafe { std::env::set_var(name, value) };
-    }
-    // Blender's session temp dir (bpy.app.tempdir): BKE_tempdir_init makes it in $TMPDIR when the
-    // preferences name no temp dir. Point the platform's temp variables at this daemon's own
-    // session dir in the runtime folder's scratch, never the system temp folder: a daemon killed
-    // without teardown leaves it where the session's scratch cleanup removes it. Child processes
-    // (shader compilers) inherit them. serve_session_with makes the dir, owned, before Blender
-    // starts.
-    point_temp_at(&session_dir);
-
-    let served = ba_daemon::serve_with_parking(opts, park_on_idle);
-    // What this daemon compiled counts against the bound too.
+    let served = ba_daemon::serve_with_setup(opts, park_on_idle, |scratch| {
+        point_temp_at(scratch);
+        configure_cache(&shader_cache, size, failure, scratch);
+    });
     if persistent && let Err(error) = trim_shader_cache(&shader_cache, size) {
         eprintln!("shader cache {}: {error}", shader_cache.root.display());
     }
     if let Err(error) = served {
         eprintln!("daemon error: {}", error);
         std::process::exit(1);
+    }
+}
+
+/// A broken mount still permits caching across renderer restarts. If even
+/// that disposable cache fails, disable disk caches, not the editor.
+fn configure_cache(
+    cache: &ba_supervisor::ShaderCache,
+    mut size: u64,
+    failure: Option<ba_supervisor::SupervisorError>,
+    scratch: &Path,
+) {
+    let mut reason = failure.map(|e| e.to_string());
+    let local = ba_supervisor::ShaderCache {
+        root: scratch.join("shader-cache"),
+    };
+    let root = if size != 0 && reason.is_none() {
+        &cache.root
+    } else if let Err(error) = local.ensure() {
+        let disabled = format!("session shader cache unavailable: {error}; disk caching disabled");
+        reason = Some(match reason {
+            Some(first) => format!("{first}; {disabled}"),
+            None => disabled,
+        });
+        size = 0;
+        // Never let the driver follow the failed path or fall back to HOME.
+        scratch
+    } else {
+        &local.root
+    };
+    if let Some(reason) = reason {
+        eprintln!(
+            "shader cache: {reason}; using session scratch {}",
+            root.display()
+        );
+        ba_commands::handlers::session::set_cache_fallback(root, reason);
+    } else if ba_supervisor::ShaderCache::driver_paths(root)
+        .iter()
+        .any(|(key, path)| std::env::var_os(key).is_some_and(|v| v != path.as_os_str()))
+    {
+        // A direct launch. The supervisor already logs overrides it makes before exec.
+        eprintln!(
+            "shader cache: overriding launcher cache paths with {}",
+            root.display()
+        );
+    }
+    for (name, value) in ba_daemon::shader_cache_env(
+        root,
+        size,
+        ba_protocol::platform::gpu_vendor_present(ba_protocol::platform::GpuVendor::Nvidia),
+    ) {
+        // SAFETY: no other threads exist yet, so nothing reads the environment concurrently.
+        unsafe { std::env::set_var(name, value) };
     }
 }
 

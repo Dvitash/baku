@@ -24,7 +24,7 @@ const GPU_INFO: &str = r#"{
 pub fn specs() -> Vec<CommandSpec> {
     let gpu_info: serde_json::Value = serde_json::from_str(GPU_INFO).expect("valid GPU schema");
     let mut details = gpu_info.clone();
-    details["properties"]["cache_fallback"] = json!({"type":"object","description":"Session scratch cache root and reason the persistent cache was unavailable.","properties":{"root":{"type":"string"},"reason":{"type":"string"}}});
+    details["properties"]["cache_fallback"] = json!({"type":"object","description":"Scratch root and reason for cache fallback or disablement.","properties":{"root":{"type":"string"},"reason":{"type":"string"}}});
     details["properties"]["version"] =
         json!({"type":"string","description":"Renderer driver version once initialized."});
     details["properties"]["input_error"] = json!({"type":"string","description":"An unverified input or live simulation prevents isolated rendering."});

@@ -347,6 +347,16 @@ pub fn serve_session_with(opts: ServerOptions) -> Result<(), String> {
 
 /// Optionally checkpoint at idle timeout even for CPU-only installations.
 pub fn serve_with_parking(opts: ServerOptions, park_on_idle: bool) -> Result<(), String> {
+    serve_with_setup(opts, park_on_idle, |_| {})
+}
+
+/// Let the single-threaded daemon configure its own process after taking
+/// ownership of scratch and before Blender starts. Embedders keep their environment.
+pub fn serve_with_setup(
+    opts: ServerOptions,
+    park_on_idle: bool,
+    setup: impl FnOnce(&Path),
+) -> Result<(), String> {
     let _ = ba_commands::BUILD.set((
         env!("BA_BUILD_VERSION"),
         env!("BA_BUILD_COMMIT"),
@@ -391,13 +401,7 @@ pub fn serve_with_parking(opts: ServerOptions, park_on_idle: bool) -> Result<(),
     );
     let scratch = ba_supervisor::OwnedDir::create(&scratch)
         .map_err(|e| runtime_dir_error("create", &scratch, e))?;
-    // Only populate a disposable cache once we own its enclosing session.
-    let root = scratch.path().join("shader-cache");
-    if std::env::var_os("XDG_CACHE_HOME").as_deref() == Some(root.as_os_str()) {
-        ba_supervisor::ShaderCache { root }
-            .ensure()
-            .map_err(|e| e.to_string())?;
-    }
+    setup(scratch.path());
     // Only the isolated render lane owns a GPU permit.
     let (policy, _) = config::load_config();
     policy.validate_host_policy()?;

@@ -195,3 +195,49 @@ fn zero_budget_never_opens_or_trims_the_shared_cache() {
     assert!(!scratch.exists());
     assert!(!shared.exists());
 }
+
+#[cfg(unix)]
+#[test]
+fn an_unusable_scratch_cache_does_not_block_editing() {
+    let root = Root(common::root("cache-unavailable"));
+    let shared = root.0.join("arm");
+    fs::create_dir_all(&shared).unwrap();
+    fs::write(shared.join("optix"), b"blocked").unwrap();
+    for size in [0, 4096] {
+        let runtime = root.0.join(size.to_string());
+        let cfg = BaConfig {
+            gpu: ba_protocol::GpuMode::Off,
+            cache_dir: Some(shared.clone()),
+            shader_cache_size: size,
+            ..BaConfig::default()
+        };
+        let mut manager = SessionManager::try_new(Some(runtime.clone()), cfg).unwrap();
+        manager.set_init_gpu(false);
+        // exec preserves the PID. Make the optional cache unusable without
+        // filling a filesystem or disabling the session's actual scratch.
+        manager.set_daemon_launcher(
+            DaemonLauncher::new("/bin/sh")
+                .arg("-ec")
+                .arg(
+                    r#"d="$BAKU_RUNTIME_DIR/scratch/$BAKU_SESSION-$$"
+                    mkdir -p "$d"; : > "$d/shader-cache"; exec "$@""#,
+                )
+                .arg("cache-test")
+                .arg(env!("CARGO_BIN_EXE_ba-daemon")),
+        );
+        let author = Author(manager);
+        author.0.start("shot").unwrap();
+        author.0.call_simple("shot", "session.reset").unwrap();
+        let info = author.0.call_simple("shot", "session.info").unwrap();
+        let fallback = &info["gpu"]["cache_fallback"];
+        let reason = fallback["reason"].as_str().unwrap();
+        assert!(
+            reason.contains("disabled") && reason.contains("shader-cache"),
+            "{reason}"
+        );
+        if size > 0 {
+            assert!(reason.contains("optix"), "retain both causes: {reason}");
+        }
+        assert!(Path::new(fallback["root"].as_str().unwrap()).starts_with(runtime.join("scratch")));
+    }
+}
