@@ -529,6 +529,7 @@ impl SessionState {
 
 impl Drop for SessionState {
     fn drop(&mut self) {
+        self.files.end_session();
         // The session ends with this process: the snapshot dirs its crashed predecessors
         // left for recovery go too, then its own (dropping its owner).
         remove_other_session_dirs(&self.session_id, &self.scratch_dir);

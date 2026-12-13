@@ -29,13 +29,23 @@
 //!
 //! An in-place restore is staged: the kept bytes are first copied (and flushed) to a sibling of the
 //! file, so running out of space or a read error fails before the file is touched; only then are
-//! they copied into the file, and the sibling goes once that succeeded. A restore that fails is
-//! never forgotten: it keeps its copy of the bytes (the sibling when the in-place copy failed part
-//! way, which an interrupted process also leaves beside the file; else the stored blob), is not taken
-//! for a write of Baku's, is reported with that copy's path, and is tried again by every later
-//! restore while the file still holds what the failure left, until it succeeds or the session ends.
+//! they copied into the file, and the sibling goes once that succeeded.
+//!
+//! A restore that fails is never forgotten. It is not taken for a write of Baku's, and it leaves a
+//! stuck record with a copy of the bytes it was to put back (the sibling when the in-place copy
+//! failed part way, which an interrupted process also leaves beside the file; else the stored
+//! blob), reported with that copy's path. The invariant ([`FileJournal::live_stuck`],
+//! [`FileJournal::retire`]):
+//! - a path has at most one live stuck record, its latest failure; a new failure or any successful
+//!   restore of the path retires it;
+//! - a live record only lets what its failure left count as the file's current state, and retries
+//!   its own failed restore, as the target, only where the journal has no entry for the path since
+//!   the point asked for, and only while the file is exactly as that failure left it;
+//! - retired or live, a record keeps its copy until the session ends (a retired sibling goes then,
+//!   or as soon as the file holds its bytes); it never drives a restore once retired.
+//!
 //! When the session ends with a file still partial, the stored blob goes with the scratch dir; the
-//! sibling beside the file, left when the in-place copy had started, survives.
+//! live record's sibling beside the file, left when the in-place copy had started, survives.
 //!
 //! Each kept state is stored once by its BLAKE3 hash in `scratch_dir/file-preimages`, copied with
 //! std::fs::copy (a clone where the filesystem has one: clonefile on APFS, copy_file_range on
@@ -189,15 +199,15 @@ struct Step {
 }
 
 /// A restore that failed: what the path was to hold, what the failure left there (when it could be
-/// read), and the sibling holding every byte when an in-place copy failed part way. Kept with its
-/// blob until a restore puts those bytes back or the session ends; the latest one of a path is
-/// retried while the file holds what it left.
+/// read), the sibling holding every byte when an in-place copy failed part way, and whether it is
+/// still the path's live record (see the module doc's invariant).
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct Stuck {
     path: PathBuf,
     before: Before,
     left: Option<Stamp>,
     sibling: Option<PathBuf>,
+    live: bool,
 }
 
 /// A restore decided and ready ([`FileJournal::plan`]): the steps, and what is already reported.
@@ -681,10 +691,9 @@ impl FileJournal {
                 targets.push((path, before, false));
             }
         }
-        for stuck in &self.stuck {
+        for stuck in self.stuck.iter().filter(|s| s.live) {
             if seen.insert(stuck.path.clone()) {
-                let latest = self.latest_stuck(&stuck.path).expect("this one at least");
-                targets.push((latest.path.clone(), Ok(latest.before.clone()), true));
+                targets.push((stuck.path.clone(), Ok(stuck.before.clone()), true));
             }
         }
         for (path, before, stuck_only) in targets {
@@ -699,11 +708,14 @@ impl FileJournal {
                     continue;
                 }
             };
-            let left = self.latest_stuck(&path).and_then(|s| s.left.clone());
+            // What counts as the file's current state: what its live failed restore left; for a
+            // journal target also what Baku last wrote. Nothing else.
+            let left = self.live_stuck(&path).and_then(|s| s.left.clone());
             let now = match stamp(&path) {
                 Ok(now)
-                    if self.written.get(&path).is_some_and(|last| now.same(last))
-                        || left.as_ref().is_some_and(|left| now.same(left)) =>
+                    if left.as_ref().is_some_and(|left| now.same(left))
+                        || (!stuck_only
+                            && self.written.get(&path).is_some_and(|last| now.same(last))) =>
                 {
                     now
                 }
@@ -742,8 +754,31 @@ impl FileJournal {
     }
 
     /// The last failed restore of `path`.
-    fn latest_stuck(&self, path: &Path) -> Option<&Stuck> {
-        self.stuck.iter().rev().find(|s| s.path == path)
+    fn live_stuck(&self, path: &Path) -> Option<&Stuck> {
+        self.stuck.iter().find(|s| s.live && s.path == path)
+    }
+
+    /// Retire the path's stuck records: they keep their copies, never drive a restore again. A
+    /// sibling holding the bytes the file holds now (`restored`) is redundant and goes.
+    fn retire(&mut self, path: &Path, restored: Option<&Before>) {
+        for stuck in self.stuck.iter_mut().filter(|s| s.path == path) {
+            stuck.live = false;
+            if restored == Some(&stuck.before)
+                && let Some(sibling) = stuck.sibling.take()
+            {
+                remove_sibling(&sibling);
+            }
+        }
+    }
+
+    /// The session ends: the siblings of retired records go (a live record's stays: it may be the
+    /// only full copy of a partial file's bytes).
+    pub fn end_session(&mut self) {
+        for stuck in self.stuck.iter_mut().filter(|s| !s.live) {
+            if let Some(sibling) = stuck.sibling.take() {
+                remove_sibling(&sibling);
+            }
+        }
     }
 
     /// Write a [`Plan`] back.
@@ -792,15 +827,7 @@ impl FileJournal {
             match result {
                 Ok(()) => {
                     self.after_write(&path);
-                    // The failed restores this one completes (the same bytes) are done; others
-                    // keep their copies until the session ends.
-                    let (done, kept): (Vec<Stuck>, Vec<Stuck>) = std::mem::take(&mut self.stuck)
-                        .into_iter()
-                        .partition(|s| s.path == path && s.before == before);
-                    self.stuck = kept;
-                    for sibling in done.into_iter().filter_map(|s| s.sibling) {
-                        remove_sibling(&sibling);
-                    }
+                    self.retire(&path, Some(&before));
                     match before {
                         Before::Absent { .. } => report.removed.push(path),
                         Before::Blob { .. } => report.restored.push(path),
@@ -813,11 +840,13 @@ impl FileJournal {
                         Before::Absent { .. } => None,
                     });
                     report.not_restored.push((path.clone(), e, kept));
+                    self.retire(&path, None);
                     self.stuck.push(Stuck {
                         left: stamp(&path).ok(),
                         path,
                         before,
                         sibling,
+                        live: true,
                     });
                 }
             }
@@ -904,7 +933,7 @@ impl FileJournal {
 
     /// Restores that failed and wait for a retry.
     pub fn has_stuck(&self) -> bool {
-        !self.stuck.is_empty()
+        self.stuck.iter().any(|s| s.live)
     }
 
     pub fn is_empty(&self) -> bool {

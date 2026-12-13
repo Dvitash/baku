@@ -732,3 +732,48 @@ fn a_failed_run_after_a_failed_restore_puts_back_the_file_it_found() {
         assert_eq!(std::fs::read(&other).unwrap(), before);
     });
 }
+
+/// A successful restore retires the path's failed one: after a failed restore of s2 and a
+/// successful restore of s1, a failed atomic run that never touched the texture restores nothing.
+#[cfg(unix)]
+#[test]
+fn a_successful_restore_retires_an_earlier_failed_one() {
+    shared_engine(|eng| {
+        let mut s = Session::new(eng, "test-file-rollback-retired");
+        let d = dir("retired");
+        let (tex, other, before) = after_a_failed_restore_of_s2(&mut s, &d);
+        s.ok("snapshot.restore", json!({"name": "s1"}));
+        assert_eq!(std::fs::read(&tex).unwrap(), before);
+        let err = s.fail(
+            "C.scene.frame_current = 3; throw Error('boom');",
+            json!({}),
+            None,
+        );
+        let details = err.details.clone().unwrap_or_default();
+        assert!(details.get("files").is_none(), "{details}");
+        assert_eq!(std::fs::read(&tex).unwrap(), before);
+        assert_eq!(std::fs::read(&other).unwrap(), before);
+    });
+}
+
+/// The same when the successful restore is of the point the failed one was for.
+#[cfg(unix)]
+#[test]
+fn a_successful_retry_of_the_same_point_retires_the_failed_restore() {
+    shared_engine(|eng| {
+        let mut s = Session::new(eng, "test-file-rollback-retired-same");
+        let d = dir("retired-same");
+        let (tex, _other, _before) = after_a_failed_restore_of_s2(&mut s, &d);
+        let out = s.ok("snapshot.restore", json!({"name": "s2"}));
+        assert_eq!(out["files"]["restored"], json!([tex]), "{out}");
+        let restored = std::fs::read(&tex).unwrap();
+        let err = s.fail(
+            "C.scene.frame_current = 3; throw Error('boom');",
+            json!({}),
+            None,
+        );
+        let details = err.details.clone().unwrap_or_default();
+        assert!(details.get("files").is_none(), "{details}");
+        assert_eq!(std::fs::read(&tex).unwrap(), restored);
+    });
+}
