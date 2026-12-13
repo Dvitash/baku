@@ -1,9 +1,10 @@
 //! Mesh editing helpers: the ordered bmesh pipeline (`mesh.bmesh_ops`) and the vertex-group
 //! and smooth-shading primitives shared with `script.run`'s bulk.* calls.
 //!
-//! `mesh.bmesh_ops` validates the pipeline in Rust (command/op names, op count) and
-//! executes the bmesh operations in one isolated adapter, because no bmesh C primitive
-//! exists yet.
+//! `mesh.bmesh_ops` validates the pipeline in Rust (command/op names, op count, each op's
+//! parameters) and runs it in the shim (`ba_bmesh_ops_json`) on one temporary BMesh, each op's
+//! selection resolved against the geometry the earlier ones made; a failing op leaves the mesh
+//! unchanged.
 
 use crate::{CommandContext, HandlerRegistry};
 use ba_protocol::{CommandError, ErrorCode};
