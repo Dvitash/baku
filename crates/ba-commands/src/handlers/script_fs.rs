@@ -199,7 +199,7 @@ impl Roots {
         // A file with more than one name (hard links) is written in place, so every name sees the
         // text; a rename over this name would leave the others as they were. Not atomic: the text
         // is staged beside it first, so only the final copy into the file can be interrupted.
-        if crate::file_rollback::hard_linked(&full) {
+        if crate::file_rollback::in_place(&full) {
             crate::file_rollback::copy_in_place(&full, &mut text.as_bytes()).map_err(
                 |(e, staged)| {
                     if let Some(staged) = staged {

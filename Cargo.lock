@@ -55,6 +55,7 @@ dependencies = [
 name = "ba-commands"
 version = "0.4.30"
 dependencies = [
+ "ba-commands",
  "ba-imaging",
  "ba-mcp",
  "ba-protocol",

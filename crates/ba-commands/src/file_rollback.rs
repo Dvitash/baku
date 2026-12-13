@@ -34,6 +34,8 @@
 //! way, which an interrupted process also leaves beside the file; else the stored blob), is not taken
 //! for a write of Baku's, is reported with that copy's path, and is tried again by every later
 //! restore while the file still holds what the failure left, until it succeeds or the session ends.
+//! When the session ends with a file still partial, the stored blob goes with the scratch dir; the
+//! sibling beside the file, left when the in-place copy had started, survives.
 //!
 //! Each kept state is stored once by its BLAKE3 hash in `scratch_dir/file-preimages`, copied with
 //! std::fs::copy (a clone where the filesystem has one: clonefile on APFS, copy_file_range on
@@ -178,18 +180,18 @@ impl Restored {
 }
 
 /// One path a restore will write back: what it must hold, and what it holds now (Baku's, or
-/// what an earlier failed restore left when this retries it).
+/// what an earlier failed restore left).
 #[derive(Debug)]
 struct Step {
     path: PathBuf,
     before: Before,
     now: Stamp,
-    retry: bool,
 }
 
 /// A restore that failed: what the path was to hold, what the failure left there (when it could be
 /// read), and the sibling holding every byte when an in-place copy failed part way. Kept with its
-/// blob, and retried, until a restore succeeds or the session ends.
+/// blob until a restore puts those bytes back or the session ends; the latest one of a path is
+/// retried while the file holds what it left.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct Stuck {
     path: PathBuf,
@@ -378,19 +380,23 @@ fn identity(path: &Path) -> Option<(u64, u64, u64)> {
     }
 }
 
-/// Whether the file has more than one name (hard links): Baku writes it in place then, so every
-/// name sees the write (a rename over one name would leave the others as they were).
-pub fn hard_linked(path: &Path) -> bool {
-    identity(path).is_some_and(|(_, _, names)| names > 1)
+/// Whether Baku writes the file at `path` in place: it exists and has more than one name (hard
+/// links), so every name sees the write (a rename over one name would leave the others as they
+/// were), or its names cannot be counted (GetFileInformationByHandle failed): the staged in-place
+/// copy is right for one name too, a rename would not be for several.
+pub fn in_place(path: &Path) -> bool {
+    std::fs::symlink_metadata(path).is_ok_and(|meta| meta.is_file())
+        && identity(path).is_none_or(|(_, _, names)| names > 1)
 }
 
+#[cfg(feature = "test-hooks")]
 thread_local! {
     static FAIL_IN_PLACE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
-/// For tests: the next in-place copy fails after it truncated the file, as a full disk or an I/O
-/// error part way would.
-#[doc(hidden)]
+/// For this crate's tests (feature test-hooks): the next in-place copy fails after it truncated the
+/// file, as a full disk or an I/O error part way would.
+#[cfg(feature = "test-hooks")]
 pub fn fail_next_in_place_copy() {
     FAIL_IN_PLACE.set(true);
 }
@@ -401,6 +407,7 @@ fn write_in_place(path: &Path, from: &mut impl Read) -> std::io::Result<()> {
         .write(true)
         .truncate(true)
         .open(path)?;
+    #[cfg(feature = "test-hooks")]
     if FAIL_IN_PLACE.replace(false) {
         return Err(std::io::Error::other(
             "the in-place copy failed part way (injected)",
@@ -415,22 +422,49 @@ fn write_in_place(path: &Path, from: &mut impl Read) -> std::io::Result<()> {
 /// copy; the sibling goes once that succeeded. Err (message, sibling): the sibling is Some when
 /// the in-place copy failed after staging, holding every byte while the file may be partial.
 pub fn copy_in_place(path: &Path, from: &mut impl Read) -> Result<(), (String, Option<PathBuf>)> {
-    let staged = temp_beside(path, "stage");
-    let stage = (|| {
-        let mut file = std::fs::File::create(&staged)?;
-        std::io::copy(from, &mut file)?;
-        file.sync_all()
-    })();
+    let (staged, mut file) = new_sibling(path).map_err(|e| (io("stage beside", path, e), None))?;
+    let stage = std::io::copy(from, &mut file).and_then(|_| file.sync_all());
+    drop(file);
     if let Err(e) = stage {
         let _ = std::fs::remove_file(&staged);
         return Err((io("stage beside", path, e), None));
     }
     match std::fs::File::open(&staged).and_then(|mut file| write_in_place(path, &mut file)) {
         Ok(()) => {
-            let _ = std::fs::remove_file(&staged);
+            remove_sibling(&staged);
             Ok(())
         }
         Err(e) => Err((io("restore", path, e), Some(staged))),
+    }
+}
+
+/// A new file beside `path` under a random name, never one that exists (a sibling a crashed
+/// process left may be the only full copy of a file's bytes).
+fn new_sibling(path: &Path) -> std::io::Result<(PathBuf, std::fs::File)> {
+    let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("file");
+    loop {
+        let mut random = [0u8; 8];
+        getrandom::fill(&mut random).map_err(|e| std::io::Error::other(e.to_string()))?;
+        let suffix: String = random.iter().map(|b| format!("{b:02x}")).collect();
+        let sibling = path.with_file_name(format!(".{name}.baku-{suffix}.tmp"));
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&sibling)
+        {
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            opened => return opened.map(|file| (sibling, file)),
+        }
+    }
+}
+
+/// Remove a staged sibling whose bytes are in place now; say so when it cannot be.
+fn remove_sibling(sibling: &Path) {
+    if let Err(e) = std::fs::remove_file(sibling) {
+        eprintln!(
+            "[baku] warning: could not remove the staged copy {}: {e}",
+            sibling.display()
+        );
     }
 }
 
@@ -610,6 +644,11 @@ impl FileJournal {
     /// points may need it). Nothing is written yet. `remove_new`: a file made since the point is
     /// to be removed (a failed atomic run); else it is kept and reported. `refuse`: a state that
     /// cannot be kept fails the restore here (inside an atomic run).
+    ///
+    /// A path's target is its journal entry at or after the point. A restore of it that failed
+    /// before only lets what that failure left count as the file's current state (as well as what
+    /// Baku last wrote); its own target is used only for a path the journal has no entry for since
+    /// the point (a retry of the failed restore itself).
     pub fn plan(
         &mut self,
         store: &Path,
@@ -620,25 +659,6 @@ impl FileJournal {
         cap: u64,
     ) -> Result<Plan, CommandError> {
         let mut plan = Plan::default();
-        let mut seen = BTreeSet::new();
-        // Restores that failed before, while the file still holds what the failure left.
-        for stuck in self.stuck.clone() {
-            let now = stamp(&stuck.path);
-            let unchanged = match (&now, &stuck.left) {
-                (Ok(now), Some(left)) => now.same(left),
-                _ => false,
-            };
-            if let (true, Ok(now)) = (unchanged, now) {
-                seen.insert(stuck.path.clone());
-                self.before_write(store, &stuck.path, latest_point, refuse, cap)?;
-                plan.steps.push(Step {
-                    path: stuck.path,
-                    before: stuck.before,
-                    now,
-                    retry: true,
-                });
-            }
-        }
         let mut entries: Vec<(u64, PathBuf, Result<Before, String>)> = self
             .events
             .iter()
@@ -652,11 +672,22 @@ impl FileJournal {
             )
             .collect();
         entries.sort_by_key(|(seq, _, _)| *seq);
+        // Each path once, by its first entry at or after the point; then the failed restores of
+        // paths the journal has nothing for since then.
+        let mut targets: Vec<(PathBuf, Result<Before, String>, bool)> = Vec::new();
+        let mut seen = BTreeSet::new();
         for (_, path, before) in entries {
-            // Each path once, by its first entry at or after the point.
-            if !seen.insert(path.clone()) {
-                continue;
+            if seen.insert(path.clone()) {
+                targets.push((path, before, false));
             }
+        }
+        for stuck in &self.stuck {
+            if seen.insert(stuck.path.clone()) {
+                let latest = self.latest_stuck(&stuck.path).expect("this one at least");
+                targets.push((latest.path.clone(), Ok(latest.before.clone()), true));
+            }
+        }
+        for (path, before, stuck_only) in targets {
             let before = match before {
                 Ok(before) => before,
                 Err(reason) => {
@@ -668,8 +699,16 @@ impl FileJournal {
                     continue;
                 }
             };
-            let now = match (stamp(&path), self.written.get(&path)) {
-                (Ok(now), Some(last)) if now.same(last) => now,
+            let left = self.latest_stuck(&path).and_then(|s| s.left.clone());
+            let now = match stamp(&path) {
+                Ok(now)
+                    if self.written.get(&path).is_some_and(|last| now.same(last))
+                        || left.as_ref().is_some_and(|left| now.same(left)) =>
+                {
+                    now
+                }
+                // A failed restore whose file changed since is not retried; its copy stays kept.
+                _ if stuck_only => continue,
                 _ => {
                     plan.report.changed_outside.push(path);
                     continue;
@@ -697,14 +736,14 @@ impl FileJournal {
                 continue;
             }
             self.before_write(store, &path, latest_point, refuse, cap)?;
-            plan.steps.push(Step {
-                path,
-                before,
-                now,
-                retry: false,
-            });
+            plan.steps.push(Step { path, before, now });
         }
         Ok(plan)
+    }
+
+    /// The last failed restore of `path`.
+    fn latest_stuck(&self, path: &Path) -> Option<&Stuck> {
+        self.stuck.iter().rev().find(|s| s.path == path)
     }
 
     /// Write a [`Plan`] back.
@@ -714,14 +753,8 @@ impl FileJournal {
             mut dirs,
             mut report,
         } = plan;
-        for Step {
-            path,
-            before,
-            now,
-            retry,
-        } in steps
-        {
-            // Still Baku's, just before it is replaced or removed.
+        for Step { path, before, now } in steps {
+            // Still what the plan saw, just before it is replaced or removed.
             if !stamp(&path).is_ok_and(|again| again.same(&now)) {
                 report.changed_outside.push(path);
                 continue;
@@ -731,9 +764,9 @@ impl FileJournal {
                 Before::Absent { .. } => {
                     std::fs::remove_file(&path).map_err(|e| io("remove", &path, e))
                 }
-                // A file with other names gets the bytes back in place, so every name sees them; a
-                // rename would give them to this name only.
-                Before::Blob { hash, .. } if hard_linked(&path) => {
+                // A file with other names (or whose names cannot be counted) gets the bytes back in
+                // place, so every name sees them; a rename would give them to this name only.
+                Before::Blob { hash, .. } if in_place(&path) => {
                     std::fs::File::open(store.join(hash))
                         .map_err(|e| io("open kept copy of", &path, e))
                         .and_then(|mut kept| {
@@ -759,11 +792,14 @@ impl FileJournal {
             match result {
                 Ok(()) => {
                     self.after_write(&path);
-                    if retry && let Some(at) = self.stuck.iter().position(|s| s.path == path) {
-                        let done = self.stuck.remove(at);
-                        if let Some(sibling) = done.sibling {
-                            let _ = std::fs::remove_file(sibling);
-                        }
+                    // The failed restores this one completes (the same bytes) are done; others
+                    // keep their copies until the session ends.
+                    let (done, kept): (Vec<Stuck>, Vec<Stuck>) = std::mem::take(&mut self.stuck)
+                        .into_iter()
+                        .partition(|s| s.path == path && s.before == before);
+                    self.stuck = kept;
+                    for sibling in done.into_iter().filter_map(|s| s.sibling) {
+                        remove_sibling(&sibling);
                     }
                     match before {
                         Before::Absent { .. } => report.removed.push(path),
@@ -777,12 +813,6 @@ impl FileJournal {
                         Before::Absent { .. } => None,
                     });
                     report.not_restored.push((path.clone(), e, kept));
-                    let earlier = self.stuck.iter().position(|s| s.path == path);
-                    let sibling =
-                        sibling.or_else(|| earlier.and_then(|at| self.stuck[at].sibling.clone()));
-                    if let Some(at) = earlier {
-                        self.stuck.remove(at);
-                    }
                     self.stuck.push(Stuck {
                         left: stamp(&path).ok(),
                         path,
@@ -801,7 +831,6 @@ impl FileJournal {
         }
         report
     }
-
     /// Drop what no restore point at or before `oldest_point` can need: every entry before it,
     /// and the blobs no entry still names; with no restore point, everything and the store.
     pub fn forget_before(&mut self, store: &Path, oldest_point: Option<u64>) {

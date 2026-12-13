@@ -671,3 +671,64 @@ fn a_restore_that_cannot_stage_leaves_the_file_untouched() {
         assert_eq!(std::fs::read(&other).unwrap(), before);
     });
 }
+
+/// A texture with a second name, snapshots s1 (the original) and s2 (after a first write), then a
+/// second write, and a restore of s2 whose in-place copy fails (injected).
+#[cfg(unix)]
+fn after_a_failed_restore_of_s2(s: &mut Session<'_>, d: &Path) -> (PathBuf, PathBuf, Vec<u8>) {
+    let (tex, other) = (d.join("tex.png"), d.join("other.png"));
+    let before = red_texture(s, &tex);
+    std::fs::hard_link(&tex, &other).unwrap();
+    s.run(
+        &format!("{MAKE} make('Green', [0, 1, 0, 1]); make('Blue', [0, 0, 1, 1]);"),
+        json!({}),
+    );
+    s.ok("snapshot.save", json!({"name": "s1"}));
+    s.ok("image.save", json!({"image": "Green", "path": tex}));
+    s.ok("snapshot.save", json!({"name": "s2"}));
+    s.ok("image.save", json!({"image": "Blue", "path": tex}));
+    ba_commands::file_rollback::fail_next_in_place_copy();
+    let out = s.ok("snapshot.restore", json!({"name": "s2"}));
+    assert_eq!(out["files"]["not_restored"][0]["path"], json!(tex), "{out}");
+    (tex, other, before)
+}
+
+/// The retry of a failed restore never stands in for the restore asked for: restoring s1 after a
+/// failed restore of s2 puts back s1's file (the original), not s2's.
+#[cfg(unix)]
+#[test]
+fn a_restore_after_a_failed_one_puts_back_the_requested_snapshots_file() {
+    shared_engine(|eng| {
+        let mut s = Session::new(eng, "test-file-rollback-retry-s1");
+        let d = dir("retry-s1");
+        let (tex, other, before) = after_a_failed_restore_of_s2(&mut s, &d);
+        let out = s.ok("snapshot.restore", json!({"name": "s1"}));
+        assert_eq!(out["files"]["restored"], json!([tex]), "{out}");
+        assert_eq!(std::fs::read(&tex).unwrap(), before);
+        assert_eq!(std::fs::read(&other).unwrap(), before);
+    });
+}
+
+/// The same with a failed atomic run as the next restore: its rollback puts the file back as the
+/// run found it, not as the earlier failed restore was to leave it; s1 still restores the original.
+#[cfg(unix)]
+#[test]
+fn a_failed_run_after_a_failed_restore_puts_back_the_file_it_found() {
+    shared_engine(|eng| {
+        let mut s = Session::new(eng, "test-file-rollback-retry-run");
+        let d = dir("retry-run");
+        let (tex, other, before) = after_a_failed_restore_of_s2(&mut s, &d);
+        let found = std::fs::read(&tex).unwrap();
+        let err = s.fail(
+            "await ba.image.save({image: 'Green', path: params.path}); throw Error('boom');",
+            json!({"path": tex}),
+            None,
+        );
+        assert!(err.message.contains("boom"), "{err:?}");
+        assert_eq!(std::fs::read(&tex).unwrap(), found, "as the run found it");
+        let out = s.ok("snapshot.restore", json!({"name": "s1"}));
+        assert_eq!(out["files"]["restored"], json!([tex]), "{out}");
+        assert_eq!(std::fs::read(&tex).unwrap(), before);
+        assert_eq!(std::fs::read(&other).unwrap(), before);
+    });
+}
