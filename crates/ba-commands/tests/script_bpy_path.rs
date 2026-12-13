@@ -1,5 +1,5 @@
 //! bpy.path in JavaScript: "//" resolves against the open file's own directory like
-//! bpy.data.filepath, and the string helpers give what path.py (POSIX os.path) gives.
+//! bpy.data.filepath, and the string helpers give what path.py (native os.path) gives.
 #![cfg(feature = "script")]
 
 use ba_commands::{HandlerRegistry, SessionState};
@@ -52,6 +52,14 @@ impl<'a> Session<'a> {
     }
 }
 
+fn native(path: &str) -> String {
+    path.replace('/', std::path::MAIN_SEPARATOR_STR)
+}
+
+fn relative(path: &str) -> String {
+    format!("//{}", native(path))
+}
+
 fn temp_dir(name: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!("ba-bpy-path-{}-{name}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
@@ -86,7 +94,7 @@ fn an_unsaved_file_leaves_double_slash_and_relpath_resolves_against_the_cwd() {
         assert_eq!(out["abspath"], json!("x/y.blend"), "{out}");
         assert_eq!(out["empty_start"], json!("y.blend"), "{out}");
         assert_eq!(out["plain"], json!("x/../y.blend"), "{out}");
-        assert_eq!(out["relpath"], json!("//x/y.blend"), "{out}");
+        assert_eq!(out["relpath"], json!(relative("x/y.blend")), "{out}");
         assert_eq!(out["already"], json!("//x/y.blend"), "{out}");
     });
 }
@@ -122,9 +130,9 @@ fn abspath_and_relpath_resolve_against_the_saved_file() {
             "{out}"
         );
         assert_eq!(out["library"], json!(lib.to_string_lossy()), "{out}");
-        assert_eq!(out["relpath"], json!("//x/y.blend"), "{out}");
+        assert_eq!(out["relpath"], json!(relative("x/y.blend")), "{out}");
         assert_eq!(out["relpath_start"], json!("//y.blend"), "{out}");
-        assert_eq!(out["relpath_deep"], json!("//../y.blend"), "{out}");
+        assert_eq!(out["relpath_deep"], json!(relative("../y.blend")), "{out}");
         let _ = std::fs::remove_dir_all(&dir);
     });
 }
@@ -217,10 +225,10 @@ fn path_helpers_give_what_bpy_gives() {
         );
         assert_eq!(
             out["rel"],
-            json!(["//.", "//../d", "//a"]),
+            json!(["//.", relative("../d"), "//a"]),
             "relpath: {out}"
         );
-        assert_eq!(out["sep"], json!("a/b/c"), "{out}");
+        assert_eq!(out["sep"], json!(native("a/b/c")), "{out}");
         assert_eq!(out["reduced"], json!(["/x", "/a/b"]), "{out}");
         assert_eq!(out["kept"], json!(["/a/b", "/a/bc"]), "{out}");
         assert_eq!(out["image"], json!([true, true, true]), "{out}");
@@ -249,7 +257,7 @@ fn resolve_ncase_matches_directory_entries() {
               bpy.path.resolve_ncase({found}),
             ];"#,
             file = js(&dir.join("dir/sub/file.txt")),
-            trailing = js(&dir.join("dir/sub/")),
+            trailing = json!(format!("{}/", dir.join("dir/sub").display())),
             subdir = js(&dir.join("dir/SUB")),
             missing = js(&dir.join("dir/sub/missing.txt")),
             found = js(&dir.join("Dir/Sub/File.TXT"))

@@ -39,7 +39,7 @@ struct TempDir(PathBuf);
 impl TempDir {
     fn new(tag: &str) -> Self {
         let nonce = NEXT_DIR.fetch_add(1, Ordering::Relaxed);
-        let path = std::env::temp_dir().join(format!(
+        let path = ba_protocol::transport::test_root().join(format!(
             "ba-tear-pbt-cfg-{tag}-{}-{nonce}",
             std::process::id()
         ));

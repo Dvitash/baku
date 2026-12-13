@@ -599,7 +599,11 @@ impl Store {
                 return Err(io_error("cannot lock", &path, error));
             }
         }
-        #[cfg(not(unix))]
+        #[cfg(windows)]
+        crate::liveness::lock_range(&file, true, true)
+            .map(|_| ())
+            .map_err(|e| io_error("cannot lock", &path, e))?;
+        #[cfg(not(any(unix, windows)))]
         file.lock().map_err(|e| io_error("cannot lock", &path, e))?;
         Ok(file)
     }
@@ -788,7 +792,7 @@ impl Store {
             Ok(What::Put {
                 version: state.latest(&name).map_or(1, |a| a.version + 1),
                 name: name.clone(),
-                path: path.display().to_string(),
+                path: crate::paths::display_path(&path),
                 inputs,
                 task,
             })

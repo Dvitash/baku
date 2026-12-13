@@ -27,6 +27,8 @@ use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
+mod common;
+
 const K: usize = 3;
 const GIB: u64 = 1024 * 1024 * 1024;
 /// Idle limit of the park-by-expiry tests: comfortably past a slow, contended Blender boot (the
@@ -39,11 +41,7 @@ struct Tmp(PathBuf);
 
 impl Tmp {
     fn new(tag: &str) -> Self {
-        // /tmp: socket paths must fit in 100 bytes (macOS's $TMPDIR alone is 53).
-        let dir = Path::new("/tmp").join(format!("ba-parking-{tag}-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        Self(dir)
+        Self(common::root(&format!("parking-{tag}")))
     }
 }
 
@@ -162,7 +160,7 @@ fn daemon_pid(manager: &SessionManager, name: &str) -> u32 {
 }
 
 fn process_gone(pid: u32) -> bool {
-    unsafe { libc::kill(pid as libc::pid_t, 0) != 0 }
+    common::process_gone(pid)
 }
 
 fn wait_for(what: &str, timeout: Duration, mut done: impl FnMut() -> bool) {
@@ -626,7 +624,11 @@ fn a_wake_killed_after_restore_recovers_the_crash_snapshot() {
     let live = script(&a2, PROBE);
     assert_eq!(live["x"], 2.5, "{live}");
     let pid = daemon_pid(&manager, NAMES[0]);
-    unsafe { libc::kill(pid as libc::pid_t, libc::SIGKILL) };
+    let lock = manager.life_lock_path(NAMES[0]).unwrap();
+    assert!(matches!(
+        ba_supervisor::signal(&lock, ba_supervisor::liveness::KILL).expect("kill the worker"),
+        ba_supervisor::Signalled::Sent(holder) if holder.pid == pid
+    ));
     wait_for(
         "the killed worker to release its life lock",
         Duration::from_secs(30),
@@ -700,7 +702,11 @@ fn a_wake_killed_while_waiting_for_a_slot_still_restores() {
         Duration::from_secs(10),
         || held.requested(),
     );
-    unsafe { libc::kill(waiting as libc::pid_t, libc::SIGKILL) };
+    let lock = manager.life_lock_path(NAMES[0]).unwrap();
+    assert!(matches!(
+        ba_supervisor::signal(&lock, ba_supervisor::liveness::KILL).expect("kill the waiting worker"),
+        ba_supervisor::Signalled::Sent(holder) if holder.pid == waiting
+    ));
     let outcome = handle.join().expect("wake thread");
     assert!(
         outcome.is_err(),

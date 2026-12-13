@@ -450,7 +450,7 @@ fn animated_writes_warn_and_are_kept() {
                 const ob = D.objects["Roll"];
                 ob.scale = [3, 3, 3];
                 ob.location.x = 9;
-                await ba.session.save({{path: "{path}"}});
+                await ba.session.save({{path: {path:?}}});
                 return [ob.location.x, ob.scale.x];
                 "#,
                 path = path.to_string_lossy()

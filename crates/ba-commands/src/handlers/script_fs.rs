@@ -1,8 +1,10 @@
 //! script.run's fs: text files under the run's root (read and write) and its module paths
 //! (read only). A path is relative to the base, or absolute inside it (the paths commands
-//! return are absolute); anything outside, '..' above a base and symlinks leading out are
-//! refused, as for imports. Text only (UTF-8), each file at most
-//! config.script_max_source_bytes; writes go to a temporary file renamed over the target.
+//! return are absolute); anything outside, '..' above a base and symlinks (a Windows junction
+//! too) leading out are refused, as for imports, and so are the Windows forms that are no file
+//! under the base at all: a device name and an NTFS alternate data stream. Text only (UTF-8),
+//! each file at most config.script_max_source_bytes; writes go to a temporary file renamed over
+//! the target.
 //!
 //! Names are names: [`Roots::list`], [`Roots::exists`] and [`Roots::stat`] see every file, a
 //! .blend included; only reading and writing are text, and the read error says so and names
@@ -10,6 +12,20 @@
 
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+
+use ba_protocol::{CommandError, ErrorCode};
+
+fn io_error(op: &str, path: &str, error: std::io::Error) -> CommandError {
+    let code = match error.kind() {
+        std::io::ErrorKind::NotFound => ErrorCode::NotFound,
+        _ => ErrorCode::ValidationError,
+    };
+    CommandError::new(code, format!("fs.{op} '{path}': {error}"))
+}
+
+fn invalid(message: String) -> CommandError {
+    CommandError::new(ErrorCode::ValidationError, message)
+}
 
 /// Where a run's fs may read and write.
 #[derive(Clone, Debug, Default)]
@@ -98,7 +114,10 @@ impl Roots {
         let mut parts = PathBuf::new();
         for component in rel.components() {
             match component {
-                Component::Normal(part) => parts.push(part),
+                Component::Normal(part) => {
+                    refuse_windows_name(op, path, part)?;
+                    parts.push(part)
+                }
                 Component::CurDir => {}
                 Component::ParentDir if parts.pop() => {}
                 _ => {
@@ -121,24 +140,24 @@ impl Roots {
         Ok(first.expect("a base"))
     }
 
-    pub fn read(&self, path: &str) -> Result<String, String> {
-        let full = self.resolve("read", path, false)?;
-        let meta = std::fs::metadata(&full).map_err(|e| format!("fs.read '{path}': {e}"))?;
+    pub fn read(&self, path: &str) -> Result<String, CommandError> {
+        let full = self.resolve("read", path, false).map_err(invalid)?;
+        let meta = std::fs::metadata(&full).map_err(|e| io_error("read", path, e))?;
         if !meta.is_file() {
-            return Err(format!("fs.read '{path}' is not a file"));
+            return Err(invalid(format!("fs.read '{path}' is not a file")));
         }
         if meta.len() > self.max_bytes {
-            return Err(format!(
+            return Err(invalid(format!(
                 "fs.read '{path}' is {} bytes, over config.script_max_source_bytes ({})",
                 meta.len(),
                 self.max_bytes
-            ));
+            )));
         }
-        let bytes = std::fs::read(&full).map_err(|e| format!("fs.read '{path}': {e}"))?;
+        let bytes = std::fs::read(&full).map_err(|e| io_error("read", path, e))?;
         String::from_utf8(bytes).map_err(|_| {
-            format!(
-                "fs.read '{path}' is not UTF-8 text: fs reads and writes text files only. Open a                  .blend with session.open; fs.list and fs.exists work for any file."
-            )
+            invalid(format!(
+                "fs.read '{path}' is not UTF-8 text: fs reads and writes text files only. Open a .blend with session.open; fs.list and fs.exists work for any file."
+            ))
         })
     }
 
@@ -170,7 +189,8 @@ impl Roots {
             std::process::id(),
             SEQ.fetch_add(1, Ordering::Relaxed)
         ));
-        let written = std::fs::write(&tmp, text).and_then(|()| std::fs::rename(&tmp, &full));
+        let written = std::fs::write(&tmp, text)
+            .and_then(|()| ba_protocol::platform::replace_file(&tmp, &full));
         if let Err(e) = written {
             let _ = std::fs::remove_file(&tmp);
             return Err(format!("fs.write '{path}': {e}"));
@@ -179,9 +199,9 @@ impl Roots {
     }
 
     /// Entries of a directory, sorted, directories ending in '/'.
-    pub fn list(&self, path: &str) -> Result<Vec<String>, String> {
-        let full = self.resolve("list", path, false)?;
-        let entries = std::fs::read_dir(&full).map_err(|e| format!("fs.list '{path}': {e}"))?;
+    pub fn list(&self, path: &str) -> Result<Vec<String>, CommandError> {
+        let full = self.resolve("list", path, false).map_err(invalid)?;
+        let entries = std::fs::read_dir(&full).map_err(|e| io_error("list", path, e))?;
         let mut names: Vec<String> = entries
             .filter_map(Result::ok)
             .map(|entry| {
@@ -203,9 +223,9 @@ impl Roots {
 
     /// What a path is, for any file (a .blend included): its absolute path, kind ("file" or
     /// "dir"), bytes (null for a directory) and modification time in epoch seconds.
-    pub fn stat(&self, path: &str) -> Result<serde_json::Value, String> {
-        let full = self.resolve("stat", path, false)?;
-        let meta = std::fs::metadata(&full).map_err(|e| format!("fs.stat '{path}': {e}"))?;
+    pub fn stat(&self, path: &str) -> Result<serde_json::Value, CommandError> {
+        let full = self.resolve("stat", path, false).map_err(invalid)?;
+        let meta = std::fs::metadata(&full).map_err(|e| io_error("stat", path, e))?;
         let modified = meta
             .modified()
             .ok()
@@ -241,6 +261,30 @@ fn resolved_prefix(path: &Path) -> PathBuf {
     }
 }
 
+/// Windows opens a device (`CON`, `NUL`, `COM1`) wherever its name appears in a path, and a
+/// name with ':' writes an alternate data stream beside the file: neither is a text file under
+/// the base, so both are refused.
+#[cfg(windows)]
+fn refuse_windows_name(op: &str, path: &str, part: &std::ffi::OsStr) -> Result<(), String> {
+    let name = part.to_string_lossy();
+    if name.contains(':') {
+        return Err(format!(
+            "fs.{op} '{path}': ':' in a file name names an NTFS alternate data stream, not a text file, and is refused"
+        ));
+    }
+    if !crate::state::plain_file_name(&name) {
+        return Err(format!(
+            "fs.{op} '{path}' names a Windows device or invalid file name and is refused"
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(not(windows))]
+fn refuse_windows_name(_op: &str, _path: &str, _part: &std::ffi::OsStr) -> Result<(), String> {
+    Ok(())
+}
+
 /// full (lexically under base) must also be under base once its existing part is resolved,
 /// so a symlink inside base cannot lead out.
 fn confined(op: &str, path: &str, base: &Path, full: &Path, root: bool) -> Result<(), String> {
@@ -260,5 +304,69 @@ fn confined(op: &str, path: &str, base: &Path, full: &Path, root: bool) -> Resul
             if root { "root" } else { "module path" },
             base.display()
         ))
+    }
+}
+
+#[cfg(all(test, windows))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn windows_names_refuse_devices_and_streams() {
+        let dir = std::env::temp_dir().join(format!("ba-fs-devices-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let roots = Roots {
+            root: Some(std::fs::canonicalize(&dir).unwrap()),
+            modules: Vec::new(),
+            max_bytes: 1024,
+        };
+        for name in ["NUL", "con.txt", "COM1", "aux.log"] {
+            let err = roots.write(name, "x").expect_err(name);
+            assert!(err.contains("device"), "{name}: {err}");
+        }
+        for name in ["notes.txt:stream", "x.txt:"] {
+            let err = roots.write(name, "x").expect_err(name);
+            assert!(err.contains("alternate data stream"), "{name}: {err}");
+        }
+        // A real file still reads and writes.
+        roots.write("notes.txt", "text").unwrap();
+        assert_eq!(roots.read("notes.txt").unwrap(), "text");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn windows_absolute_paths_confine_with_the_filesystems_case() {
+        let dir = std::env::temp_dir().join(format!("ba-fs-case-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("Data")).unwrap();
+        std::fs::write(dir.join("Data/x.txt"), "case").unwrap();
+        let roots = Roots {
+            root: Some(std::fs::canonicalize(&dir).unwrap()),
+            modules: Vec::new(),
+            max_bytes: 1024,
+        };
+        // NTFS is case-insensitive: another spelling of the same path is the same file.
+        let other_case = dir.join("data").join("x.txt");
+        assert_eq!(roots.read(&other_case.to_string_lossy()).unwrap(), "case");
+        // Another root, or another drive, is outside, however the path is written.
+        let elsewhere = dir.with_extension("outside");
+        std::fs::create_dir_all(&elsewhere).unwrap();
+        std::fs::write(elsewhere.join("y.txt"), "no").unwrap();
+        let err = roots
+            .read(&elsewhere.join("y.txt").to_string_lossy())
+            .expect_err("outside");
+        assert!(err.message.contains("outside the root"), "{err:?}");
+        let err = roots
+            .write(r"D:\outside.txt", "x")
+            .expect_err("another drive");
+        assert!(err.contains("outside the root"), "{err}");
+        // A drive-relative path is not the relative path it looks like.
+        let err = roots
+            .write("C:relative.txt", "x")
+            .expect_err("drive-relative");
+        assert!(err.contains("leaves the root"), "{err}");
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&elsewhere);
     }
 }

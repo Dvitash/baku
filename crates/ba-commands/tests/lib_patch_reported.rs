@@ -10,7 +10,25 @@ use ba_spec::SpecRegistry;
 use blender_sys::BlenderEngine;
 use serde_json::json;
 
-/// The sha256 (hex) of a file, as sha256sum or shasum prints it.
+#[cfg(windows)]
+fn sha256(path: &std::path::Path) -> String {
+    let out = Command::new("powershell.exe")
+        .env("PATCH_FILE", path)
+        .args([
+            "-NoProfile",
+            "-Command",
+            "(Get-FileHash -LiteralPath $env:PATCH_FILE -Algorithm SHA256).Hash",
+        ])
+        .output()
+        .expect("Get-FileHash");
+    assert!(out.status.success(), "{out:?}");
+    String::from_utf8(out.stdout)
+        .unwrap()
+        .trim()
+        .to_ascii_lowercase()
+}
+
+#[cfg(unix)]
 fn sha256(path: &std::path::Path) -> String {
     let out = Command::new("sha256sum")
         .arg(path)

@@ -49,16 +49,17 @@ fn exists(root: &Path, hash: &str) -> (bool, bool) {
 
 #[test]
 fn cache_lives_in_the_runtime_folder_unless_configured() {
-    let runtime = Path::new("/runtime");
+    let root = std::env::temp_dir();
+    let runtime = &root.join("runtime");
     let cache = ShaderCache::resolve(&BaConfig::default(), runtime);
     assert_eq!(cache.root, runtime.join("shader-cache"));
     let config = BaConfig {
-        cache_dir: Some(PathBuf::from("/elsewhere")),
+        cache_dir: Some(root.join("elsewhere")),
         ..BaConfig::default()
     };
     assert_eq!(
         ShaderCache::resolve(&config, runtime).root,
-        Path::new("/elsewhere")
+        root.join("elsewhere")
     );
 }
 

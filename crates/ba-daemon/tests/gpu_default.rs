@@ -12,6 +12,8 @@ use ba_supervisor::{DaemonLauncher, SessionManager};
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 
+mod common;
+
 struct Tmp(PathBuf);
 
 impl Drop for Tmp {
@@ -68,10 +70,7 @@ fn gpu_of(manager: &SessionManager, session: &str) -> Value {
 
 #[test]
 fn gpu_is_on_by_default_when_a_device_exists_and_says_why_not() {
-    // /tmp: socket paths must fit in 100 bytes (macOS's $TMPDIR alone is 53).
-    let root = std::path::Path::new("/tmp").join(format!("ba-gpu-default-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&root);
-    std::fs::create_dir_all(&root).unwrap();
+    let root = common::root("gpu-default");
     let tmp = Tmp(root.clone());
     let config_file = root.join("config.json");
     std::fs::write(&config_file, "{}").unwrap();
@@ -94,12 +93,24 @@ fn gpu_is_on_by_default_when_a_device_exists_and_says_why_not() {
     let m = manager(&root);
     m.start("device").unwrap();
     let gpu = gpu_of(&m, "device");
-    assert_eq!(gpu["enabled"], true, "{gpu}");
-    assert_eq!(gpu["backend"], "lazy");
-    assert_eq!(
-        gpu["reason"],
-        "config gpu=auto: BAKU_GPU_DEVICE_PROBE=present"
-    );
+    // The probe controls admission, not driver compatibility. On Windows a Vulkan
+    // loader may be present while Blender declines every device (older Intel drivers).
+    let reason = "config gpu=auto: BAKU_GPU_DEVICE_PROBE=present";
+    if cfg!(windows) && gpu["enabled"] == false {
+        assert_eq!(gpu["backend"], "NONE", "{gpu}");
+        assert_eq!(gpu["cycles_device"], "CPU", "{gpu}");
+        assert!(
+            gpu["reason"]
+                .as_str()
+                .unwrap()
+                .starts_with(&format!("{reason}; no GPU backend could be initialised")),
+            "{gpu}"
+        );
+    } else {
+        assert_eq!(gpu["enabled"], true, "{gpu}");
+        assert_eq!(gpu["backend"], "lazy");
+        assert_eq!(gpu["reason"], reason);
+    }
     m.stop("device").unwrap();
 
     // The environment wins over auto and a present device.

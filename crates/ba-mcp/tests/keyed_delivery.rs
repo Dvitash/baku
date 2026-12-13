@@ -5,11 +5,10 @@
 //! barriers separate cancellation before dispatch from losing an answer.
 use ba_mcp::{McpServer, SessionClient, SessionClientOptions};
 use ba_protocol::error::{ErrorBody, ErrorCode};
+use ba_protocol::transport::{self, Stream};
 use ba_protocol::{Request, Response, read_frame, write_frame};
 use serde_json::{Value, json};
 use std::io::{BufRead, BufReader, Write};
-use std::os::unix::io::AsRawFd;
-use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Sender, channel};
 use std::sync::{Arc, Mutex};
@@ -23,7 +22,7 @@ const WAIT: Duration = Duration::from_secs(15);
 struct Root(PathBuf);
 impl Root {
     fn new(tag: &str) -> Self {
-        let dir = Path::new("/tmp").join(format!("ba-keyed-{tag}-{}", std::process::id()));
+        let dir = transport::test_root().join(format!("ba-keyed-{tag}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         Self(dir)
@@ -49,7 +48,7 @@ struct Fake {
 impl Fake {
     fn start(dir: &Path, steps: Vec<Step>) -> Self {
         let socket = dir.join("daemon.sock");
-        let listener = UnixListener::bind(&socket).unwrap();
+        let listener = transport::bind(&socket).unwrap();
         let sent = Arc::new(Mutex::new(Vec::new()));
         let log = sent.clone();
         let thread = thread::spawn(move || {
@@ -109,7 +108,7 @@ impl Fake {
         }
     }
 }
-fn command(stream: &mut UnixStream, log: &Mutex<Vec<String>>, wait: Duration) -> Option<Request> {
+fn command(stream: &mut Stream, log: &Mutex<Vec<String>>, wait: Duration) -> Option<Request> {
     stream.set_read_timeout(Some(wait)).ok()?;
     let request = read_frame::<_, Request>(stream).ok()??;
     log.lock().unwrap().push(request.cmd.clone());
@@ -117,8 +116,8 @@ fn command(stream: &mut UnixStream, log: &Mutex<Vec<String>>, wait: Duration) ->
 }
 
 struct Mcp {
-    stdin: Option<UnixStream>,
-    stdout: BufReader<UnixStream>,
+    stdin: Option<Stream>,
+    stdout: BufReader<Stream>,
     server: Option<JoinHandle<std::io::Result<usize>>>,
 }
 impl Mcp {
@@ -130,13 +129,12 @@ impl Mcp {
             token: None,
             autostart: false,
             respect_env: false,
-            daemon_bin: None,
-            cli_bin: None,
+            ..SessionClientOptions::default()
         };
         let mut server = McpServer::new(Box::new(SessionClient::new(options.clone())));
         server.enable_routing(options);
-        let (stdin, feed) = UnixStream::pair().unwrap();
-        let (stdout, sink) = UnixStream::pair().unwrap();
+        let (stdin, feed) = transport::pair().unwrap();
+        let (stdout, sink) = transport::pair().unwrap();
         stdout
             .set_read_timeout(Some(Duration::from_secs(10)))
             .unwrap();
@@ -212,14 +210,17 @@ fn wait_key(root: &Path, held: bool) {
                 .write(true)
                 .open(entry.path())
                 .unwrap();
-            let locked =
-                unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0;
-            if locked {
-                assert_eq!(
-                    std::io::Error::last_os_error().kind(),
-                    std::io::ErrorKind::WouldBlock
-                );
-            }
+            // The same std file lock the supervisor uses: flock on Unix, LockFileEx on Windows.
+            let locked = match file.try_lock() {
+                Ok(()) => {
+                    let _ = file.unlock();
+                    false
+                }
+                Err(std::fs::TryLockError::WouldBlock) => true,
+                Err(std::fs::TryLockError::Error(error)) => {
+                    panic!("cannot probe the key lock: {error}")
+                }
+            };
             if locked == held {
                 return;
             }

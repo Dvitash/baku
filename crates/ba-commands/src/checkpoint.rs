@@ -24,7 +24,7 @@ use ba_supervisor::durable::{now_secs, sync_dir};
 use blender_sys::BlenderEngine;
 use serde_json::{Map, Value, json};
 use std::fs::File;
-use std::path::{Component, Path};
+use std::path::Path;
 use std::time::Instant;
 
 /// The exact-scene copy inside the checkpoint dir. `meta["scene_file"]` may name another plain
@@ -144,7 +144,7 @@ fn save_into(
         ));
     }
 
-    std::fs::rename(tmp, &scene_file)
+    ba_protocol::platform::replace_file(tmp, &scene_file)
         .map_err(|e| format!("checkpoint: could not commit {}: {e}", scene_file.display()))?;
     // The rename is only durable once its directory is on disk; the caller publishes the manifest
     // after this returns.
@@ -510,9 +510,7 @@ fn checked_scene_file(fields: &Map<String, Value>) -> Result<String, String> {
         .get("scene_file")
         .and_then(Value::as_str)
         .unwrap_or(SCENE_FILE);
-    let mut parts = Path::new(name).components();
-    let plain = matches!(parts.next(), Some(Component::Normal(_))) && parts.next().is_none();
-    if name.is_empty() || !plain {
+    if !crate::state::plain_file_name(name) {
         return Err(format!(
             "checkpoint: scene file '{name}' must be a plain file name inside the checkpoint dir"
         ));
@@ -598,13 +596,25 @@ fn meta_bool(fields: &Map<String, Value>, key: &str) -> Result<bool, String> {
         .ok_or_else(|| format!("checkpoint: metadata '{key}' is not a boolean"))
 }
 
+/// Owner-only where the platform has modes; elsewhere the checkpoint dir's ACL is the guard.
+#[cfg(unix)]
 fn private(path: &Path) -> std::io::Result<()> {
     use std::os::unix::fs::PermissionsExt;
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
 }
 
+#[cfg(not(unix))]
+fn private(_path: &Path) -> std::io::Result<()> {
+    Ok(())
+}
+
 fn sync_file(path: &Path) -> std::io::Result<()> {
-    File::open(path)?.sync_all()
+    // Windows FlushFileBuffers requires a handle opened for writing.
+    File::options()
+        .read(true)
+        .write(cfg!(windows))
+        .open(path)?
+        .sync_all()
 }
 
 #[cfg(test)]
@@ -633,6 +643,19 @@ mod tests {
         let found = meta(json!({}));
         assert_eq!(checked_scene_file(&found).unwrap(), SCENE_FILE);
         for bad in ["", ".", "..", "../scene.blend", "a/b", "/tmp/scene.blend"] {
+            let found = meta(json!({"scene_file": bad}));
+            assert!(checked_scene_file(&found).is_err(), "{bad:?} is refused");
+        }
+        // Windows names that are no file inside the checkpoint dir: a path with a separator, a
+        // drive or stream, and a device.
+        #[cfg(windows)]
+        for bad in [
+            "a\\b",
+            "C:scene.blend",
+            "scene.blend:stream",
+            "NUL",
+            "con.blend",
+        ] {
             let found = meta(json!({"scene_file": bad}));
             assert!(checked_scene_file(&found).is_err(), "{bad:?} is refused");
         }

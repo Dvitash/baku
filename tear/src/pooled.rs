@@ -13,7 +13,7 @@
 //! across a new MCP process) must not start a second Blender for the same logical call, and
 //! Finish must leave no running session, life lock, socket or record behind.
 
-use crate::harness::daemon::{TrialDir, bin_dir, trial_dir};
+use crate::harness::daemon::{TrialDir, bin_tool, trial_dir};
 use crate::harness::{AppTest, Choice, Ctx};
 use ba_supervisor::{Liveness, life_lock_path, probe, socket_path_for};
 use serde::{Deserialize, Serialize};
@@ -98,6 +98,14 @@ impl Mcp {
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null());
+        // Windows resolves config, state and the home folder from these; HOME wins for Baku, but
+        // Blender and the CLI read the Windows variables directly.
+        #[cfg(windows)]
+        command
+            .env("USERPROFILE", &home)
+            .env("BAKU_STATE_DIR", home.join(".local/share"))
+            .env("APPDATA", home.join(".config"))
+            .env("LOCALAPPDATA", home.join(".local/share"));
         let mut child = command.spawn().map_err(|e| {
             fail(
                 "M-POOL-1@mcp-start",
@@ -597,8 +605,8 @@ impl App {
 impl Drop for App {
     fn drop(&mut self) {
         self.mcp = None;
-        let _ = Command::new(&self.ba)
-            .args(["daemon", "stop", "--all", "--kill"])
+        let mut stop = Command::new(&self.ba);
+        stop.args(["daemon", "stop", "--all", "--kill"])
             .env("HOME", self.dir.join("home"))
             .env("BAKU_RUNTIME_DIR", &self.root)
             .env("BAKU_CONFIG", self.dir.join("config.json"))
@@ -608,8 +616,13 @@ impl Drop for App {
             .env_remove("BAKU_TOKEN")
             .stdin(Stdio::null())
             .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status();
+            .stderr(Stdio::null());
+        #[cfg(windows)]
+        stop.env("USERPROFILE", self.dir.join("home"))
+            .env("BAKU_STATE_DIR", self.dir.join("home/.local/share"))
+            .env("APPDATA", self.dir.join("home/.config"))
+            .env("LOCALAPPDATA", self.dir.join("home/.local/share"));
+        let _ = stop.status();
     }
 }
 
@@ -701,7 +714,7 @@ impl AppTest for Pooled {
         )
         .map_err(|e| fail("M-POOL-1@setup", e.to_string()))?;
         let root = dir.join("rt");
-        let ba = bin_dir()?.join("ba");
+        let ba = bin_tool("ba")?;
         let mcp = Mcp::start(&ba, &dir, &root)?;
         Ok(App {
             _trial: trial,

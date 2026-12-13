@@ -1,7 +1,7 @@
 //! Daemon transport for the MCP server.
 //!
 //! The MCP layer is deliberately thin: every tool call becomes one
-//! length-prefixed JSON request on the session's Unix socket. Like the Python
+//! length-prefixed JSON request on the session's local socket. Like the Python
 //! M1 oracle, it attaches to an existing session when one is registered and can
 //! lazily start one otherwise.
 
@@ -12,7 +12,6 @@ use ba_supervisor::SessionManager;
 use serde_json::{Value, json};
 use std::fmt;
 use std::io;
-use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -32,7 +31,7 @@ pub const CODE_OUTCOME_UNKNOWN: &str = "OUTCOME_UNKNOWN";
 #[derive(Clone, Debug, Default)]
 pub struct Cancellation {
     pub(crate) flag: Arc<AtomicBool>,
-    socket: Arc<std::sync::Mutex<Option<Stream>>>,
+    socket: Arc<std::sync::Mutex<Option<Arc<Stream>>>>,
 }
 
 impl Cancellation {
@@ -40,7 +39,7 @@ impl Cancellation {
     pub fn cancel(&self) {
         self.flag.store(true, Ordering::SeqCst);
         if let Some(socket) = self.socket.lock().unwrap().take() {
-            let _ = socket.shutdown(std::net::Shutdown::Both);
+            transport::interrupt(&socket, std::net::Shutdown::Both);
         }
     }
 
@@ -138,7 +137,7 @@ pub trait RpcClient: Send {
 /// A connection to one daemon socket using the ba-protocol framing.
 pub struct BlenderClient {
     socket: PathBuf,
-    stream: Stream,
+    stream: Arc<Stream>,
     token: Option<String>,
     next_id: u64,
     /// Build of the daemon that answered the last call (`None` when it predates the field).
@@ -178,7 +177,7 @@ impl BlenderClient {
         })?;
         Ok(Self {
             socket: socket.into(),
-            stream,
+            stream: Arc::new(stream),
             token,
             next_id: 0,
             build: None,
@@ -257,7 +256,7 @@ impl BlenderClient {
             token: self.token.clone(),
             protocol: ba_protocol::PROTOCOL_VERSION,
         };
-        if let Err(e) = write_frame(&mut self.stream, &request) {
+        if let Err(e) = write_frame(&mut self.stream.as_ref(), &request) {
             return (
                 Err(ClientError::connection(format!(
                     "cannot write request to daemon: {e}"
@@ -268,7 +267,7 @@ impl BlenderClient {
 
         let progress = std::cell::RefCell::new(progress);
         let response = match Response::read_heard(
-            &mut self.stream,
+            &mut self.stream.as_ref(),
             &mut |event| (progress.borrow_mut())(event),
             &mut || (progress.borrow_mut())(ba_protocol::keepalive()),
         ) {
@@ -410,6 +409,8 @@ pub struct SessionClientOptions {
     pub respect_env: bool,
     /// Optional explicit ba-daemon binary (otherwise discovered).
     pub daemon_bin: Option<PathBuf>,
+    /// Arguments for the supervised worker, e.g. `--residency` on a CPU-only host.
+    pub daemon_args: Vec<std::ffi::OsString>,
     /// Optional explicit ba CLI binary used for 'ba daemon start'.
     pub cli_bin: Option<PathBuf>,
 }
@@ -424,6 +425,7 @@ impl Default for SessionClientOptions {
             autostart: true,
             respect_env: true,
             daemon_bin: None,
+            daemon_args: Vec::new(),
             cli_bin: None,
         }
     }
@@ -702,6 +704,7 @@ impl SessionClient {
         if let Some(ref daemon_bin) = self.options.daemon_bin {
             mgr.set_daemon_program(daemon_bin.clone());
         }
+        mgr.daemon.args.clone_from(&self.options.daemon_args);
         let outcome = mgr
             .ensure_running_outcome(&self.options.session_id)
             .map_err(|error| {
@@ -815,7 +818,7 @@ impl SessionClient {
                     "Request cancelled before dispatch",
                 ));
             }
-            *socket = Some(conn.stream.try_clone().map_err(io_error_to_client)?);
+            *socket = Some(Arc::clone(&conn.stream));
         }
         let (result, sent) = match self.conn.as_mut() {
             Some(conn) => conn.exchange(cmd, params, progress),
@@ -1055,13 +1058,40 @@ pub fn fixed_identity(options: &SessionClientOptions) -> Result<String, ClientEr
 }
 
 fn check_socket_path(path: &Path) -> Result<(), ClientError> {
-    let len = path.as_os_str().as_bytes().len();
-    if len > 100 {
+    // Only the AF_UNIX transports have a path length limit; the check gives the caller a
+    // fix-oriented error before the platform's own terse one.
+    let max = transport::MAX_ENDPOINT_PATH_BYTES;
+    let len = path.as_os_str().as_encoded_bytes().len();
+    if len > max {
         return Err(ClientError::connection(format!(
-            "socket path is {len} bytes (Unix limit is ~108): {}",
+            "socket path is {len} bytes (the AF_UNIX limit is {max}): {}",
             path.display()
         ))
         .with_hint("Use a shorter runtime dir or pass BAKU_SOCKET to a short path."));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn socket_path_limits_count_utf8_bytes_not_characters() {
+        let max = transport::MAX_ENDPOINT_PATH_BYTES;
+        let multibyte = "é".repeat(max / 2 + 1);
+        assert!(check_socket_path(Path::new(&multibyte)).is_err());
+    }
+
+    #[test]
+    fn af_unix_socket_paths_stay_under_the_limit() {
+        let max = transport::MAX_ENDPOINT_PATH_BYTES;
+        assert!(check_socket_path(Path::new(&"a".repeat(max))).is_ok());
+        let too_long = "a".repeat(max + 1);
+        let error = check_socket_path(Path::new(&too_long)).unwrap_err();
+        assert!(
+            error.message.contains(&format!("{} bytes", max + 1)),
+            "{error}"
+        );
+    }
 }

@@ -540,28 +540,53 @@ const __LIBP = Object.getPrototypeOf(__D.libraries);
 __libmember(__LIBP, "load", __libload);
 __libmember(__LIBP, "catalog", __libcatalog);
 /* bpy.path (scripts/modules/bpy/path.py): "//" against the open file, and bpy's path helpers,
-   with POSIX os.path rules (ba runs on POSIX). module_names lists Python modules, and ba has
+   with native path separators. module_names lists Python modules, and ba has
    no Python. */
 function __path_error(message) { const e = new TypeError(message); e.code = "RNA_TYPE"; return e; }
 function __path_kw(fn, opts, names) { const o = opts === undefined || opts === null ? {} : opts; for (const k of Object.keys(o)) { if (!names.includes(k)) { throw __path_error("bpy.path." + fn + "(): unexpected argument '" + k + "'; parameters: " + names.join(", ")); } } return o; }
 function __path_str(fn, name, value) { if (typeof value !== "string") { throw __path_error("bpy.path." + fn + "(): " + name + " must be a string"); } return value; }
+/* Use slash components internally, preserving Blender's // marker. */
+function __slashes(p) { return __rna.windows ? p.replace(/\\/g, "/") : p; }
+function __native(p) { return __rna.windows ? p.replace(/\//g, "\\") : p; }
 /* os.path.split: (head, tail) at the last separator; a head of slashes alone stays as it is. */
-function __path_split(p) { const i = p.lastIndexOf("/") + 1; const head = p.slice(0, i); return [head !== "" && !/^\/+$/.test(head) ? head.replace(/\/+$/, "") : head, p.slice(i)]; }
+function __path_split(p) { p = __slashes(p); const i = p.lastIndexOf("/") + 1; const head = p.slice(0, i); return [head !== "" && !/^\/+$/.test(head) ? head.replace(/\/+$/, "") : head, p.slice(i)]; }
 function __path_dirname(p) { return __path_split(p)[0]; }
-function __path_basename(p) { return p.slice(p.lastIndexOf("/") + 1); }
+function __path_basename(p) { return __path_split(p)[1]; }
 /* os.path.join: b absolute replaces a; otherwise one separator between them. */
 function __path_join(a, b) { if (b.startsWith("/")) { return b; } return a === "" || a.endsWith("/") ? a + b : a + "/" + b; }
 /* os.path.normpath: one or two leading slashes stand (POSIX), ".." pops a component. */
-function __path_norm(p) { if (p === "") { return "."; } const root = p.startsWith("///") ? "/" : p.startsWith("//") ? "//" : p.startsWith("/") ? "/" : ""; const comps = []; for (const comp of p.slice(root.length).split("/")) { if (comp === "" || comp === ".") { continue; } if (comp !== ".." || (root === "" && comps.length === 0) || (comps.length > 0 && comps[comps.length - 1] === "..")) { comps.push(comp); } else if (comps.length > 0) { comps.pop(); } } return root + comps.join("/") || "."; }
+function __path_norm(p) { p = __slashes(p); if (p === "") { return "."; } const root = p.startsWith("///") ? "/" : p.startsWith("//") ? "//" : p.startsWith("/") ? "/" : ""; const comps = []; for (const comp of p.slice(root.length).split("/")) { if (comp === "" || comp === ".") { continue; } if (comp !== ".." || (root === "" && comps.length === 0) || (comps.length > 0 && comps[comps.length - 1] === "..")) { comps.push(comp); } else if (comps.length > 0) { comps.pop(); } } return root + comps.join("/") || "."; }
 /* os.path.splitext: the last dot after the last separator, not a leading dot of the name. */
 function __path_splitext(p) { const sep = p.lastIndexOf("/"); const dot = p.lastIndexOf("."); if (dot > sep) { for (let i = sep + 1; i < dot; i++) { if (p.charAt(i) !== ".") { return [p.slice(0, dot), p.slice(dot)]; } } } return [p, ""]; }
 let __PATH_CWD = null;
 /* os.getcwd, read once a run needs it: a relative path resolves against it. */
 function __path_cwd() { if (__PATH_CWD === null) { __PATH_CWD = __rna.cwd(); } return __PATH_CWD; }
 /* os.path.abspath: a relative path joined onto the working directory, then normalized. */
-function __path_abs(p) { return __path_norm(p.startsWith("/") ? p : __path_join(__path_cwd(), p)); }
+function __path_abs(p) {
+  p = __slashes(p);
+  if (__rna.windows) {
+    if (p.startsWith("//?/UNC/")) { p = "//" + p.slice(8); }
+    else if (p.startsWith("//?/")) { p = p.slice(4); }
+    if (/^[a-zA-Z]:\//.test(p)) { return p.slice(0, 2) + __path_norm(p.slice(2)); }
+  }
+  return __path_norm(p.startsWith("/") ? p : __path_join(__slashes(__path_cwd()), p));
+}
 /* os.path.relpath: both absolute, then the components they share are dropped. */
-function __path_relative(path, start) { if (path === "") { throw __path_error("bpy.path.relpath(): no path specified"); } const from = __path_abs(start).replace(/^\/+/, "").split("/").filter((c) => c !== ""); const to = __path_abs(path).replace(/^\/+/, "").split("/").filter((c) => c !== ""); let i = 0; while (i < from.length && i < to.length && from[i] === to[i]) { i++; } const parts = []; for (let n = i; n < from.length; n++) { parts.push(".."); } for (let n = i; n < to.length; n++) { parts.push(to[n]); } return parts.length === 0 ? "." : parts.join("/"); }
+function __path_relative(path, start) {
+  if (path === "") { throw __path_error("bpy.path.relpath(): no path specified"); }
+  const from = __path_abs(start).split("/").filter((c) => c !== "");
+  const to = __path_abs(path).split("/").filter((c) => c !== "");
+  let i = 0;
+  while (i < from.length && i < to.length &&
+         (__rna.windows ? from[i].toLowerCase() === to[i].toLowerCase() : from[i] === to[i])) { i++; }
+  if (__rna.windows && i === 0 && (/^[a-zA-Z]:/.test(from[0]) || /^[a-zA-Z]:/.test(to[0]))) {
+    throw __path_error("bpy.path.relpath(): paths are on different drives");
+  }
+  const parts = [];
+  for (let n = i; n < from.length; n++) { parts.push(".."); }
+  for (let n = i; n < to.length; n++) { parts.push(to[n]); }
+  return parts.length === 0 ? "." : __native(parts.join("/"));
+}
 /* str.islower / str.title, on cased characters. */
 function __path_islower(s) { let cased = false; for (let i = 0; i < s.length; i++) { const ch = s.charAt(i); if (ch.toLowerCase() !== ch.toUpperCase()) { if (ch !== ch.toLowerCase()) { return false; } cased = true; } } return cased; }
 function __path_title(s) { let out = ""; let before = false; for (let i = 0; i < s.length; i++) { const ch = s.charAt(i); const cased = ch.toLowerCase() !== ch.toUpperCase(); out += cased ? (before ? ch.toLowerCase() : ch.toUpperCase()) : ch; before = cased; } return out; }
@@ -576,7 +601,8 @@ const __path = {
     if (path.slice(0, 2) !== "//") { return path; }
     let start = o.start === undefined || o.start === null ? __path_dirname(__D.filepath) : __path_str("abspath", "start", o.start);
     if (o.library !== undefined && o.library !== null) { start = __path_dirname(__path.abspath(__path_str("abspath", "library.filepath", o.library.filepath))); }
-    return __path_join(start, path.slice(2).replace(/^\/+/, ""));
+    const tail = __slashes(path.slice(2)).replace(/^\/+/, "");
+    return start === "" ? tail : __native(__path_join(__slashes(start), tail));
   },
   relpath(path, opts) {
     const o = __path_kw("relpath", opts, ["start"]);
@@ -612,7 +638,11 @@ const __path = {
     return (o.case_sensitive ? tail.endsWith(ext) : tail.toLowerCase().endsWith(ext.toLowerCase())) ? filepath : filepath + ext;
   },
   is_subdir(path, directory) { path = __path_norm(__path_str("is_subdir", "path", path)); directory = __path_norm(__path_str("is_subdir", "directory", directory)); return path.length > directory.length && path.startsWith(directory.replace(/\/+$/, "") + "/"); },
-  native_pathsep(path) { return __path_str("native_pathsep", "path", path).replace(/\\/g, "/"); },
+  native_pathsep(path) {
+    path = __path_str("native_pathsep", "path", path);
+    if (!__rna.windows) { return path.replace(/\\/g, "/"); }
+    return path.startsWith("//") ? "//" + __native(path.slice(2)) : __native(path);
+  },
   reduce_dirs(dirs) {
     if (dirs === null || dirs === undefined || typeof dirs.length !== "number") { throw __path_error("bpy.path.reduce_dirs(): dirs is a sequence of directory paths"); }
     const list = [];
@@ -1479,12 +1509,14 @@ export default Object.freeze({ data: __D, context: __C, ops: __ops, path: __path
             .map_err(crate::handlers::scene::shim_err)
     }
 
-    /// A file's bytes mapped read-only: read where they are, never copied.
+    /// A file's bytes mapped read-only (Unix): read where they are, never copied.
+    #[cfg(unix)]
     struct MappedFile {
         ptr: *mut libc::c_void,
         len: usize,
     }
 
+    #[cfg(unix)]
     impl MappedFile {
         fn open(path: &std::path::Path) -> Option<Self> {
             use std::os::fd::AsRawFd;
@@ -1514,10 +1546,28 @@ export default Object.freeze({ data: __D, context: __C, ops: __ops, path: __path
         }
     }
 
+    #[cfg(unix)]
     impl Drop for MappedFile {
         fn drop(&mut self) {
             // SAFETY: unmaps exactly the mapping open made.
             unsafe { libc::munmap(self.ptr, self.len) };
+        }
+    }
+
+    /// A file's bytes read into memory: the standard library has no mmap on Windows, so the
+    /// pre-run save is copied once instead of being hashed where it is.
+    #[cfg(not(unix))]
+    struct MappedFile(Vec<u8>);
+
+    #[cfg(not(unix))]
+    impl MappedFile {
+        fn open(path: &std::path::Path) -> Option<Self> {
+            let bytes = std::fs::read(path).ok()?;
+            (!bytes.is_empty()).then_some(Self(bytes))
+        }
+
+        fn bytes(&self) -> &[u8] {
+            &self.0
         }
     }
 
@@ -2561,12 +2611,10 @@ export default Object.freeze({ data: __D, context: __C, ops: __ops, path: __path
             }
         }
         fn thrown(op: &str, message: String) -> HostValue {
-            let code = if message.contains("No such file") || message.contains("not found") {
-                ErrorCode::NotFound
-            } else {
-                ErrorCode::ValidationError
-            };
-            let error = CommandError::new(code, message).with_hint(
+            report(op, CommandError::new(ErrorCode::ValidationError, message))
+        }
+        fn report(op: &str, error: CommandError) -> HostValue {
+            let error = error.with_hint(
                 "fs reads and writes UTF-8 text under script.run root (module paths read only); fs.list, fs.exists and fs.stat work for any file. Paths are relative to the root, or absolute inside it.",
             );
             with_session(|_, stats| {
@@ -2587,6 +2635,11 @@ export default Object.freeze({ data: __D, context: __C, ops: __ops, path: __path
             args: &[HostValue],
             default: Option<&str>,
         ) -> Result<String, HostValue> {
+            // The VM cannot suspend a synchronous host call. A tight fs.exists
+            // loop can spend nearly all its time in the filesystem on Windows.
+            if crate::handlers::jobs::is_cancelled() {
+                return Err(report(op, cancelled()));
+            }
             text(args, 0)
                 .or(default.map(String::from))
                 .ok_or_else(|| thrown(op, format!("fs.{op}(path): path is a string")))
@@ -2597,7 +2650,7 @@ export default Object.freeze({ data: __D, context: __C, ops: __ops, path: __path
             read_roots
                 .read(&path)
                 .map(|t| HostValue::from_json(&Value::String(t)))
-                .map_err(|m| thrown("read", m))
+                .map_err(|e| report("read", e))
         });
         let write_roots = Arc::clone(&roots);
         let write = HostFunction::new(move |args, _| {
@@ -2626,7 +2679,7 @@ export default Object.freeze({ data: __D, context: __C, ops: __ops, path: __path
             list_roots
                 .list(&path)
                 .map(|names| HostValue::from_json(&json!(names)))
-                .map_err(|m| thrown("list", m))
+                .map_err(|e| report("list", e))
         });
         let exists_roots = Arc::clone(&roots);
         let exists = HostFunction::new(move |args, _| {
@@ -2641,7 +2694,7 @@ export default Object.freeze({ data: __D, context: __C, ops: __ops, path: __path
             roots
                 .stat(&path)
                 .map(|value| HostValue::from_json(&value))
-                .map_err(|m| thrown("stat", m))
+                .map_err(|e| report("stat", e))
         });
         HostValue::Object(vec![
             ("read".into(), HostValue::Function(read)),
@@ -2793,6 +2846,7 @@ export default Object.freeze({ data: __D, context: __C, ops: __ops, path: __path
                         })),
                     )
                 })
+                .chain([("windows".into(), HostValue::Bool(cfg!(windows)))])
                 .collect(),
         )
     }

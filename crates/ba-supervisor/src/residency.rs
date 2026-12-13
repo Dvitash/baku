@@ -28,10 +28,12 @@
 //! this module never kills them, and an occupied slot without a state file is treated as
 //! non-parkable rather than guessed at.
 
+use ba_protocol::platform::OwnerOnly;
 use std::fs::{File, OpenOptions};
-use std::io::{self, Read};
+use std::io;
+#[cfg(unix)]
 use std::os::fd::AsRawFd;
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+#[cfg(unix)]
 use std::os::unix::net::UnixDatagram;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -41,7 +43,9 @@ use ba_protocol::config::MAX_GPU_SESSIONS_CEILING;
 use serde::{Deserialize, Serialize};
 
 use crate::durable::{fnv, write_atomic};
-use crate::paths::{effective_uid, ensure_private_dir, runtime_fs_network};
+#[cfg(unix)]
+use crate::paths::effective_uid;
+use crate::paths::{ensure_private_dir, runtime_fs_network};
 
 /// How long a new worker waits for a slot to be freed before failing with `SESSION_CAPACITY`.
 pub const PARK_WAIT: Duration = Duration::from_secs(120);
@@ -169,14 +173,14 @@ impl Drop for Permit {
                 let _ = std::fs::remove_file(path);
             }
             self.remove_request();
-            crate::liveness::forget_in_forked_children(self.file.as_raw_fd());
+            forget_fd(&self.file);
             unlock(&self.file);
             Ok(())
         });
         if released.is_err() {
             // The directory or allocator lock is gone; closing the file still releases the
             // kernel lock, but forked children have to let go of their copy first.
-            crate::liveness::forget_in_forked_children(self.file.as_raw_fd());
+            forget_fd(&self.file);
             unlock(&self.file);
         }
         wake_waiters(&self.dir);
@@ -308,7 +312,7 @@ fn attempt(dir: &Path, limit: usize, epoch: &str) -> Result<Attempt, String> {
                         dir.display()
                     ));
                 }
-                crate::liveness::close_in_forked_children(file.as_raw_fd());
+                close_fd(&file);
                 return Ok(Attempt::Permit(Permit {
                     file,
                     index: slot,
@@ -386,11 +390,95 @@ fn attempt(dir: &Path, limit: usize, epoch: &str) -> Result<Attempt, String> {
     ))
 }
 
+#[cfg(unix)]
+fn close_fd(file: &File) {
+    crate::liveness::close_in_forked_children(file.as_raw_fd());
+}
+
+#[cfg(windows)]
+fn close_fd(_file: &File) {}
+
+#[cfg(unix)]
+fn forget_fd(file: &File) {
+    crate::liveness::forget_in_forked_children(file.as_raw_fd());
+}
+
+#[cfg(windows)]
+fn forget_fd(_file: &File) {}
+
+fn epoch_hash(epoch: &str) -> u64 {
+    fnv(epoch.as_bytes())
+}
+
+fn user_owns(meta: &std::fs::Metadata) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        meta.uid() == effective_uid()
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = meta;
+        true
+    }
+}
+
+/// A residency directory this user owns; an unreadable or foreign one is never swept.
+fn owned_dir(dir: &Path) -> bool {
+    let meta = std::fs::symlink_metadata(dir);
+    meta.is_ok_and(|meta| meta.is_dir() && user_owns(&meta))
+}
+
 fn waiter_path(dir: &Path, pid: u32, epoch: &str) -> PathBuf {
     signal_dir(dir).join(format!(
         "{WAKE_PREFIX}{pid}-{:x}{WAKE_SUFFIX}",
-        fnv(epoch.as_bytes())
+        epoch_hash(epoch)
     ))
+}
+
+fn wake_name_parts(name: &str) -> Option<(u32, u64)> {
+    let rest = name.strip_prefix(WAKE_PREFIX)?.strip_suffix(WAKE_SUFFIX)?;
+    let (pid, hash) = rest.split_once('-')?;
+    Some((pid.parse().ok()?, u64::from_str_radix(hash, 16).ok()?))
+}
+
+#[cfg(windows)]
+mod win {
+    use std::io;
+    use std::os::windows::io::{FromRawHandle, OwnedHandle};
+    use std::path::Path;
+    use windows_sys::Win32::System::Threading::{CreateEventW, EVENT_MODIFY_STATE, OpenEventW};
+
+    fn wide(text: &str) -> Vec<u16> {
+        text.encode_utf16().chain(std::iter::once(0)).collect()
+    }
+
+    /// Session-local, so another user's runtime root with the same hash cannot collide.
+    fn event_name(dir: &Path, pid: u32, hash: u64) -> String {
+        format!(
+            "Local\\baku-wake-{:016x}-{pid}-{hash:016x}",
+            crate::durable::fnv(dir.as_os_str().as_encoded_bytes())
+        )
+    }
+
+    pub(super) fn create_event(dir: &Path, pid: u32, hash: u64) -> io::Result<OwnedHandle> {
+        let name = wide(&event_name(dir, pid, hash));
+        // SAFETY: the name is NUL-terminated and outlives the call; a null security descriptor
+        // gives the default per-user DACL.
+        let handle = unsafe { CreateEventW(std::ptr::null(), 0, 0, name.as_ptr()) };
+        if handle.is_null() {
+            Err(io::Error::last_os_error())
+        } else {
+            Ok(unsafe { OwnedHandle::from_raw_handle(handle) })
+        }
+    }
+
+    pub(super) fn event_handle(dir: &Path, pid: u32, hash: u64) -> Option<OwnedHandle> {
+        let name = wide(&event_name(dir, pid, hash));
+        // SAFETY: the name is NUL-terminated and outlives the call.
+        let handle = unsafe { OpenEventW(EVENT_MODIFY_STATE, 0, name.as_ptr()) };
+        (!handle.is_null()).then(|| unsafe { OwnedHandle::from_raw_handle(handle) })
+    }
 }
 
 impl ParkRequest {
@@ -398,13 +486,22 @@ impl ParkRequest {
         if now_ms().saturating_sub(self.at_ms) > PARK_WAIT.as_millis() as u64 {
             return false;
         }
-        // A zombie or a reused pid can pass kill(pid,0). The bound socket
-        // belongs to this exact acquisition and dies with its last fd.
-        let path = waiter_path(dir, self.requester_pid, &self.requester_epoch);
-        UnixDatagram::unbound()
-            .and_then(|socket| socket.connect(path))
-            .is_ok()
+        waiter_alive(dir, self.requester_pid, &self.requester_epoch)
     }
+}
+
+/// The waiter's kernel object lives exactly as long as its acquisition: a bound socket on Unix,
+/// a named event on Windows.
+#[cfg(unix)]
+fn waiter_alive(dir: &Path, pid: u32, epoch: &str) -> bool {
+    UnixDatagram::unbound()
+        .and_then(|socket| socket.connect(waiter_path(dir, pid, epoch)))
+        .is_ok()
+}
+
+#[cfg(windows)]
+fn waiter_alive(dir: &Path, pid: u32, epoch: &str) -> bool {
+    win::event_handle(dir, pid, epoch_hash(epoch)).is_some()
 }
 
 /// Retire only the dead acquisition. Re-read under the allocator lock so
@@ -414,9 +511,7 @@ pub(crate) fn reap_waiter(prefix: &Path, pid: u32) {
 }
 
 fn reap_waiter_in(dir: &Path, pid: u32) {
-    if !std::fs::symlink_metadata(dir)
-        .is_ok_and(|meta| meta.is_dir() && meta.uid() == effective_uid())
-    {
+    if !owned_dir(dir) {
         return;
     }
     let result = with_alloc(dir, || {
@@ -454,13 +549,15 @@ fn reap_waiter_in(dir: &Path, pid: u32) {
     }
 }
 
-/// A waiter's own wake socket. Holders send a datagram when their state changes or they
-/// release a permit; a read timeout bounds the wait.
+/// A waiter's own kernel object. Holders signal it when their state changes or they release a
+/// permit; a timeout bounds the wait. Unix binds a datagram socket, Windows a named event.
+#[cfg(unix)]
 struct Waiter {
     socket: UnixDatagram,
     path: PathBuf,
 }
 
+#[cfg(unix)]
 impl Waiter {
     fn register(dir: &Path, epoch: &str) -> io::Result<Self> {
         let signals = signal_dir(dir);
@@ -491,8 +588,43 @@ impl Waiter {
     }
 }
 
-// Only wake datagrams use this short path for deep or relocated home
+#[cfg(windows)]
+struct Waiter {
+    event: std::os::windows::io::OwnedHandle,
+    path: PathBuf,
+}
+
+#[cfg(windows)]
+impl Waiter {
+    fn register(dir: &Path, epoch: &str) -> io::Result<Self> {
+        let path = waiter_path(dir, std::process::id(), epoch);
+        let event = win::create_event(dir, std::process::id(), epoch_hash(epoch))?;
+        OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&path)?;
+        Ok(Self { event, path })
+    }
+
+    fn wait(&self, left: Duration) -> io::Result<bool> {
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::Foundation::{WAIT_OBJECT_0, WAIT_TIMEOUT};
+        use windows_sys::Win32::System::Threading::WaitForSingleObject;
+
+        let millis = u32::try_from(left.as_millis()).unwrap_or(u32::MAX).max(1);
+        // SAFETY: the event handle is open for this waiter's life.
+        match unsafe { WaitForSingleObject(self.event.as_raw_handle(), millis) } {
+            WAIT_OBJECT_0 => Ok(true),
+            WAIT_TIMEOUT => Ok(false),
+            _ => Err(io::Error::last_os_error()),
+        }
+    }
+}
+
+// Only wake objects use this short path for deep or relocated home
 // directories. Authority remains in the owner-private slot files.
+#[cfg(unix)]
 fn signal_dir(dir: &Path) -> PathBuf {
     if dir.as_os_str().len() + 40 <= crate::MAX_SOCKET_PATH_BYTES {
         return dir.to_owned();
@@ -504,6 +636,12 @@ fn signal_dir(dir: &Path) -> PathBuf {
     ))
 }
 
+/// Named events have no 108-byte socket path limit; the markers stay beside the slot files.
+#[cfg(windows)]
+fn signal_dir(dir: &Path) -> PathBuf {
+    dir.to_owned()
+}
+
 impl Drop for Waiter {
     fn drop(&mut self) {
         let _ = std::fs::remove_file(&self.path);
@@ -511,6 +649,7 @@ impl Drop for Waiter {
 }
 
 /// Wake every waiting acquirer; each re-examines the slots under the allocator lock.
+#[cfg(unix)]
 fn wake_waiters(dir: &Path) {
     let Ok(entries) = std::fs::read_dir(signal_dir(dir)) else {
         return;
@@ -532,20 +671,34 @@ fn wake_waiters(dir: &Path) {
     }
 }
 
-/// Remove wake sockets left behind by waiters that died without unlinking them.
+#[cfg(windows)]
+fn wake_waiters(dir: &Path) {
+    let Ok(entries) = std::fs::read_dir(signal_dir(dir)) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let Some((pid, hash)) = wake_name_parts(&entry.file_name().to_string_lossy()) else {
+            continue;
+        };
+        if let Some(event) = win::event_handle(dir, pid, hash) {
+            // SAFETY: the opened event handle is valid; SetEvent never blocks.
+            unsafe {
+                use std::os::windows::io::AsRawHandle;
+                windows_sys::Win32::System::Threading::SetEvent(event.as_raw_handle());
+            }
+        }
+    }
+}
+
+/// Remove wake objects left behind by waiters that died without cleaning up.
+#[cfg(unix)]
 fn sweep_waiters(dir: &Path) {
     let Ok(entries) = std::fs::read_dir(signal_dir(dir)) else {
         return;
     };
     for entry in entries.flatten() {
         let name = entry.file_name();
-        let Some(pid) = name
-            .to_str()
-            .and_then(|name| name.strip_prefix(WAKE_PREFIX))
-            .and_then(|name| name.strip_suffix(WAKE_SUFFIX))
-            .and_then(|name| name.split('-').next())
-            .and_then(|pid| pid.parse::<libc::pid_t>().ok())
-        else {
+        let Some((pid, _)) = wake_name_parts(&name.to_string_lossy()) else {
             continue;
         };
         if pid > 0
@@ -553,6 +706,21 @@ fn sweep_waiters(dir: &Path) {
                 .and_then(|socket| socket.connect(entry.path()))
                 .is_err_and(|e| e.kind() == io::ErrorKind::ConnectionRefused)
         {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
+}
+
+#[cfg(windows)]
+fn sweep_waiters(dir: &Path) {
+    let Ok(entries) = std::fs::read_dir(signal_dir(dir)) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let Some((pid, hash)) = wake_name_parts(&entry.file_name().to_string_lossy()) else {
+            continue;
+        };
+        if win::event_handle(dir, pid, hash).is_none() {
             let _ = std::fs::remove_file(entry.path());
         }
     }
@@ -573,7 +741,8 @@ fn prepare_dir(dir: &Path) -> Result<(), String> {
             dir.display()
         )
     })?;
-    let meta = std::fs::symlink_metadata(dir).map_err(|error| {
+    let meta = std::fs::symlink_metadata(dir);
+    let meta = meta.map_err(|error| {
         format!(
             "{CAPACITY}: cannot inspect GPU residency directory {}: {error}",
             dir.display()
@@ -585,7 +754,7 @@ fn prepare_dir(dir: &Path) -> Result<(), String> {
             dir.display()
         ));
     }
-    if meta.uid() != effective_uid() {
+    if !user_owns(&meta) {
         return Err(format!(
             "{CAPACITY}: GPU residency directory {} belongs to another user",
             dir.display()
@@ -665,7 +834,7 @@ fn open_lock(path: &Path) -> Result<File, String> {
         .write(true)
         .create(true)
         .truncate(false)
-        .mode(0o600)
+        .owner_only()
         .open(path)
         .map_err(|error| {
             format!(
@@ -697,6 +866,7 @@ fn try_lock_path(path: &Path) -> Result<Option<File>, String> {
     }
 }
 
+#[cfg(unix)]
 fn lock(file: &File) -> Result<(), String> {
     loop {
         if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) } == 0 {
@@ -711,6 +881,14 @@ fn lock(file: &File) -> Result<(), String> {
     }
 }
 
+#[cfg(windows)]
+fn lock(file: &File) -> Result<(), String> {
+    crate::liveness::lock_range(file, true, true)
+        .map(|_| ())
+        .map_err(|error| format!("{CAPACITY}: residency allocator lock failed: {error}"))
+}
+
+#[cfg(unix)]
 fn try_lock(file: &File) -> io::Result<bool> {
     loop {
         if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
@@ -725,10 +903,21 @@ fn try_lock(file: &File) -> io::Result<bool> {
     }
 }
 
+#[cfg(windows)]
+fn try_lock(file: &File) -> io::Result<bool> {
+    crate::liveness::lock_range(file, true, false)
+}
+
+#[cfg(unix)]
 fn unlock(file: &File) {
     unsafe {
         libc::flock(file.as_raw_fd(), libc::LOCK_UN);
     }
+}
+
+#[cfg(windows)]
+fn unlock(file: &File) {
+    crate::liveness::unlock_range(file);
 }
 
 /// Wall-clock milliseconds, shared across processes (epochs and park-request expiry).
@@ -759,7 +948,7 @@ fn idle_ms() -> u64 {
 fn next_epoch() -> String {
     static SEQ: AtomicU64 = AtomicU64::new(0);
     let mut random = [0u8; 8];
-    let _ = File::open("/dev/urandom").and_then(|mut file| file.read_exact(&mut random));
+    let _ = getrandom::fill(&mut random);
     format!(
         "{}-{:x}-{:x}-{:x}",
         std::process::id(),
@@ -946,6 +1135,7 @@ mod tests {
         assert_eq!(third.join().unwrap().unwrap().index, 1);
     }
 
+    #[cfg(unix)]
     #[test]
     fn a_dead_waiter_cannot_park_a_holder_even_before_it_is_reaped() {
         const CHILD: &str = "BAKU_RESIDENCY_WAITER";
@@ -1039,7 +1229,11 @@ mod tests {
             },
         )
         .unwrap();
-        let mut child = std::process::Command::new("true").spawn().unwrap();
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+            .arg("--list")
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
         let dead_requester = child.id();
         child.wait().unwrap();
         write_request(
@@ -1070,12 +1264,11 @@ mod tests {
     /// and is shared by every runtime root.
     #[test]
     fn prefix_names_a_separate_cross_root_domain() {
-        let prefix = PathBuf::from("/tmp/ba-residency-prefix-test");
+        let prefix = std::env::temp_dir().join("ba-residency-prefix-test");
         let dir = residency_dir(&prefix);
-        assert_eq!(
-            dir,
-            PathBuf::from("/tmp/ba-residency-prefix-test-residency")
-        );
+        let mut expected = prefix.as_os_str().to_owned();
+        expected.push("-residency");
+        assert_eq!(dir, PathBuf::from(expected));
         assert_ne!(
             dir.join("slot-1.lock"),
             crate::gpu_slot::lock_path(&prefix, 1)

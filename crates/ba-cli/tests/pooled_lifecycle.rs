@@ -1,6 +1,6 @@
 //! Pooled session lifecycle against real GPU-free daemons and real `ba mcp`.
 //!
-//! One runtime/config/HOME per test under /tmp, BAKU_GPU=0, no render: named creation and
+//! One runtime/config/HOME per test under a short temp root, BAKU_GPU=0, no render: named creation and
 //! replacement, generated resets that stay lazy until first use, CLI and modern MCP editing
 //! the same worker both ways, operation keys replayed after a reconnect and edits, two
 //! processes retrying one key at once, a pre-send failure retried once its cause is fixed,
@@ -9,7 +9,7 @@
 
 use serde_json::{Value, json};
 use std::io::{BufRead, BufReader, Write};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::process::{Child, ChildStdout, Command, Output, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
@@ -22,15 +22,20 @@ struct Runtime {
 
 impl Runtime {
     fn new(tag: &str) -> Self {
-        // /tmp: socket paths must fit in 100 bytes (macOS's $TMPDIR alone is 53).
-        let dir = Path::new("/tmp").join(format!(
+        let dir = ba_protocol::transport::test_root().join(format!(
             "ba-pooled-{tag}-{}-{}",
             std::process::id(),
             COUNTER.fetch_add(1, Ordering::Relaxed)
         ));
         let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(dir.join("home")).unwrap();
-        std::fs::create_dir_all(dir.join("tmp")).unwrap();
+        for sub in [
+            "home/.cache",
+            "home/AppData/Roaming",
+            "home/AppData/Local",
+            "tmp",
+        ] {
+            std::fs::create_dir_all(dir.join(sub)).unwrap();
+        }
         let runtime = Self { dir };
         runtime.config(json!({}));
         runtime
@@ -59,7 +64,13 @@ impl Runtime {
         }
         command
             .env("HOME", self.dir.join("home"))
+            .env("USERPROFILE", self.dir.join("home"))
+            .env("APPDATA", self.dir.join("home/AppData/Roaming"))
+            .env("LOCALAPPDATA", self.dir.join("home/AppData/Local"))
+            .env("XDG_CACHE_HOME", self.dir.join("home/.cache"))
             .env("TMPDIR", self.dir.join("tmp"))
+            .env("TEMP", self.dir.join("tmp"))
+            .env("TMP", self.dir.join("tmp"))
             .env("BAKU_RUNTIME_DIR", &self.dir)
             .env("BAKU_CONFIG", self.dir.join("config.json"))
             .env("BAKU_GPU", "0")
@@ -149,10 +160,11 @@ fn ok(output: &Output) -> Value {
     serde_json::from_slice(&output.stdout).unwrap()
 }
 
+/// Wait until the physical view no longer lists `pid`: portable, unlike `kill(pid, 0)`.
 fn wait_pid_gone(pid: u64) {
     let deadline = Instant::now() + Duration::from_secs(10);
     while Instant::now() < deadline {
-        if unsafe { libc::kill(pid as i32, 0) } != 0 {
+        if ba_test_support::process_gone(pid as u32) {
             return;
         }
         std::thread::sleep(Duration::from_millis(20));
@@ -683,7 +695,7 @@ fn fixed_socket_serves_one_name_and_strict_no_start_spawns_nothing() {
         ("session_reset", json!({"session": "nostart"})),
         (
             "session_open",
-            json!({"session": "nostart", "path": "/tmp/absent-pooled.blend"}),
+            json!({"session": "nostart", "path": runtime.dir.join("absent-pooled.blend")}),
         ),
         ("session_ping", json!({"session": "nostart"})),
     ] {

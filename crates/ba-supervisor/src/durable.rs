@@ -1,7 +1,9 @@
 //! Small owner-only files published by the supervisor and its workers.
-use std::fs::{self, File, OpenOptions};
+use ba_protocol::platform::{OwnerOnly, replace_file};
+#[cfg(unix)]
+use std::fs::File;
+use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
-use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -22,6 +24,7 @@ pub fn now_secs() -> u64 {
         .as_secs()
 }
 
+#[cfg(unix)]
 pub fn sync_dir(dir: &Path) -> io::Result<()> {
     let file = File::open(dir)?;
     match file.sync_all() {
@@ -29,6 +32,12 @@ pub fn sync_dir(dir: &Path) -> io::Result<()> {
         Err(e) if matches!(e.raw_os_error(), Some(libc::EINVAL | libc::ENOTSUP)) => Ok(()),
         result => result,
     }
+}
+
+/// Windows has no portable directory fsync; NTFS journals the rename itself.
+#[cfg(not(unix))]
+pub fn sync_dir(_dir: &Path) -> io::Result<()> {
+    Ok(())
 }
 
 fn parent(path: &Path) -> &Path {
@@ -58,7 +67,7 @@ pub(crate) fn publish(path: &Path, bytes: &[u8]) -> io::Result<()> {
         match OpenOptions::new()
             .write(true)
             .create_new(true)
-            .mode(0o600)
+            .owner_only()
             .open(&tmp)
         {
             Ok(f) => break (tmp, f),
@@ -69,7 +78,7 @@ pub(crate) fn publish(path: &Path, bytes: &[u8]) -> io::Result<()> {
     let publish = file
         .write_all(bytes)
         .and_then(|()| file.sync_all())
-        .and_then(|()| fs::rename(&tmp, path));
+        .and_then(|()| replace_file(&tmp, path));
     if let Err(error) = publish {
         if let Err(cleanup) = fs::remove_file(&tmp) {
             return Err(io::Error::new(

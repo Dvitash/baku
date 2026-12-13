@@ -36,10 +36,17 @@ struct Runtime {
 
 impl Runtime {
     fn new(tag: &str) -> Self {
-        // /tmp: socket paths must fit in 100 bytes (macOS's $TMPDIR alone is 53).
-        let dir = Path::new("/tmp").join(format!("ba-pooled-{tag}-{}", std::process::id()));
+        let dir = ba_protocol::transport::test_root()
+            .join(format!("ba-pooled-{tag}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
-        for sub in ["home/.config", "home/.cache", "home/.local/share"] {
+        for sub in [
+            "home/.config",
+            "home/.cache",
+            "home/.local/share",
+            "home/AppData/Roaming",
+            "home/AppData/Local",
+            "tmp",
+        ] {
             std::fs::create_dir_all(dir.join(sub)).unwrap();
         }
         std::fs::write(dir.join("config.json"), "{}").unwrap();
@@ -58,9 +65,14 @@ impl Runtime {
         command
             .args(["mcp", "--session", "pooled"])
             .env("HOME", self.dir.join("home"))
+            .env("USERPROFILE", self.dir.join("home"))
+            .env("APPDATA", self.dir.join("home/AppData/Roaming"))
+            .env("LOCALAPPDATA", self.dir.join("home/AppData/Local"))
             .env("XDG_CONFIG_HOME", self.dir.join("home/.config"))
             .env("XDG_CACHE_HOME", self.dir.join("home/.cache"))
             .env("XDG_DATA_HOME", self.dir.join("home/.local/share"))
+            .env("TEMP", self.dir.join("tmp"))
+            .env("TMP", self.dir.join("tmp"))
             .env("BAKU_RUNTIME_DIR", self.dir.join("runtime"))
             .env("BAKU_CONFIG", self.dir.join("config.json"))
             .env("BAKU_GPU", "0")
@@ -710,7 +722,9 @@ fn a_legacy_process_exits_with_an_error_when_stdout_breaks() {
 
 /// Eight waiting boots must leave scene work responsive before anyone cancels.
 /// Cancellation and EOF have to reap the children, not just drop the replies.
+/// Unix-only: its worker wrapper is a shell script, for forcing extra daemon arguments.
 #[test]
+#[cfg(unix)]
 fn capacity_waits_leave_live_work_runnable_and_cancel_on_disconnect() {
     use ba_supervisor::{Permit, SessionManager, ba_protocol::BaConfig};
     use std::os::unix::fs::PermissionsExt;
