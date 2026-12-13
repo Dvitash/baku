@@ -100,6 +100,7 @@ The `baku` skill is how to drive Baku; these are the commands a pack's work uses
 - **Spatial queries, no render:** `camera.project {camera, objects, frame_start, frame_end, exact: true}` (in frame, cropped edges, coverage over the shot; project mesh parts, not a rig's armature bounds), `camera.fit {objects, fill: 0.6}` (dry run; `apply: true` writes), `scene.overlaps {against, exact: true}`.
 - **GPU admission:** Baku queues every GPU render for a machine-wide slot (`gpu_wait_ms` in the result). Run renders directly, never inside a GPU gate or lock script, and don't stop and restart sessions around renders.
 - **Jobs:** run `render.sequence` with `background: true` from the CLI or MCP. Call `job.wait {job_id}` once with the returned ID; it waits until the job ends.
+- **Several agents on one film** (director, shots, sound): hand work over with `ba task`, `ba put`, `ba wait` and `ba status` (baku skill, "Multi-agent productions"), never by polling files.
 
 ## References
 

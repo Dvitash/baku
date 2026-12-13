@@ -169,6 +169,13 @@ return out;
   heredoc's EOF stands alone on its line. Modules: ba --session s1 script - --module_paths ./helpers.
   Flags are snake_case as in the schema (--module_paths, --tile_width). After a ba update:
   session.save, then ba daemon restart --session <name>, and session.open the file again.
+  Multi-agent productions only (config tasks, on by default; one agent needs none of it); every
+  write says --as ROLE. ba task add "<title>" --as ROLE --origin-file FILE [--to ROLE] [--needs
+  tN...] files the user's words verbatim, never changed; ba task set tN, ba task note tN "<text>"
+  (wakes only the assignee); ba put NAME PATH --as ROLE [--from NAME...] versions an output,
+  STALE once an input has a newer version; ba wait --as ROLE [--job SESSION:JOB_ID] is the only
+  way to wait for another agent, never poll or sleep; ba status: open tasks, artifacts, jobs, GPU
+  queue. ba task --help prints every flag.
   Exit statuses: {exit_codes}
   ba mcp --no-output-schema drops result schemas from tools/list, halving it; keep them for
   code mode. Key signatures:

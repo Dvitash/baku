@@ -81,6 +81,16 @@ return {result, result_file, truncated, warnings, problems};
 - GPU renders queue for a machine-wide slot themselves (`gpu_wait_ms`), with no deadline. Don't wrap renders in a lock. To stop a render, use `job.cancel` or `session.shutdown`, never kill the client.
 - The first render can spend seconds to minutes compiling shaders. Judge speed by `steady_frame_ms`, not by total time divided by frames.
 
+## Multi-agent productions
+
+Only when several agents build one production; a single agent needs none of this. It needs config `tasks` (on by default). Every write names your role, any name, with `--as <role>`; one store per runtime root (`~/.baku/tasks/`) is shared by every agent. `ba task --help` prints every flag; over MCP the tools are `task` (`op: add|set|note`), `put`, `wait` and `status`.
+
+- `ba task add "<title>" --as <role> --origin-file note.txt [--to <role>] [--parent tN] [--needs tN ...]` files the user's words verbatim (`--origin TEXT` for a short one). No command changes an origin; every card shows it and its parents'.
+- `ba task set tN --as <role> [--state open|doing|blocked|review|done|cancelled] [--to <role>] [--needs tN ...]` changes a task; `ba task note tN --as <role> "<text>"` wakes only its assignee.
+- `ba put <name> <path> --as <role> [--from <name> ...] [--task tN]` publishes a file or folder as the next version of `<name>`, built from the latest versions of `--from`. It is STALE once one of those has a newer one (computed on read); nothing rebuilds by itself.
+- `ba wait --as <role> [--job <session>:<job_id>]` is the only way to wait for another agent: it blocks, spending no turns, until work is assigned to you, someone notes your task, its needs are done, the named job ends, or a task you created is done, blocked or in review. Never poll or sleep.
+- `ba status` is the shared state: open tasks, latest artifacts (STALE marked), running jobs, GPU slots and queue. Answer status questions from it.
+
 ## Camera
 
 - `ba.camera.project({objects, occlusion: true})` measures without rendering; pass `exact: true` for the mesh's own outline (without it, bounding-box corners are projected, a looser box). Each row of `objects` has `in_frame`, `pixels: [x0, y0, x1, y1]` (from the top left), `frame_coverage`, `cropped` (the frame edges it crosses) and `occlusion` (`unoccluded_fraction`, `occluders`).
