@@ -66,7 +66,7 @@ return {result, result_file, truncated, warnings, problems};
 - **Probe without changing:** a read-only program leaves the scene and the file untouched, so return what you measured; never throw to probe. For a temporary change: `ba.snapshot.save({name})`, then `ba.snapshot.restore({name})`.
 - **Helpers:** keep reusable functions in an ES module in the work directory. Run with `--root DIR --module_paths DIR`, write the module once with `fs.write('h.js', src)`, and from then on `import { f } from './h.js'` (a rewritten file is read again). A module imports what it uses: `import bpy from 'bpy'`, `import { Vector } from 'mathutils'`. For several directories, use `--module_paths "A:B"`.
 - **fs** has `read`, `write`, `list`, `exists` and `stat`, and reads and writes text only under `--root` (and reads the module paths). To append: `fs.write(p, (fs.exists(p) ? fs.read(p) : '') + row)`.
-- **Memory defaults:** `--max_objects` 2M live JS objects, `--max_strings` 4M live strings, `--max_array_length` 10M elements per array (typed too; exceeding it throws `RangeError`). Raise the limit you hit separately from `--max_heap_mb` (1024 MiB). For dense meshes use `await bulk.mesh_upload({object: ob.name, positions, face_vertices, face_sizes})`: the mesh object's name, a `Float32Array` and two `Int32Array`s.
+- **Memory defaults:** `--max_objects` 2M live JS objects, `--max_strings` 4M live strings, `--max_array_length` 64M elements per array (a 4K RGBA image's pixels) (typed too; exceeding it throws `RangeError`). Raise the limit you hit separately from `--max_heap_mb` (1024 MiB). For dense meshes use `await bulk.mesh_upload({object: ob.name, positions, face_vertices, face_sizes})`: the mesh object's name, a `Float32Array` and two `Int32Array`s.
 
 ## Renders
 

@@ -56,9 +56,10 @@ pub fn max_strings(params: &Value) -> u64 {
     engine_cap(params, "max_strings", 4_000_000)
 }
 
-/// The cap on an array's length (and, times 8, an ArrayBuffer's bytes).
+/// The cap on an array's length (and, times 8, an ArrayBuffer's bytes): a 4K RGBA buffer
+/// (4096 x 4096 x 4) by default; max_heap_mb bounds the memory.
 pub fn max_array_length(params: &Value) -> u64 {
-    engine_cap(params, "max_array_length", 10_000_000)
+    engine_cap(params, "max_array_length", 67_108_864)
 }
 
 /// One of the engine's count caps: the param, else the engine's default, within 1..=u32::MAX.
