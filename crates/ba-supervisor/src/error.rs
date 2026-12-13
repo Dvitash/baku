@@ -50,6 +50,9 @@ pub enum SupervisorError {
     RecoveryFailed { command: String, original: String },
     /// Invalid argument supplied by the caller.
     InvalidArgument(String),
+    /// The runtime folder can't hold a session's socket: its path is over the limit (or, on
+    /// Windows, not UTF-8). The hint is [`ba_protocol::platform::RUNTIME_DIR_HINT`].
+    RuntimeDir(String),
     /// A worker thread panicked (or another unexpected internal state).
     Internal(String),
 }
@@ -75,7 +78,17 @@ impl SupervisorError {
             Self::InvalidSessionId { .. } => {
                 "Use 1-64 characters from [A-Za-z0-9._-], starting with a letter or digit."
             }
+            // A runtime folder the user can't write: the sandbox case.
+            Self::Io { source, .. }
+                if matches!(
+                    source.kind(),
+                    io::ErrorKind::PermissionDenied | io::ErrorKind::ReadOnlyFilesystem
+                ) =>
+            {
+                ba_protocol::platform::RUNTIME_DIR_HINT
+            }
             Self::Io { .. } => "Check that the runtime directory exists and is writable.",
+            Self::RuntimeDir(_) => ba_protocol::platform::RUNTIME_DIR_HINT,
             Self::Remote(_) => "The daemon rejected the command; inspect the error details.",
             Self::DaemonNotFound { .. } => {
                 "Build the workspace (cargo build -p ba-daemon) or set BAKU_DAEMON_BIN to the ba-daemon binary."
@@ -137,7 +150,9 @@ impl SupervisorError {
             return body.clone();
         }
         let code = match self {
-            Self::InvalidSessionId { .. } | Self::InvalidArgument(_) => ErrorCode::ValidationError,
+            Self::InvalidSessionId { .. } | Self::InvalidArgument(_) | Self::RuntimeDir(_) => {
+                ErrorCode::ValidationError
+            }
             Self::DaemonNotFound { .. } | Self::NotRegistered { .. } => ErrorCode::NotFound,
             Self::DaemonExited { .. }
             | Self::BootStalled { .. }
@@ -211,7 +226,7 @@ impl std::fmt::Display for SupervisorError {
                 pid.map(|p| p.to_string())
                     .unwrap_or_else(|| "unknown".into()),
             ),
-            Self::InvalidArgument(msg) => f.write_str(msg),
+            Self::InvalidArgument(msg) | Self::RuntimeDir(msg) => f.write_str(msg),
             Self::Internal(msg) => f.write_str(msg),
         }
     }

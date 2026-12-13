@@ -1151,10 +1151,14 @@ fn long_socket_paths_use_a_short_name_in_the_runtime_folder() {
     assert!(manager.stop(&session).unwrap());
     assert!(!status.socket_path.exists());
 
-    // A runtime folder too long for even the short name is refused, naming the override.
+    // A runtime folder too long for even the short name is refused, its hint naming the override.
     let too_long = test_manager(&tmp.path().join("y".repeat(90)));
     let error = too_long.start("a").expect_err("too long");
-    assert!(error.to_string().contains("BAKU_RUNTIME_DIR"), "{error}");
+    assert_eq!(
+        error.hint(),
+        ba_protocol::platform::RUNTIME_DIR_HINT,
+        "{error}"
+    );
 }
 
 #[test]

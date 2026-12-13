@@ -6,6 +6,7 @@
 //! lazily start one otherwise.
 
 use ba_protocol::error::ErrorBody;
+use ba_protocol::platform;
 use ba_protocol::transport::{self, Stream};
 use ba_protocol::{BaConfig, ErrorCode, Request, Response, silence_limit, write_frame};
 use ba_supervisor::SessionManager;
@@ -355,11 +356,11 @@ fn outcome_unknown(session: &str, error: ClientError) -> ClientError {
 fn adoption_error(session: &str, error: impl fmt::Display) -> ClientError {
     ClientError::new(
         ErrorCode::InvalidState.as_str(),
-        format!("cannot record that session '{session}' was adopted: {error}"),
+        format!(
+            "cannot record that session '{session}' was adopted: {error}; until it can, its starter may close it when it exits"
+        ),
     )
-    .with_hint(
-        "Check that the runtime folder is writable, then retry; until then its starter may close it when it exits.",
-    )
+    .with_hint(platform::RUNTIME_DIR_HINT)
 }
 
 fn error_code_name(code: ErrorCode) -> &'static str {
@@ -577,7 +578,7 @@ impl SessionClient {
     /// live is reported, never started, recovered or replaced.
     fn connect(&mut self, autostart: bool) -> Result<(), ClientError> {
         let target = resolve_session_target(&self.options, &self.runtime_root)?;
-        check_socket_path(&target.socket_path)?;
+        check_socket_path(&target.socket_path, &self.runtime_root)?;
         let fixed = self.explicit_socket();
         let autostart = autostart && !fixed;
         // A named attach needs a live registered daemon: a dead generation's leftover socket is
@@ -1053,21 +1054,21 @@ pub fn fixed_identity(options: &SessionClientOptions) -> Result<String, ClientEr
     }
     let root = runtime_root(options.runtime_dir.clone());
     let target = resolve_session_target(options, &root)?;
-    check_socket_path(&target.socket_path)?;
+    check_socket_path(&target.socket_path, &root)?;
     BlenderClient::connect(target.socket_path, target.token)?.identify(Duration::from_secs(2))
 }
 
-fn check_socket_path(path: &Path) -> Result<(), ClientError> {
+fn check_socket_path(path: &Path, runtime_root: &Path) -> Result<(), ClientError> {
     // Only the AF_UNIX transports have a path length limit; the check gives the caller a
     // fix-oriented error before the platform's own terse one.
     let max = transport::MAX_ENDPOINT_PATH_BYTES;
-    let len = path.as_os_str().as_encoded_bytes().len();
-    if len > max {
-        return Err(ClientError::connection(format!(
-            "socket path is {len} bytes (the AF_UNIX limit is {max}): {}",
-            path.display()
+    if path.as_os_str().as_encoded_bytes().len() > max {
+        return Err(ClientError::connection(platform::socket_path_too_long(
+            path,
+            max,
+            runtime_root,
         ))
-        .with_hint("Use a shorter runtime dir or pass BAKU_SOCKET to a short path."));
+        .with_hint(platform::RUNTIME_DIR_HINT));
     }
     Ok(())
 }
@@ -1080,18 +1081,19 @@ mod tests {
     fn socket_path_limits_count_utf8_bytes_not_characters() {
         let max = transport::MAX_ENDPOINT_PATH_BYTES;
         let multibyte = "é".repeat(max / 2 + 1);
-        assert!(check_socket_path(Path::new(&multibyte)).is_err());
+        assert!(check_socket_path(Path::new(&multibyte), Path::new("/r")).is_err());
     }
 
     #[test]
     fn af_unix_socket_paths_stay_under_the_limit() {
         let max = transport::MAX_ENDPOINT_PATH_BYTES;
-        assert!(check_socket_path(Path::new(&"a".repeat(max))).is_ok());
+        assert!(check_socket_path(Path::new(&"a".repeat(max)), Path::new("/r")).is_ok());
         let too_long = "a".repeat(max + 1);
-        let error = check_socket_path(Path::new(&too_long)).unwrap_err();
+        let error = check_socket_path(Path::new(&too_long), Path::new("/r")).unwrap_err();
         assert!(
             error.message.contains(&format!("{} bytes", max + 1)),
             "{error}"
         );
+        assert_eq!(error.fix_hint.as_deref(), Some(platform::RUNTIME_DIR_HINT));
     }
 }
