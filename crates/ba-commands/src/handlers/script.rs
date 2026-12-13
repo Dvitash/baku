@@ -3913,7 +3913,7 @@ export default Object.freeze({ data: __D, context: __C, ops: __ops, path: __path
                     (_, Some(hint)) => Some(hint),
                     // The message names the setting that raises a limit; a hint adds only another way.
                     (DiagnosticKind::ObjectLimitExceeded, None) => Some(
-                        "Keep bulk data in typed arrays (one object each) and build meshes with bulk.mesh_upload."
+                        "Keep bulk data in typed arrays (one object each): build meshes with bulk.mesh_upload, and write UVs and other per-loop data with foreach_set."
                             .to_string(),
                     ),
                     (
