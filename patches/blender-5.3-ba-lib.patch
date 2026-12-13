@@ -790,6 +790,18 @@ index fe72aae7..14094d3e 100644
  }
  
  /** \} */
+diff --git a/source/blender/blenkernel/intern/object.cc b/source/blender/blenkernel/intern/object.cc
+index 4a21291d..253f55f8 100644
+--- a/source/blender/blenkernel/intern/object.cc
++++ b/source/blender/blenkernel/intern/object.cc
+@@ -5642,6 +5642,7 @@ void BKE_object_modifier_update_subframe(Depsgraph *depsgraph,
+                                                                                       frame);
+ 
+     ob->id.recalc |= ID_RECALC_ALL;
++    DEG_ids_mark_untracked_recalc(depsgraph);
+     if (update_mesh) {
+       BKE_animsys_evaluate_animdata(
+           &ob->id, ob->adt, &anim_eval_context, ADT_RECALC_ANIM, flush_to_original);
 diff --git a/source/blender/blenlib/BLI_subprocess.hh b/source/blender/blenlib/BLI_subprocess.hh
 index a322defa..97cb007c 100644
 --- a/source/blender/blenlib/BLI_subprocess.hh
@@ -1065,6 +1077,770 @@ index 7b547e14..d4a98d72 100644
  
    /**
     * Wrap writing, so we can use ZSTD or
+diff --git a/source/blender/depsgraph/DEG_depsgraph.hh b/source/blender/depsgraph/DEG_depsgraph.hh
+index 8d2bb012..e9bcf97d 100644
+--- a/source/blender/depsgraph/DEG_depsgraph.hh
++++ b/source/blender/depsgraph/DEG_depsgraph.hh
+@@ -230,6 +230,9 @@ void DEG_editors_set_update_cb(DEG_EditorUpdateIDCb id_func, DEG_EditorUpdateSce
+ /** \name Evaluation
+  * \{ */
+ 
++/** A direct recalc write outside tagging needs a full scan at the next clear. */
++void DEG_ids_mark_untracked_recalc(Depsgraph *depsgraph);
++
+ bool DEG_is_evaluating(const Depsgraph *depsgraph);
+ 
+ bool DEG_is_active(const Depsgraph *depsgraph);
+diff --git a/source/blender/depsgraph/intern/builder/deg_builder_nodes.cc b/source/blender/depsgraph/intern/builder/deg_builder_nodes.cc
+index 3d24a5f3..b69ba721 100644
+--- a/source/blender/depsgraph/intern/builder/deg_builder_nodes.cc
++++ b/source/blender/depsgraph/intern/builder/deg_builder_nodes.cc
+@@ -397,6 +397,7 @@ void DepsgraphNodeBuilder::begin_build()
+     id_node->id_cow = nullptr;
+   }
+ 
++  graph_->drain_entry_tags();
+   for (const OperationNode *op_node : graph_->entry_tags) {
+     saved_entry_tags_.append_as(op_node);
+   }
+diff --git a/source/blender/depsgraph/intern/builder/pipeline.cc b/source/blender/depsgraph/intern/builder/pipeline.cc
+index 94b31690..24e05461 100644
+--- a/source/blender/depsgraph/intern/builder/pipeline.cc
++++ b/source/blender/depsgraph/intern/builder/pipeline.cc
+@@ -169,6 +169,9 @@ void AbstractBuilderPipeline::build_step_finalize()
+ #endif
+   /* Relations are up to date. */
+   deg_graph_->need_update_relations = false;
++  /* A freshly built graph has to perform one full pass which re-establishes the sparse tracking
++   * invariants from all the tags made during the build. */
++  deg_graph_->reset_sparse_tracking();
+ }
+ 
+ std::unique_ptr<DepsgraphNodeBuilder> AbstractBuilderPipeline::construct_node_builder()
+diff --git a/source/blender/depsgraph/intern/depsgraph.cc b/source/blender/depsgraph/intern/depsgraph.cc
+index 14e1e379..2f7eda48 100644
+--- a/source/blender/depsgraph/intern/depsgraph.cc
++++ b/source/blender/depsgraph/intern/depsgraph.cc
+@@ -13,6 +13,7 @@
+ #include <cstring>
+ #include <type_traits>
+ 
++#include "BLI_threads.hh"
+ #include "BLI_utildefines.hh"
+ 
+ #include "BKE_global.hh"
+@@ -46,6 +47,9 @@ Depsgraph::Depsgraph(Main *bmain, Scene *scene, ViewLayer *view_layer, eEvaluati
+       need_update_nodes_visibility(true),
+       need_tag_id_on_graph_visibility_update(true),
+       need_tag_id_on_graph_visibility_time_update(false),
++      has_untracked_dirty_ops(true),
++      has_untracked_recalc_ids(true),
++      flush_state_dirty(true),
+       bmain(bmain),
+       scene(scene),
+       view_layer(view_layer),
+@@ -153,6 +157,16 @@ static void clear_id_nodes_conditional(Depsgraph::IDDepsNodes *id_nodes, const F
+ 
+ void Depsgraph::clear_id_nodes()
+ {
++  /* The sparse lists reference nodes owned by the ID nodes which are about to be freed. Clearing
++   * them does not dereference the pointers. */
++  pending_entry_tags.clear();
++  have_pending_tags.store(false, std::memory_order_release);
++  dirty_operations.clear();
++  dirty_id_nodes.clear();
++  has_untracked_dirty_ops.store(true, std::memory_order_release);
++  has_untracked_recalc_ids.store(true, std::memory_order_release);
++  flush_state_dirty = true;
++
+   /* Free memory used by ID nodes. */
+ 
+   /* Stupid workaround to ensure we free IDs in a proper order. */
+@@ -228,11 +242,89 @@ void Depsgraph::add_entry_tag(OperationNode *node)
+   if (node == nullptr) {
+     return;
+   }
+-  /* Add to graph-level set of directly modified nodes to start searching
+-   * from.
+-   * NOTE: this is necessary since we have several thousand nodes to play
+-   * with. */
+-  entry_tags.add(node);
++  if (sparse_update_is_usable()) {
++    entry_tags.add(node);
++    return;
++  }
++  BLI_spin_lock(&lock);
++  pending_entry_tags.append(node);
++  has_untracked_dirty_ops.store(true, std::memory_order_release);
++  have_pending_tags.store(true, std::memory_order_release);
++  BLI_spin_unlock(&lock);
++}
++
++void Depsgraph::drain_entry_tags()
++{
++  if (!have_pending_tags.load(std::memory_order_acquire)) {
++    return;
++  }
++  OperationNodes pending;
++  BLI_spin_lock(&lock);
++  std::swap(pending, pending_entry_tags);
++  have_pending_tags.store(false, std::memory_order_release);
++  BLI_spin_unlock(&lock);
++  for (OperationNode *node : pending) {
++    entry_tags.add(node);
++  }
++}
++
++bool Depsgraph::has_entry_tags() const
++{
++  return !entry_tags.is_empty() || have_pending_tags.load(std::memory_order_acquire);
++}
++
++bool Depsgraph::sparse_update_is_usable() const
++{
++  return BLI_thread_is_main() && !is_evaluating;
++}
++
++void Depsgraph::mark_operation_dirty_direct(OperationNode *node)
++{
++  if (node->in_dirty_ops) {
++    return;
++  }
++  node->in_dirty_ops = true;
++  dirty_operations.append(node);
++}
++
++void Depsgraph::mark_id_node_dirty(IDNode *id_node)
++{
++  if (has_untracked_recalc_ids.load(std::memory_order_acquire) && BLI_thread_is_main()) {
++    return;
++  }
++  if (!sparse_update_is_usable()) {
++    has_untracked_recalc_ids.store(true, std::memory_order_release);
++    return;
++  }
++  if (dirty_id_nodes.size() * 4 >= id_nodes.size()) {
++    has_untracked_recalc_ids.store(true, std::memory_order_release);
++    return;
++  }
++  if (id_node->in_dirty_ids) {
++    return;
++  }
++  id_node->in_dirty_ids = true;
++  dirty_id_nodes.append(id_node);
++}
++
++void Depsgraph::reset_sparse_tracking()
++{
++  /* Preserve the graph's traversal order even when tags arrive in a different order. */
++  for (const int64_t index : operations.index_range()) {
++    operations[index]->order = index;
++  }
++  for (OperationNode *op_node : dirty_operations) {
++    op_node->in_dirty_ops = false;
++  }
++  dirty_operations.clear();
++  for (IDNode *id_node : dirty_id_nodes) {
++    id_node->in_dirty_ids = false;
++  }
++  dirty_id_nodes.clear();
++  has_untracked_dirty_ops.store(true, std::memory_order_release);
++  has_untracked_recalc_ids.store(true, std::memory_order_release);
++  /* Flush has to reset the flags of every node before the next tagged pass. */
++  flush_state_dirty = true;
+ }
+ 
+ void Depsgraph::clear_all_nodes()
+@@ -337,7 +429,12 @@ bool DEG_is_active(const Depsgraph *depsgraph)
+ void DEG_make_active(Depsgraph *depsgraph)
+ {
+   deg::Depsgraph *deg_graph = reinterpret_cast<deg::Depsgraph *>(depsgraph);
+-  deg_graph->is_active = true;
++  if (!deg_graph->is_active) {
++    deg_graph->is_active = true;
++    /* Recalc flags of original IDs are only cleared for the active graph, so activation changes
++     * what the next clear has to visit. */
++    deg_graph->has_untracked_recalc_ids.store(true, std::memory_order_release);
++  }
+   /* TODO(sergey): Copy data from evaluated state to original. */
+ }
+ 
+diff --git a/source/blender/depsgraph/intern/depsgraph.hh b/source/blender/depsgraph/intern/depsgraph.hh
+index ea752642..42168fb7 100644
+--- a/source/blender/depsgraph/intern/depsgraph.hh
++++ b/source/blender/depsgraph/intern/depsgraph.hh
+@@ -14,6 +14,7 @@
+ 
+ #pragma once
+ 
++#include <atomic>
+ #include <cstdlib>
+ #include <functional>
+ 
+@@ -72,6 +73,27 @@ struct Depsgraph {
+ 
+   /* Tag a specific node as needing updates. */
+   void add_entry_tag(OperationNode *node);
++  void drain_entry_tags();
++  bool has_entry_tags() const;
++
++  /* Sparse Update Tracking ............ */
++
++  /**
++   * Record that the recalc flags of the ID node have to be cleared once the update was evaluated.
++   */
++  void mark_id_node_dirty(IDNode *id_node);
++  /**
++   * Append an operation to the dirty list without any thread check. Only valid for the thread
++   * which owns the list during the current update pass.
++   */
++  void mark_operation_dirty_direct(OperationNode *node);
++  /**
++   * Forget all sparse tracking and make the next flush, evaluation and recalc clearing visit the
++   * whole graph. Called after a relation rebuild.
++   */
++  void reset_sparse_tracking();
++  /** True when the sparse lists can be maintained and trusted from the calling thread. */
++  bool sparse_update_is_usable() const;
+ 
+   /* Clear storage used by all nodes. */
+   void clear_all_nodes();
+@@ -127,6 +149,25 @@ struct Depsgraph {
+ 
+   /* Nodes which have been tagged as "directly modified". */
+   Set<OperationNode *> entry_tags;
++  /* Off-thread tags are published to the flush owner, never added during traversal. */
++  OperationNodes pending_entry_tags;
++  std::atomic<bool> have_pending_tags{false};
++
++  /* Sparse update tracking.
++   *
++   * Tagging appends the touched operations and ID nodes here, once, guarded by a membership flag
++   * on the node. Flush, evaluation and recalc clearing then visit only the affected subgraph
++   * instead of the whole graph. Only the main thread during tagging, and the owner of an
++   * exclusive flush/evaluation pass, can change these lists. Other tags and rebuilds
++   * request a full scan. */
++  OperationNodes dirty_operations;
++  IDDepsNodes dirty_id_nodes;
++  std::atomic<bool> has_untracked_dirty_ops;
++  std::atomic<bool> has_untracked_recalc_ids;
++  /* The temporary flags used by flush are in the state a full reset leaves behind. */
++  std::atomic<bool> flush_state_dirty;
++  /* A widespread edit uses the regular full traversal. Re-seed sparse queues on transition. */
++  bool dense_update = false;
+ 
+   /* Convenience Data ................... */
+ 
+@@ -167,7 +208,7 @@ struct Depsgraph {
+ 
+   DepsgraphDebug debug;
+ 
+-  bool is_evaluating;
++  std::atomic<bool> is_evaluating;
+ 
+   /* Is set to truth for dependency graph which are used for post-processing (compositor and
+    * sequencer).
+diff --git a/source/blender/depsgraph/intern/depsgraph_query.cc b/source/blender/depsgraph/intern/depsgraph_query.cc
+index 5737d9ac..02c0c058 100644
+--- a/source/blender/depsgraph/intern/depsgraph_query.cc
++++ b/source/blender/depsgraph/intern/depsgraph_query.cc
+@@ -348,7 +348,7 @@ bool DEG_is_fully_evaluated(const Depsgraph *depsgraph)
+     return false;
+   }
+   /* Check whether IDs are up to date. */
+-  if (!deg_graph->entry_tags.is_empty()) {
++  if (deg_graph->has_entry_tags()) {
+     return false;
+   }
+   return true;
+diff --git a/source/blender/depsgraph/intern/depsgraph_tag.cc b/source/blender/depsgraph/intern/depsgraph_tag.cc
+index 5b44b155..db72f3b1 100644
+--- a/source/blender/depsgraph/intern/depsgraph_tag.cc
++++ b/source/blender/depsgraph/intern/depsgraph_tag.cc
+@@ -710,6 +710,10 @@ void graph_id_tag_update(
+     if (debug_flags & G_DEBUG_DEPSGRAPH_TAG) {
+       printf("ID tagged for update during dependency graph evaluation.\n");
+     }
++    /* The tag itself cannot be applied while the graph is evaluating, but the caller may already
++     * have changed data. Make the next recalc clear visit every ID so no stale recalc flag is
++     * left behind. */
++    graph->has_untracked_recalc_ids.store(true, std::memory_order_release);
+     return;
+   }
+   if (debug_flags & G_DEBUG_DEPSGRAPH_TAG) {
+@@ -760,6 +764,23 @@ void graph_id_tag_update(
+         bmain, graph, id, id_node, ID_RECALC_POINT_CACHE, update_source);
+   }
+   deg_graph_tag_parameters_if_needed(bmain, graph, id, id_node, flags, update_source);
++
++  /* All recalc flags were written above. Record the ID node so that the recalc clear only visits
++   * the IDs whose flags can be non-zero. Embedded node trees have no ID node of their own; their
++   * owner carries them. */
++  if (graph != nullptr) {
++    if (id_node != nullptr) {
++      graph->mark_id_node_dirty(id_node);
++    }
++    else if ((id->flag & ID_FLAG_EMBEDDED_DATA) != 0 && GS(id->name) == ID_NT) {
++      const bNodeTree *ntree = reinterpret_cast<const bNodeTree *>(id);
++      if (ntree->owner_id != nullptr) {
++        if (IDNode *owner_node = graph->find_id_node(ntree->owner_id)) {
++          graph->mark_id_node_dirty(owner_node);
++        }
++      }
++    }
++  }
+ }
+ 
+ }  // namespace deg
+@@ -902,6 +923,10 @@ void DEG_graph_id_type_tag(Depsgraph *depsgraph, short id_type)
+ void DEG_id_type_tag(Main *bmain, short id_type)
+ {
+   for (deg::Depsgraph *depsgraph : deg::get_all_registered_graphs(bmain)) {
++    /* This marks a whole ID type as changed outside of the regular per-ID tagging (for example
++     * when IDs are added to or removed from Main). There is no list of the affected ID nodes, so
++     * the next recalc clear must visit all of them. */
++    depsgraph->has_untracked_recalc_ids.store(true, std::memory_order_release);
+     DEG_graph_id_type_tag(reinterpret_cast<Depsgraph *>(depsgraph), id_type);
+   }
+ }
+@@ -956,6 +981,14 @@ static void deg_graph_clear_id_recalc_flags(ID *id)
+   /* XXX And what about scene's master collection here? */
+ }
+ 
++void DEG_ids_mark_untracked_recalc(Depsgraph *depsgraph)
++{
++  if (depsgraph) {
++    auto *graph = reinterpret_cast<deg::Depsgraph *>(depsgraph);
++    graph->has_untracked_recalc_ids.store(true, std::memory_order_release);
++  }
++}
++
+ void DEG_ids_clear_recalc(Depsgraph *depsgraph, const bool backup)
+ {
+   deg::Depsgraph *deg_graph = reinterpret_cast<deg::Depsgraph *>(depsgraph);
+@@ -964,8 +997,7 @@ void DEG_ids_clear_recalc(Depsgraph *depsgraph, const bool backup)
+   if (!DEG_id_type_any_updated(depsgraph)) {
+     return;
+   }
+-  /* Go over all ID nodes, clearing tags. */
+-  for (deg::IDNode *id_node : deg_graph->id_nodes) {
++  auto clear_id_node = [&](deg::IDNode *id_node) {
+     if (backup) {
+       id_node->id_cow_recalc_backup |= id_node->id_cow->recalc;
+     }
+@@ -981,7 +1013,20 @@ void DEG_ids_clear_recalc(Depsgraph *depsgraph, const bool backup)
+     if (deg_graph->is_active) {
+       deg_graph_clear_id_recalc_flags(id_node->id_orig);
+     }
++  };
++
++  /* The dirty list is only used when it provably contains every ID whose flags were written.
++   * Otherwise scan all ID nodes, which is also what the graph without sparse tracking does. */
++  const bool untracked = deg_graph->has_untracked_recalc_ids.exchange(
++      false, std::memory_order_acq_rel);
++  const auto &ids = untracked || deg_graph->dirty_id_nodes.is_empty() ?
++                        deg_graph->id_nodes :
++                        deg_graph->dirty_id_nodes;
++  for (deg::IDNode *id_node : ids) {
++    clear_id_node(id_node);
++    id_node->in_dirty_ids = false;
+   }
++  deg_graph->dirty_id_nodes.clear();
+ 
+   if (backup) {
+     for (const int64_t i : IndexRange(INDEX_ID_MAX)) {
+@@ -998,8 +1043,13 @@ void DEG_ids_restore_recalc(Depsgraph *depsgraph)
+   deg::Depsgraph *deg_graph = reinterpret_cast<deg::Depsgraph *>(depsgraph);
+ 
+   for (deg::IDNode *id_node : deg_graph->id_nodes) {
++    if (id_node->id_cow_recalc_backup == 0) {
++      continue;
++    }
+     id_node->id_cow->recalc |= id_node->id_cow_recalc_backup;
+     id_node->id_cow_recalc_backup = 0;
++    /* The restored flags have to be cleared by the next recalc clear. */
++    deg_graph->mark_id_node_dirty(id_node);
+   }
+ 
+   for (const int64_t i : IndexRange(INDEX_ID_MAX)) {
+diff --git a/source/blender/depsgraph/intern/eval/deg_eval.cc b/source/blender/depsgraph/intern/eval/deg_eval.cc
+index b007c9c7..9d40a5a7 100644
+--- a/source/blender/depsgraph/intern/eval/deg_eval.cc
++++ b/source/blender/depsgraph/intern/eval/deg_eval.cc
+@@ -8,6 +8,7 @@
+  * Evaluation engine entry-points for Depsgraph Engine.
+  */
+ 
++#include <algorithm>
+ #include <atomic>
+ #include <cstdint>
+ 
+@@ -83,6 +84,8 @@ struct DepsgraphEvalState {
+   EvaluationStage stage;
+   bool need_update_pending_parents = true;
+   bool need_single_thread_pass = false;
++  /* Iterate only the operations of the affected subgraph instead of all graph operations. */
++  Span<OperationNode *> operations;
+ };
+ 
+ void evaluate_node(const DepsgraphEvalState *state, OperationNode *operation_node)
+@@ -146,12 +149,8 @@ void calculate_pending_parents_for_node(const DepsgraphEvalState *state, Operati
+   /* Update counters, applies for both visible and invisible IDs. */
+   node->num_links_pending = 0;
+   node->scheduled = false;
+-  /* Invisible IDs requires no pending operations. */
+-  if (!check_operation_node_visible(state, node)) {
+-    return;
+-  }
+-  /* No need to bother with anything if node is not tagged for update. */
+-  if ((node->flag & DEPSOP_FLAG_NEEDS_UPDATE) == 0) {
++  /* Check the local flag before fetching the component of an unaffected operation. */
++  if ((node->flag & DEPSOP_FLAG_NEEDS_UPDATE) == 0 || !check_operation_node_visible(state, node)) {
+     return;
+   }
+   for (Relation *rel : node->inlinks) {
+@@ -179,7 +178,7 @@ void calculate_pending_parents_if_needed(DepsgraphEvalState *state)
+     return;
+   }
+ 
+-  for (OperationNode *node : state->graph->operations) {
++  for (OperationNode *node : state->operations) {
+     calculate_pending_parents_for_node(state, node);
+   }
+ 
+@@ -278,13 +277,8 @@ void schedule_node(DepsgraphEvalState *state,
+                    bool dec_parents,
+                    const FunctionRef<void(OperationNode *node)> schedule_fn)
+ {
+-  /* No need to schedule nodes of invisible ID. */
+-  if (!check_operation_node_visible(state, node)) {
+-    return;
+-  }
+-  /* No need to schedule operations which are not tagged for update, they are
+-   * considered to be up to date. */
+-  if ((node->flag & DEPSOP_FLAG_NEEDS_UPDATE) == 0) {
++  /* Clean or invisible operations need no scheduling. */
++  if ((node->flag & DEPSOP_FLAG_NEEDS_UPDATE) == 0 || !check_operation_node_visible(state, node)) {
+     return;
+   }
+   /* TODO(sergey): This is not strictly speaking safe to read
+@@ -324,7 +318,7 @@ void schedule_node(DepsgraphEvalState *state,
+ void schedule_graph(DepsgraphEvalState *state,
+                     const FunctionRef<void(OperationNode *node)> schedule_fn)
+ {
+-  for (OperationNode *node : state->graph->operations) {
++  for (OperationNode *node : state->operations) {
+     schedule_node(state, node, false, schedule_fn);
+   }
+ }
+@@ -453,6 +447,28 @@ void deg_evaluate_on_refresh(Depsgraph *graph)
+   /* Prepare all nodes for evaluation. */
+   initialize_execution(&state, graph);
+ 
++  /* Only the evaluating thread touches the list; tags off the main thread or during
++   * evaluation publish the need for another full scan instead. Re-seed the list before
++   * starting any workers, including any invisible operations left over from the last pass. */
++  const bool full_scan = graph->has_untracked_dirty_ops.exchange(false, std::memory_order_acq_rel);
++  auto &dirty = graph->dirty_operations;
++  if (full_scan && !graph->dense_update) {
++    for (OperationNode *node : graph->operations) {
++      if (node->flag & DEPSOP_FLAG_NEEDS_UPDATE) {
++        graph->mark_operation_dirty_direct(node);
++      }
++    }
++  }
++  if (graph->dense_update || full_scan || dirty.size() * 4 >= graph->operations.size()) {
++    state.operations = graph->operations;
++  }
++  else {
++    std::sort(dirty.begin(), dirty.end(), [](const OperationNode *a, const OperationNode *b) {
++      return a->order < b->order;
++    });
++    state.operations = dirty;
++  }
++
+   /* Evaluation happens in several incremental steps:
+    *
+    * - Start with the copy-on-evaluation operations which never form dependency cycles. This will
+@@ -497,6 +513,26 @@ void deg_evaluate_on_refresh(Depsgraph *graph)
+ 
+   evaluate_graph_single_threaded_if_needed(&state);
+ 
++  /* Clear the schedule flag of every operation this pass considered, and compact the dirty list
++   * down to the operations which are still waiting for evaluation (for example operations of
++   * invisible IDs). This is what makes the next pass start from a clean state. */
++  if (graph->dense_update) {
++    graph->has_untracked_dirty_ops.store(true, std::memory_order_release);
++  }
++  else {
++    int64_t kept = 0;
++    for (OperationNode *node : dirty) {
++      node->scheduled = false;
++      if (node->flag & DEPSOP_FLAG_NEEDS_UPDATE) {
++        dirty[kept++] = node;
++      }
++      else {
++        node->in_dirty_ops = false;
++      }
++    }
++    dirty.resize(kept);
++  }
++
+   /* Finalize statistics gathering. This is because we only gather single
+    * operation timing here, without aggregating anything to avoid any extra
+    * synchronization. */
+diff --git a/source/blender/depsgraph/intern/eval/deg_eval_flush.cc b/source/blender/depsgraph/intern/eval/deg_eval_flush.cc
+index c58e952d..f0300ba6 100644
+--- a/source/blender/depsgraph/intern/eval/deg_eval_flush.cc
++++ b/source/blender/depsgraph/intern/eval/deg_eval_flush.cc
+@@ -16,6 +16,7 @@
+ #include "BLI_listbase.hh"
+ #include "BLI_task_c.hh"
+ #include "BLI_utildefines.hh"
++#include "BLI_vector.hh"
+ 
+ #include "BKE_global.hh"
+ #include "BKE_key.hh"
+@@ -82,11 +83,16 @@ void flush_init_id_node_func(void *__restrict data_v,
+ 
+ inline void flush_prepare(Depsgraph *graph)
+ {
+-  for (OperationNode *node : graph->operations) {
+-    node->scheduled = false;
++  /* A rebuild invalidates both the scheduling and traversal flags. A dense evaluation
++   * leaves scheduled bits behind too, but flush_editors_id_update already reset the
++   * traversal state of every ID and component visited during that flush. */
++  const bool reset = graph->flush_state_dirty.exchange(false, std::memory_order_acq_rel);
++  if (reset || graph->dense_update) {
++    for (OperationNode *node : graph->operations) {
++      node->scheduled = false;
++    }
+   }
+-
+-  {
++  if (reset) {
+     const int num_id_nodes = graph->id_nodes.size();
+     TaskParallelSettings settings;
+     BLI_parallel_range_settings_defaults(&settings);
+@@ -95,6 +101,8 @@ inline void flush_prepare(Depsgraph *graph)
+   }
+ }
+ 
++using FlushedIDs = Vector<IDNode *, 64>;
++
+ inline void flush_schedule_entrypoints(Depsgraph *graph, FlushQueue *queue)
+ {
+   for (OperationNode *op_node : graph->entry_tags) {
+@@ -107,13 +115,21 @@ inline void flush_schedule_entrypoints(Depsgraph *graph, FlushQueue *queue)
+   }
+ }
+ 
+-inline void flush_handle_id_node(IDNode *id_node)
++inline void flush_handle_id_node(Depsgraph *graph, IDNode *id_node, FlushedIDs &flushed_ids)
+ {
++  if (id_node->custom_flags == ID_STATE_MODIFIED) {
++    return;
++  }
+   id_node->custom_flags = ID_STATE_MODIFIED;
++  if (!graph->dense_update) {
++    flushed_ids.append(id_node);
++    graph->mark_id_node_dirty(id_node);
++  }
+ }
+ 
+ /* TODO(sergey): We can reduce number of arguments here. */
+-inline void flush_handle_component_node(IDNode *id_node,
++inline void flush_handle_component_node(Depsgraph *graph,
++                                        IDNode *id_node,
+                                         ComponentNode *comp_node,
+                                         FlushQueue *queue)
+ {
+@@ -140,6 +156,9 @@ inline void flush_handle_component_node(IDNode *id_node,
+         continue;
+       }
+       op->flag |= DEPSOP_FLAG_NEEDS_UPDATE;
++      if (!graph->dense_update) {
++        graph->mark_operation_dirty_direct(op);
++      }
+     }
+   }
+   /* when some target changes bone, we might need to re-run the
+@@ -201,12 +220,17 @@ inline OperationNode *flush_schedule_children(OperationNode *op_node, FlushQueue
+ }
+ 
+ /* NOTE: It will also accumulate flags from changed components. */
+-void flush_editors_id_update(Depsgraph *graph, const DEGEditorUpdateContext *update_ctx)
++void flush_editors_id_update(Depsgraph *graph,
++                             const DEGEditorUpdateContext *update_ctx,
++                             const Span<IDNode *> flushed_ids)
+ {
+-  for (IDNode *id_node : graph->id_nodes) {
++  for (IDNode *id_node : flushed_ids) {
+     if (id_node->custom_flags != ID_STATE_MODIFIED) {
+       continue;
+     }
++#ifndef INVALIDATE_ON_FLUSH
++    id_node->custom_flags = ID_STATE_NONE;
++#endif
+     DEG_graph_id_type_tag(reinterpret_cast<::blender::Depsgraph *>(graph),
+                           GS(id_node->id_orig->name));
+     /* TODO(sergey): Do we need to pass original or evaluated ID here? */
+@@ -214,7 +238,11 @@ void flush_editors_id_update(Depsgraph *graph, const DEGEditorUpdateContext *upd
+     ID *id_cow = id_node->id_cow;
+     /* Gather recalc flags from all changed components. */
+     for (ComponentNode *comp_node : id_node->components.values()) {
+-      if (comp_node->custom_flags != COMPONENT_STATE_DONE) {
++      const bool done = comp_node->custom_flags == COMPONENT_STATE_DONE;
++#ifndef INVALIDATE_ON_FLUSH
++      comp_node->custom_flags = COMPONENT_STATE_NONE;
++#endif
++      if (!done) {
+         continue;
+       }
+       DepsNodeFactory *factory = type_get_factory(comp_node->type);
+@@ -313,12 +341,19 @@ void deg_graph_flush_updates(Depsgraph *graph)
+ 
+   graph->time_source->flush_update_tag(graph);
+ 
++  graph->drain_entry_tags();
+   /* Nothing to update, early out. */
+   if (graph->entry_tags.is_empty()) {
+     return;
+   }
+-  /* Reset all flags, get ready for the flush. */
+   flush_prepare(graph);
++  /* Bypass both queues when the entry tags alone cover a substantial fraction of
++   * the graph. Recalc clearing and editor updates then follow stock traversal. */
++  graph->dense_update = graph->entry_tags.size() * 4 >= graph->operations.size();
++  if (graph->dense_update) {
++    graph->has_untracked_recalc_ids.store(true, std::memory_order_release);
++  }
++  FlushedIDs flushed_ids;
+   /* Starting from the tagged "entry" nodes, flush outwards. */
+   FlushQueue queue;
+   flush_schedule_entrypoints(graph, &queue);
+@@ -335,20 +370,30 @@ void deg_graph_flush_updates(Depsgraph *graph)
+     while (op_node != nullptr) {
+       /* Tag operation as required for update. */
+       op_node->flag |= DEPSOP_FLAG_NEEDS_UPDATE;
++      if (!graph->dense_update) {
++        graph->mark_operation_dirty_direct(op_node);
++      }
+       /* Inform corresponding ID and component nodes about the change. */
+       ComponentNode *comp_node = op_node->owner;
+       IDNode *id_node = comp_node->owner;
+-      flush_handle_id_node(id_node);
+-      flush_handle_component_node(id_node, comp_node, &queue);
++      flush_handle_id_node(graph, id_node, flushed_ids);
++      flush_handle_component_node(graph, id_node, comp_node, &queue);
+       /* Flush to nodes along links. */
+       op_node = flush_schedule_children(op_node, &queue);
+     }
+   }
+-  /* Inform editors about all changes. */
+-  flush_editors_id_update(graph, &update_ctx);
++  /* Preserve editor callback order where editors listen. */
++  const Span<IDNode *> updates = (graph->dense_update || graph->use_editors_update) ?
++                                     graph->id_nodes.as_span() :
++                                     flushed_ids.as_span();
++  flush_editors_id_update(graph, &update_ctx, updates);
+   /* Reset evaluation result tagged which is tagged for update to some state
+    * which is obvious to catch. */
+   invalidate_tagged_evaluated_data(graph);
++
++#ifdef INVALIDATE_ON_FLUSH
++  graph->flush_state_dirty.store(true, std::memory_order_release);
++#endif
+ }
+ 
+ void deg_graph_clear_tags(Depsgraph *graph)
+diff --git a/source/blender/depsgraph/intern/node/deg_node.cc b/source/blender/depsgraph/intern/node/deg_node.cc
+index e6ec0087..241b3444 100644
+--- a/source/blender/depsgraph/intern/node/deg_node.cc
++++ b/source/blender/depsgraph/intern/node/deg_node.cc
+@@ -290,6 +290,7 @@ void Node::Stats::reset_current()
+ Node::Node()
+ {
+   name = "";
++  custom_flags = 0;
+ }
+ 
+ Node::~Node() = default;
+diff --git a/source/blender/depsgraph/intern/node/deg_node_id.cc b/source/blender/depsgraph/intern/node/deg_node_id.cc
+index accb2e1b..b4542b37 100644
+--- a/source/blender/depsgraph/intern/node/deg_node_id.cc
++++ b/source/blender/depsgraph/intern/node/deg_node_id.cc
+@@ -52,6 +52,8 @@ void IDNode::init(const ID *id, const char * /*subdata*/)
+   is_collection_fully_expanded = false;
+   has_base = false;
+   is_user_modified = false;
++  is_cow_explicitly_tagged = false;
++  in_dirty_ids = false;
+   id_cow_recalc_backup = 0;
+ 
+   visible_components_mask = 0;
+diff --git a/source/blender/depsgraph/intern/node/deg_node_id.hh b/source/blender/depsgraph/intern/node/deg_node_id.hh
+index c40b2202..35be2ef2 100644
+--- a/source/blender/depsgraph/intern/node/deg_node_id.hh
++++ b/source/blender/depsgraph/intern/node/deg_node_id.hh
+@@ -128,6 +128,9 @@ struct IDNode : public Node {
+   /* Copy-on-Write component has been explicitly tagged for update. */
+   bool is_cow_explicitly_tagged;
+ 
++  /* Present in `Depsgraph::dirty_id_nodes` for the pending recalc clear. */
++  bool in_dirty_ids;
++
+   /* Accumulate recalc flags from multiple update passes. */
+   int id_cow_recalc_backup;
+ 
+diff --git a/source/blender/depsgraph/intern/node/deg_node_operation.cc b/source/blender/depsgraph/intern/node/deg_node_operation.cc
+index b71dbac9..89375615 100644
+--- a/source/blender/depsgraph/intern/node/deg_node_operation.cc
++++ b/source/blender/depsgraph/intern/node/deg_node_operation.cc
+@@ -213,7 +213,10 @@ const char *operationCodeAsString(OperationCode opcode)
+   return "UNKNOWN";
+ }
+ 
+-OperationNode::OperationNode() : name_tag(-1), flag(0) {}
++OperationNode::OperationNode()
++    : num_links_pending(0), scheduled(false), in_dirty_ops(false), name_tag(-1), flag(0)
++{
++}
+ 
+ std::string OperationNode::identifier() const
+ {
+@@ -236,8 +239,6 @@ void OperationNode::tag_update(Depsgraph *graph, eUpdateSource source)
+    * Note that the node might already be tagged for an update due invisible state of the node
+    * during previous dependency evaluation. Here the node gets re-tagged, so we need to give
+    * the evaluated clues that evaluation needs to happen again. */
+-  graph->add_entry_tag(this);
+-
+   /* Enforce dynamic visibility code-path update.
+    * This ensures visibility flags are consistently propagated throughout the dependency graph when
+    * there is no animated visibility in the graph.
+@@ -261,6 +262,8 @@ void OperationNode::tag_update(Depsgraph *graph, eUpdateSource source)
+       flag |= DEPSOP_FLAG_USER_MODIFIED;
+       break;
+   }
++  /* Publish only after writing the flags. Flush will enqueue this operation. */
++  graph->add_entry_tag(this);
+ }
+ 
+ void OperationNode::set_as_entry()
+diff --git a/source/blender/depsgraph/intern/node/deg_node_operation.hh b/source/blender/depsgraph/intern/node/deg_node_operation.hh
+index 59ab355c..98c974a2 100644
+--- a/source/blender/depsgraph/intern/node/deg_node_operation.hh
++++ b/source/blender/depsgraph/intern/node/deg_node_operation.hh
+@@ -293,6 +293,9 @@ struct OperationNode : public Node {
+   /* How many inlinks are we still waiting on before we can be evaluated. */
+   uint32_t num_links_pending;
+   bool scheduled;
++  /* Present in `Depsgraph::dirty_operations` for the pending update pass. */
++  bool in_dirty_ops;
++  int order = 0;
+ 
+   /* Identifier for the operation being performed. */
+   OperationCode opcode;
 diff --git a/source/blender/draw/DRW_engine.hh b/source/blender/draw/DRW_engine.hh
 index 4e8e2e38..591dfafd 100644
 --- a/source/blender/draw/DRW_engine.hh
@@ -3798,10 +4574,10 @@ index 75b66379..ca06813b 100644
  
 diff --git a/source/creator/ba_shim.cc b/source/creator/ba_shim.cc
 new file mode 100644
-index 00000000..d7949385
+index 00000000..133822da
 --- /dev/null
 +++ b/source/creator/ba_shim.cc
-@@ -0,0 +1,3257 @@
+@@ -0,0 +1,3296 @@
 +/* SPDX-FileCopyrightText: 2026 Baku contributors
 + * SPDX-License-Identifier: GPL-3.0-or-later
 + */
@@ -5543,6 +6319,45 @@ index 00000000..d7949385
 +  return BA_OK;
 +}
 +
++/* Walk the live Main, not just paths stored in the last saved file. Blender resolves
++ * paths relative to the owning library and enumerates tiles and sequence frames. */
++BA_API int32_t ba_external_paths_json(char **out_json)
++{
++  bContext *C = require_ctx();
++  if (!C || !out_json) {
++    return BA_ERR_INVALID_STATE;
++  }
++  Main *bmain = CTX_data_main(C);
++  for (Image &image : bmain->images) {
++    if (image.source != IMA_SRC_VIEWER && BKE_image_is_dirty(&image)) {
++      set_error("Save or pack dirty image pixels before caching a derivative");
++      return BA_ERR_INVALID_STATE;
++    }
++  }
++  std::ostringstream paths;
++  paths << "[";
++  BPathForeachPathData data{};
++  data.bmain = bmain;
++  data.user_data = &paths;
++  data.flag = BKE_BPATH_FOREACH_PATH_ABSOLUTE | BKE_BPATH_FOREACH_PATH_SKIP_PACKED |
++              BKE_BPATH_TRAVERSE_SKIP_WEAK_REFERENCES | BKE_BPATH_FOREACH_PATH_EXPAND_TOKENS |
++              BKE_BPATH_FOREACH_PATH_EXPAND_SEQUENCES;
++  data.callback_function = [](BPathForeachPathData *visit, char *, size_t, const char *src) {
++    auto &out = *static_cast<std::ostringstream *>(visit->user_data);
++    if (src && src[0]) {
++      if (out.tellp() > 1) {
++        out << ",";
++      }
++      out << json_escape(src);
++    }
++    return false;
++  };
++  BKE_bpath_foreach_path_main(&data);
++  paths << "]";
++  *out_json = dup_cstr(paths.str());
++  return BA_OK;
++}
++
 +BA_API int32_t ba_gpu_info_json(char **out_json)
 +{
 +  if (!out_json) {
@@ -7061,10 +7876,10 @@ index 00000000..d7949385
 +}  // extern "C"
 diff --git a/source/creator/ba_shim.h b/source/creator/ba_shim.h
 new file mode 100644
-index 00000000..42f5eaf0
+index 00000000..422d3060
 --- /dev/null
 +++ b/source/creator/ba_shim.h
-@@ -0,0 +1,423 @@
+@@ -0,0 +1,432 @@
 +/* SPDX-FileCopyrightText: 2026 Baku contributors
 + * SPDX-License-Identifier: GPL-3.0-or-later
 + *
@@ -7209,6 +8024,7 @@ index 00000000..42f5eaf0
 + * image; BA_ERR_INVALID_STATE: it has no pixels; BA_ERR_IO: the write failed. */
 +BA_API int32_t ba_image_save(const char *image_name, const char *filepath, const char *file_format);
 +
++BA_API int32_t ba_external_paths_json(char **out_json);
 +/* --- Blend file I/O --- */
 +BA_API int32_t ba_file_reset(int32_t width, int32_t height, int32_t samples, int32_t fps);
 +/* Scripts in the file never run (G_script_autoexec). */
@@ -7395,6 +8211,14 @@ index 00000000..42f5eaf0
 +BA_API int32_t ba_rna_type_json(uint32_t type, const char **out_json);
 +BA_API int32_t ba_rna_get(uint64_t handle, uint32_t prop, BaRnaValue *out);
 +BA_API int32_t ba_rna_get_index(uint64_t handle, uint32_t prop, int32_t index, double *out);
++/* Validate, without executing, one Object.location edit. Returns 1 with the three resulting
++ * floats and the changed ID name (null for a no-op), 0 if the normal path is required. */
++BA_API int32_t ba_rna_plan_location(uint64_t handle,
++                                    uint32_t prop,
++                                    int32_t index,
++                                    const BaRnaValue *value,
++                                    float *xyz,
++                                    const char **changed_name);
 +/* index >= 0 writes one element of an array property. */
 +BA_API int32_t ba_rna_set(uint64_t handle, uint32_t prop, int32_t index, const BaRnaValue *value);
 +BA_API int32_t ba_rna_coll_len(uint64_t handle, int32_t *out_len);
@@ -12874,10 +13698,10 @@ index 00000000..bbef78dc
 +}  // extern "C"
 diff --git a/source/creator/ba_shim_rna.cc b/source/creator/ba_shim_rna.cc
 new file mode 100644
-index 00000000..41be7f73
+index 00000000..edb77b68
 --- /dev/null
 +++ b/source/creator/ba_shim_rna.cc
-@@ -0,0 +1,4964 @@
+@@ -0,0 +1,5166 @@
 +/* SPDX-FileCopyrightText: 2026 Baku contributors
 + * SPDX-License-Identifier: GPL-3.0-or-later
 + *
@@ -12930,11 +13754,14 @@ index 00000000..41be7f73
 +#include "BKE_anim_data.hh"
 +#include "BKE_animsys.hh"
 +#include "BKE_callbacks.hh"
++#include "BKE_attribute.hh"
 +#include "BKE_fcurve.hh"
 +#include "BKE_idtype.hh"
 +#include "BKE_lib_id.hh"
 +#include "BKE_lib_query.hh"
 +#include "BKE_library.hh"
++#include "BKE_mesh.hh"
++#include "BKE_mesh_types.hh"
 +#include "BKE_nla.hh"
 +#include "BKE_object_types.hh"
 +#include "BKE_report.hh"
@@ -13464,6 +14291,45 @@ index 00000000..41be7f73
 +    it = g_live.find(uid);
 +  }
 +  return it != g_live.end() && it->second == id;
++}
++
++/* A single lookup doesn't pay to index a whole scene. On the second search of the same
++ * bpy.data list, index its local IDs for the rest of the script. File changes and operations
++ * that can free IDs advance g_id_epoch. Neither new nor renamed IDs require an epoch change:
++ * check a hit is still live and has the requested name; resolve a miss from Main.
++ * Linked IDs can share names, so leave their first-match order to RNA. */
++struct NameIndex {
++  uint32_t epoch = 0;
++  std::unordered_map<std::string, std::pair<ID *, uint32_t>> entries;
++};
++std::unordered_map<short, NameIndex> g_names;
++
++ID *lookup_main_id(Main *bmain, short code, const char *name)
++{
++  NameIndex &index = g_names[code];
++  if (index.epoch != g_id_epoch) {
++    index.entries.clear();
++    index.epoch = g_id_epoch;
++    return BKE_libblock_find_name(bmain, code, name);
++  }
++  if (index.entries.empty()) {
++    for (ID &id : *which_libbase(bmain, code)) {
++      index.entries.try_emplace(id.name + 2, &id, id.session_uid);
++    }
++  }
++  const auto it = index.entries.find(name);
++  if (it != index.entries.end()) {
++    const auto [id, uid] = it->second;
++    if (id_live(id, uid) && STREQ(id->name + 2, name)) {
++      return id;
++    }
++    index.entries.erase(it);
++  }
++  ID *id = BKE_libblock_find_name(bmain, code, name);
++  if (id) {
++    index.entries.try_emplace(name, id, id->session_uid);
++  }
++  return id;
 +}
 +
 +/** RNA functions that may free IDs, by name: the live set is rebuilt after them. */
@@ -14688,9 +15554,16 @@ index 00000000..41be7f73
 +bool g_anim_eval_cbs_added = false;
 +
 +/** A property a driver owns may not be written: the driver would overwrite the value. */
++/* Don't build an RNA path twice for every write in a batch when neither a driver
++ * nor an action can own the property. Embedded trees may use their owner's animation. */
++bool can_animate(const ID *id)
++{
++  return id && ((id->flag & ID_FLAG_EMBEDDED_DATA) || BKE_animdata_from_id(id));
++}
++
 +bool check_driven_prop(PointerRNA *ptr, PropertyRNA *prop, int index, const std::string &label)
 +{
-+  if (!ptr->owner_id) {
++  if (!can_animate(ptr->owner_id)) {
 +    return true;
 +  }
 +  const std::optional<std::string> path = RNA_path_from_ID_to_property(ptr, prop);
@@ -14705,7 +15578,7 @@ index 00000000..41be7f73
 + * exit re-verifies what still animates). */
 +void track_anim_writes(PointerRNA *ptr, PropertyRNA *prop, int index, int len)
 +{
-+  if (!ptr->owner_id || (ptr->owner_id->tag & (ID_TAG_COPIED_ON_EVAL | ID_TAG_NO_MAIN))) {
++  if (!can_animate(ptr->owner_id) || (ptr->owner_id->tag & (ID_TAG_COPIED_ON_EVAL | ID_TAG_NO_MAIN))) {
 +    /* A write to evaluated or temporary data changes no saved animation. */
 +    return;
 +  }
@@ -14856,7 +15729,12 @@ index 00000000..41be7f73
 +  FOREACH_MAIN_ID_END;
 +}
 +
-+bool write_prop(bContext *C, Handle &h, PropertyRNA *prop, int index, const BaRnaValue &v)
++bool write_prop(bContext *C,
++                Handle &h,
++                PropertyRNA *prop,
++                int index,
++                const BaRnaValue &v,
++                float *planned_location = nullptr)
 +{
 +  PointerRNA target = target_ptr(h);
 +  PointerRNA *ptr = &target;
@@ -14944,6 +15822,10 @@ index 00000000..41be7f73
 +        for (int i = 0; i < len; i++) {
 +          a[i] = clamp_float(v.arr[i]);
 +        }
++        if (planned_location) {
++          std::copy_n(a.data(), 3, planned_location);
++          return true;
++        }
 +        RNA_property_float_set_array(ptr, prop, a.data());
 +        break;
 +      }
@@ -14976,6 +15858,10 @@ index 00000000..41be7f73
 +    }
 +    switch (t) {
 +      case PROP_FLOAT:
++        if (planned_location) {
++          planned_location[index] = clamp_float(n);
++          return true;
++        }
 +        RNA_property_float_set_index(ptr, prop, index, clamp_float(n));
 +        break;
 +      case PROP_INT:
@@ -15377,6 +16263,7 @@ index 00000000..41be7f73
 +  }
 +  g_handles.clear();
 +  g_reuse.clear();
++  g_names.clear();
 +  g_live.clear();
 +  g_live_epoch = 0;
 +  g_epoch++;
@@ -15415,6 +16302,7 @@ index 00000000..41be7f73
 +  }
 +  g_handles.clear();
 +  g_reuse.clear();
++  g_names.clear();
 +  g_handles.shrink_to_fit();
 +  g_live.clear();
 +  g_mutated = false;
@@ -15535,6 +16423,45 @@ index 00000000..41be7f73
 +  return BA_OK;
 +}
 +
++/* Validate a single, local Object.location write without executing it. This is an ordinary
++ * float[3] SDNA property (Object.loc, no setter transform); write_prop computes the exact
++ * clamped values. Commit goes back through ba_rna_set on the same script handle. */
++BA_API int32_t ba_rna_plan_location(uint64_t handle,
++                                    uint32_t prop,
++                                    int32_t index,
++                                    const BaRnaValue *value,
++                                    float *xyz,
++                                    const char **changed_name)
++{
++  Handle *h = resolve(handle);
++  if (!h || h->coll || h->ptr.type != RNA_Object || h->evaluated || h->temp || h->readonly ||
++      !h->owner || h->owner != h->ptr.data || outside_main(h->owner) ||
++      h->owner_uid != h->owner->session_uid || h->owner->override_library ||
++      ID_IS_LINKED(h->owner))
++  {
++    return 0;
++  }
++  const Object *ob = static_cast<const Object *>(h->ptr.data);
++  bContext *C = ba_creator_context();
++  /* A linked ID can have the same name as a local one in the digest. Animation can
++   * also produce changes and warnings that a plain position receipt cannot describe. */
++  if (ob->adt || !CTX_data_main(C)->libraries.is_empty()) {
++    return 0;
++  }
++  PropertyRNA *p = prop_of(*h, prop);
++  if (!p || !STREQ(RNA_property_identifier(p), "location") || RNA_property_type(p) != PROP_FLOAT ||
++      RNA_property_array_length(&h->ptr, p) != 3)
++  {
++    return 0;
++  }
++  memcpy(xyz, ob->loc, sizeof(ob->loc));
++  if (!write_prop(C, *h, p, index, *value, xyz)) {
++    return 0;
++  }
++  *changed_name = memcmp(xyz, ob->loc, sizeof(ob->loc)) ? ob->id.name + 2 : nullptr;
++  return 1;
++}
++
 +BA_API int32_t ba_rna_set(uint64_t handle, uint32_t prop, int32_t index, const BaRnaValue *value)
 +{
 +  Handle *h = resolve(handle);
@@ -15576,7 +16503,20 @@ index 00000000..41be7f73
 +  PointerRNA np;
 +  bool found;
 +  if (name) {
-+    found = RNA_property_collection_lookup_string(&h->ptr, h->coll, name, &np);
++    Main *bmain = h->ptr.type == RNA_BlendData ? static_cast<Main *>(h->ptr.data) : nullptr;
++    const short code = bmain && bmain->libraries.is_empty() ?
++                           RNA_type_to_ID_code(RNA_property_pointer_type(&h->ptr, h->coll)) :
++                           0;
++    if (code && which_libbase(bmain, code)) {
++      ID *id = lookup_main_id(bmain, code, name);
++      found = id != nullptr;
++      if (found) {
++        np = RNA_id_pointer_create(id);
++      }
++    }
++    else {
++      found = RNA_property_collection_lookup_string(&h->ptr, h->coll, name, &np);
++    }
 +  }
 +  else {
 +    if (index < 0) {
@@ -15886,12 +16826,98 @@ index 00000000..41be7f73
 +  return g_tuple_vals.data();
 +}
 +
++/* These RNA getters read mesh spans verbatim (rna_mesh.cc). Use Blender's own
++ * mesh-local normal and triangulation caches: invalidation stays with the mesh.
++ * No handles or pointers survive a call, even for evaluated and temporary meshes. */
++static bool mesh_foreach_get(const Handle &h,
++                             const char *attr,
++                             void *buf,
++                             const int32_t raw_type,
++                             const uint32_t count)
++{
++  if (h.ptr.type != RNA_Mesh || !h.ptr.data || !buf || !count) {
++    return false;
++  }
++  const Mesh &mesh = *static_cast<const Mesh *>(h.ptr.data);
++  if (!mesh.runtime || mesh.runtime->edit_mesh) {
++    return false;
++  }
++  const char *collection = RNA_property_identifier(h.coll);
++  auto copy = [&]<typename T>(const Span<T> data) {
++    const size_t bytes = size_t(data.size()) * sizeof(T);
++    if (bytes != size_t(count) * 4) {
++      return false;
++    }
++    memcpy(buf, data.data(), bytes);
++    return true;
++  };
++  if (raw_type == PROP_RAW_FLOAT) {
++    if (STREQ(collection, "vertices") && STREQ(attr, "co")) {
++      return copy(mesh.vert_positions());
++    }
++    if (STREQ(collection, "corner_normals") && STREQ(attr, "vector")) {
++      return copy(mesh.corner_normals());
++    }
++    if (STREQ(collection, "vertex_normals") && STREQ(attr, "vector")) {
++      return copy(mesh.vert_normals());
++    }
++    return false;
++  }
++  if (raw_type != PROP_RAW_INT) {
++    return false;
++  }
++  if (STREQ(collection, "loops") && STREQ(attr, "vertex_index")) {
++    return copy(mesh.corner_verts());
++  }
++  const bool triangles = STREQ(collection, "loop_triangles");
++  const bool faces = STREQ(collection, "polygons") && mesh.faces_num == int64_t(count);
++  if (triangles && STREQ(attr, "loops")) {
++    return copy(mesh.corner_tris());
++  }
++  if (triangles && STREQ(attr, "polygon_index")) {
++    return copy(mesh.corner_tri_faces());
++  }
++  /* The caller's raw byte buffer need not be aligned for an int pointer. */
++  auto put = [&](const int64_t i, const int value) {
++    memcpy(static_cast<char *>(buf) + i * sizeof(int), &value, sizeof(int));
++  };
++  if (faces && (STREQ(attr, "loop_start") || STREQ(attr, "loop_total"))) {
++    const Span<int> offsets = mesh.face_offsets();
++    if (offsets.size() != int64_t(count) + 1) {
++      return false;
++    }
++    if (STREQ(attr, "loop_start")) {
++      return copy(offsets.take_front(count));
++    }
++    for (const int64_t i : IndexRange(count)) {
++      put(i, offsets[i + 1] - offsets[i]);
++    }
++    return true;
++  }
++  if ((faces || triangles) && STREQ(attr, "material_index")) {
++    const Span<int> source = triangles ? mesh.corner_tri_faces() : Span<int>();
++    if (triangles && source.size() != int64_t(count)) {
++      return false;
++    }
++    const VArray<int> slots = *mesh.attributes().lookup_or_default<int>(
++        "material_index", bke::AttrDomain::Face, 0);
++    for (const int64_t i : IndexRange(count)) {
++      put(i, slots[triangles ? source[i] : i]);
++    }
++    return true;
++  }
++  return false;
++}
++
 +BA_API int32_t ba_rna_foreach(
 +    uint64_t handle, const char *attr, int32_t set, void *buf, int32_t raw_type, uint32_t count)
 +{
 +  Handle *h = coll_handle(handle);
 +  if (!h) {
 +    return BA_ERR_INVALID_STATE;
++  }
++  if (!set && mesh_foreach_get(*h, attr, buf, raw_type, count)) {
++    return BA_OK;
 +  }
 +  if (set && (h->readonly || denied_write(h->ptr.type))) {
 +    fail_code("RNA_READ_ONLY", "Preferences collections are read-only");

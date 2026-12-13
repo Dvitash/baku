@@ -53,6 +53,29 @@ impl<'a> Session<'a> {
     }
 }
 
+#[test]
+fn vector_constructor_and_factory_share_the_live_mathutils_type() {
+    shared_engine(|eng| {
+        let mut s = Session::new(eng, "teartest-vector-constructor");
+        let out = s.script(
+            r#"import {Vector as Vec} from 'mathutils';
+bpy.ops.mesh.primitive_cube_add();
+C.object.location.x = 1;
+const a = new Vector(C.object.location);
+const b = new Vec(new Float32Array([2, 3, 4]));
+const c = new mathutils.Vector(3, 4, 5);
+C.object.location = a.add(b);
+return [a.toArray(), C.object.location.toArray(), c.sub(b).toArray(),
+        Vec === Vector, a instanceof Vector, Vector([1,2,3]) instanceof Vec,
+        Object.getPrototypeOf(a) === Object.getPrototypeOf(Vector())];"#,
+        );
+        assert_eq!(
+            out,
+            json!([[1, 0, 0], [3, 3, 4], [1, 1, 1], true, true, true, true])
+        );
+    });
+}
+
 /// The floats of a JSON array.
 fn floats(value: &Value) -> Vec<f64> {
     value

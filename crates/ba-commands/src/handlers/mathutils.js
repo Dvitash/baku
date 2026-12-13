@@ -1,7 +1,7 @@
 /*
- * mathutils: standalone pure-JS Vector, Matrix, Euler, Quaternion and Color for bpy-style
- * scripts. float32 storage, column-major matrices, Blender's formulas. Every type works
- * with or without new: Vector([1,2,3]) and new Vector(1,2,3) are the same call.
+ * mathutils: Vector, Matrix, Euler, Quaternion and Color for bpy-style scripts. Float32
+ * storage, column-major matrices, Blender's formulas. Call each as a function; Vector
+ * also accepts new, using the same implementation and prototype.
  */
 const __f32 = Math.fround;
 const __ORDERS = { XYZ: [0, 1, 2, 0], XZY: [0, 2, 1, 1], YXZ: [1, 0, 2, 1], YZX: [1, 2, 0, 0], ZXY: [2, 0, 1, 0], ZYX: [2, 1, 0, 1] };
@@ -12,7 +12,9 @@ function __arr(n) { return new Float32Array(n); }
 function __copyOf(f) { const c = __arr(f.length); c.set(f); return c; }
 function __toArray(f) { const a = []; for (let i = 0; i < f.length; i++) a.push(f[i]); return a; }
 function __callable(C) {
-  const F = function (...a) { return new C(...a); };
+  const make = function (...a) { return new C(...a); };
+  const F = C === __Vector ? __rna.Vector : make;
+  if (C === __Vector) Object.defineProperty(__rna, "makeVector", { value: __makeVector });
   F.prototype = C.prototype;
   for (const k of Object.getOwnPropertyNames(C)) if (k !== "length" && k !== "name" && k !== "prototype") Object.defineProperty(F, k, Object.getOwnPropertyDescriptor(C, k));
   return F;
@@ -42,6 +44,20 @@ function __tname(o) { return o === null ? "null" : Array.isArray(o) ? "Array" : 
 function __prim(hint) { if (hint === "number") throw new TypeError(this.__mu + " is not a number: use .add(), .sub(), .mul() or .matmul()"); return this.toString(); }
 function __rgb_to_hsv(r, g, b) { const mx = Math.max(r, g, b), mn = Math.min(r, g, b), d = mx - mn; let h = 0; if (d !== 0) { if (mx === r) h = ((g - b) / d) % 6; else if (mx === g) h = (b - r) / d + 2; else h = (r - g) / d + 4; h /= 6; if (h < 0) h += 1; } return [h, mx === 0 ? 0 : d / mx, mx]; }
 function __hsv_to_rgb(h, s, v) { const i = Math.floor(h * 6), f = h * 6 - i, p = v * (1 - s), q = v * (1 - f * s), t = v * (1 - (1 - f) * s); switch (i % 6) { case 0: return [v, t, p]; case 1: return [q, v, p]; case 2: return [p, v, t]; case 3: return [p, q, v]; case 4: return [t, p, v]; default: return [v, p, q]; } }
+
+// Psychoscript supplies the argument array. For positional coordinates and
+// plain arrays, copy it directly into float32 storage. Preserve the constructor's
+// accessors and diagnostics for owned vectors, live RNA and other inputs.
+function __makeVector(...args) {
+  const a = args[0];
+  const numbers = typeof a === "number" && args.length >= 2 && args.length <= 4;
+  if (!numbers && !(Array.isArray(a) && a.v === undefined && typeof a.toArray !== "function")) {
+    return new __Vector(...args);
+  }
+  const v = Object.create(__Vector.prototype);
+  v.v = new Float32Array(numbers ? args : a);
+  return v;
+}
 
 class __Vector {
   constructor(a, b, c, d) {

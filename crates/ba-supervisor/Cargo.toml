@@ -5,6 +5,8 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+blake3 = "1"
+tempfile = "3"
 ba-protocol = { path = "../ba-protocol" }
 serde = { workspace = true }
 serde_json = { workspace = true }

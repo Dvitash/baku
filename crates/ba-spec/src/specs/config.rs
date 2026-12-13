@@ -181,7 +181,7 @@ pub fn specs() -> Vec<CommandSpec> {
         CommandSpec {
             name: "config.get".into(),
             category: "config".into(),
-            summary: "Effective configuration and defaults.".into(),
+            summary: "Effective configuration and defaults. → session.info: session state.".into(),
             description: "Use config.set for session values. max_gpu_sessions, max_parked_bytes and parked_ttl_secs are host policy: edit the host config file.".into(),
             side_effects: "".into(),
             cost_hint: "Cheap.".into(),
@@ -205,7 +205,7 @@ pub fn specs() -> Vec<CommandSpec> {
         CommandSpec {
             name: "config.set".into(),
             category: "config".into(),
-            summary: "Configure this session. persist:true updates all daemons.".into(),
+            summary: "Configure this session. persist:true updates all daemons. → script.run: scene settings.".into(),
             description: "Values are validated against documented types and ranges.\nOne config truth: every daemon re-reads the config file when it changes (before each command, while idle and while queued for the GPU), so persist reaches running daemons too. Without persist the keys apply to this session only and stay over later file changes until it ends.\ngpu and cache_dir are read when a daemon starts (they choose its GPU backend and cache environment).\ndefault_engine does not retarget the open scene's render engine.\nHost policy keys are read only from the host config file and rejected here.".into(),
             side_effects: "Live config of this session daemon; with persist the set keys in the user config file (e.g. ~/.config/baku/config.json), which every running daemon then reads; never scene data.".into(),
             cost_hint: "Cheap.".into(),

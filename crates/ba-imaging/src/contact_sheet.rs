@@ -2,7 +2,7 @@
 //! crisp 5x7 bitmap labels in pure Rust (RS-02).
 
 use crate::font;
-use crate::thumbnail::encode_png_rgb8;
+use crate::thumbnail::write_png_rgb8;
 use image::{Rgb, RgbImage};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
@@ -338,7 +338,6 @@ fn compose_frames(
 ) -> Result<ContactSheetInfo, String> {
     let (canvas, cols, rows, cells) = compose_canvas(frames, names, texts, options)?;
     let (width, height) = canvas.dimensions();
-    let png = encode_png_rgb8(&canvas)?;
     if let Some(parent) = out_path.parent().filter(|p| !p.as_os_str().is_empty()) {
         std::fs::create_dir_all(parent).map_err(|e| {
             format!(
@@ -347,7 +346,7 @@ fn compose_frames(
             )
         })?;
     }
-    std::fs::write(out_path, &png)
+    let bytes = write_png_rgb8(out_path, &canvas)
         .map_err(|e| format!("failed to write contact sheet {}: {e}", out_path.display()))?;
 
     Ok(ContactSheetInfo {
@@ -357,7 +356,7 @@ fn compose_frames(
         cols: cols as u32,
         rows: rows as u32,
         tiles: frames.len(),
-        bytes: png.len() as u64,
+        bytes,
         cells,
     })
 }

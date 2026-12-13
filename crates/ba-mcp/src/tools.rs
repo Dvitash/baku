@@ -54,7 +54,7 @@ const KEPT_KEYWORDS: [&str; 10] = [
 const SHAPE_KEYWORDS: [&str; 4] = ["type", "enum", "const", "required"];
 /// outputSchema nodes at this property depth (1 = a top-level result key) collapse
 /// to their type: deeper structure is in the result itself and in [`DESCRIBE_TOOL`].
-const OUTPUT_MAX_DEPTH: usize = 2;
+const OUTPUT_MAX_DEPTH: usize = 1;
 
 /// How [`slim`] projects a schema: inputs keep bounds so a client can check a
 /// call; outputs keep only shapes (types, enums, required) to a fixed depth.
@@ -747,17 +747,30 @@ pub fn tool_definition(entry: &ToolEntry) -> Value {
     })
 }
 
+/// The headings used to list and retrieve help both come from the guide. Leave long
+/// parenthetical examples in the body rather than the topic name.
+pub(crate) fn guide_sections() -> impl Iterator<Item = (&'static str, &'static str)> {
+    ba_spec::guide::core()
+        .trim()
+        .split("\n\n")
+        .filter_map(|block| {
+            let (heading, _) = block.split_once('\n')?;
+            Some((heading.split(" (").next()?, block))
+        })
+}
+
 fn describe_tool_definition() -> Value {
     json!({
         "name": DESCRIBE_TOOL,
         "title": "ba describe",
-        "description": "A command's signature (parameter types, units, defaults; result keys) and an example; full: true adds the full texts, result schema and examples; {\"errors\": true} lists the error codes. Call it before guessing parameters.",
+        "description": "A command's signature and example; full:true for schemas and all examples. Pass topic for a guide section; {\"errors\": true} lists the error codes. Call it before guessing parameters.",
         "inputSchema": {
             "type": "object",
             "properties": {
                 "command": {"type": "string"},
                 "full": {"type": "boolean"},
-                "errors": {"type": "boolean"}
+                "errors": {"type": "boolean"},
+                "topic": {"type":"string", "enum":guide_sections().map(|(name,_)|name).collect::<Vec<_>>()}
             }
         },
         "outputSchema": describe_output_schema(),
@@ -813,13 +826,16 @@ pub fn task_tool_definitions() -> Vec<Value> {
         json!({
             "name": "put",
             "title": "ba put",
-            "description": "A file or folder as artifact name's next version, built from the latest of from; stale once one of those has a newer version.",
+            "description": "Publish a file or folder from named inputs. For reproducible files, pass recipe with a new path to reuse matching output. On hit:false, build the file and repeat with the returned record key.",
             "inputSchema": {"type": "object", "required": ["name", "path", "as"], "properties": {
                 "name": {"type": "string"},
                 "path": {"type": "string"},
                 "as": role,
                 "from": strings,
-                "task": {"type": "string"}
+                "task": {"type": "string"},
+                "producer": {"type":"string","description":"Live session id, required with recipe in pooled mode; legacy uses the selected session."},
+                "recipe": {"type":"string","description":"Include producer options. Declare inputs in from; keep the session and files fixed through record."},
+                "record": {"type":"string","description":"Key from the miss; reject changed inputs."}
             }},
             "annotations": write
         }),
@@ -937,6 +953,8 @@ pub fn describe_output_schema() -> Value {
             "result_schema": {"type": "object"},
             "examples": {"type": "array"},
             "mutating": {"type": "boolean"},
+            "topic": {"type": "string"},
+            "guide": {"type": "string"},
             "errors": {
                 "type": "array",
                 "items": {

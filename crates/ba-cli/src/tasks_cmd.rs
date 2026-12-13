@@ -13,6 +13,7 @@ const USAGE: &str = "Usage:
   ba task set tN --as ROLE [--to ROLE] [--state open|doing|blocked|review|done|cancelled] [--needs tN...]
   ba task note tN --as ROLE \"<text>\"
   ba put NAME PATH --as ROLE [--from NAME...] [--task tN]
+  ba --session NAME put NAME PATH --as ROLE --from NAME... --recipe SPEC [--record KEY] [--task tN]
   ba wait --as ROLE [--job SESSION:JOB_ID] [--timeout_ms N]
   ba status";
 
@@ -161,7 +162,8 @@ fn run_inner(globals: &Globals, word: &str, tokens: &[String]) -> Result<Value, 
             store.task(&Value::Object(params)).map_err(command_error)
         }
         "put" => {
-            let (positionals, mut params) = split(tokens, &["as", "from", "task"])?;
+            let (positionals, mut params) =
+                split(tokens, &["as", "from", "task", "recipe", "record"])?;
             params.insert(
                 "name".into(),
                 positional(&positionals, 0, "the artifact name")?,
@@ -179,7 +181,35 @@ fn run_inner(globals: &Globals, word: &str, tokens: &[String]) -> Result<Value, 
                 ),
             );
             too_many(&positionals, 2)?;
-            store.put(&Value::Object(params)).map_err(command_error)
+            let producer = if params.contains_key("recipe") {
+                let session = globals.session.as_deref().ok_or_else(|| {
+                    CliError::validation(
+                        "put --recipe requires --session NAME for the running producer",
+                    )
+                })?;
+                let attach = Globals {
+                    no_start: true,
+                    ..globals.clone()
+                };
+                let info = crate::session::call_logical(
+                    &attach,
+                    session,
+                    "session.info",
+                    &json!({"producer":true}),
+                    None,
+                )?;
+                if info["session_id"] != session {
+                    return Err(CliError::validation(
+                        "The connected producer does not match --session",
+                    ));
+                }
+                Some(tasks::Producer::from_info(&info).map_err(command_error)?)
+            } else {
+                None
+            };
+            store
+                .put(&Value::Object(params), producer.as_ref())
+                .map_err(command_error)
         }
         "wait" => {
             let (positionals, params) = split(tokens, &["as", "job", "timeout_ms"])?;

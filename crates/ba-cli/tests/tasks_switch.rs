@@ -358,3 +358,223 @@ fn switched_on_mcp_tools_record_and_a_wait_reports_progress() {
         "{status}"
     );
 }
+
+fn recipe_scene(tag: &str) -> Runtime {
+    let r = Runtime::new(tag, None);
+    let scene = r.dir.join("shot.blend");
+    let image = r.dir.join("wood.ppm");
+    std::fs::write(&image, b"P6\n1 1\n255\nabc").unwrap();
+    let code = format!(
+        r#"bpy.ops.mesh.primitive_cube_add();
+const m=D.materials.new('Surface'); C.object.data.materials.append(m);
+m.use_nodes=true;
+const node=m.node_tree.nodes.new('ShaderNodeTexImage');
+node.image=D.images.load({});
+const lens=D.objects.new('Lens',D.cameras.new('Lens'));
+C.scene.collection.objects.link(lens);
+lens.location.z=5; C.scene.camera=lens;
+C.scene.render.engine='CYCLES';
+await ba.session.save({{path:{}}});"#,
+        json!(image),
+        json!(scene)
+    );
+    ok(&r.run(&["script.run", "--code", &code]));
+    ok(&r.run(&["put", "scene", scene.to_str().unwrap(), "--as", "artist"]));
+    r
+}
+
+fn preview(r: &Runtime, path: &str, record: Option<&str>) -> Output {
+    let file = r.dir.join(path);
+    let mut args = vec![
+        "--session",
+        "default",
+        "put",
+        "preview",
+        file.to_str().unwrap(),
+        "--as",
+        "artist",
+        "--from",
+        "scene",
+        "--recipe",
+        "cycles/cpu/64",
+    ];
+    if let Some(key) = record {
+        args.extend(["--record", key]);
+    }
+    r.run(&args)
+}
+
+fn published(tag: &str) -> Runtime {
+    let r = recipe_scene(tag);
+    let miss = ok(&preview(&r, "first", None));
+    assert_eq!(miss["hit"], false);
+    ok(&r.run(&[
+        "render.frame",
+        "--path",
+        r.dir.join("first.png").to_str().unwrap(),
+        "--width",
+        "32",
+        "--height",
+        "32",
+        "--samples",
+        "1",
+        "--device",
+        "CPU",
+    ]));
+    std::fs::rename(r.dir.join("first.png"), r.dir.join("first")).unwrap();
+    ok(&preview(
+        &r,
+        "first",
+        Some(miss["record"].as_str().unwrap()),
+    ));
+    assert_eq!(ok(&preview(&r, "reused", None))["hit"], true);
+    r
+}
+
+#[test]
+fn recipe_unsaved_material_edit_misses() {
+    let r = published("unsaved");
+    ok(&r.run(&[
+        "script.run",
+        "--code",
+        "D.materials.get('Surface').diffuse_color=[1,0,0,1];",
+    ]));
+    assert_eq!(ok(&preview(&r, "next", None))["hit"], false);
+    assert!(!r.dir.join("next").exists());
+}
+
+#[test]
+fn recipe_texture_replacement_misses() {
+    let r = published("external");
+    std::fs::write(r.dir.join("wood.ppm"), b"P6\n1 1\n255\nxyz").unwrap();
+    assert_eq!(ok(&preview(&r, "next", None))["hit"], false);
+    assert!(!r.dir.join("next").exists());
+}
+
+#[test]
+fn recipe_reverted_input_cannot_record() {
+    let r = recipe_scene("revert");
+    let miss = ok(&preview(&r, "first", None));
+    let src = r.dir.join("shot.blend");
+    let original = std::fs::read(&src).unwrap();
+    std::fs::write(&src, b"other").unwrap();
+    std::fs::write(r.dir.join("first"), b"wrong pixels").unwrap();
+    std::fs::write(&src, original).unwrap();
+    assert!(
+        !preview(&r, "first", Some(miss["record"].as_str().unwrap()))
+            .status
+            .success()
+    );
+    assert_eq!(ok(&preview(&r, "next", None))["hit"], false);
+}
+
+#[test]
+fn recipe_rejects_reverted_external_and_live_changes() {
+    let r = recipe_scene("fence");
+    for live in [false, true] {
+        let miss = ok(&preview(&r, "next", None));
+        for color in ["xyz", "abc"] {
+            if live {
+                let red = if color == "abc" { 0.8 } else { 0.2 };
+                ok(&r.run(&[
+                    "script.run",
+                    "--code",
+                    &format!("D.materials.get('Surface').diffuse_color=[{red},0.8,0.8,1];"),
+                ]));
+            } else {
+                std::fs::write(r.dir.join("wood.ppm"), format!("P6\n1 1\n255\n{color}")).unwrap();
+            }
+        }
+        std::fs::write(r.dir.join("next"), b"wrong pixels").unwrap();
+        let failure = error(&preview(&r, "next", Some(miss["record"].as_str().unwrap())));
+        assert!(failure.to_string().contains("changed"), "{failure}");
+        std::fs::remove_file(r.dir.join("next")).unwrap();
+    }
+}
+
+#[test]
+fn recipe_tracks_effective_config_and_host_environment() {
+    let r = published("context");
+    let path = r.dir.join("next");
+    let mut command = r.command(&[
+        "--session",
+        "default",
+        "put",
+        "preview",
+        path.to_str().unwrap(),
+        "--from",
+        "scene",
+        "--recipe",
+        "cycles/cpu/64",
+        "--as",
+        "artist",
+    ]);
+    assert_eq!(
+        ok(&command
+            .env("OCIO_ACTIVE_DISPLAYS", "changed")
+            .output()
+            .unwrap())["hit"],
+        false
+    );
+    ok(&r.run(&["config.set", "--default_timeout_ms", "12345"]));
+    assert_eq!(ok(&preview(&r, "next", None))["hit"], false);
+}
+
+#[test]
+fn recipes_require_an_explicit_live_session_even_with_an_environment_default() {
+    let r = Runtime::new("no-bootstrap", None);
+    let input = r.dir.join("source.txt");
+    std::fs::write(&input, b"source").unwrap();
+    ok(&r.run(&["put", "src", input.to_str().unwrap(), "--as", "artist"]));
+    let dest = r.dir.join("frame");
+    let args = [
+        "put",
+        "frame",
+        dest.to_str().unwrap(),
+        "--as",
+        "artist",
+        "--from",
+        "src",
+        "--recipe",
+        "preview",
+    ];
+    let implicit = error(
+        &r.command(&args)
+            .env("BAKU_SESSION", "shot")
+            .output()
+            .unwrap(),
+    );
+    assert!(
+        implicit["message"].as_str().unwrap().contains("--session"),
+        "{implicit}"
+    );
+    let mut explicit = vec!["--session", "shot"];
+    explicit.extend(args);
+    assert!(!r.run(&explicit).status.success());
+    assert_eq!(ok(&r.run(&["session.list"]))["sessions"], json!([]));
+    assert!(!dest.exists());
+}
+
+#[test]
+fn pooled_recipe_uses_the_named_producer_and_rejects_missing_routing() {
+    let r = published("pooled-recipe");
+    let mut child = r.command(&["mcp"]).spawn().unwrap();
+    let out = BufReader::new(child.stdout.take().unwrap());
+    let mut mcp = Mcp { child, out };
+    let meta = json!({"io.modelcontextprotocol/protocolVersion":"2026-07-28",
+                    "io.modelcontextprotocol/clientCapabilities":{},
+                    "io.modelcontextprotocol/clientInfo":{"name":"recipe","version":"1"}});
+    mcp.send(json!({"jsonrpc":"2.0","id":1,"method":"server/discover","params":{"_meta":meta}}));
+    assert!(mcp.until(1).0.get("result").is_some());
+    let mut args = json!({"as":"artist","name":"preview","path":r.dir.join("pooled"),"from":["scene"],"recipe":"cycles/cpu/64"});
+    mcp.send(json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"_meta":meta,"name":"put","arguments":args}}));
+    assert_eq!(mcp.until(2).0["result"]["isError"], true);
+    args["producer"] = json!("default");
+    mcp.send(json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"_meta":meta,"name":"put","arguments":args}}));
+    let reply = mcp.until(3).0;
+    assert_eq!(reply["result"]["structuredContent"]["hit"], true, "{reply}");
+    assert_eq!(
+        std::fs::read(r.dir.join("pooled")).unwrap(),
+        std::fs::read(r.dir.join("first")).unwrap()
+    );
+}

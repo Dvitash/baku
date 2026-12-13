@@ -179,6 +179,69 @@ fn handle_info(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Value, Co
     if params.get("digest").and_then(Value::as_bool) == Some(true) {
         info["digest"] = scene_digest(ctx)?;
     }
+    if params["producer"] == true {
+        let bytes = ctx
+            .engine
+            .file_save_exact_bytes(ctx.state.scratch_dir.join("producer.blend"))
+            .map_err(map_shim_err)?;
+        let digest = crate::blend_digest::producer_digest(&bytes)
+            .map_err(|e| CommandError::new(ErrorCode::InvalidState, e))?;
+        let paths = serde_json::from_str(&ctx.engine.external_paths_json().map_err(map_shim_err)?)
+            .map_err(|e| {
+                CommandError::new(
+                    ErrorCode::BlenderError,
+                    format!("Cannot enumerate dependencies: {e}"),
+                )
+            })?;
+        let gpu = if crate::render_executor::enabled() {
+            // The editor is CPU-only. Reserve even a cold worker to obtain its
+            // actual backend and driver. Volatile PID, VRAM and mirror state
+            // must not change the content key from probe to record.
+            crate::render_executor::probe(ctx.config)?;
+            let state = super::gpu::state(false, false);
+            if !state["worker_pid"].is_number()
+                || !state["version"].is_string()
+                || !state["renderer"].is_string()
+            {
+                return Err(CommandError::new(
+                    ErrorCode::InvalidState,
+                    "Cannot identify the renderer for this recipe",
+                ));
+            }
+            let identity = json!([
+                state["backend"],
+                state["vendor"],
+                state["renderer"],
+                state["version"],
+                state["cycles_device"]
+            ]);
+            info["gpu"] = state;
+            identity
+        } else if ctx.engine.gpu_enabled() {
+            let raw = ctx.engine.gpu_info_json().map_err(map_shim_err)?;
+            json!([
+                raw,
+                ctx.engine.cycles_get_device().map_err(map_shim_err)?,
+                super::render::last_cycles_device()
+            ])
+        } else {
+            json!("CPU")
+        };
+        let context = json!([
+            digest,
+            info["build"],
+            blender_sys::lib_patch(),
+            info["blender_version"],
+            filepath,
+            ctx.config,
+            gpu
+        ]);
+        info["producer"] = json!(ba_supervisor::tasks::Producer::capture(
+            &context,
+            ctx.state.producer_generation,
+            paths
+        )?);
+    }
     Ok(info)
 }
 

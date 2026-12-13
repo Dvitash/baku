@@ -4,7 +4,8 @@
 //! - A task keeps its origin, the user's words, verbatim: no verb changes it, and a task's card
 //!   shows its own origin and every parent's. Roles (`as`, `to`) are free strings.
 //! - An artifact version records the versions of its inputs when it is put. It is stale when one
-//!   of them has a newer version, or is stale itself: computed when read, never stored.
+//!   of them has a newer version with different content, or is stale itself. Only recipe
+//!   puts record content digests; other versions always invalidate their dependents.
 //! - [`Store::wait`] blocks until an event wakes the role, by exactly five rules ([`wakes`]), and
 //!   returns those events with the cards of their tasks. `seen/<role>` holds the last event it
 //!   returned, so a role picks up where it left off (a fresh agent included).
@@ -24,6 +25,16 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 /// How often a blocking wait looks at the log (one `stat`), as `job.wait` slices its wait.
 pub const WAIT_SLICE: Duration = Duration::from_millis(200);
+
+mod artifacts;
+pub use artifacts::Producer;
+
+/// A derived artifact recorded by an opt-in recipe; both values are BLAKE3 digests.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct CacheEntry {
+    key: String,
+    digest: String,
+}
 
 /// Task states; `review` is only a state.
 pub const STATES: [&str; 6] = ["open", "doing", "blocked", "review", "done", "cancelled"];
@@ -79,6 +90,8 @@ pub enum What {
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         inputs: Vec<(String, u64)>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
+        cache: Option<CacheEntry>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         task: Option<u64>,
     },
     /// A background job ended (appended by its daemon).
@@ -108,6 +121,7 @@ struct Artifact {
     path: String,
     inputs: Vec<(String, u64)>,
     by: String,
+    cache: Option<CacheEntry>,
     task: Option<u64>,
 }
 
@@ -231,6 +245,7 @@ impl State {
                 version,
                 path,
                 inputs,
+                cache,
                 task,
             } => self
                 .artifacts
@@ -240,6 +255,7 @@ impl State {
                     version: *version,
                     path: path.clone(),
                     inputs: inputs.clone(),
+                    cache: cache.clone(),
                     by: event.by.clone(),
                     task: *task,
                 }),
@@ -251,7 +267,26 @@ impl State {
         self.artifacts.get(name).and_then(|v| v.last())
     }
 
-    /// Whether `name` version `version` is stale: an input has a newer version, or is stale.
+    fn cancelled(&self, task: Option<u64>) -> bool {
+        task.and_then(|id| self.tasks.get(&id))
+            .is_some_and(|t| t.state == "cancelled")
+    }
+
+    fn inputs(&self, from: &[String]) -> Result<Vec<(String, u64)>, CommandError> {
+        from.iter()
+            .map(|input| {
+                self.latest(input)
+                    .map(|a| (input.clone(), a.version))
+                    .ok_or_else(|| {
+                        invalid(format!("params.from: no artifact '{input}'")).with_hint(
+                            "Put an input before what is built from it; ba status lists the artifacts.",
+                        )
+                    })
+            })
+            .collect()
+    }
+
+    /// Only a recipe consumer declares that the bytes alone determine its result.
     fn stale(&self, name: &str, version: u64) -> bool {
         let mut seen = Vec::new();
         self.stale_in(name, version, &mut seen)
@@ -270,8 +305,27 @@ impl State {
             return false;
         };
         art.inputs.iter().any(|(input, used)| {
-            self.latest(input).is_some_and(|l| l.version > *used)
-                || self.stale_in(input, *used, seen)
+            let Some(latest) = self.latest(input) else {
+                return false;
+            };
+            if art.cache.is_some() && self.cancelled(latest.task) {
+                return true;
+            }
+            if latest.version > *used {
+                if art.cache.is_none() {
+                    return true;
+                }
+                let prior = self.artifacts[input].iter().find(|a| a.version == *used);
+                // A producer can change while its output stays byte-identical.
+                let cutoff = prior
+                    .and_then(|a| a.cache.as_ref())
+                    .zip(latest.cache.as_ref())
+                    .is_some_and(|(a, b)| a.digest == b.digest);
+                if !cutoff {
+                    return true;
+                }
+            }
+            self.stale_in(input, latest.version, seen)
         })
     }
 
@@ -763,38 +817,57 @@ impl Store {
     }
 
     /// `put`: `path` as the next version of `name`, from the latest versions of `from`.
-    pub fn put(&self, args: &Value) -> Result<Value, CommandError> {
+    pub fn put(&self, args: &Value, producer: Option<&Producer>) -> Result<Value, CommandError> {
         let by = required(args, "as")?;
         let name = required(args, "name")?.to_string();
         let raw = required(args, "path")?;
-        let path = std::fs::canonicalize(raw).map_err(|e| {
-            invalid(format!("params.path: {raw}: {e}"))
-                .with_hint("Put a file or folder that exists.")
-        })?;
         let from = list_param(args, "from")?.unwrap_or_default();
         let task = task_param(args, "task")?;
+        let recipe = args
+            .get("recipe")
+            .map(|_| required(args, "recipe"))
+            .transpose()?;
+        let record = args
+            .get("record")
+            .map(|_| required(args, "record"))
+            .transpose()?;
+        if recipe.is_none() && record.is_some() {
+            return Err(invalid("record needs the recipe used to check for reuse"));
+        }
+        let reuse = recipe.is_some() && record.is_none();
+        let path = if reuse {
+            std::path::absolute(raw).map_err(|e| invalid(format!("params.path: {raw}: {e}")))?
+        } else {
+            std::fs::canonicalize(raw).map_err(|e| {
+                invalid(format!("params.path: {raw}: {e}"))
+                    .with_hint("Put a file or folder that exists.")
+            })?
+        };
+        let prepared = if let Some(recipe) = recipe {
+            let producer =
+                producer.ok_or_else(|| invalid("recipe requires a live producer session"))?;
+            match self.prepare(&name, &path, &from, producer, recipe, record)? {
+                artifacts::Plan::Miss(key) => return Ok(json!({"hit": false, "record": key})),
+                artifacts::Plan::Ready(plan) => Some(plan),
+            }
+        } else {
+            None
+        };
         let (event, state) = self.append(by, |state, _| {
             if let Some(task) = task {
                 state.task(task)?;
             }
-            let inputs = from
-                .iter()
-                .map(|input| {
-                    state
-                        .latest(input)
-                        .map(|a| (input.clone(), a.version))
-                        .ok_or_else(|| {
-                            invalid(format!("params.from: no artifact '{input}'"))
-                                .with_hint("Put an input before what is built from it; ba status lists the artifacts.")
-                        })
-                })
-                .collect::<Result<Vec<_>, _>>()?;
+            let inputs = state.inputs(&from)?;
+            let cache = prepared
+                .map(|p| p.publish(&name, state, &inputs, task))
+                .transpose()?;
             Ok(What::Put {
                 version: state.latest(&name).map_or(1, |a| a.version + 1),
                 name: name.clone(),
                 path: crate::paths::display_path(&path),
                 inputs,
                 task,
+                cache,
             })
         })?;
         let What::Put {
@@ -807,11 +880,15 @@ impl Store {
             .iter()
             .map(|(n, v)| json!(format!("{n} v{v}")))
             .collect();
-        Ok(json!({
+        let mut receipt = json!({
             "artifact": format!("{name} v{version}"),
             "inputs": inputs,
             "stale": state.stale(&name, *version),
-        }))
+        });
+        if reuse {
+            receipt["hit"] = json!(true);
+        }
+        Ok(receipt)
     }
 
     /// Tasks and artifacts for `status` (the caller adds jobs and the GPU).
@@ -1240,8 +1317,11 @@ mod tests {
             assert!(woken(&s, "director").is_empty(), "{state} wakes nobody");
         }
         let path = std::env::temp_dir();
-        s.put(&json!({"as": "sound", "name": "mix", "path": path, "task": "t1"}))
-            .unwrap();
+        s.put(
+            &json!({"as": "sound", "name": "mix", "path": path, "task": "t1"}),
+            None,
+        )
+        .unwrap();
         assert!(woken(&s, "director").is_empty(), "an artifact wakes nobody");
         for state in ["blocked", "review", "done"] {
             task(
@@ -1311,8 +1391,11 @@ mod tests {
         let (s, _t) = store("stale");
         let p = std::env::temp_dir();
         let put = |name: &str, from: &[&str]| {
-            s.put(&json!({"as": "x", "name": name, "path": p, "from": from}))
-                .unwrap()
+            s.put(
+                &json!({"as": "x", "name": name, "path": p, "from": from}),
+                None,
+            )
+            .unwrap()
         };
         put("lantern", &[]);
         put("s2", &["lantern"]);
@@ -1327,8 +1410,11 @@ mod tests {
         assert!(!status.contains("s2 v2 STALE"), "{status}");
         assert!(status.contains("master v1 STALE"), "{status}");
         assert!(
-            s.put(&json!({"as": "x", "name": "y", "path": p, "from": ["nothing"]}))
-                .is_err()
+            s.put(
+                &json!({"as": "x", "name": "y", "path": p, "from": ["nothing"]}),
+                None
+            )
+            .is_err()
         );
     }
 

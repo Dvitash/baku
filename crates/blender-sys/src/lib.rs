@@ -4,6 +4,9 @@
 
 #![allow(non_camel_case_types)]
 
+mod exact;
+pub use exact::ExactSave;
+
 use libc::{c_char, c_double, c_float, c_int, c_void};
 use std::ffi::{CStr, CString};
 use std::path::{Path, PathBuf};
@@ -123,6 +126,7 @@ unsafe extern "C" {
     pub fn ba_last_error() -> *const c_char;
     pub fn ba_free_string(s: *mut c_char);
     pub fn ba_free_bytes(buf: *mut u8);
+    pub fn ba_external_paths_json(out_json: *mut *mut c_char) -> c_int;
     pub fn ba_gpu_info_json(out_json: *mut *mut c_char) -> c_int;
     pub fn ba_gpu_release() -> c_int;
     pub fn ba_tempdir_session(out_path: *mut *mut c_char) -> c_int;
@@ -480,6 +484,12 @@ impl BlenderEngine {
         unsafe { CStr::from_ptr(ba_version()).to_string_lossy().into_owned() }
     }
 
+    pub fn external_paths_json(&self) -> Result<String> {
+        let mut out = std::ptr::null_mut();
+        check(unsafe { ba_external_paths_json(&mut out) })?;
+        Ok(unsafe { take_owned_string(out) })
+    }
+
     pub fn gpu_info_json(&self) -> Result<String> {
         let mut out: *mut c_char = std::ptr::null_mut();
         check(unsafe { ba_gpu_info_json(&mut out) })?;
@@ -536,24 +546,45 @@ impl BlenderEngine {
 
     /// The bytes [`Self::file_save_exact`] would write at `path`, in memory: no file is written.
     pub fn file_save_exact_bytes(&self, path: impl AsRef<Path>) -> Result<Vec<u8>> {
-        extern "C" fn sink(user: *mut libc::c_void, data: *const u8, len: u64) -> i32 {
-            // SAFETY: user is the Vec below, alive for the call; data holds len bytes.
-            let out = unsafe { &mut *(user as *mut Vec<u8>) };
-            out.extend_from_slice(unsafe { std::slice::from_raw_parts(data, len as usize) });
+        let mut bytes = Vec::new();
+        self.save_exact_to(path.as_ref(), &mut |chunk: &[u8]| {
+            bytes.extend_from_slice(chunk)
+        })?;
+        Ok(bytes)
+    }
+
+    /// Capture an exact save, borrowing unchanged bytes from `base` instead of copying them.
+    pub fn file_save_exact_against<'a>(
+        &self,
+        path: impl AsRef<Path>,
+        base: &'a [u8],
+    ) -> Result<ExactSave<'a>> {
+        let mut save = ExactSave::new(base);
+        self.save_exact_to(path.as_ref(), &mut |chunk: &[u8]| save.append(chunk))?;
+        Ok(save)
+    }
+
+    fn save_exact_to<F: FnMut(&[u8])>(&self, path: &Path, write: &mut F) -> Result<()> {
+        extern "C" fn sink<F: FnMut(&[u8])>(
+            user: *mut libc::c_void,
+            data: *const u8,
+            len: u64,
+        ) -> i32 {
+            // SAFETY: the writer and chunk both live through this synchronous call.
+            let write = unsafe { &mut *user.cast::<F>() };
+            write(unsafe { std::slice::from_raw_parts(data, len as usize) });
             1
         }
-        let c_path = cstr(&path.as_ref().to_string_lossy())?;
-        let mut out: Vec<u8> = Vec::new();
-        let mut bytes: u64 = 0;
+        let c_path = cstr(&path.to_string_lossy())?;
+        let mut bytes = 0;
         check(unsafe {
             ba_file_save_exact_to(
                 c_path.as_ptr(),
-                sink,
-                &mut out as *mut Vec<u8> as *mut libc::c_void,
+                sink::<F>,
+                std::ptr::from_mut(write).cast(),
                 &mut bytes,
             )
-        })?;
-        Ok(out)
+        })
     }
 
     fn write_file(&self, path: &Path, copy: bool, compress: bool, exact: bool) -> Result<u64> {
@@ -1438,6 +1469,14 @@ pub mod rna {
         fn ba_rna_type_json(type_id: u32, out_json: *mut *const c_char) -> c_int;
         fn ba_rna_get(handle: u64, prop: u32, out: *mut Value) -> c_int;
         fn ba_rna_get_index(handle: u64, prop: u32, index: i32, out: *mut f64) -> c_int;
+        fn ba_rna_plan_location(
+            handle: u64,
+            prop: u32,
+            index: i32,
+            value: *const Value,
+            xyz: *mut f32,
+            changed_name: *mut *const c_char,
+        ) -> c_int;
         fn ba_rna_set(handle: u64, prop: u32, index: i32, value: *const Value) -> c_int;
         fn ba_rna_coll_len(handle: u64, out_len: *mut i32) -> c_int;
         fn ba_rna_coll_get(
@@ -1662,6 +1701,31 @@ pub mod rna {
         let mut out = 0.0;
         check(unsafe { ba_rna_get_index(handle(h), prop, index, &mut out) })?;
         Ok(out)
+    }
+
+    /// The exact stored value of a plain location edit and the name of the ID that
+    /// would change (none for a no-op). None when the edit needs normal execution.
+    pub fn plan_location(
+        h: f64,
+        prop: u32,
+        index: i32,
+        value: &Value,
+    ) -> Option<([f64; 3], Option<String>)> {
+        let mut xyz = [0.0f32; 3];
+        let mut name = std::ptr::null();
+        // SAFETY: both outputs live for the call and the returned name is copied immediately.
+        let ok = unsafe {
+            ba_rna_plan_location(handle(h), prop, index, value, xyz.as_mut_ptr(), &mut name)
+        };
+        if ok == 0 {
+            return None;
+        }
+        let changed = (!name.is_null()).then(|| {
+            unsafe { CStr::from_ptr(name) }
+                .to_string_lossy()
+                .into_owned()
+        });
+        Some((xyz.map(f64::from), changed))
     }
 
     /// Write a property, or one element of an array property when index >= 0.

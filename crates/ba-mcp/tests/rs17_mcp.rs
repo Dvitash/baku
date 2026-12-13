@@ -1212,6 +1212,40 @@ fn legacy_instructions_leave_out_the_stateless_guide() {
         &[modern_request("server/discover", 1, json!({}))],
     );
     let modern = replies[0]["result"]["instructions"].as_str().unwrap();
+    for rule in [
+        "v*2",
+        "f({k:v})",
+        "ob.typo",
+        "details.fix",
+        "background:true",
+        "stats.mean_luma",
+        "stats.clipped_pct",
+        "result.reference",
+        "post.error",
+    ] {
+        assert!(modern.contains(rule) && legacy.contains(rule), "{rule}");
+    }
+    assert_eq!(modern.matches("Save before session_shutdown").count(), 1);
+    for text in [
+        "await tools.baku.<tool>(args)",
+        r#"{"errors":true}"#,
+        "isError",
+        "reference:params.target",
+    ] {
+        assert!(modern.contains(text) && legacy.contains(text), "{text}");
+        assert!(
+            !ba_spec::guide::guide().contains(text),
+            "{text} leaked into the CLI"
+        );
+    }
+    let model = ba_spec::guide::core()
+        .split_once("\nModel\n")
+        .unwrap()
+        .1
+        .split_once("\n\n")
+        .unwrap()
+        .0;
+    assert!(model.contains("round helper") && !model.contains("ba_describe"));
     assert!(
         modern.len() > legacy.len(),
         "the stateless route carries its own session guide: {modern}"
@@ -2830,4 +2864,47 @@ fn session_use_switches_and_parks_clients() {
     );
     let responses = roundtrip(&mut plain, &[call(1, "ba_session_use", json!({}))]);
     assert!(responses[0]["error"].is_object(), "{}", responses[0]);
+}
+
+#[test]
+fn guide_sections_and_nested_results_are_discovered_without_a_scene() {
+    let mut server = raw_registry(FakeClient::ok(json!({})));
+    let replies = roundtrip(
+        &mut server,
+        &[
+            initialize_message(ba_mcp::DEFAULT_PROTOCOL_VERSION),
+            json!({"jsonrpc":"2.0","id":2,"method":"tools/list"}),
+            json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"ba_describe","arguments":{"topic":"Actions, slots, keys"}}}),
+            json!({"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"ba_describe","arguments":{"command":"render.frame","full":true}}}),
+            json!({"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"ba_describe","arguments":{"topic":"Missing"}}}),
+        ],
+    );
+    let tools = replies[1]["result"]["tools"].as_array().unwrap();
+    let topic = &tools.iter().find(|t| t["name"] == "ba_describe").unwrap()["inputSchema"]["properties"]
+        ["topic"]["enum"];
+    assert!(
+        topic
+            .as_array()
+            .unwrap()
+            .contains(&json!("Actions, slots, keys"))
+    );
+    let stats = &tools.iter().find(|t| t["name"] == "render_frame").unwrap()["outputSchema"]["anyOf"]
+        [0]["properties"]["stats"];
+    assert_eq!(stats["type"], "object");
+    assert!(stats.get("properties").is_none());
+    let recipe = "fcurve_ensure_for_datablock";
+    assert!(
+        !replies[0]["result"]["instructions"]
+            .as_str()
+            .unwrap()
+            .contains(recipe)
+    );
+    assert!(
+        text_payload(&replies[2])["guide"]
+            .as_str()
+            .unwrap()
+            .contains(recipe)
+    );
+    assert!(text_payload(&replies[3])["result_schema"]["properties"]["stats"]["properties"]["mean_luma"].is_object());
+    assert_eq!(replies[4]["result"]["isError"], true);
 }

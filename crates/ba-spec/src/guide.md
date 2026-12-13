@@ -20,6 +20,9 @@ Model
   import { Vector } from 'mathutils'; import data from './look.json' with { type: 'json' });
   programs also have D, C, bpy and the mathutils names as globals.
   script.run takes the program inline as code; path only for an existing file.
+  When only a committed edit should produce a preview or snapshot, pass post to script.run.
+  A post.error stops those steps but leaves the edit in place. Use an inline call if the
+  program needs its result.
   After an update: save, shut down, then open the saved file with the new build.
 
 Sessions
@@ -114,8 +117,9 @@ bpy to JS (same spelling otherwise: coll['name'], coll[0], ob['prop'], bpy.ops.x
                     v.div(s), v.dot(u), v.cross(u); v * 2 throws, 'at ' + v is the repr
   len(v)            v.toArray().length (v.length is the magnitude, as bpy)
   mathutils         Vector([1,2,3]), Matrix(ob.matrix_world), Euler, Quaternion, Color, called
-                    without new; matrix_world is a Matrix (m[r][c], .translation, .decompose(),
-                    .inverted()); m[r][c] = x and .translation = v write through to ob, as bpy;
+                    as functions. Vector also accepts new. matrix_world is a Matrix (m[r][c],
+                    .translation, .decompose(), .inverted()); m[r][c] = x and .translation = v
+                    write through to ob, as bpy;
                     assign a Matrix or 16 floats; rotation_euler.order = 'ZYX' sets rotation_mode
   f(k=v)            f({k: v})
   several outputs   a JS array: const [hit, loc, norm, idx, ob, mat] = C.scene.ray_cast(...)
@@ -176,10 +180,47 @@ return out;
   STALE once an input has a newer version; ba wait --as ROLE [--job SESSION:JOB_ID] is the only
   way to wait for another agent, never poll or sleep; ba status: open tasks, artifacts, jobs, GPU
   queue. ba task --help prints every flag.
+  For reproducible files use ba --session NAME put with --from and --recipe SPEC to restore
+  to a new path. Include engine, device and options in SPEC and every input file in --from.
+  On hit:false build the file in that session, then repeat with --record KEY from that reply.
+  Keep its scene and inputs fixed during production. The named session must already be running.
   Exit statuses: {exit_codes}
-  ba mcp --no-output-schema drops result schemas from tools/list, halving it; keep them for
+  ba mcp --no-output-schema drops result schemas from tools/list; keep them for
   code mode. Key signatures:
 {signatures}
   Commands (34):
 {commands}
   Config keys: {config_keys}
+
+MCP primer
+  Baku: a CPU editor per scene and a separate warm GPU renderer. Open once. Never reset or reopen to inspect. Use scene_inspect
+  for an overview (name_prefix, limit), scene_object_inspect for one. MCP names use underscores;
+  inside script_run use await ba.scene.inspect({}). Use typed JSON; omit unused options.
+  In Code Mode use await tools.baku.<tool>(args) with your configured prefix.
+  Results: structuredContent, JSON text and images. Errors: isError, code then JSON; Code Mode throws the text.
+  ba_describe {"errors":true} lists errors.
+  ba_describe {"command":"render.frame","full":true} gives schemas and examples;
+  ba_describe {"topic":"Actions, slots, keys"} shows the animation recipe. For RNA and operators
+  use schema_search and schema_describe. See topics 'bpy to JS' and 'Blender 5.3 itself'.
+  Edit in script_run: JavaScript, D=bpy.data, C=bpy.context, no Python. Pass code or an existing
+  file path. Example with output paths and a target image in params:
+  const ob=D.objects.get('Hero'); ob.location=[1,0,0]; C.view_layer.update();
+  const p=await ba.camera.project({objects:[ob.name],exact:true});
+  await ba.session.save({path:params.blend});
+  const result=await ba.render.frame({path:params.image,preset:'scene',reference:params.target});
+  return {objects:p.objects,stats:result.stats,reference:result.reference};
+  Render inline when the program needs the result. For work only after commit, use
+  post:{inspect:{name_prefix:"Hero"},preview:{width:512,height:512},checkpoint:"take1"}.
+  post.error stops the steps; the edit stands. MCP attaches previews. Judge lighting by
+  stats.mean_luma and stats.clipped_pct; compare a target with result.reference (shift_px).
+  Use render_contact_sheet for a grid or render_sequence for every frame.
+  A throw rolls back scene edits by default, not files. Check details.rolled_back. Errors:
+  {code,fix_hint,retryable,details}; apply details.fix. Retry only if retryable.
+  Jobs: background:true is refused inside script_run. Submit outside, job_wait with job_id.
+  A job holds its session; work in another. Without GPU use Cycles CPU. Save before session_shutdown. Close only your sessions.
+  JS: v*2 throws; use v.mul(2), v.add(u), m.matmul(v). Use Vector([1,2,3]) and Array.from(D.objects).
+  f(k=v) becomes f({k:v}); temp_override is an operator's second argument. Use coll.get(name)
+  for keys like keys/get/new; ob.typo=v is refused, ob['k']=v sets a custom property.
+  Update the view layer before reading matrix_world. Set root for fs: read/write UTF-8 text,
+  stat accepts binary files. For binary glTF use a .glb path and omit format. To append:
+  const got=D.libraries.load(path,{objects:[name]}); C.scene.collection.objects.link(got.objects[0]);

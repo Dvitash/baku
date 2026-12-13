@@ -12,7 +12,7 @@ Everything not listed here is spelled as in bpy: `coll['name']`, `coll[0]`, `ob[
 | `m @ v` | `m.matmul(v)`, `q.matmul(r)`: there is no operator overloading |
 | `v * 2`, `v + u` | `v.mul(2)`, `v.add(u)`, `v.sub(u)`, `v.div(2)`, `v.dot(u)`, `v.cross(u)`; `v * 2` throws |
 | `len(v)` | `v.toArray().length` (`v.length` is the magnitude, as in bpy) |
-| `Vector((1, 2, 3))` | `Vector([1, 2, 3])`, `Matrix(ob.matrix_world)`, `Euler`, `Quaternion`, `Color`: called without `new` |
+| `Vector((1, 2, 3))` | `Vector([1, 2, 3])`, `Matrix(ob.matrix_world)`, `Euler`, `Quaternion`, `Color`: called as functions. `new Vector([1, 2, 3])` works too |
 | `ob.matrix_world` | a Matrix: `m[r][c]`, `.translation`, `.decompose()`, `.inverted()`; `m[r][c] = x` and `.translation = v` write through to the object |
 | `ob.keys()` | `ob.keys()` (`Object.keys(ob)` is empty); `delete ob['k']` or `ob.pop('k')` |
 | `with context.temp_override(...): bpy.ops.object.join()` | the context goes as the operator's second argument, with the keys `active_object`, `object` and `selected_objects`: `bpy.ops.object.join({}, {active_object: ob, selected_objects: [ob, other]})`; for a mode use `bpy.ops.object.mode_set` |

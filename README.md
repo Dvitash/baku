@@ -52,7 +52,7 @@ Set up Baku, a headless Blender for agents
    close only your own with session_shutdown({session}).
 4. Check it: ba --session setup session.ping,
    then ba --session setup session.shutdown
-5. Learn it from the tool: ba guide, ba --help, ba describe <command>.
+5. Learn it from the tool: ba guide, ba --help, ba describe <command>. Over MCP, use `ba_describe {topic}` for one guide section, e.g. `{"topic":"bpy to JS"}`.
 ```
 
 ## Editing and rendering
