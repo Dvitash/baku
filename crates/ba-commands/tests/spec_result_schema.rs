@@ -37,6 +37,7 @@ const SIDE_EFFECTING: &[&str] = &[
     "asset.library",
     "asset.load",
     "bake.physics",
+    "image.save",
     "job.cancel",
     "job.list",
     "job.status",

@@ -145,6 +145,11 @@ unsafe extern "C" {
         out_bytes: *mut u64,
     ) -> c_int;
     pub fn ba_file_set_filepath(path: *const c_char) -> c_int;
+    pub fn ba_image_save(
+        image_name: *const c_char,
+        filepath: *const c_char,
+        file_format: *const c_char,
+    ) -> c_int;
     pub fn ba_file_save_exact_to(
         filepath: *const c_char,
         sink: extern "C" fn(*mut libc::c_void, *const u8, u64) -> i32,
@@ -1110,6 +1115,15 @@ impl BlenderEngine {
         let mut out: *mut c_char = std::ptr::null_mut();
         check(unsafe { ba_asset_io_json(c_op.as_ptr(), c_p.as_ptr(), &mut out) })?;
         Ok(unsafe { take_owned_string(out) })
+    }
+
+    /// Image.save_render of bpy.data.images[`image`] to `path`, with the scene's file format set
+    /// to `file_format` ("PNG", "OPEN_EXR", "JPEG", "WEBP", "TIFF") first.
+    pub fn image_save(&self, image: &str, path: &Path, file_format: &str) -> Result<()> {
+        let c_image = cstr(image)?;
+        let c_path = cstr(&path.to_string_lossy())?;
+        let c_format = cstr(file_format)?;
+        check(unsafe { ba_image_save(c_image.as_ptr(), c_path.as_ptr(), c_format.as_ptr()) })
     }
 
     /// Library .blend access: op "list" (contents of a .blend) and "load" (append/link).
