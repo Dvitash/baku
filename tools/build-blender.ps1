@@ -53,7 +53,11 @@ if (Test-Path "$src\source\creator\ba_shim.h") {
     Invoke-Checked git @('-C', $src, 'apply', $patch)
 }
 
-Invoke-Checked cmake @(
+# BAKU_SCCACHE=1 (CI): Blender's own sccache switch (/Z7), without precompiled headers, which
+# sccache cannot cache.
+$cache = @()
+if ($env:BAKU_SCCACHE -eq '1') { $cache = @('-DWITH_WINDOWS_SCCACHE=ON', '-DWITH_COMPILER_PRECOMPILED_HEADERS=OFF') }
+$configure = @(
     '-S', $src, '-B', $build, '-G', 'Ninja',
     '-C', "$src\build_files\cmake\config\blender_headless.cmake",
     '-DCMAKE_BUILD_TYPE=Release', "-DCMAKE_INSTALL_PREFIX=$prefix", "-DLIBDIR:PATH=$libs",
@@ -66,7 +70,8 @@ Invoke-Checked cmake @(
     '-DWITH_CYCLES_DEVICE_CUDA=ON', '-DWITH_CYCLES_DEVICE_OPTIX=ON', '-DWITH_CYCLES_CUDA_BINARIES=OFF',
     '-DWITH_CUDA_DYNLOAD=ON', "-DOPTIX_ROOT_DIR:PATH=$optix",
     '-DWITH_WINDOWS_BUNDLE_CRT=OFF', '-DWITH_WINDOWS_RELEASE_PDB=OFF'
-)
+) + $cache
+Invoke-Checked cmake $configure
 if ($ConfigureOnly) { return }
 Invoke-Checked ninja @('-C', $build, '-j', $Jobs, 'install')
 
