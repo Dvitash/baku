@@ -3,8 +3,11 @@
 //! Exposes every ba-spec command as an MCP tool with a generated inputSchema,
 //! forwards calls to the in-process Blender daemon over its local socket, and
 //! attaches an image block for each preview in the results of commands that render.
+//! With `ba mcp --edit <project>` it also lists one local, session-less `edit` tool
+//! that forwards to `ba_edit`; without the flag that catalog is byte-identical.
 
 pub mod client;
+mod edit;
 pub mod image;
 pub mod jsonrpc;
 pub mod result;
@@ -22,7 +25,7 @@ pub use server::{
     SUPPORTED_PROTOCOL_VERSIONS,
 };
 pub use sessions::logical_call;
-pub use stdio::run_mcp_stdio;
+pub use stdio::{StdioOptions, run_mcp_stdio, run_mcp_stdio_with_options};
 pub use tools::{ToolEntry, ToolIndex};
 
 use ba_spec::SpecRegistry;

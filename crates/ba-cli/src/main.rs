@@ -8,6 +8,7 @@
 //!   * mcp stdio handoff
 
 mod client;
+mod edit;
 mod output;
 mod registry_cmds;
 mod session;
@@ -70,6 +71,7 @@ fn run() -> i32 {
         Invocation::Daemon(list) => run_daemon(&globals, &list),
         Invocation::SessionList(list) => run_session_list(&globals, &list),
         Invocation::Mcp(args) => run_mcp(&globals, args),
+        Invocation::Run { cmd, args } if cmd == "edit" => edit::run(&globals, &args),
         // The task system's words exist only while config `tasks` is on; read for them alone.
         Invocation::Run { cmd, args } if tasks_cmd::is_tasks_word(&cmd) => {
             match tasks_cmd::enabled() {
@@ -506,6 +508,17 @@ fn run_daemon(globals: &Globals, args: &[String]) -> i32 {
 
 fn run_mcp(globals: &Globals, args: McpArgs) -> i32 {
     let session = globals.session_name();
+    // One canonical binding for the process, resolved before the editor is reachable, so a
+    // typo fails at startup instead of on the first edit call. The project path is passed
+    // in memory, never through the environment.
+    let edit = match args.edit.as_deref().map(canonical_project) {
+        None => None,
+        Some(Ok(project)) => Some(project),
+        Some(Err(error)) => {
+            out::print_error(&error, globals.pretty);
+            return error.exit;
+        }
+    };
     // SAFETY: the CLI is single-threaded here and has not spawned any threads;
     // these variables are the documented handoff to ba-mcp (RS-17).
     unsafe {
@@ -514,5 +527,32 @@ fn run_mcp(globals: &Globals, args: McpArgs) -> i32 {
             std::env::set_var("BAKU_RUNTIME_DIR", runtime_dir);
         }
     }
-    ba_mcp::run_mcp_stdio(&session, !args.no_output_schema)
+    ba_mcp::run_mcp_stdio_with_options(ba_mcp::StdioOptions {
+        session_id: session,
+        output_schema: !args.no_output_schema,
+        edit,
+    })
+}
+
+/// The canonical existing directory `--edit` names: symlinks resolved, so the binding is
+/// stable for every later call of this process.
+fn canonical_project(path: &std::path::Path) -> Result<std::path::PathBuf, CliError> {
+    let canonical = std::fs::canonicalize(path).map_err(|error| {
+        CliError::validation(format!(
+            "--edit {} is not an existing project directory: {error}",
+            path.display()
+        ))
+        .with_hint("Pass the project directory or project.json.")
+    })?;
+    if canonical.file_name().is_some_and(|n| n == "project.json") && canonical.is_file() {
+        return Ok(canonical.parent().unwrap().to_owned());
+    }
+    if !canonical.is_dir() {
+        return Err(CliError::validation(format!(
+            "--edit {} is not a directory",
+            canonical.display()
+        ))
+        .with_hint("Pass the project directory or project.json."));
+    }
+    Ok(canonical)
 }

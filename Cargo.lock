@@ -47,6 +47,7 @@ dependencies = [
 name = "ba-cli"
 version = "0.4.30"
 dependencies = [
+ "ba-edit",
  "ba-mcp",
  "ba-protocol",
  "ba-spec",
@@ -151,6 +152,7 @@ dependencies = [
 name = "ba-mcp"
 version = "0.4.30"
 dependencies = [
+ "ba-edit",
  "ba-protocol",
  "ba-spec",
  "ba-supervisor",

@@ -73,6 +73,10 @@ pub const ACTIONS: &[&str] = &[
     "help",
     "init",
     "summary",
+    "project.open",
+    "project.summary",
+    "edit.get",
+    "media.index",
     "get",
     "apply",
     "undo",
@@ -177,7 +181,7 @@ pub fn request(project: &Path, input: Value) -> Result<Value> {
     }
     let p = Project::open(project)?;
     match action.as_str() {
-        "summary" => {
+        "summary" | "project.open" | "project.summary" => {
             let Inspect { scene, media } = from_value(args)?;
             ensure!(rev.is_none(), "summary reads the current revision");
             match (scene, media) {
@@ -230,7 +234,7 @@ pub fn request(project: &Path, input: Value) -> Result<Value> {
             });
             Ok(to_value(p.init(t)?)?)
         }
-        "get" => {
+        "get" | "edit.get" => {
             let View {
                 sequence,
                 range,
@@ -302,7 +306,7 @@ pub fn request(project: &Path, input: Value) -> Result<Value> {
                 "evidence":result.directory.join("sheets.json")}),
             )
         }
-        "index" => {
+        "index" | "media.index" => {
             let index: Index = from_value(args)?;
             if let Some(id) = index.media {
                 ensure!(
