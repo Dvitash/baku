@@ -46,7 +46,7 @@ For signing, run with `-StageOnly`, sign `ba.exe`, `ba-daemon.exe` and `baku.dll
 `baku-<version>-windows-x64.zip` is portable. Unpack it and run `bin\ba.exe` directly
 for a local build.
 
-`.\install.ps1 -ReleaseUrl <signed-release-directory>` requires `SHA256SUMS` and the
+`.\.github\release\install.ps1 -ReleaseUrl <signed-release-directory>` requires `SHA256SUMS` and the
 release key's signature (`SHA256SUMS.sshsig` via OpenSSH 8.1+ or `SHA256SUMS.sig` via
 OpenSSL 3). It installs under `%LOCALAPPDATA%\baku\versions\<version>`, switches the
 `current` junction and adds a `bin\ba.cmd` shim to the user PATH. Open a new terminal

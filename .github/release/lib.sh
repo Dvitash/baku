@@ -32,7 +32,7 @@ ID=anomaly.baku
 # shellcheck disable=SC2034
 CLI=ba
 # The platforms a release holds (every one unless the workflow says fewer), and each one's archive.
-PLATFORMS=${PLATFORMS:-linux-x64 darwin-arm64}
+PLATFORMS=${PLATFORMS:-linux-x64 darwin-arm64 windows-x64}
 
 # archive <platform>: the release file of RELEASE_VERSION for <platform>. Linux is zstd; macOS is
 # xz, the best compression its bsdtar reads (it has no zstd).
@@ -40,6 +40,7 @@ archive() {
   case "$1" in
     linux-*) echo "$APP-$RELEASE_VERSION-$1.tar.zst" ;;
     darwin-*) echo "$APP-$RELEASE_VERSION-$1.tar.xz" ;;
+    windows-*) echo "$APP-$RELEASE_VERSION-$1.zip" ;;
     *) die "Unknown platform $1." ;;
   esac
 }

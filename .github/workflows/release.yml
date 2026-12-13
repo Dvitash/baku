@@ -1,14 +1,16 @@
 name: Release
 
-# Builds Baku (ba, ba-daemon and the Blender library they drive) for Linux x64 and macOS arm64 from
-# one exact commit of dev, signs it in the isolated release environment using AWS Secrets Manager
-# over GitHub OIDC (role/github/baku-release, anomalyco/secrets), publishes it to Anomaly's release
+# Builds Baku (ba, ba-daemon and the Blender library they drive) for Linux x64, macOS arm64 and
+# Windows x64 from one exact commit of dev, signs it in the isolated release environment using
+# AWS Secrets Manager over GitHub OIDC (role/github/baku-release, anomalyco/secrets) and Azure
+# Artifact Signing (Windows), publishes it to Anomaly's release
 # service (https://anoma.ly/release/baku, artifact cli), and mirrors stable releases to GitHub. The
 # layout is Hex's and Darkline's:
 #
-# - build-* and verify-macos run repository code with read-only contents, no environment, no
-#   secrets and no id-token. assemble runs only .github/release/ scripts, also without secrets.
-# - sign-macos and publish run in the release environment (dev only). They check out only
+# - build-*, verify-macos and pack-windows run repository code with read-only contents, no
+#   environment, no secrets and no id-token. assemble runs only .github/release/ scripts, also
+#   without secrets.
+# - sign-macos, sign-windows and publish run in the release environment (dev only). They check out only
 #   .github/release/, verify every artifact's SHA256SUMS digest, treat artifacts as data, and pass
 #   AWS credentials as step outputs only to .github/release/with-secrets.sh. They use no cache.
 # - No secrets live in GitHub Actions: Apple signing credentials come from shared/* and the
@@ -18,15 +20,15 @@ name: Release
 # - Nothing runs on push: dev builds are dispatched too (channel dev), never cut on every push to
 #   dev.
 # - The build jobs are cached, since a cold Blender library build is the bulk of a run: the
-#   installed library (keyed on everything that makes it), ccache for its C/C++ objects, and
-#   rust-cache. Only this workflow writes these caches, and it runs only on dev, so no pull
+#   installed library (keyed on everything that makes it), ccache for its C/C++ objects (Linux and
+#   macOS), and rust-cache. Only this workflow writes these caches, and it runs only on dev, so no pull
 #   request's cache reaches a release. The release-environment jobs restore no cache.
 #
 # Channels (.github/release/plan.sh), each a dispatch from dev:
 # - check: builds, signs and verifies as dev, assembles the release files, publishes nothing; its
 #   last job pushes and deletes a throwaway v0.0.0-test-<run> tag to prove it can tag.
-# - dev: publishes 0.0.0-dev-<run number> on the dev channel. Without the Apple values it goes out
-#   without macOS.
+# - dev: publishes 0.0.0-dev-<run number> on the dev channel. Without the Apple or Azure values it
+#   goes out without macOS or Windows.
 # - stable: publishes the latest vX.Y.Z tag bumped by `bump`, with every platform signed, then
 #   tags v<version> on the released commit and mirrors it to GitHub Releases. Tags trigger nothing.
 #
@@ -262,6 +264,142 @@ jobs:
           name: build-darwin-arm64
           path: ${{ runner.temp }}/dist
 
+  # x64 MSVC (VS 2022) with Ninja, as tools/build-blender.ps1 and tools/release-build.ps1 build it
+  # (tools/windows.md). The lib is cached like the others; the stage goes to sign-windows unsigned,
+  # and pack-windows zips it once ba.exe, ba-daemon.exe and baku.dll are signed.
+  build-windows-x64:
+    name: Build Windows x64
+    needs: plan
+    runs-on: blacksmith-32vcpu-windows-2025
+    timeout-minutes: 180
+    env:
+      RELEASE_VERSION: ${{ needs.plan.outputs.release-version }}
+      PLATFORM: windows-x64
+      BAKU_LIB_DIR: C:\blib
+      BLENDER_SRC_ROOT: C:\bsrc
+      # The precompiled libraries outside the source tree, so they cache on their own.
+      BLENDER_LIBDIR: C:\bdeps\lib-windows_x64
+      BAKU_SCCACHE: "1"
+      SCCACHE_DIR: C:\sccache
+      SCCACHE_CACHE_SIZE: 4G
+      SCCACHE_IDLE_TIMEOUT: "0"
+    outputs:
+      digest: ${{ steps.upload.outputs.digest }}
+      lib-cache: ${{ steps.lib.outputs.cache-hit == 'true' && 'hit' || 'miss' }}
+    steps:
+      # The patch's hash names the lib, so it must check out byte for byte.
+      - run: git config --global core.autocrlf false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - id: key
+        name: Lib cache key
+        env:
+          LIB_HASH: ${{ hashFiles('patches/**', 'tools/build-blender.ps1', 'tools/msvc.ps1') }}
+        run: echo "key=baku-lib-$PLATFORM-v$LIB_CACHE_VERSION-$LIB_HASH-vs2022" >> "$GITHUB_OUTPUT"
+      - id: lib
+        name: Restore the lib
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ env.BAKU_LIB_DIR }}
+          key: ${{ steps.key.outputs.key }}
+      # On a miss, everything that makes the lib: the pinned sources (Blender v5.3.0 without the
+      # patch, its precompiled libraries' git objects, OptiX headers and the official Windows
+      # build's kernels), keyed on their pins, and sccache's objects, keyed like the lib.
+      - id: deps
+        name: Restore the sources
+        if: steps.lib.outputs.cache-hit != 'true'
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            C:\bsrc\blender
+            C:\bsrc\optix-dev
+            C:\bsrc\blender-portable
+            C:\bdeps\lib-windows_x64\.git
+          key: baku-sources-windows-x64-v1-02f0899d-4d047821-50021ea0-3ac567a6
+      - name: Restore sccache
+        if: steps.lib.outputs.cache-hit != 'true'
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ env.SCCACHE_DIR }}
+          key: baku-sccache-${{ env.PLATFORM }}-v${{ env.LIB_CACHE_VERSION }}-${{ steps.key.outputs.key }}
+          restore-keys: baku-sccache-${{ env.PLATFORM }}-v${{ env.LIB_CACHE_VERSION }}-
+      - name: Build the lib
+        if: steps.lib.outputs.cache-hit != 'true'
+        shell: pwsh
+        run: |
+          # sccache 0.21.0, checked against its release's SHA-256.
+          $zip = "$env:RUNNER_TEMP\sccache.zip"
+          curl.exe -fsSL --retry 3 -o $zip https://github.com/mozilla/sccache/releases/download/v0.21.0/sccache-v0.21.0-x86_64-pc-windows-msvc.zip
+          if ((Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash -ne '1A2B19E68170CE500784A9D252C2A63EECA37FE5649BCCB6A6BC681072241A34') { throw 'sccache checksum mismatch' }
+          Expand-Archive -LiteralPath $zip -DestinationPath "$env:RUNNER_TEMP\sccache"
+          $env:Path = "$env:RUNNER_TEMP\sccache\sccache-v0.21.0-x86_64-pc-windows-msvc;$env:Path"
+          # Restored precompiled libraries are only their git objects: check the files out.
+          if (Test-Path C:\bdeps\lib-windows_x64\.git) {
+            $env:GIT_LFS_SKIP_SMUDGE = '1'
+            git -C C:\bdeps\lib-windows_x64 checkout -f -q HEAD -- .
+            if ($LASTEXITCODE) { throw 'precompiled libraries checkout failed' }
+            Remove-Item Env:GIT_LFS_SKIP_SMUDGE
+          }
+          sccache --start-server
+          sccache --zero-stats
+          $start = Get-Date
+          .\tools\build-blender.ps1 -Jobs ([Environment]::ProcessorCount)
+          if ($LASTEXITCODE) { throw "build-blender.ps1 failed ($LASTEXITCODE)" }
+          "Lib built in $([int]((Get-Date) - $start).TotalSeconds) s." | Tee-Object -Append -FilePath $env:GITHUB_STEP_SUMMARY
+          sccache --show-stats | Tee-Object -Append -FilePath $env:GITHUB_STEP_SUMMARY
+          sccache --stop-server
+          # The source tree goes back to v5.3.0 as cloned, so its cache never holds a patch.
+          git -C C:\bsrc\blender checkout -f -q HEAD -- .
+          git -C C:\bsrc\blender clean -fdq
+          foreach ($dir in 'C:\bsrc\blender', 'C:\bdeps\lib-windows_x64\.git', 'C:\bsrc\blender-portable', $env:SCCACHE_DIR, $env:BAKU_LIB_DIR) {
+            $size = (Get-ChildItem -LiteralPath $dir -Recurse -File -Force -ErrorAction SilentlyContinue | Measure-Object Length -Sum).Sum
+            '{0}: {1:N2} GB' -f $dir, ($size / 1GB) | Tee-Object -Append -FilePath $env:GITHUB_STEP_SUMMARY
+          }
+      - name: Save the lib
+        if: steps.lib.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ env.BAKU_LIB_DIR }}
+          key: ${{ steps.key.outputs.key }}
+      - name: Save the sources
+        if: steps.lib.outputs.cache-hit != 'true' && steps.deps.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            C:\bsrc\blender
+            C:\bsrc\optix-dev
+            C:\bsrc\blender-portable
+            C:\bdeps\lib-windows_x64\.git
+          key: baku-sources-windows-x64-v1-02f0899d-4d047821-50021ea0-3ac567a6
+      - name: Save sccache
+        if: steps.lib.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ env.SCCACHE_DIR }}
+          key: baku-sccache-${{ env.PLATFORM }}-v${{ env.LIB_CACHE_VERSION }}-${{ steps.key.outputs.key }}
+      # The sources and build tree: free the disk for the Rust build.
+      - name: Free the disk
+        if: steps.lib.outputs.cache-hit != 'true'
+        shell: pwsh
+        run: Remove-Item -Recurse -Force C:\bsrc, C:\bdeps, $env:SCCACHE_DIR -ErrorAction SilentlyContinue
+      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: windows2025
+      - name: Build and stage
+        shell: pwsh
+        run: |
+          .\tools\release-build.ps1 C:\out -StageOnly
+          if ($LASTEXITCODE) { throw "release-build.ps1 failed ($LASTEXITCODE)" }
+      - id: upload
+        uses: ./.github/release/upload
+        with:
+          name: build-windows-x64-stage
+          path: C:\out\stage
   # ---- Sign: release environment; only .github/release/ is checked out --------
 
   # Signs every Mach-O file with the Developer ID (hardened runtime) and notarizes the archive.
@@ -358,6 +496,107 @@ jobs:
           name: sign-darwin-arm64
           path: ${{ runner.temp }}/out
 
+  # Authenticode-signs ba.exe, ba-daemon.exe and baku.dll through Azure Artifact Signing (Hex's
+  # sign-windows). Without the Azure values, dev and check go on without Windows; stable fails.
+  sign-windows:
+    name: Sign Windows
+    needs: [plan, build-windows-x64]
+    if: ${{ !cancelled() && needs.build-windows-x64.result == 'success' }}
+    runs-on: windows-latest
+    timeout-minutes: 30
+    environment: release
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      CHANNEL: ${{ needs.plan.outputs.channel }}
+      RELEASE_VERSION: ${{ needs.plan.outputs.release-version }}
+      AZURE_CLIENT_ID: ${{ vars.AZURE_CLIENT_ID }}
+      AZURE_TENANT_ID: ${{ vars.AZURE_TENANT_ID }}
+      AZURE_SUBSCRIPTION_ID: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+      AZURE_TRUSTED_SIGNING_ENDPOINT: ${{ vars.AZURE_TRUSTED_SIGNING_ENDPOINT }}
+      AZURE_TRUSTED_SIGNING_ACCOUNT_NAME: ${{ vars.AZURE_TRUSTED_SIGNING_ACCOUNT_NAME }}
+      AZURE_TRUSTED_SIGNING_CERTIFICATE_PROFILE: ${{ vars.AZURE_TRUSTED_SIGNING_CERTIFICATE_PROFILE }}
+    outputs:
+      signed: ${{ steps.credentials.outputs.available }}
+      digest: ${{ steps.upload.outputs.digest }}
+    steps:
+      - *checkout-release
+      - id: credentials
+        name: Require the Azure values
+        run: |
+          missing=
+          for name in AZURE_CLIENT_ID AZURE_TENANT_ID AZURE_SUBSCRIPTION_ID AZURE_TRUSTED_SIGNING_ENDPOINT \
+            AZURE_TRUSTED_SIGNING_ACCOUNT_NAME AZURE_TRUSTED_SIGNING_CERTIFICATE_PROFILE; do
+            [ -n "$(printenv "$name")" ] || missing="$missing $name"
+          done
+          if [ -z "$missing" ]; then
+            echo "available=true" >> "$GITHUB_OUTPUT"
+          elif [ "$CHANNEL" = stable ]; then
+            echo "::error::Stable releases need signed Windows builds, and the release environment lacks:$missing."
+            exit 1
+          else
+            echo "available=false" >> "$GITHUB_OUTPUT"
+            echo "No Windows target: the release environment lacks$missing." >> "$GITHUB_STEP_SUMMARY"
+          fi
+      - name: Download
+        if: steps.credentials.outputs.available == 'true'
+        uses: ./.github/release/download
+        with:
+          pattern: build-windows-x64-stage
+          digests: build-windows-x64-stage=${{ needs.build-windows-x64.outputs.digest }}
+      # Only the three files Baku builds; Blender's and the vendors' DLLs keep their own signatures.
+      - name: Gather the files to sign
+        if: steps.credentials.outputs.available == 'true'
+        run: |
+          temp=$(cygpath -u "$RUNNER_TEMP")
+          bin="$temp/in/build-windows-x64-stage/baku-$RELEASE_VERSION-windows-x64/bin"
+          mkdir -p "$temp/work"
+          cp "$bin/ba.exe" "$bin/ba-daemon.exe" "$bin/baku.dll" "$temp/work/"
+      - name: Sign in to Azure
+        if: steps.credentials.outputs.available == 'true'
+        uses: azure/login@a641126d1b8aa4d1fa005f4f92df94a3a4c4c906 # v3
+        with:
+          client-id: ${{ env.AZURE_CLIENT_ID }}
+          tenant-id: ${{ env.AZURE_TENANT_ID }}
+          subscription-id: ${{ env.AZURE_SUBSCRIPTION_ID }}
+      - name: Sign
+        if: steps.credentials.outputs.available == 'true'
+        uses: azure/artifact-signing-action@c7ab2a863ab5f9a846ddb8265964877ef296ee82 # v2
+        with:
+          endpoint: ${{ env.AZURE_TRUSTED_SIGNING_ENDPOINT }}
+          signing-account-name: ${{ env.AZURE_TRUSTED_SIGNING_ACCOUNT_NAME }}
+          certificate-profile-name: ${{ env.AZURE_TRUSTED_SIGNING_CERTIFICATE_PROFILE }}
+          files-folder: ${{ runner.temp }}\work
+          files-folder-filter: exe,dll
+          file-digest: SHA256
+          timestamp-rfc3161: http://timestamp.acs.microsoft.com
+          timestamp-digest: SHA256
+          description: Baku
+          description-url: https://github.com/anomalyco/baku
+          exclude-environment-credential: true
+          exclude-workload-identity-credential: true
+          exclude-managed-identity-credential: true
+          exclude-shared-token-cache-credential: true
+          exclude-visual-studio-credential: true
+          exclude-visual-studio-code-credential: true
+          exclude-azure-cli-credential: false
+          exclude-azure-powershell-credential: true
+          exclude-azure-developer-cli-credential: true
+          exclude-interactive-browser-credential: true
+          # Fetch the signing tools fresh: the Actions cache is shared with build jobs that run
+          # repository code, so a restored entry could be a poisoned module run here.
+          cache-dependencies: false
+      - name: Check the signatures
+        if: steps.credentials.outputs.available == 'true'
+        shell: pwsh
+        run: .github/release/verify-authenticode.ps1 -Folders "$env:RUNNER_TEMP/work" -Extensions .exe, .dll
+      - id: upload
+        if: steps.credentials.outputs.available == 'true'
+        uses: ./.github/release/upload
+        with:
+          name: sign-windows-x64
+          path: ${{ runner.temp }}\work
   # ---- Verify: repository code on the signed files; no secrets ----------------
 
   # What a Mac checks: the Developer ID signature and the notarization ticket (online, since
@@ -391,6 +630,74 @@ jobs:
           done
           "$check/$prefix/bin/ba" --version | tee -a "$GITHUB_STEP_SUMMARY"
 
+  # Puts the signed files back in the verified stage and zips it with tools/release-build.ps1 -Pack,
+  # which reruns its import, kernel and version gates, then checks the zip as a user gets it: the
+  # signatures (when signed) and ba --version from an extracted copy. Repository code, no secrets.
+  # Unsigned (no Azure values), the zip is built and checked but stays out of the release.
+  pack-windows:
+    name: Pack and verify Windows
+    needs: [plan, build-windows-x64, sign-windows]
+    if: ${{ !cancelled() && needs.build-windows-x64.result == 'success' && needs.sign-windows.result == 'success' }}
+    runs-on: blacksmith-8vcpu-windows-2025
+    timeout-minutes: 45
+    env:
+      RELEASE_VERSION: ${{ needs.plan.outputs.release-version }}
+      SIGNED: ${{ needs.sign-windows.outputs.signed }}
+    outputs:
+      digest: ${{ steps.upload.outputs.digest }}
+    steps:
+      - run: git config --global core.autocrlf false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: ./.github/release/download
+        with:
+          pattern: ${{ needs.sign-windows.outputs.signed == 'true' && '{build-windows-x64-stage,sign-windows-x64}' || 'build-windows-x64-stage' }}
+          digests: >-
+            build-windows-x64-stage=${{ needs.build-windows-x64.outputs.digest }}
+            sign-windows-x64=${{ needs.sign-windows.outputs.digest }}
+      - name: Pack
+        shell: pwsh
+        run: |
+          $name = "baku-$env:RELEASE_VERSION-windows-x64"
+          New-Item -ItemType Directory -Force C:\out\stage | Out-Null
+          Move-Item "$env:RUNNER_TEMP\in\build-windows-x64-stage\$name" "C:\out\stage\$name"
+          if ($env:SIGNED -eq 'true') {
+            foreach ($file in 'ba.exe', 'ba-daemon.exe', 'baku.dll') {
+              Copy-Item -Force "$env:RUNNER_TEMP\in\sign-windows-x64\$file" "C:\out\stage\$name\bin\$file"
+            }
+          }
+          .\tools\release-build.ps1 C:\out -Pack
+          if ($LASTEXITCODE) { throw "release-build.ps1 failed ($LASTEXITCODE)" }
+          New-Item -ItemType Directory -Force C:\dist | Out-Null
+          Move-Item "C:\out\$name.zip" C:\dist\
+      - name: Check the zip as installed
+        shell: pwsh
+        run: |
+          $name = "baku-$env:RELEASE_VERSION-windows-x64"
+          $check = Join-Path $env:RUNNER_TEMP check
+          Expand-Archive -LiteralPath "C:\dist\$name.zip" -DestinationPath $check
+          $bin = Join-Path $check "$name\bin"
+          if ($env:SIGNED -eq 'true') {
+            $files = foreach ($file in 'ba.exe', 'ba-daemon.exe', 'baku.dll') { Get-Item (Join-Path $bin $file) }
+            foreach ($file in $files) {
+              $signature = Get-AuthenticodeSignature -LiteralPath $file.FullName
+              if ($signature.Status -ne 'Valid' -or -not $signature.TimeStamperCertificate) {
+                throw "$($file.Name) is not validly signed and timestamped: $($signature.Status)"
+              }
+              "$($file.Name): $($signature.SignerCertificate.Subject)" | Tee-Object -Append -FilePath $env:GITHUB_STEP_SUMMARY
+            }
+          }
+          $env:Path = "$env:SystemRoot\System32;$env:SystemRoot"
+          $version = & (Join-Path $bin 'ba.exe') --version
+          if ($LASTEXITCODE -or $version -notlike "ba $env:RELEASE_VERSION *") { throw "ba --version says '$version'" }
+          $version | Tee-Object -Append -FilePath $env:GITHUB_STEP_SUMMARY
+      - id: upload
+        uses: ./.github/release/upload
+        with:
+          name: build-windows-x64
+          path: C:\dist
   # ---- Assemble: release scripts only, on verified artifacts; no secrets -------
 
   # The release's files as publish makes them (each signed platform, install.sh and SHA256SUMS),
@@ -398,25 +705,31 @@ jobs:
   # check run stops here; nothing downstream reads this artifact.
   assemble:
     name: Assemble
-    needs: [plan, build-linux-x64, sign-macos, verify-macos]
+    needs: [plan, build-linux-x64, sign-macos, verify-macos, sign-windows, pack-windows]
     if: >-
       ${{ !cancelled() && needs.build-linux-x64.result == 'success' && needs.sign-macos.result == 'success'
-      && (needs.verify-macos.result == 'success' || needs.sign-macos.outputs.signed != 'true') }}
+      && (needs.verify-macos.result == 'success' || needs.sign-macos.outputs.signed != 'true')
+      && needs.sign-windows.result == 'success'
+      && (needs.pack-windows.result == 'success' || needs.sign-windows.outputs.signed != 'true') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     env:
       RELEASE_VERSION: ${{ needs.plan.outputs.release-version }}
-      PLATFORMS: ${{ needs.sign-macos.outputs.signed == 'true' && 'linux-x64 darwin-arm64' || 'linux-x64' }}
+      PLATFORMS: ${{ format('linux-x64{0}{1}', needs.sign-macos.outputs.signed == 'true' && ' darwin-arm64' || '', needs.sign-windows.outputs.signed == 'true' && ' windows-x64' || '') }}
     steps:
       - *checkout-release
       - &download-release
         name: Download verified artifacts
         uses: ./.github/release/download
         with:
-          pattern: ${{ needs.sign-macos.outputs.signed == 'true' && '{build-linux-x64,sign-darwin-arm64}' || 'build-linux-x64' }}
+          pattern: >-
+            ${{ format('{{build-linux-x64{0}{1}}}',
+            needs.sign-macos.outputs.signed == 'true' && ',sign-darwin-arm64' || '',
+            needs.sign-windows.outputs.signed == 'true' && ',build-windows-x64' || '') }}
           digests: >-
             build-linux-x64=${{ needs.build-linux-x64.outputs.digest }}
             sign-darwin-arm64=${{ needs.sign-macos.outputs.digest }}
+            build-windows-x64=${{ needs.pack-windows.outputs.digest }}
       - run: bash .github/release/assemble.sh "$RUNNER_TEMP/in" "$RUNNER_TEMP/dist"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
@@ -432,7 +745,7 @@ jobs:
   # commit, last, so a failed run leaves no tag.
   publish:
     name: Publish
-    needs: [plan, build-linux-x64, sign-macos, verify-macos, assemble]
+    needs: [plan, build-linux-x64, sign-macos, verify-macos, sign-windows, pack-windows, assemble]
     if: ${{ !cancelled() && needs.assemble.result == 'success' && needs.plan.outputs.channel != 'check' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 45
@@ -448,12 +761,12 @@ jobs:
       RELEASE_COMMIT: ${{ needs.plan.outputs.sha }}
       RELEASE_NOTES: ${{ needs.plan.outputs.notes }}
       NOTES_URL: ${{ needs.plan.outputs.notes-url }}
-      PLATFORMS: ${{ needs.sign-macos.outputs.signed == 'true' && 'linux-x64 darwin-arm64' || 'linux-x64' }}
+      PLATFORMS: ${{ format('linux-x64{0}{1}', needs.sign-macos.outputs.signed == 'true' && ' darwin-arm64' || '', needs.sign-windows.outputs.signed == 'true' && ' windows-x64' || '') }}
     steps:
       - *checkout-release
       - name: A stable release holds every platform
         if: needs.plan.outputs.channel == 'stable'
-        run: '[ "$PLATFORMS" = "linux-x64 darwin-arm64" ] || { echo "::error::Stable releases need every platform, not $PLATFORMS."; exit 1; }'
+        run: '[ "$PLATFORMS" = "linux-x64 darwin-arm64 windows-x64" ] || { echo "::error::Stable releases need every platform, not $PLATFORMS."; exit 1; }'
       - *download-release
       - id: aws
         name: Configure AWS credentials

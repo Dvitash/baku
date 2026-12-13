@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # assemble.sh <in> <dist>: gathers the release files from the verified artifacts in <in>/<name>/
 # into <dist>, refusing any file that is not a release file of RELEASE_VERSION or that two
-# artifacts both hold (Darkline's and Hex's assemble.sh), then writes install.sh
+# artifacts both hold (Darkline's and Hex's assemble.sh), then writes install.sh and install.ps1
 # (render-install.sh) and <dist>/SHA256SUMS over everything. PLATFORMS names the platforms this
 # release holds (default: lib.sh's, every one); a dev or check release may lack macOS while its
 # signing is pending, a stable one never (the workflow decides). The build artifacts' own
@@ -26,6 +26,7 @@ for release in "${files[@]}"; do
   [ -f "$dist/$release" ] || die "The release lacks $release."
 done
 bash "$(dirname "$0")/render-install.sh" "$dist/install.sh"
+bash "$(dirname "$0")/render-install.sh" "$dist/install.ps1"
 sums=$(mktemp)
 (cd "$dist" && find . -type f ! -name SHA256SUMS ! -name SHA256SUMS.sig ! -name SHA256SUMS.sshsig | sed 's|^\./||' | LC_ALL=C sort | while IFS= read -r file; do sha256 "$file"; done) > "$sums"
 chmod 644 "$sums"

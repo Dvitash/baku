@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# render-install.sh <out>: writes install.sh (beside this) to <out> with the product's names, its
+# render-install.sh <out>: writes the install script named like <out> (install.sh or install.ps1,
+# beside this) to <out> with the product's names, its
 # folder on Anomaly's release service (release-service.sh publishes there), its GitHub
 # repository (GITHUB_REPOSITORY, else the origin remote) and, when .github/release/signing.pub
 # exists, the release key it checks SHA256SUMS.sig (OpenSSL) and SHA256SUMS.sshsig (ssh-keygen)
@@ -22,6 +23,6 @@ fi
 service="https://anoma.ly/release/$APP"
 sed -e "s|@NAME@|$NAME|g" -e "s|@APP@|$APP|g" -e "s|@ID@|$ID|g" -e "s|@CLI@|$CLI|g" -e "s|@REPO@|$repo|g" \
   -e "s|@SERVICE@|$service|g" -e "s|@SIGNING_KEY@|$key|g" -e "s|@SSH_KEY@|$ssh|g" \
-  "$release/install.sh" > "$1.next"
+  "$release/$(basename "$1")" > "$1.next"
 chmod 755 "$1.next"
 mv "$1.next" "$1"
