@@ -236,6 +236,11 @@ struct FakeDaemon {
 impl FakeDaemon {
     /// Answer up to `expected` requests (one connection each) with a ba frame.
     fn start(root: &Path, expected: usize) -> Self {
+        Self::answering(root, expected, None)
+    }
+
+    /// [`FakeDaemon::start`], answering each routed command with `reply` instead of an echo.
+    fn answering(root: &Path, expected: usize, reply: Option<Value>) -> Self {
         let socket = root.join("fake-daemon.sock");
         let listener = ba_protocol::transport::bind(&socket).unwrap();
         listener.set_nonblocking(true).unwrap();
@@ -268,11 +273,13 @@ impl FakeDaemon {
                                     .unwrap()
                                     .push((request.cmd, request.params.clone()));
                             }
-                            let mut response = Response::ok(
-                                request.id,
-                                json!({"ok":true,"pong":true,"session_id":"hero","echo":request.params}),
-                                0.0,
-                            );
+                            let answer = match &reply {
+                                Some(reply) if frame == 1 => reply.clone(),
+                                _ => {
+                                    json!({"ok":true,"pong":true,"session_id":"hero","echo":request.params})
+                                }
+                            };
+                            let mut response = Response::ok(request.id, answer, 0.0);
                             response.build = Some(env!("BA_BUILD_COMMIT").to_string());
                             write_frame(&mut stream, &response).unwrap();
                         }
@@ -2266,6 +2273,239 @@ fn script_run_attaches_every_preview_it_lists() {
     );
     let _ = std::fs::remove_dir_all(dir);
 }
+/// Client frame limit the replies are checked against (OpenCode's, the smallest known).
+const CLIENT_FRAME_LIMIT: usize = 16 << 20;
+
+/// The reply to request `id`: stateless calls run concurrently, so replies come in any order.
+fn reply_to(lines: &[String], id: i64) -> Value {
+    lines
+        .iter()
+        .map(|line| serde_json::from_str::<Value>(line).expect("a JSON reply frame"))
+        .find(|reply| reply["id"] == id)
+        .unwrap_or_else(|| panic!("no reply to {id}"))
+}
+
+/// Every line the real stdio transport writes for `messages`, verbatim.
+fn serve_lines(server: &mut McpServer, messages: &[Value]) -> Vec<String> {
+    let input: String = messages.iter().map(|m| format!("{m}\n")).collect();
+    let output = SharedWriter::default();
+    ba_mcp::stdio::serve(server, Cursor::new(input.into_bytes()), output.clone())
+        .expect("serve over memory never fails");
+    output
+        .text()
+        .lines()
+        .filter(|line| !line.trim().is_empty())
+        .map(str::to_owned)
+        .collect()
+}
+
+/// `count` distinct 1 MiB PNG previews, like a script's comparison composites.
+fn large_previews(dir: &Path, count: usize) -> Vec<String> {
+    (0..count)
+        .map(|i| {
+            let path = dir.join(format!("comparison-{i:02}.png"));
+            let mut bytes = png_bytes();
+            bytes.resize(1 << 20, i as u8);
+            std::fs::write(&path, bytes).unwrap();
+            path.to_string_lossy().into_owned()
+        })
+        .collect()
+}
+
+/// The previews that fit are attached in order; every path stays in the result and one warning
+/// names the rest. The reply stays within the client's frame, so the next call still works.
+fn check_bounded_previews(lines: &[String], paths: &[String]) {
+    assert_eq!(lines.len(), 2, "a reply and the ping's");
+    for line in lines {
+        assert!(
+            line.len() < CLIENT_FRAME_LIMIT,
+            "a {}-byte frame exceeds the client's limit",
+            line.len()
+        );
+    }
+    let reply = reply_to(lines, 1);
+    let result = &reply["result"];
+    assert_eq!(result["isError"], false, "{}", result["structuredContent"]);
+    let structured = &result["structuredContent"];
+    assert_eq!(structured["previews"], json!(paths));
+    let content = result["content"].as_array().unwrap();
+    let text: Value = serde_json::from_str(content[0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(&text, structured, "text and structuredContent agree");
+    let attached = content.len() - 1;
+    assert!(
+        (1..paths.len()).contains(&attached),
+        "{attached} of {} attached",
+        paths.len()
+    );
+    for (i, block) in content[1..].iter().enumerate() {
+        assert_eq!(block["mimeType"], "image/png");
+        let bytes = STANDARD.decode(block["data"].as_str().unwrap()).unwrap();
+        assert_eq!(
+            bytes,
+            std::fs::read(&paths[i]).unwrap(),
+            "attached in order"
+        );
+    }
+    let warnings = structured["warnings"].as_array().unwrap();
+    assert_eq!(warnings.len(), 1, "one omission warning: {warnings:?}");
+    let warning = warnings[0].as_str().unwrap();
+    assert!(
+        warning.starts_with(&format!(
+            "{} of {} preview images not attached",
+            paths.len() - attached,
+            paths.len()
+        )),
+        "{warning}"
+    );
+    for (i, path) in paths.iter().enumerate() {
+        assert_eq!(warning.contains(path.as_str()), i >= attached, "{warning}");
+    }
+    assert!(warning.contains("render_contact_sheet"), "{warning}");
+    let ping = reply_to(lines, 2);
+    assert_eq!(ping["id"], 2);
+    assert_eq!(
+        ping["result"]["resultType"].as_str().unwrap_or("complete"),
+        "complete"
+    );
+    assert!(ping.get("error").is_none(), "{ping}");
+}
+
+/// A result whose JSON alone is over the reply limit becomes a bounded error that says the call
+/// ran; the connection stays open for the next call.
+fn check_oversized_text(lines: &[String]) {
+    assert_eq!(lines.len(), 2, "a reply and the ping's");
+    for line in lines {
+        assert!(line.len() < CLIENT_FRAME_LIMIT, "{}-byte frame", line.len());
+    }
+    let reply = reply_to(lines, 1);
+    assert_eq!(reply["id"], 1);
+    let result = &reply["result"];
+    assert_eq!(result["isError"], true, "{reply}");
+    let error = &result["structuredContent"];
+    assert_eq!(error["code"], "REPLY_TOO_LARGE", "{reply}");
+    assert_eq!(error["retryable"], false);
+    let message = error["message"].as_str().unwrap();
+    assert!(message.contains("The call completed"), "{message}");
+    assert!(!message.contains("rolled back"), "{message}");
+    assert!(
+        result["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .starts_with("REPLY_TOO_LARGE"),
+        "{reply}"
+    );
+    let ping = reply_to(lines, 2);
+    assert_eq!(ping["id"], 2);
+    assert!(ping.get("error").is_none(), "{ping}");
+}
+
+fn legacy_ping() -> Value {
+    json!({"jsonrpc": "2.0", "id": 2, "method": "ping"})
+}
+
+fn legacy_script_call() -> Value {
+    json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "tools/call",
+        "params": {"name": "script_run", "arguments": {"code": "return 1;"}}
+    })
+}
+
+/// Stateless calls routed to a fake fixed-socket daemon that answers with `reply`.
+fn stateless_lines(tag: &str, reply: Value) -> Vec<String> {
+    let root = temp_dir(tag);
+    let fake = FakeDaemon::answering(&root, 1, Some(reply));
+    let options = SessionClientOptions {
+        session_id: "hero".to_string(),
+        runtime_dir: Some(root.clone()),
+        socket_path: Some(fake.socket.clone()),
+        autostart: false,
+        respect_env: false,
+        ..SessionClientOptions::default()
+    };
+    let spec = SpecRegistry::find_command("script.run").expect("script.run");
+    let mut mcp = modern_server(FakeClient::ok(json!({})), vec![spec], options);
+    let lines = serve_lines(
+        &mut mcp,
+        &[
+            modern_call(
+                1,
+                "script_run",
+                json!({"session": "hero", "code": "return 1;"}),
+            ),
+            modern_request("ping", 2, json!({})),
+        ],
+    );
+    fake.finish();
+    let _ = std::fs::remove_dir_all(root);
+    lines
+}
+
+/// L2/9: one script rendered 20 distinct 512² comparisons. Their images are bounded together,
+/// over legacy and stateless MCP alike, instead of a frame the client cannot read.
+#[test]
+fn many_large_previews_stay_within_the_client_frame() {
+    let dir = temp_dir("many-previews");
+    let paths = large_previews(&dir, 20);
+    let result = json!({"summary": {}, "truncated": false, "result": "ranked", "previews": paths});
+
+    let spec = SpecRegistry::find_command("script.run").expect("script.run");
+    let mut legacy = server(FakeClient::ok(result.clone()), vec![spec]);
+    check_bounded_previews(
+        &serve_lines(&mut legacy, &[legacy_script_call(), legacy_ping()]),
+        &paths,
+    );
+    check_bounded_previews(&stateless_lines("many-previews-stateless", result), &paths);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// A result too large to send even without images is replaced by an error naming the cause;
+/// the scene edit it reports is not undone, and the same connection serves the next call.
+#[test]
+fn an_oversized_text_result_becomes_a_bounded_error() {
+    let result = json!({"summary": {}, "truncated": false, "result": "x".repeat(13 << 20)});
+    let spec = SpecRegistry::find_command("script.run").expect("script.run");
+    let mut legacy = server(FakeClient::ok(result.clone()), vec![spec]);
+    check_oversized_text(&serve_lines(
+        &mut legacy,
+        &[legacy_script_call(), legacy_ping()],
+    ));
+    let lines = stateless_lines("oversized-stateless", result);
+    check_oversized_text(&lines);
+    let reply = reply_to(&lines, 1);
+    assert_eq!(reply["result"]["resultType"], "complete");
+}
+
+/// A reply within the limit is written exactly as before the bound existed.
+#[test]
+fn a_small_render_reply_is_unchanged() {
+    let dir = temp_dir("small-reply");
+    let png = dir.join("preview.png");
+    std::fs::write(&png, png_bytes()).unwrap();
+    let daemon = json!({"path": "/tmp/out.png", "preview": {"path": png.to_string_lossy()},
+                        "warnings": ["Blender: a render note"]});
+    let spec = SpecRegistry::find_command("render.frame").expect("render.frame");
+    let mut mcp = server(FakeClient::ok(daemon.clone()), vec![spec]);
+    let call = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                      "params": {"name": "render_frame", "arguments": {}}});
+    let lines = serve_lines(&mut mcp, &[call]);
+    let expected = json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "result": {
+            "content": [
+                {"type": "text", "text": daemon.to_string()},
+                {"type": "image", "data": PNG_B64, "mimeType": "image/png"}
+            ],
+            "structuredContent": daemon,
+            "isError": false
+        }
+    });
+    assert_eq!(lines, vec![expected.to_string()]);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
 /// A client checking calls against tools/list refuses a bmesh op entry without op, as the daemon does.
 #[test]
 fn bmesh_ops_entries_need_op_in_the_input_schema() {
