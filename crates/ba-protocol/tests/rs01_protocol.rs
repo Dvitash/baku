@@ -556,6 +556,7 @@ fn error_codes_and_fix_hints() {
         ErrorCode::DriverUnsafe,
         ErrorCode::BlenderError,
         ErrorCode::JobCancelled,
+        ErrorCode::SessionCapacity,
         ErrorCode::Timeout,
         ErrorCode::InternalError,
     ];
@@ -576,6 +577,8 @@ fn error_codes_and_fix_hints() {
 
     assert!(ErrorCode::Timeout.is_retryable());
     assert!(ErrorCode::InternalError.is_retryable());
+    // A capacity refusal runs nothing, so retrying once a slot frees is safe (#144).
+    assert!(ErrorCode::SessionCapacity.is_retryable());
     assert!(!ErrorCode::ValidationError.is_retryable());
 
     let err = CommandError::new(ErrorCode::NotFound, "no such object")

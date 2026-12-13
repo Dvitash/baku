@@ -1,0 +1,809 @@
+//! A .blend stores paths, not the loaded contents of external files.
+//! A render runs in another process and reads those files itself, so a file
+//! that changed after the session read it would render bytes the author never
+//! saw. Stamp every external input when the session loads it: [`Inputs::rebase`]
+//! for a scene that was just opened, and [`Inputs::loaded`] for a file a program
+//! read. A refresh never blesses a path it has not seen; an input without a
+//! load-time stamp fails closed.
+use crate::eligibility::{self, Rna};
+use ba_protocol::{CommandError, ErrorCode};
+use blender_sys::{BlenderEngine, rna};
+use serde_json::json;
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    ffi::OsString,
+    path::{Path, PathBuf},
+    time::SystemTime,
+};
+
+/// A pattern naming more files than this fails closed instead of turning every
+/// render into thousands of stat calls.
+const MAX_PATTERN_FILES: usize = 8192;
+/// A cache directory with more entries than this fails closed.
+const MAX_DIR_ENTRIES: usize = 8192;
+
+#[derive(Debug, Default)]
+pub struct Inputs {
+    /// Every external path the scene can read, by path: images sharing one
+    /// file cost one stamp. A path without a load-time stamp is unverified.
+    files: BTreeMap<PathBuf, State>,
+    /// The id that names each path, so an error points at the scene.
+    labels: BTreeMap<PathBuf, String>,
+    /// External kinds that exist but name no file we can check (fail closed).
+    unverified: BTreeSet<String>,
+    has_cache: bool,
+    live_cache: Option<String>,
+    /// The .blend relative paths resolve against, when the session has one.
+    blend: Option<PathBuf>,
+    inspection_error: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Stamp {
+    len: u64,
+    mtime: SystemTime,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum State {
+    /// The size and modification time read when the session loaded the file.
+    Loaded(Stamp),
+    /// The file did not exist at load; a render reads the same nothing.
+    Absent,
+    /// First seen by a refresh: no way to know what the session read.
+    Unverified,
+    /// A cache or bake directory, by the files it held at load.
+    Dir(Vec<(OsString, Stamp)>),
+}
+
+fn invalid(reason: impl Into<String>) -> CommandError {
+    CommandError::new(ErrorCode::InvalidState, reason)
+        .with_hint("Reload the changed input or reopen the scene before rendering.")
+}
+
+/// What the path holds now. Only a regular file (or a directory for a cache)
+/// is a stamp; anything unreadable is never blessed.
+fn load(path: &Path) -> State {
+    match std::fs::metadata(path) {
+        Ok(meta) if meta.is_dir() => dir_stamp(path),
+        Ok(meta) if meta.is_file() => match meta.modified() {
+            Ok(mtime) => State::Loaded(Stamp {
+                len: meta.len(),
+                mtime,
+            }),
+            Err(_) => State::Unverified,
+        },
+        Ok(_) => State::Unverified,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => State::Absent,
+        Err(_) => State::Unverified,
+    }
+}
+
+/// A geometry-nodes bake may split metadata and blobs into subfolders.
+/// Fail closed on links, unreadable entries, or an unbounded walk.
+fn dir_stamp(path: &Path) -> State {
+    fn walk(
+        base: &Path,
+        path: &Path,
+        out: &mut Vec<(OsString, Stamp)>,
+        depth: usize,
+    ) -> Option<()> {
+        if depth > 16 {
+            return None;
+        }
+        for entry in std::fs::read_dir(path).ok()? {
+            let entry = entry.ok()?;
+            if out.len() >= MAX_DIR_ENTRIES || entry.file_type().ok()?.is_symlink() {
+                return None;
+            }
+            let meta = entry.metadata().ok()?;
+            let file = entry.path();
+            let name = file.strip_prefix(base).ok()?.as_os_str().to_owned();
+            out.push((
+                name,
+                Stamp {
+                    len: meta.len(),
+                    mtime: meta.modified().ok()?,
+                },
+            ));
+            if meta.is_dir() {
+                walk(base, &file, out, depth + 1)?
+            }
+        }
+        Some(())
+    }
+    let mut stamps = Vec::new();
+    if walk(path, path, &mut stamps, 0).is_none() {
+        return State::Unverified;
+    }
+    stamps.sort_by(|a, b| a.0.cmp(&b.0));
+    State::Dir(stamps)
+}
+
+impl Inputs {
+    /// Only the load boundary can introduce a verified path. A later
+    /// scan sees file names, but cannot know which bytes Blender read.
+    pub fn rebase(&mut self, eng: &BlenderEngine) -> Result<(), CommandError> {
+        self.files.clear();
+        self.imported(eng)
+    }
+    pub fn imported(&mut self, eng: &BlenderEngine) -> Result<(), CommandError> {
+        self.rescan(eng, true)
+    }
+    pub fn refresh(&mut self, eng: &BlenderEngine) -> Result<(), CommandError> {
+        self.rescan(eng, false)
+    }
+    fn rescan(&mut self, eng: &BlenderEngine, import: bool) -> Result<(), CommandError> {
+        let blend = PathBuf::from(eng.file_path());
+        self.inspection_error = Some("Could not resolve external render inputs".into());
+        let found = crate::mirror::with_scope(|| scan(&blend).map_err(invalid))
+            .inspect_err(|e| self.inspection_error = Some(e.message.clone()))?;
+        self.adopt(blend, found, import);
+        self.inspection_error = None;
+        Ok(())
+    }
+    pub fn inspection_error(&self) -> Option<&str> {
+        self.inspection_error
+            .as_deref()
+            .or(self.live_cache.as_deref())
+    }
+
+    pub(crate) fn has_cache(&self) -> bool {
+        self.has_cache
+    }
+    pub(crate) fn verify_render(&self) -> Result<(), CommandError> {
+        if let Some(label) = &self.live_cache {
+            return Err(CommandError::new(ErrorCode::InvalidState,format!("Cannot copy {label}: unbaked or unverified simulation state"))
+                .with_hint("Bake the simulation to a portable cache or render locally with Cycles CPU. Live simulation buffers cannot be copied to a GPU worker.")
+                .with_details(json!({"simulation":label})));
+        }
+        self.verify()
+    }
+
+    fn adopt(&mut self, blend: PathBuf, found: Found, import: bool) {
+        self.blend = (!blend.as_os_str().is_empty()).then_some(blend);
+        let mut files = BTreeMap::new();
+        let mut labels = BTreeMap::new();
+        for (label, path) in found.files.into_iter().chain(found.dirs) {
+            let state = self.files.remove(&path).unwrap_or_else(|| {
+                if import {
+                    load(&path)
+                } else {
+                    State::Unverified
+                }
+            });
+            labels.entry(path.clone()).or_insert(label);
+            files.entry(path).or_insert(state);
+        }
+        self.files = files;
+        self.labels = labels;
+        self.unverified = found.unverified;
+        self.has_cache = found.has_cache;
+        self.live_cache = found.live_cache;
+    }
+
+    /// A program read this file (or this cache directory). Stamp it now so a
+    /// later `fs.write` is not blessed by a refresh. Paths are absolute or
+    /// start with `//` against the session's .blend; call it when the read
+    /// happens, before the program can write the file.
+    pub fn loaded(&mut self, path: &Path) {
+        let path = self.resolve_loaded(path);
+        self.files.insert(path.clone(), load(&path));
+    }
+
+    fn resolve_loaded(&self, path: &Path) -> PathBuf {
+        let text = path.to_string_lossy();
+        let Some(rest) = text.strip_prefix("//") else {
+            return normalize(path.to_owned());
+        };
+        normalize(
+            self.blend
+                .as_ref()
+                .and_then(|blend| blend.parent())
+                .unwrap_or(Path::new(""))
+                .join(rest),
+        )
+    }
+
+    /// `Image.reload` re-reads the image now, so its files are loaded again.
+    /// Other RNA functions and bulk writes leave the stamps alone.
+    pub(crate) fn reloaded(&mut self, h: f64, func: u32) {
+        let Some(ty) = crate::mirror::descriptor(h) else {
+            return;
+        };
+        let function = ty["funcs"]
+            .get(func as usize)
+            .and_then(|f| f.get(0))
+            .and_then(|v| v.as_str());
+        if ty["name"] != "Image" || function != Some("reload") {
+            return;
+        }
+        let blend = self.blend.clone().unwrap_or_default();
+        let inspected = crate::mirror::with_scope(|| {
+            let image = Rna::default().text(h, "name_full").map_err(invalid)?;
+            Ok((image, scan(&blend).map_err(invalid)?))
+        });
+        let (image, found) = match inspected {
+            Ok(v) => v,
+            Err(e) => {
+                self.inspection_error = Some(e.message);
+                return;
+            }
+        };
+        let label = format!("image {image}");
+        let adopted: Vec<PathBuf> = found
+            .files
+            .iter()
+            .filter(|(name, _)| *name == label)
+            .map(|(_, path)| path.clone())
+            .collect();
+        self.adopt(blend, found, false);
+        for path in adopted {
+            self.files.insert(path.clone(), load(&path));
+        }
+    }
+
+    pub fn verify(&self) -> Result<(), CommandError> {
+        if let Some(e) = &self.inspection_error {
+            return Err(invalid(e));
+        }
+        if let Some(label) = self.unverified.first() {
+            return Err(invalid(format!("{label}: cannot verify an external input")));
+        }
+        for (path, state) in &self.files {
+            let reason = match state {
+                State::Loaded(before) => match std::fs::metadata(path) {
+                    Ok(meta) if meta.is_file() => {
+                        let now = meta.modified().ok().map(|mtime| Stamp {
+                            len: meta.len(),
+                            mtime,
+                        });
+                        match now {
+                            Some(now) if now == *before => continue,
+                            Some(now) if now.len != before.len => "changed size",
+                            Some(_) => "changed modification time",
+                            None => "missing or unreadable",
+                        }
+                    }
+                    _ => "missing or unreadable",
+                },
+                State::Absent => match std::fs::metadata(path) {
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                    _ => "appeared after the session read its inputs",
+                },
+                State::Unverified => "unverified file or path change",
+                State::Dir(before) => match dir_stamp(path) {
+                    State::Dir(now) if now == *before => continue,
+                    State::Absent => "cache was removed",
+                    State::Dir(_) => "cache changed",
+                    _ => "cache is unreadable",
+                },
+            };
+            let label = self
+                .labels
+                .get(path)
+                .map(String::as_str)
+                .unwrap_or_default();
+            let name = if label.is_empty() {
+                path.display().to_string()
+            } else {
+                format!("{label}: {}", path.display())
+            };
+            return Err(invalid(format!("{name}: {reason}"))
+                .with_details(json!({"inputs":[{"path":path,"reason":reason,"id":label}]})));
+        }
+        Ok(())
+    }
+
+    pub fn paths(&self) -> impl Iterator<Item = &Path> {
+        self.files.keys().map(PathBuf::as_path)
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.files.is_empty() && self.unverified.is_empty()
+    }
+}
+
+// --------------------------------------------------------------------------- //
+// The dependency walk
+// --------------------------------------------------------------------------- //
+
+#[derive(Default)]
+struct Found {
+    files: Vec<(String, PathBuf)>,
+    dirs: Vec<(String, PathBuf)>,
+    unverified: BTreeSet<String>,
+    has_cache: bool,
+    live_cache: Option<String>,
+}
+
+impl Found {
+    fn file(&mut self, label: &str, path: PathBuf) {
+        self.files.push((label.to_owned(), path));
+    }
+    fn dir(&mut self, label: &str, path: PathBuf) {
+        self.dirs.push((label.to_owned(), path));
+    }
+    fn unknown(&mut self, label: impl Into<String>) {
+        self.unverified.insert(label.into());
+    }
+}
+
+/// Collect dependencies in the same RNA scope as the author. A property
+/// absent by design is not an RNA read failure: only explicitly optional
+/// properties use the optional accessors. Never adopt a partial scan.
+fn scan(blend: &Path) -> Result<Found, String> {
+    let data = rna::root(0).map_err(|e| e.message)?;
+    let mut r = Rna::default();
+    let mut found = Found::default();
+    for library in r.items(data, "libraries")? {
+        if r.pointer(library, "packed_file")?.is_none() {
+            let label = format!("library {}", r.text(library, "name")?);
+            found.file(&label, library_file(&mut r, library, blend, 0)?);
+        }
+    }
+    for image in r.items(data, "images")? {
+        let label = format!("image {}", r.text(image, "name_full")?);
+        let source = r.text(image, "source")?;
+        if matches!(source.as_str(), "GENERATED" | "VIEWER") {
+            continue;
+        }
+        let Some(base) = origin(&mut r, image, blend)? else {
+            continue;
+        };
+        let raw = r.text(image, "filepath")?;
+        if raw.is_empty() {
+            continue;
+        }
+        let packed = r.items(image, "packed_files")?;
+        if packed.is_empty() && r.pointer(image, "packed_file")?.is_some() {
+            continue;
+        }
+        match source.as_str() {
+            "TILED" => {
+                let packed = packed
+                    .into_iter()
+                    .map(|f| r.int(f, "tile_number"))
+                    .collect::<Result<BTreeSet<_>, _>>()?;
+                let tiles = r.items(image, "tiles")?;
+                if !raw.contains("<UDIM>") && !raw.contains("<UVTILE>") && tiles.len() > 1 {
+                    found.unknown(label);
+                    continue;
+                }
+                for tile in tiles {
+                    let number = r.int(tile, "number")?;
+                    if packed.contains(&number) {
+                        continue;
+                    }
+                    let uv = number - 1001;
+                    let name = raw
+                        .replace("<UDIM>", &number.to_string())
+                        .replace("<UVTILE>", &format!("u{}_v{}", uv % 10 + 1, uv / 10 + 1));
+                    found.path(&label, &name, &base, false)?;
+                }
+            }
+            "FILE" if !packed.is_empty() => {}
+            "FILE" | "SEQUENCE" | "MOVIE" => {
+                let packed = packed
+                    .into_iter()
+                    .map(|f| file(&r.text(f, "filepath")?, &base))
+                    .collect::<Result<BTreeSet<_>, _>>()?;
+                let frames = if source == "SEQUENCE" {
+                    r.int(image, "frame_duration")?
+                } else {
+                    0
+                };
+                found.series(&label, &raw, &base, frames, &packed);
+            }
+            _ => found.unknown(format!("{label}: source {source}")),
+        }
+    }
+    for (collection, kind) in [
+        ("volumes", "volume"),
+        ("cache_files", "cache"),
+        ("fonts", "font"),
+        ("movieclips", "movie clip"),
+        ("sounds", "sound"),
+    ] {
+        for id in r.items(data, collection)? {
+            let Some(base) = origin(&mut r, id, blend)? else {
+                continue;
+            };
+            if r.optional_pointer(id, "packed_file")?.is_some() {
+                continue;
+            }
+            let raw = r.text(id, "filepath")?;
+            if raw.is_empty() || raw == "<builtin>" {
+                continue;
+            }
+            let label = format!("{kind} {}", r.text(id, "name")?);
+            let sequence = r.optional_flag(id, "is_sequence")? == Some(true)
+                || r.optional_text(id, "source")?.as_deref() == Some("SEQUENCE");
+            // Some cache-file types only have a sequence flag. In that
+            // case expand also enumerates matching files on disk.
+            let frames = if sequence {
+                r.optional_int(id, "frame_duration")?.unwrap_or(1)
+            } else {
+                0
+            };
+            found.series(&label, &raw, &base, frames, &BTreeSet::new());
+        }
+    }
+    for object in r.items(data, "objects")? {
+        for modifier in r.items(object, "modifiers")? {
+            let kind = r.text(modifier, "type")?;
+            if kind != "NODES" && !eligibility::is_simulation_modifier(&kind) {
+                continue;
+            }
+            let label = format!("object '{}' {kind}", r.text(object, "name")?);
+            // A packed library does not make a live simulation portable.
+            let base = origin(&mut r, object, blend)?.unwrap_or_else(|| blend.to_owned());
+            match kind.as_str() {
+                "MESH_CACHE" => {
+                    let raw = r.text(modifier, "filepath")?;
+                    if !raw.is_empty() {
+                        found.series(&label, &raw, &base, 0, &BTreeSet::new())
+                    }
+                }
+                "MESH_SEQUENCE_CACHE" => {} // bpy.data.cache_files above
+                "NODES" => found.bakes(&mut r, modifier, &label, &base)?,
+                "CLOTH" | "SOFT_BODY" => found.point_cache(&mut r, modifier, &label, &base)?,
+                "PARTICLE_SYSTEM" => {
+                    if let Some(ps) = r.pointer(modifier, "particle_system")? {
+                        found.point_cache(&mut r, ps, &label, &base)?;
+                    } else {
+                        found.live(&label)
+                    }
+                }
+                "DYNAMIC_PAINT" => {
+                    if let Some(canvas) = r.pointer(modifier, "canvas_settings")? {
+                        for surface in r.items(canvas, "canvas_surfaces")? {
+                            found.point_cache(&mut r, surface, &label, &base)?;
+                        }
+                    }
+                }
+                // Other simulation modifiers have no portable point-cache
+                // receipt. As for parking, refuse rather than guess.
+                _ => found.live(&label),
+            }
+        }
+        for ps in r.items(object, "particle_systems")? {
+            let label = format!("object '{}' particles", r.text(object, "name")?);
+            found.point_cache(&mut r, ps, &label, blend)?;
+        }
+    }
+    for scene in r.items(data, "scenes")? {
+        let name = r.text(scene, "name")?;
+        let base = origin(&mut r, scene, blend)?.unwrap_or_else(|| blend.to_owned());
+        if let Some(world) = r.pointer(scene, "rigidbody_world")? {
+            found.point_cache(&mut r, world, &format!("scene '{name}' rigid body"), &base)?;
+        }
+        if let Some(editor) = r.pointer(scene, "sequence_editor")? {
+            found.strips(&mut r, editor, &format!("scene {name} strip"), &base, 0)?;
+        }
+    }
+    for (kind, collection) in [
+        ("material", "materials"),
+        ("world", "worlds"),
+        ("light", "lights"),
+        ("node group", "node_groups"),
+    ] {
+        for id in r.items(data, collection)? {
+            if r.int(id, "users")? == 0 {
+                continue;
+            }
+            let tree = if collection == "node_groups" {
+                id
+            } else {
+                if !r.flag(id, "use_nodes")? {
+                    continue;
+                }
+                let Some(tree) = r.pointer(id, "node_tree")? else {
+                    continue;
+                };
+                tree
+            };
+            let label = format!("{kind} {}", r.text(id, "name")?);
+            let base = origin(&mut r, id, blend)?;
+            for node in r.items(tree, "nodes")? {
+                let node_kind = r.text(node, "bl_idname")?;
+                // A simulation zone can exist before the modifier lists
+                // a bake. RNA exposes the target, not proof it is baked.
+                if eligibility::is_simulation_node(&node_kind) {
+                    found.live(&format!("{label} {node_kind}"));
+                }
+                if matches!(node_kind.as_str(), "ShaderNodeTexIES" | "ShaderNodeScript")
+                    && r.text(node, "mode")? == "EXTERNAL"
+                    && let Some(base) = base.as_deref()
+                {
+                    let raw = r.text(node, "filepath")?;
+                    found.path(&format!("{label} {node_kind}"), &raw, base, false)?;
+                }
+            }
+        }
+    }
+    Ok(found)
+}
+
+impl Found {
+    fn path(&mut self, label: &str, raw: &str, base: &Path, dir: bool) -> Result<(), String> {
+        let path = file(raw, base)?;
+        if dir {
+            self.dir(label, path)
+        } else {
+            self.file(label, path)
+        }
+        Ok(())
+    }
+    fn series(
+        &mut self,
+        label: &str,
+        raw: &str,
+        base: &Path,
+        frames: i64,
+        packed: &BTreeSet<PathBuf>,
+    ) {
+        if let Some(paths) = expand(raw, base, frames) {
+            for path in paths {
+                if !packed.contains(&path) {
+                    self.file(label, path)
+                }
+            }
+        } else {
+            self.unknown(label)
+        }
+    }
+    fn live(&mut self, label: &str) {
+        self.has_cache = true;
+        self.live_cache.get_or_insert_with(|| label.to_owned());
+    }
+    fn point_cache(
+        &mut self,
+        r: &mut Rna,
+        owner: f64,
+        label: &str,
+        base: &Path,
+    ) -> Result<(), String> {
+        self.has_cache = true;
+        let Some(cache) = r.pointer(owner, "point_cache")? else {
+            self.live(label);
+            return Ok(());
+        };
+        if !r.cache_is_portable(cache)? {
+            self.live(label)
+        }
+        if !r.flag(cache, "use_disk_cache")? {
+            return Ok(());
+        }
+        let raw = r.text(cache, "filepath")?;
+        if raw.is_empty() {
+            if let (Some(dir), Some(stem)) = (base.parent(), base.file_stem()) {
+                self.dir(
+                    label,
+                    dir.join(format!("blendcache_{}", stem.to_string_lossy())),
+                );
+            } else {
+                self.unknown(format!("{label} (disk cache with no path)"))
+            }
+        } else {
+            self.path(label, &raw, base, true)?
+        }
+        Ok(())
+    }
+    fn bakes(
+        &mut self,
+        r: &mut Rna,
+        modifier: f64,
+        label: &str,
+        base: &Path,
+    ) -> Result<(), String> {
+        for bake in r.items(modifier, "bakes")? {
+            let target = match r.text(bake, "bake_target")?.as_str() {
+                "DISK" => true,
+                "PACKED" => false,
+                "INHERIT" => r.text(modifier, "bake_target")? == "DISK",
+                other => return Err(format!("unrecognized {label} bake target: {other}")),
+            };
+            if !target {
+                continue;
+            }
+            let dir = if r.flag(bake, "use_custom_path")? {
+                r.text(bake, "directory")?
+            } else {
+                r.text(modifier, "bake_directory")?
+            };
+            self.path(label, &dir, base, true)?;
+        }
+        Ok(())
+    }
+    fn strips(
+        &mut self,
+        r: &mut Rna,
+        holder: f64,
+        label: &str,
+        base: &Path,
+        depth: usize,
+    ) -> Result<(), String> {
+        if depth > 16 {
+            return Err(format!("too many nested {label}s"));
+        }
+        for strip in r.items(holder, "strips")? {
+            match r.text(strip, "type")?.as_str() {
+                "MOVIE" => self.path(label, &r.text(strip, "filepath")?, base, false)?,
+                "IMAGE" => {
+                    let dir = r.text(strip, "directory")?;
+                    for item in r.items(strip, "elements")? {
+                        let name = r.text(item, "filename")?;
+                        let path = Path::new(&dir).join(name);
+                        self.path(label, &path.to_string_lossy(), base, false)?;
+                    }
+                }
+                "META" => self.strips(r, strip, label, base, depth + 1)?,
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+}
+
+fn file(raw: &str, base: &Path) -> Result<PathBuf, String> {
+    resolve(raw, base).ok_or_else(|| format!("unresolved input path in '{}'", base.display()))
+}
+
+fn origin(r: &mut Rna, id: f64, blend: &Path) -> Result<Option<PathBuf>, String> {
+    let Some(lib) = r.pointer(id, "library")? else {
+        return Ok(Some(blend.to_owned()));
+    };
+    if r.pointer(lib, "packed_file")?.is_some() {
+        return Ok(None);
+    }
+    library_file(r, lib, blend, 0).map(Some)
+}
+
+fn library_file(r: &mut Rna, library: f64, blend: &Path, depth: usize) -> Result<PathBuf, String> {
+    if depth > 64 {
+        return Err("library chain too deep".into());
+    }
+    let base = match r.pointer(library, "parent")? {
+        Some(parent) => library_file(r, parent, blend, depth + 1)?,
+        None => blend.to_owned(),
+    };
+    file(&r.text(library, "filepath")?, &base)
+}
+
+/// The files a name can read: the numbered frames it names plus the existing
+/// files that match its `#` pattern, so a sequence starting at frame 100 is
+/// still stamped. `frames` is the sequence length, 0 for a single file.
+fn expand(raw: &str, base: &Path, frames: i64) -> Option<Vec<PathBuf>> {
+    let path = resolve(raw, base)?;
+    let text = path.to_string_lossy();
+    if frames > MAX_PATTERN_FILES as i64 {
+        return None;
+    }
+    let (hash, digits, first) = if let Some(hash) = text.find('#') {
+        (
+            hash,
+            text[hash..].chars().take_while(|c| *c == '#').count(),
+            1,
+        )
+    } else if frames > 0 {
+        // Most Blender sequences name an actual numbered frame, not a
+        // template (smoke.0100.vdb or diffuse_0001.png).
+        let stem = path.file_stem()?.to_str()?;
+        let digits = stem.bytes().rev().take_while(u8::is_ascii_digit).count();
+        if digits == 0 {
+            return None;
+        }
+        let offset = stem.len() - digits;
+        (
+            text.rfind(stem)? + offset,
+            digits,
+            stem[offset..].parse::<i64>().ok()?,
+        )
+    } else {
+        return Some(vec![path]);
+    };
+    if digits > 18 {
+        return None;
+    }
+    let prefix = &text[..hash];
+    let suffix = &text[hash + digits..];
+    let directory = path.parent().unwrap_or(Path::new("."));
+    let stem = prefix.rsplit(std::path::is_separator).next()?;
+    let mut paths = BTreeSet::new();
+    if let Ok(entries) = std::fs::read_dir(directory) {
+        for entry in entries {
+            let entry = entry.ok()?;
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if !name.starts_with(stem) || !name.ends_with(suffix) {
+                continue;
+            }
+            if name.len() < stem.len() + suffix.len() {
+                continue;
+            }
+            let middle = &name[stem.len()..name.len() - suffix.len()];
+            if !middle.is_empty() && middle.bytes().all(|b| b.is_ascii_digit()) {
+                paths.insert(directory.join(&name));
+                if paths.len() > MAX_PATTERN_FILES {
+                    return None;
+                }
+            }
+        }
+    }
+    for frame in first..first.checked_add(frames.max(0))? {
+        paths.insert(PathBuf::from(format!(
+            "{prefix}{frame:0width$}{suffix}",
+            width = digits
+        )));
+    }
+    (paths.len() <= MAX_PATTERN_FILES).then(|| paths.into_iter().collect())
+}
+
+// --------------------------------------------------------------------------- //
+fn resolve(raw: &str, base: &Path) -> Option<PathBuf> {
+    if raw.is_empty() {
+        return None;
+    }
+    let path = match raw.strip_prefix("//") {
+        Some(rest) => base.parent().unwrap_or(Path::new("")).join(rest),
+        None => PathBuf::from(raw),
+    };
+    Some(normalize(path))
+}
+
+/// Lexically remove `.` and `..` so one file has one path across scans (a save
+/// may rewrite a path as relative through its parent).
+fn normalize(path: PathBuf) -> PathBuf {
+    use std::path::Component;
+    let mut out = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir => match out.components().next_back() {
+                Some(Component::Normal(name)) if name != ".." => {
+                    out.pop();
+                }
+                _ => {
+                    if !out.has_root() {
+                        out.push("..");
+                    }
+                }
+            },
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn missing_or_unreadable_cache_fields_are_not_empty_collections() {
+        blender_sys::shared_engine(|_| {
+            crate::mirror::with_scope(|| {
+                let mut r = Rna::default();
+                let data = rna::root(0).unwrap();
+                // Supply a real RNA owner without those required fields:
+                // an adapter/schema mismatch must abort the scan.
+                let mut found = Found::default();
+                assert!(
+                    found
+                        .point_cache(&mut r, data, "cache", Path::new(""))
+                        .is_err()
+                );
+                assert!(found.bakes(&mut r, data, "GN", Path::new("")).is_err());
+                assert!(
+                    found
+                        .strips(&mut r, data, "sequence", Path::new(""), 0)
+                        .is_err()
+                );
+                assert!(r.items(data, "filepath").is_err());
+                assert!(r.flag(data, "filepath").is_err());
+                Ok(())
+            })
+            .unwrap();
+        });
+    }
+}

@@ -219,7 +219,31 @@ pub fn handle_bmesh_ops(
         .ok_or_else(|| validation("mesh.bmesh_ops requires 'object'"))?;
     require_mesh(ctx.engine, name)?;
     let ops = validate_ops(params)?;
+    // For position-only operations transfer Blender's resulting vertices,
+    // not the operation or the caller's selection. Topology edits fence.
+    let id = if ctx.state.mirror.active()
+        && ops.iter().all(|op| {
+            matches!(
+                op["op"].as_str(),
+                Some("scale_verts" | "translate_verts" | "smooth" | "gaussian_deform")
+            )
+        }) {
+        crate::mirror::with_scope(|| Ok(ctx.state.mirror.deform(name)))?
+    } else {
+        None
+    };
+    if id.is_none() {
+        ctx.state.mirror.invalidate()
+    }
     let mut out = apply_bmesh_ops(ctx.engine, name, &ops)?;
+    if let Some(id) = id {
+        crate::mirror::with_scope(|| {
+            ctx.state
+                .mirror
+                .finish(ctx.engine, &std::collections::BTreeSet::from([id]));
+            Ok(())
+        })?;
+    }
     if let Some(obj) = out.as_object_mut()
         && let Some(bbox) = obj.get("bbox").cloned()
     {

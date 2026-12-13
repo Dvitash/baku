@@ -119,6 +119,20 @@ impl Permit {
             .is_some_and(|state| state.epoch == self.epoch)
     }
 
+    /// Idle lanes need to advertise promptly to blocked producers even
+    /// if the current author is submitting previews back to back.
+    pub fn contended(&self) -> bool {
+        std::fs::read_dir(signal_dir(&self.dir)).is_ok_and(|mut entries| {
+            entries.any(|e| {
+                e.is_ok_and(|e| {
+                    e.file_name()
+                        .to_str()
+                        .is_some_and(|n| n.starts_with(WAKE_PREFIX) && n.ends_with(WAKE_SUFFIX))
+                })
+            })
+        })
+    }
+
     /// Whether another daemon has asked this holder to park. Poll this between commands and on
     /// an idle timer; only a request naming this permit's epoch counts.
     pub fn requested(&self) -> bool {

@@ -19,6 +19,7 @@ fn listed_in_all(code: ErrorCode) -> bool {
         | ErrorCode::BlenderError
         | ErrorCode::JobCancelled
         | ErrorCode::SessionStopping
+        | ErrorCode::SessionCapacity
         | ErrorCode::Timeout
         | ErrorCode::ScriptError
         | ErrorCode::InternalError => ErrorCode::ALL.contains(&code),
@@ -47,7 +48,6 @@ fn error_catalog_lists_every_error_code() {
         CODE_DAEMON_ERROR,
         CODE_PROTOCOL_ERROR,
         "SERVER_BUSY",
-        "SESSION_CAPACITY",
         "SESSION_RESTORE_FAILED",
         "OUTCOME_UNKNOWN",
     ]);
@@ -68,4 +68,13 @@ fn error_catalog_lists_every_error_code() {
             "{code}: retryable"
         );
     }
+
+    // A capacity refusal runs nothing and the same call may succeed once a slot frees
+    // (#144): the catalog says so, and the code now travels on the wire, not only as an
+    // MCP-side string.
+    let capacity = entries
+        .iter()
+        .find(|entry| entry["code"] == "SESSION_CAPACITY")
+        .expect("SESSION_CAPACITY is catalogued");
+    assert_eq!(capacity["retryable"], true);
 }

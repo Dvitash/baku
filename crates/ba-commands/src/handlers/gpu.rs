@@ -12,9 +12,8 @@
 //! config.gpu_slots = 0, when the command already holds its slot, or after [`skip_slot`] (a
 //! render.* call with `device`: CPU renders on the CPU and needs no admission).
 //!
-//! A session's worker pool counts as one GPU job: the session holds its slot while its workers
-//! render, and a script's bpy.ops render takes one too.
-//! no slot of their own. How many workers start is limited by the pool's VRAM guard.
+//! The GPU process owns both its lifetime residency permit and its much
+//! shorter render admission. A CPU author never reserves either for it.
 //!
 //! Waiting is a machine-wide fair queue (`gpu_slot::acquire`): first come first served within a
 //! priority (config.gpu_priority by session), with no deadline. A wait ends when the render is
@@ -96,16 +95,36 @@ pub fn remember_init_error(message: impl Into<String>) {
     let _ = INIT_ERROR.set(message.into());
 }
 
-/// The session's GPU state: enabled (the daemon initialised the GPU, --gpu / config.gpu),
-/// backend (NONE when GPU-free, "lazy" only while Blender's GPU module has not been read yet,
-/// "failed" when init_gpu could not initialise it, then as Blender reports it with vendor and
-/// renderer) and cycles_device, the Cycles compute device type this session renders with (CPU
-/// when it has none, which costs only CPU time and takes no GPU slot). reason says why (always
-/// when there is no usable GPU or no compute device), vram_mib the VRAM this process holds (NVML),
-/// once the GPU module has been read, released the last time it gave its render data back under
-/// VRAM pressure (at_ms, freed_mib, elapsed_ms, missing_mib). `compact` keeps enabled, backend,
-/// renderer, cycles_device and a GPU-free reason.
+/// Author-side capability and the last measured state of the separate
+/// renderer. Even status calls must not initialize NVML on an editor.
+static RENDERER: Mutex<Option<Value>> = Mutex::new(None);
+
+pub fn renderer_state(mut state: Value, pid: Option<u32>) {
+    state["worker_pid"] = json!(pid);
+    state["authoring_enabled"] = json!(false);
+    if !state["reason"].is_string() {
+        state["reason"] = json!(REASON.get());
+    }
+    *RENDERER.lock().unwrap() = Some(state);
+}
+
 pub fn state(enabled: bool, compact: bool) -> Value {
+    if let Some(mut state) = RENDERER.lock().unwrap_or_else(|e| e.into_inner()).clone() {
+        if compact && let Some(map) = state.as_object_mut() {
+            map.retain(|k, _| {
+                matches!(
+                    k.as_str(),
+                    "enabled"
+                        | "backend"
+                        | "renderer"
+                        | "cycles_device"
+                        | "cycles_kernels"
+                        | "worker_pid"
+                ) || (k == "reason" && !enabled)
+            });
+        }
+        return state;
+    }
     let cycles_device = super::render::last_cycles_device().unwrap_or_else(|| "CPU".into());
     let mut reason = REASON.get().cloned();
     if enabled && let Some(why) = super::render::cycles_device_reason() {
@@ -334,6 +353,14 @@ pub fn holds_render_data() -> bool {
     HOLDS_RENDER_DATA.load(Ordering::SeqCst)
 }
 
+pub fn last_release() -> Value {
+    RELEASED
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
+        .unwrap_or(Value::Null)
+}
+
 /// The most VRAM (MiB) a request waiting for VRAM in this daemon's GPU queue still misses, by
 /// the admission test itself (`gpu_slot::vram_pressure`); None when nobody waits for VRAM, the
 /// daemon takes no GPU slots, or the card cannot be read.
@@ -399,6 +426,38 @@ impl AdmissionWait {
 thread_local! {
     /// The meter of the run on this thread, if any ([`with_admission_wait`]).
     static METER: RefCell<Option<std::sync::Arc<AdmissionWait>>> = const { RefCell::new(None) };
+}
+
+/// Propagate a render lane's admission wait to the author's live
+/// status and script budget. Drop clears it on cancellation or IPC loss.
+#[derive(Default)]
+pub struct RendererWait(Option<std::time::Instant>);
+impl RendererWait {
+    pub fn update(&mut self, row: Option<Value>) {
+        if let Some(row) = row {
+            let start = *self.0.get_or_insert_with(|| {
+                METER.with_borrow(|meter| {
+                    if let Some(m) = meter {
+                        m.begin()
+                    }
+                });
+                std::time::Instant::now()
+            });
+            set_waiting(start, Some(row));
+        } else if let Some(start) = self.0.take() {
+            METER.with_borrow(|meter| {
+                if let Some(m) = meter {
+                    m.end()
+                }
+            });
+            set_waiting(start, None);
+        }
+    }
+}
+impl Drop for RendererWait {
+    fn drop(&mut self) {
+        self.update(None)
+    }
 }
 
 /// Run `f` with `meter` counting this thread's GPU admission waits.

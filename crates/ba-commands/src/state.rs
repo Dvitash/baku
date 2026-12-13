@@ -28,6 +28,8 @@ pub struct SnapshotMeta {
 }
 
 pub struct SessionState {
+    pub inputs: crate::render_inputs::Inputs,
+    pub mirror: crate::mirror::Mirror,
     pub session_id: String,
     pub started_at: Instant,
     pub scratch_dir: PathBuf,
@@ -78,6 +80,8 @@ impl SessionState {
             scratch_dir,
             scratch_owner,
             command_count: 0,
+            inputs: Default::default(),
+            mirror: Default::default(),
             dirty: false,
             shutdown_requested: false,
             snapshots: BTreeMap::new(),

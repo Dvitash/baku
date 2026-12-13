@@ -27,6 +27,15 @@ const WIRES: &[(u32, &str)] = &[
          error: code details fix_hint message\n\
          progress: frame frames_done job_id progress stage total_frames",
     ),
+    (
+        5,
+        "codes: AUTH_ERROR PARSE_ERROR UNKNOWN_COMMAND VALIDATION_ERROR NOT_FOUND INVALID_STATE DRIVER_UNSAFE BLENDER_ERROR JOB_CANCELLED SESSION_STOPPING SESSION_CAPACITY TIMEOUT SCRIPT_ERROR INTERNAL_ERROR\n\
+         keepalive: {\"keepalive\":true}\n\
+         request: cmd id params protocol token\n\
+         response: build error id ms ok result\n\
+         error: code details fix_hint message\n\
+         progress: frame frames_done job_id progress stage total_frames",
+    ),
 ];
 
 fn keys(value: Value) -> String {

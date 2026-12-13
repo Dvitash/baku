@@ -44,7 +44,7 @@ fn config_properties() -> Value {
         "gpu": {
             "enum": ["auto", true, false],
             "default": "auto",
-            "description": "Whether new daemons use Blender's GPU backend (Vulkan, Metal or OpenGL, whichever this Blender build uses on this platform). auto: enabled when the machine has a usable GPU device. false: GPU-free mode, Cycles on the CPU. Renders still queue for GPU slots. Env BAKU_GPU (auto, 1 or 0) wins; session.info gpu.reason reports which applied."
+            "description": "Permit isolated GPU rendering in new sessions. auto detects a usable device. false: Cycles CPU only. BAKU_GPU wins. See session.info gpu.reason."
         },
         "default_engine": {
             "type": "string",
@@ -54,7 +54,7 @@ fn config_properties() -> Value {
         "cycles_device": {
             "type": "string",
             "enum": CYCLES_DEVICES,
-            "default": "AUTO", "description": "Cycles compute device type, resolved at session start and reported as session.info gpu.cycles_device. AUTO picks the first backend with a usable device in the order OPTIX, CUDA, HIP, ONEAPI, METAL, then CPU. OPTIX/CUDA need NVIDIA, HIP AMD, ONEAPI Intel, METAL Apple silicon. Which device a render uses is scene.cycles.device."
+            "default": "AUTO", "description": "Cycles compute device type, resolved at renderer startup and reported as session.info gpu.cycles_device. AUTO picks the first backend with a usable device in the order OPTIX, CUDA, HIP, ONEAPI, METAL, then CPU. OPTIX/CUDA need NVIDIA, HIP AMD, ONEAPI Intel, METAL Apple silicon. Which device a render uses is scene.cycles.device."
         },
         "cache_dir": {
             "type": ["string", "null"],
@@ -71,7 +71,7 @@ fn config_properties() -> Value {
             "type": "integer",
             "minimum": 0,
             "maximum": 604800,
-            "description": "Time without requests (pings and status reads are not requests) after which an idle GPU resident parks its scene and stops, giving up its GPU slot and VRAM; a GPU-free worker, or a refused or unavailable park (max_parked_bytes 0 or full, state that cannot be parked), shuts down instead. 0 disables both."
+            "description": "Idle deadline, excluding status probes. Eligible GPU-enabled sessions park and exit; others shut down. Save first. 0 disables both."
         },
         "log_level": {
             "type": "string",
@@ -90,7 +90,7 @@ fn config_properties() -> Value {
             "minimum": 0,
             "maximum": 64,
             "default": DEFAULT_GPU_SLOTS,
-            "description": "Cap on concurrent GPU renders, machine-wide across every process with the same gpu_slot_prefix. A GPU session holds a slot only while a command renders; beyond the cap renders wait in one fair queue (first come first served within a gpu_priority; no deadline: until admitted or cancelled by job.cancel or the client disconnecting), report their place as gpu_queue, and get gpu_wait_ms. 0 turns admission off. Env BAKU_GPU_SLOTS."
+            "description": "Cap on concurrent GPU renders, machine-wide across every process with the same gpu_slot_prefix. A worker holds a slot only while rendering; beyond the cap renders wait in one fair queue (first come first served within a gpu_priority; no deadline: until admitted or cancelled by job.cancel or the client disconnecting), report their place as gpu_queue, and get gpu_wait_ms. 0 turns admission off. Env BAKU_GPU_SLOTS."
         },
         "gpu_min_free_mib": {
             "type": "integer",
@@ -107,7 +107,7 @@ fn config_properties() -> Value {
         "gpu_slots_for_cpu_renders": {
             "type": "boolean",
             "default": false,
-            "description": "Renders in GPU-free daemons (Cycles on the CPU) take GPU slots too. Env BAKU_GPU_SLOTS_FOR_CPU_RENDERS."
+            "description": "Queue CPU renders too, except explicit device CPU. Env BAKU_GPU_SLOTS_FOR_CPU_RENDERS."
         },
         "tasks": {
             "type": "boolean",
@@ -138,7 +138,7 @@ fn config_properties() -> Value {
             "minimum": 1,
             "maximum": MAX_GPU_SESSIONS_CEILING,
             "default": DEFAULT_MAX_GPU_SESSIONS,
-            "description": "At most this many GPU-capable workers resident machine-wide, across runtime roots; parked sessions hold none. When full, the oldest idle resident is parked first; a busy host queues or returns SESSION_CAPACITY."
+            "description": "Host limit on warm renderers. Retire the oldest idle replica first. Editors never need a permit."
         },
         "max_parked_bytes": {
             "type": "integer",
@@ -181,7 +181,7 @@ pub fn specs() -> Vec<CommandSpec> {
         CommandSpec {
             name: "config.get".into(),
             category: "config".into(),
-            summary: "Returns the effective daemon configuration and the defaults. → session.info: session state.".into(),
+            summary: "Effective configuration and defaults.".into(),
             description: "Use config.set for session values. max_gpu_sessions, max_parked_bytes and parked_ttl_secs are host policy: edit the host config file.".into(),
             side_effects: "".into(),
             cost_hint: "Cheap.".into(),
@@ -205,7 +205,7 @@ pub fn specs() -> Vec<CommandSpec> {
         CommandSpec {
             name: "config.set".into(),
             category: "config".into(),
-            summary: "Sets configuration: for this session only, or with persist in the config file every running and new daemon uses. → script.run: the scene's render settings.".into(),
+            summary: "Configure this session. persist:true updates all daemons.".into(),
             description: "Values are validated against documented types and ranges.\nOne config truth: every daemon re-reads the config file when it changes (before each command, while idle and while queued for the GPU), so persist reaches running daemons too. Without persist the keys apply to this session only and stay over later file changes until it ends.\ngpu and cache_dir are read when a daemon starts (they choose its GPU backend and cache environment).\ndefault_engine does not retarget the open scene's render engine.\nHost policy keys are read only from the host config file and rejected here.".into(),
             side_effects: "Live config of this session daemon; with persist the set keys in the user config file (e.g. ~/.config/baku/config.json), which every running daemon then reads; never scene data.".into(),
             cost_hint: "Cheap.".into(),
@@ -223,7 +223,7 @@ pub fn specs() -> Vec<CommandSpec> {
                 );
                 props.insert(
                     "apply_engine".into(),
-                    json!({"type": "boolean", "default": true, "description": "Apply a cycles_device change to this session now; false stores the preference only. A GPU-free session only stores a GPU backend and keeps Cycles on the CPU."}),
+                    json!({"type": "boolean", "default": true, "description": "Apply cycles_device to a running renderer. A named GPU backend requires one; false stores a session preference only. Persisting a named backend requires validation. Never starts a renderer."}),
                 );
                 json!({
                     "type": "object",

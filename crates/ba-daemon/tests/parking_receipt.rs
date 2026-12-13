@@ -1,11 +1,4 @@
-//! A keyed creator that never ran is not a receipt. A session_reset refused for capacity
-//! (every residency slot held by a pinned worker) must not be replayed from the request_key
-//! cache; the same key retried once a slot is free creates the scene.
-//!
-//! The worker is the real ba-daemon launched with --residency (manage residency
-//! without a GPU), so this needs no GPU: the first boot stops at the permit, the second one
-//! runs CPU-only.
-
+//! A full GPU residency domain cannot delay or poison a keyed creation.
 use ba_mcp::{SessionClientOptions, logical_call};
 use ba_supervisor::SessionManager;
 use ba_supervisor::residency::Permit;
@@ -44,7 +37,7 @@ impl Drop for Cleanup {
 }
 
 #[test]
-fn a_capacity_refusal_is_not_replayed_from_the_request_key() {
+fn a_keyed_editor_needs_no_gpu_permit() {
     let tmp = Tmp::new("capacity");
     let root = tmp.0.join("rt");
     let prefix = tmp.0.join("slots").join("gpu-slot");
@@ -52,7 +45,7 @@ fn a_capacity_refusal_is_not_replayed_from_the_request_key() {
     std::fs::write(
         &config,
         json!({
-            "gpu": false,
+            "gpu": true,
             "gpu_slot_prefix": prefix.display().to_string(),
             "max_gpu_sessions": 1,
             "idle_shutdown_secs": 3600,
@@ -64,7 +57,7 @@ fn a_capacity_refusal_is_not_replayed_from_the_request_key() {
     // The supervisor and the worker both read this one host policy and cache dir.
     unsafe {
         std::env::set_var("BAKU_CONFIG", &config);
-        std::env::set_var("BAKU_GPU", "0");
+        std::env::set_var("BAKU_GPU", "1");
         std::env::set_var("BAKU_GPU_SLOT_PREFIX", &prefix);
     }
     let manager = SessionManager::new(
@@ -80,55 +73,65 @@ fn a_capacity_refusal_is_not_replayed_from_the_request_key() {
         session_id: SESSION.to_string(),
         runtime_dir: Some(root.clone()),
         daemon_bin: Some(PathBuf::from(env!("CARGO_BIN_EXE_ba-daemon"))),
-        daemon_args: vec!["--residency".into()],
         respect_env: false,
         ..SessionClientOptions::default()
     };
-    let refused = logical_call(options.clone(), "session.reset", json!({}), Some(KEY))
-        .expect_err("a pinned holder must refuse the new worker");
-    assert_eq!(
-        refused.code,
-        "SESSION_CAPACITY",
-        "{}\n{}",
-        refused.message,
-        log_tail(&manager)
-    );
-
-    let receipts = || {
-        std::fs::read_dir(root.join("receipts"))
-            .unwrap()
-            .filter_map(Result::ok)
-            .filter(|e| e.path().extension().is_some_and(|ext| ext == "json"))
-            .count()
-    };
-    assert_eq!(
-        receipts(),
-        0,
-        "a definitive capacity refusal left a receipt"
-    );
-    drop(pinned);
-    let created =
-        logical_call(options, "session.reset", json!({}), Some(KEY)).unwrap_or_else(|e| {
-            panic!(
-                "the same request_key must retry and create the scene: {} ({})\n{}",
-                e.message,
-                e.code,
-                log_tail(&manager)
-            )
-        });
+    let created = logical_call(options.clone(), "session.reset", json!({}), Some(KEY)).unwrap();
     assert_eq!(created["session"], SESSION);
-}
-
-fn log_tail(manager: &SessionManager) -> String {
-    let log = manager.log_path(SESSION).unwrap_or_default();
-    std::fs::read_to_string(&log)
-        .unwrap_or_default()
-        .lines()
-        .rev()
-        .take(20)
-        .collect::<Vec<_>>()
-        .into_iter()
-        .rev()
-        .collect::<Vec<_>>()
-        .join("\n")
+    let info = logical_call(options.clone(), "session.info", json!({}), None).unwrap();
+    assert!(info["gpu"]["worker_pid"].is_null());
+    assert_eq!(info["gpu"]["authoring_enabled"], false);
+    // Even an explicit device change on a GPU-enabled author must
+    // finish without attempting to boot a renderer in this full pool.
+    for device in ["CPU", "AUTO"] {
+        let configured = logical_call(
+            options.clone(),
+            "config.set",
+            json!({"cycles_device":device,"persist":false}),
+            None,
+        )
+        .unwrap();
+        assert_eq!(configured["config"]["cycles_device"], device);
+        let current = logical_call(options.clone(), "session.info", json!({}), None).unwrap();
+        assert!(current["gpu"]["worker_pid"].is_null());
+        assert_eq!(current["gpu"]["cycles_device"], device);
+    }
+    let original = std::fs::read(&config).unwrap();
+    for apply in [true, false] {
+        let refused = logical_call(
+            options.clone(),
+            "config.set",
+            json!({"cycles_device":"HIP","persist":true,"apply_engine":apply}),
+            None,
+        )
+        .unwrap_err();
+        assert_eq!(refused.code, "INVALID_STATE", "{refused:?}");
+        assert_eq!(std::fs::read(&config).unwrap(), original);
+    }
+    let current = logical_call(options.clone(), "session.info", json!({}), None).unwrap();
+    assert!(current["gpu"]["worker_pid"].is_null());
+    assert_eq!(current["gpu"]["cycles_device"], "AUTO");
+    // The real renderer must answer a failed reservation, not disappear
+    // mid-RPC. This never reaches GPU initialization, even on a GPU host.
+    let err = logical_call(
+        options.clone(),
+        "session.ping",
+        json!({"init_gpu":true}),
+        None,
+    )
+    .unwrap_err();
+    assert_eq!(err.code, "SESSION_CAPACITY", "{err:?}");
+    assert_eq!(
+        err.details.as_ref().and_then(|d| d["retryable"].as_bool()),
+        Some(true)
+    );
+    let after = logical_call(options.clone(), "session.info", json!({}), None).unwrap();
+    assert_eq!(after["pid"], info["pid"]);
+    assert!(after["gpu"]["worker_pid"].is_null());
+    assert_eq!(after["gpu"]["enabled"], true);
+    assert_eq!(
+        logical_call(options, "session.reset", json!({}), Some(KEY)).unwrap(),
+        created
+    );
+    assert!(!pinned.requested());
 }

@@ -45,11 +45,6 @@ struct Actor {
     config_generation: u64,
     queue: Arc<JobQueue>,
     opts: ServerOptions,
-    /// Registered while this daemon keeps GPU render data from an earlier render, so that under
-    /// VRAM pressure the daemon idle longest gives its data back first.
-    render_data: Option<ba_supervisor::gpu_slot::IdleHolder>,
-    /// When VRAM pressure was last read (at most once per `gpu_slot::VRAM_POLL`).
-    pressure_read: Instant,
 }
 
 static LOG_QUIET: AtomicBool = AtomicBool::new(false);
@@ -130,71 +125,6 @@ impl Actor {
             return None;
         }
         Some("unclaimed: its start lease ended before its first operation")
-    }
-
-    /// Give back the GPU render data earlier renders left (the next render here rebuilds it) when
-    /// a render elsewhere waits for VRAM it would free: only while idle ([`Self::is_idle`], so
-    /// never inside a command, between the renders of one script), only by the daemon idle longest,
-    /// and with no time limit of its own. Without pressure nothing is given back, so renders that
-    /// come back to back keep their data.
-    fn release_under_pressure(&mut self, shared: &Shared) {
-        if !handlers::gpu::holds_render_data() {
-            self.render_data = None;
-            return;
-        }
-        if !self.is_idle(shared) {
-            return;
-        }
-        let now_ms = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_or(0, |d| d.as_millis() as u64);
-        let last_work_ms = now_ms.saturating_sub(shared.idle_for().as_millis() as u64);
-        match &self.render_data {
-            Some(holder) => holder.set_last_work(last_work_ms),
-            None => {
-                let prefix = ba_supervisor::gpu_slot_prefix(&self.config);
-                match ba_supervisor::gpu_slot::IdleHolder::register(&prefix, last_work_ms) {
-                    Ok(holder) => self.render_data = Some(holder),
-                    Err(error) => {
-                        log(&format!(
-                            "cannot register as keeping GPU render data: {error}"
-                        ));
-                        return;
-                    }
-                }
-            }
-        }
-        if self.pressure_read.elapsed() < ba_supervisor::gpu_slot::VRAM_POLL {
-            return;
-        }
-        self.pressure_read = Instant::now();
-        let Some(missing) = handlers::gpu::vram_pressure(&self.config) else {
-            return;
-        };
-        let longest = self
-            .render_data
-            .as_ref()
-            .is_some_and(|holder| holder.longest_idle().unwrap_or(false));
-        if !longest {
-            return;
-        }
-        let before = handlers::gpu::process_vram_mib();
-        let started = Instant::now();
-        match self.engine.gpu_release() {
-            Ok(()) => {
-                let ms = started.elapsed().as_secs_f64() * 1000.0;
-                let freed = before
-                    .zip(handlers::gpu::process_vram_mib())
-                    .map(|(before, after)| before.saturating_sub(after));
-                handlers::gpu::note_release(freed, ms, missing);
-                self.render_data = None;
-                log(&format!(
-                    "released GPU render data: a render elsewhere waits for {missing} MiB of VRAM; freed {} MiB in {ms:.0} ms (the next render here rebuilds it)",
-                    freed.map_or_else(|| "unmeasured".to_string(), |mib| mib.to_string()),
-                ));
-            }
-            Err(error) => log(&format!("could not release GPU render data: {error}")),
-        }
     }
 
     /// `admitted` was validated as the request arrived (`server::admit`); nothing here checks it
@@ -437,7 +367,7 @@ pub(crate) fn run(
     state: SessionState,
     shared: Arc<Shared>,
     rx: Receiver<ActorMsg>,
-    permit: Option<&ba_supervisor::Permit>,
+    park_on_idle: bool,
 ) -> Result<Option<ba_supervisor::FileLock>, String> {
     cmd_jobs::set_engine_ready(true);
 
@@ -450,8 +380,6 @@ pub(crate) fn run(
         config_generation: 0,
         queue: Arc::clone(&shared.queue),
         opts: opts.clone(),
-        render_data: None,
-        pressure_read: Instant::now(),
     };
     log(&format!(
         "session '{}' ready (gpu={}, idle_shutdown={:?}, config={})",
@@ -463,28 +391,9 @@ pub(crate) fn run(
     shared.publish_config(&actor.config);
 
     let mut handoff = None;
-    let mut idle_epoch = None;
-    if let Some(permit) = permit
-        && shared.unclaimed().is_none()
-    {
-        permit.idle(true);
-        idle_epoch = Some(0);
-    }
-    let mut pinned = None;
-    let mut pressure_at = Instant::now();
-    let mut pressure_seen = false;
     let reason: &str = loop {
         match rx.recv_timeout(Duration::from_millis(200)) {
-            Ok(msg) => {
-                // Don't advertise an actor as a victim while a long job owns
-                // this thread. Admission checks remain authoritative.
-                if let Some(permit) = permit
-                    && idle_epoch.take().is_some()
-                {
-                    permit.idle(false)
-                }
-                handle_msg(&mut actor, &shared, msg)
-            }
+            Ok(msg) => handle_msg(&mut actor, &shared, msg),
             Err(RecvTimeoutError::Timeout) => actor.refresh_config(&shared),
             Err(RecvTimeoutError::Disconnected) => break "all clients closed",
         }
@@ -498,142 +407,100 @@ pub(crate) fn run(
             break "server shutdown";
         }
 
-        if actor.queue.pending() > 0
-            && let Some(permit) = permit
-            && idle_epoch.take().is_some()
-        {
-            permit.idle(false);
-        }
         drain_jobs(&mut actor, &shared);
         if actor.state.shutdown_requested || shared.stop_requested.load(Ordering::SeqCst) {
             break "session.shutdown";
         }
-        actor.release_under_pressure(&shared);
+        ba_commands::render_executor::tick();
         if let Some(reason) = actor.unclaimed_exit(&shared) {
             break reason;
         }
-        let expire = actor.should_idle_shutdown(&shared);
-        if let Some(permit) = permit {
+        if actor.should_idle_shutdown(&shared) {
+            if !(park_on_idle || opts.gpu) || shared.unclaimed().is_some() {
+                if shared.begin_idle_exit() {
+                    break "idle timeout";
+                }
+                continue;
+            }
             let epoch = shared.work_sequence();
-            let eligible =
-                actor.is_idle(&shared) && pinned != Some(epoch) && shared.unclaimed().is_none();
-            let idle = eligible.then_some(epoch);
-            if idle != idle_epoch {
-                permit.idle(eligible);
-                idle_epoch = idle;
-            }
-            let mut pressure = false;
-            if eligible && opts.gpu && pressure_at.elapsed() >= ba_supervisor::gpu_slot::VRAM_POLL {
-                pressure_at = Instant::now();
-                let short = !handlers::gpu::holds_render_data()
-                    && handlers::gpu::vram_pressure(&actor.config).is_some();
-                pressure =
-                    short && pressure_seen && permit.oldest_idle(actor.config.max_gpu_sessions);
-                pressure_seen = short;
-            } else if !eligible {
-                pressure_seen = false;
-            }
-            if expire && !eligible && shared.begin_idle_exit() {
-                // A previous pressure park may have pinned this worker. Its
-                // configured idle deadline is still authoritative.
-                break "idle timeout";
-            }
-            if eligible && (expire || permit.requested() || pressure) {
-                let transition = match ba_supervisor::parking::transition(
-                    &opts.runtime_root,
-                    &opts.session_id,
-                ) {
+            let transition =
+                match ba_supervisor::parking::transition(&opts.runtime_root, &opts.session_id) {
                     Ok(lock) => lock,
                     Err(e) => {
                         log(&format!("parking refused: {e}"));
-                        pinned = Some(epoch);
-                        permit.decline();
-                        if expire && shared.begin_idle_exit() {
+                        if shared.begin_idle_exit() {
                             break "idle timeout";
                         }
                         continue;
                     }
                 };
-                if !shared.begin_park() {
-                    continue;
-                }
+            if !shared.begin_park() {
+                continue;
+            }
 
-                if shared.work_sequence() != epoch || stopping(&actor, &shared) {
-                    shared.abort_park();
-                    continue;
-                }
-                let result = ba_supervisor::parking::commit(
-                    &opts.runtime_root,
-                    &opts.session_id,
-                    &actor.config,
-                    actor.state.dirty || !actor.state.snapshots.is_empty(),
-                    |dir| {
-                        let mut history = actor.queue.checkpoint()?;
-                        ba_supervisor::parking::stage_previews(
-                            &mut history,
-                            &actor.state.scratch_dir,
-                            dir,
-                        )?;
-                        // Returned scratch paths would expire on exit; leave their
-                        // owner resident until a durable equivalent exists.
-                        for entry in std::fs::read_dir(&actor.state.scratch_dir)
-                            .map_err(|e| e.to_string())?
+            if shared.work_sequence() != epoch || stopping(&actor, &shared) {
+                shared.abort_park();
+                continue;
+            }
+            let result = ba_supervisor::parking::commit(
+                &opts.runtime_root,
+                &opts.session_id,
+                &actor.config,
+                actor.state.dirty || !actor.state.snapshots.is_empty(),
+                |dir| {
+                    let mut history = actor.queue.checkpoint()?;
+                    ba_supervisor::parking::stage_previews(
+                        &mut history,
+                        &actor.state.scratch_dir,
+                        dir,
+                    )?;
+                    // Returned scratch paths would expire on exit; leave their
+                    // owner resident until a durable equivalent exists.
+                    for entry in
+                        std::fs::read_dir(&actor.state.scratch_dir).map_err(|e| e.to_string())?
+                    {
+                        let entry = entry.map_err(|e| e.to_string())?;
+                        if entry.path().is_file()
+                            && !entry.file_name().to_string_lossy().starts_with('.')
+                            && !ba_supervisor::parking::preview_cache(&entry.file_name())
+                            && !actor
+                                .state
+                                .snapshots
+                                .values()
+                                .any(|s| s.path == entry.path())
                         {
-                            let entry = entry.map_err(|e| e.to_string())?;
-                            if entry.path().is_file()
-                                && !entry.file_name().to_string_lossy().starts_with('.')
-                                && !ba_supervisor::parking::preview_cache(&entry.file_name())
-                                && !actor
-                                    .state
-                                    .snapshots
-                                    .values()
-                                    .any(|s| s.path == entry.path())
-                            {
-                                return Err(
-                                    "live session scratch output cannot be relocated".into()
-                                );
-                            }
+                            return Err("live session scratch output cannot be relocated".into());
                         }
-                        let mut meta =
-                            ba_commands::checkpoint::save(dir, &actor.engine, &mut actor.state)?;
-                        meta["overrides"] = json!(handlers::config::session_overrides());
-                        meta["job_history"] = history;
-                        let file = std::fs::File::create(dir.join("state.json"))
-                            .map_err(|e| e.to_string())?;
-                        serde_json::to_writer(file, &meta).map_err(|e| e.to_string())?;
-                        Ok(
-                            json!({"file":meta["file"],"dirty":meta["dirty"],"gpu_capable":meta["gpu_capable"]}),
-                        )
-                    },
-                );
-                match result {
-                    Ok(()) => {
-                        // A shutdown acknowledged during checkpointing ends
-                        // this document instead of leaving a parked copy.
-                        if shared.stop_requested.load(Ordering::SeqCst) {
-                            ba_supervisor::parking::close(&opts.runtime_root, &opts.session_id)?;
-                        }
-                        handoff = Some(transition);
-                        break if expire {
-                            "parked on idle timeout"
-                        } else {
-                            "parked"
-                        };
                     }
-                    Err(reason) => {
-                        log(&format!("parking refused: {reason}"));
-                        if expire {
-                            shared.stop_requested.store(true, Ordering::SeqCst);
-                            break "idle timeout";
-                        }
-                        pinned = Some(epoch);
-                        permit.decline();
-                        shared.abort_park();
+                    let mut meta =
+                        ba_commands::checkpoint::save(dir, &actor.engine, &mut actor.state)?;
+                    meta["gpu_capable"] = json!(opts.gpu);
+                    meta["overrides"] = json!(handlers::config::session_overrides());
+                    meta["job_history"] = history;
+                    let file =
+                        std::fs::File::create(dir.join("state.json")).map_err(|e| e.to_string())?;
+                    serde_json::to_writer(file, &meta).map_err(|e| e.to_string())?;
+                    Ok(
+                        json!({"file":meta["file"],"dirty":meta["dirty"],"gpu_capable":meta["gpu_capable"]}),
+                    )
+                },
+            );
+            match result {
+                Ok(()) => {
+                    // A shutdown acknowledged during checkpointing ends
+                    // this document instead of leaving a parked copy.
+                    if shared.stop_requested.load(Ordering::SeqCst) {
+                        ba_supervisor::parking::close(&opts.runtime_root, &opts.session_id)?;
                     }
+                    handoff = Some(transition);
+                    break "parked on idle timeout";
+                }
+                Err(reason) => {
+                    log(&format!("parking refused: {reason}"));
+                    shared.stop_requested.store(true, Ordering::SeqCst);
+                    break "idle timeout";
                 }
             }
-        } else if expire {
-            break "idle timeout";
         }
     };
     // Whatever comes in from here on is refused unrun, and so is every request still queued.

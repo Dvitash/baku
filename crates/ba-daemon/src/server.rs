@@ -1033,11 +1033,12 @@ fn control_plane(
     let result = match (req.cmd.as_str(), config) {
         ("session.ping", _) => Ok(json!({
             "pong": true,
+            "pid":std::process::id(),
             "session_id": shared.session_id,
             "blender_version": shared.blender_version,
             "uptime_s": (shared.started.elapsed().as_secs_f64() * 1000.0).round() / 1000.0,
             "idle_seconds": handlers::session::idle_seconds(),
-            "gpu": handlers::gpu::state(shared.gpu, false),
+            "gpu": handlers::gpu::state(shared.gpu, true),
             "gpu_queue": handlers::gpu::waiting(),
             "stopping": shared.stopping(),
             "parking": shared.parking(),

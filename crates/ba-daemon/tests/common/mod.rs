@@ -40,3 +40,13 @@ pub fn wait_for(timeout: Duration, mut done: impl FnMut() -> bool) -> bool {
     }
     true
 }
+
+/// Driver process inspection is available on Linux and macOS. Other
+/// platforms still check process separation and the GPU result itself.
+pub fn assert_gpu_free(pid: u32) {
+    match ba_test_support::gpu_devices_open(pid) {
+        Ok(open) => assert!(open.is_empty(), "author {pid} opened GPU devices: {open:?}"),
+        Err(e) if e.kind() == std::io::ErrorKind::Unsupported => {}
+        Err(e) => panic!("inspect author {pid}: {e}"),
+    }
+}

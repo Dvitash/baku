@@ -1,14 +1,17 @@
-//! A daemon asked for the GPU (BAKU_GPU=1) on a machine where no GPU backend comes up boots GPU-free
-//! instead of crashing, whatever its first command: here session.open of a saved .blend, then a
-//! Cycles render on the CPU; session.info says the GPU is off, EEVEE is refused as in any GPU-free
-//! session, and it exits cleanly. Two ways Vulkan fails: the loader finds no driver (a container
-//! without the GPU's userspace), and a driver that loads but fails vkCreateInstance (a stub ICD
-//! built here; QA's lavapipe on Rocky 8 fails the same way). Touches no GPU: no real Vulkan driver
-//! loads, and a GPU-free daemon never probes Cycles' GPU devices.
+//! A daemon asked for the GPU (BAKU_GPU=1) on a machine where no GPU backend comes up reports
+//! policy permission at boot, then refuses its first GPU work cleanly instead of crashing: here
+//! session.open of a saved .blend, a Cycles render on the CPU, then EEVEE, whose isolated renderer
+//! cannot start. After that session.info says the GPU is off, and every later GPU call is refused
+//! as in any GPU-free session. The editor never opens a GPU device itself. Two ways Vulkan fails:
+//! the loader finds no driver (a container without the GPU's userspace), and a driver that loads
+//! but fails vkCreateInstance (a stub ICD built here; QA's lavapipe on Rocky 8 fails the same way).
+//! Touches no GPU: no real Vulkan driver loads, and a GPU-free editor never probes Cycles' GPU
+//! devices.
 //!
 //! The tests run in parallel: each has its own root, runtime folder and sockets (named after the
 //! root), and every wait is bounded, so a hang fails the test and its daemons are ended.
 
+mod common;
 use ba_supervisor::{SessionClient, SupervisorError};
 use serde_json::{Value, json};
 use std::ffi::OsString;
@@ -198,22 +201,81 @@ fn runs_gpu_free(root: &Path, vulkan: &Path) {
         &[],
     );
     daemon.call("session.open", json!({"path": blend}));
+
+    // Policy permission before any GPU work: the renderer has not been asked for yet.
     let info = daemon.call("session.info", json!({}));
-    assert_eq!(info["gpu"]["enabled"], false, "{info}");
+    let gpu = &info["gpu"];
+    assert_eq!(
+        gpu["enabled"], true,
+        "policy permission before init: {info}"
+    );
+    assert_eq!(gpu["backend"], "lazy", "{info}");
+    assert_eq!(gpu["authoring_enabled"], false, "{info}");
+    let device = gpu["cycles_device"].as_str().unwrap_or_default();
+    assert!(
+        !matches!(device, "" | "NONE" | "lazy"),
+        "the uninitialised renderer reports AUTO or the configured device: {info}"
+    );
+    assert!(
+        gpu.get("worker_pid").is_some_and(Value::is_null),
+        "no renderer yet: {info}"
+    );
+    let editor = daemon.child.id();
+    common::assert_gpu_free(editor);
+
     let png = root.join("frame.png");
     let frame = daemon.call("render.frame", json!({"path": png}));
     assert_eq!(frame["device"], "CPU", "{frame}");
     assert!(png.is_file(), "{frame}");
+
+    // First GPU work: EEVEE runs in the isolated renderer, whose driver cannot start. The error
+    // is clean, and the policy turns off rather than failing later work.
     let eevee = daemon
         .try_call(
             "render.frame",
             json!({"path": root.join("eevee.png"), "engine": "BLENDER_EEVEE"}),
         )
         .unwrap_err();
+    match &eevee {
+        SupervisorError::Remote(body) => {
+            assert_eq!(
+                body.code,
+                ba_supervisor::ba_protocol::ErrorCode::InvalidState,
+                "{eevee:?}"
+            );
+            assert!(
+                !body.message.trim().is_empty(),
+                "a clean refusal says what failed: {body:?}"
+            );
+        }
+        other => panic!("EEVEE without a GPU backend: {other:?}"),
+    }
+    let info = daemon.call("session.info", json!({}));
+    assert_eq!(info["gpu"]["enabled"], false, "{info}");
+    assert_eq!(info["gpu"]["backend"], "NONE", "{info}");
     assert!(
-        matches!(&eevee, SupervisorError::Remote(body) if body.code == ba_supervisor::ba_protocol::ErrorCode::InvalidState),
-        "{eevee:?}"
+        info["gpu"]["reason"]
+            .as_str()
+            .is_some_and(|r| !r.is_empty()),
+        "a GPU-free session says why: {info}"
     );
+    assert_eq!(info["gpu"]["authoring_enabled"], false, "{info}");
+    assert!(
+        info["gpu"].get("worker_pid").is_some_and(Value::is_null),
+        "{info}"
+    );
+
+    // The unavailable renderer is never retried: init_gpu fails the same way.
+    let retry = daemon
+        .try_call("session.ping", json!({"init_gpu": true}))
+        .unwrap_err();
+    assert!(
+        matches!(&retry, SupervisorError::Remote(body) if body.code == ba_supervisor::ba_protocol::ErrorCode::InvalidState),
+        "{retry:?}"
+    );
+
+    // The editor still holds no GPU device after the failed attempt.
+    common::assert_gpu_free(editor);
     daemon.stop();
 }
 

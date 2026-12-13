@@ -43,7 +43,7 @@ pub fn find_spec(name: &str) -> Option<CommandSpec> {
     candidates
         .into_iter()
         .find(|s| s.name == name)
-        .map(with_gpu_admission)
+        .map(with_render_status)
         .map(job_options::merge_into)
 }
 
@@ -69,7 +69,7 @@ pub fn all_specs() -> Vec<CommandSpec> {
     out.extend(script::specs());
     out.extend(spatial::specs());
     out.into_iter()
-        .map(with_gpu_admission)
+        .map(with_render_status)
         .map(job_options::merge_into)
         .collect()
 }
@@ -78,9 +78,13 @@ pub fn all_specs() -> Vec<CommandSpec> {
 /// `ba_commands::handlers::gpu`).
 pub const GPU_SLOT_COMMANDS: &[&str] = &["render.frame", "render.contact_sheet", "render.sequence"];
 
-/// Add the GPU admission fields to the result schema of the [`GPU_SLOT_COMMANDS`].
-fn with_gpu_admission(mut spec: CommandSpec) -> CommandSpec {
-    if !GPU_SLOT_COMMANDS.contains(&spec.name.as_str()) {
+/// Add the optional renderer fields on just the commands that can return them.
+fn with_render_status(mut spec: CommandSpec) -> CommandSpec {
+    let inspect = matches!(
+        spec.name.as_str(),
+        "session.open" | "session.reset" | "session.save" | "snapshot.restore" | "asset.load"
+    );
+    if !inspect && !GPU_SLOT_COMMANDS.contains(&spec.name.as_str()) {
         return spec;
     }
     // The top-level properties, or each oneOf branch's.
@@ -100,11 +104,15 @@ fn with_gpu_admission(mut spec: CommandSpec) -> CommandSpec {
         else {
             continue;
         };
+        if inspect {
+            props.insert("render_input_error".into(),serde_json::json!({"type":"string","description":"Input inspection failed. Editing succeeded but GPU rendering is unavailable."}));
+            continue;
+        }
         props.insert(
             "gpu_wait_ms".into(),
             serde_json::json!({
                 "type": "number",
-                "description": "Present when the call took a machine-wide GPU slot (GPU sessions, config.gpu_slots > 0): time queued for the slot and for free VRAM before rendering."
+                "description": "Time queued for a GPU slot and free VRAM. Excludes renderer startup, residency wait and scene sync. Absent without slot admission."
             }),
         );
         props.insert(

@@ -1,6 +1,6 @@
 //! Pure-Rust stdio MCP JSON-RPC 2.0 server.
 
-use crate::client::{Cancellation, ClientError, RpcClient, SessionClientOptions};
+use crate::client::{Cancellation, ClientError, RpcClient, SessionClientOptions, is_fixed_socket};
 use crate::jsonrpc::{
     INVALID_REQUEST, METHOD_NOT_FOUND, ProtocolError, error_response, response_id, result_response,
     valid_request_id,
@@ -177,6 +177,24 @@ impl McpServer {
 
     pub fn enable_routing(&mut self, options: SessionClientOptions) {
         self.routing = Some(options);
+    }
+
+    /// Whether a `session.open` or `session.reset` naming `session` would find it already
+    /// running, so it answers over that session's socket without starting or waking a worker.
+    ///
+    /// A fixed socket is a running daemon autostart never extends, so every name it serves
+    /// is live; otherwise only a registered, live process counts. A pending or parked name
+    /// still starts one, and an unreadable runtime counts as not live. Reads the runtime
+    /// root's session records, so the pool asks only for creators, before it queues them.
+    pub(crate) fn session_is_live(&self, session: &str) -> bool {
+        let Some(options) = &self.routing else {
+            return false;
+        };
+        if is_fixed_socket(options) {
+            return true;
+        }
+        let root = ba_supervisor::resolve_runtime_root(options.runtime_dir.as_deref());
+        ba_supervisor::logical::is_running(&root, session)
     }
 
     /// Each pooled call owns its client, progress stream and cancellation. The two

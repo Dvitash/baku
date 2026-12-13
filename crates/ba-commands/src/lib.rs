@@ -7,6 +7,11 @@ pub mod compact;
 pub mod eligibility;
 pub mod eval;
 pub mod handlers;
+pub mod mirror;
+pub mod render_bake;
+pub mod render_executor;
+pub mod render_flush;
+pub mod render_inputs;
 pub mod shots;
 pub mod state;
 
@@ -164,6 +169,26 @@ impl HandlerRegistry {
         if spec.writes_scene(&clean_params) && !manages_dirty {
             state.dirty = true;
         }
+        let simple_fit = cmd == "camera.fit"
+            && !["points", "reference", "frames"]
+                .iter()
+                .any(|k| clean_params.get(k).is_some());
+        let fit_guard =
+            (simple_fit && state.mirror.active()).then(|| mirror::RenderState::capture(engine));
+        if !simple_fit
+            && !matches!(cmd, "script.run" | "mesh.bmesh_ops" | "config.set")
+            && (spec.writes_scene(&clean_params)
+                || matches!(
+                    cmd,
+                    "session.save"
+                        | "session.open"
+                        | "session.reset"
+                        | "snapshot.restore"
+                        | "asset.load"
+                ))
+        {
+            state.mirror.invalidate();
+        }
         let mut ctx = CommandContext {
             engine,
             state,
@@ -173,6 +198,26 @@ impl HandlerRegistry {
         };
         match handlers::gpu::run_command(gpu, || handler(&mut ctx, &clean_params)) {
             Ok(mut val) => {
+                if let Some(guard) = fit_guard
+                    && guard != mirror::RenderState::capture(engine)
+                {
+                    ctx.state.mirror.invalidate();
+                }
+                if render_executor::enabled() {
+                    let sources = &mut ctx.state.inputs;
+                    let inspection = match cmd {
+                        "session.open" | "session.reset" | "snapshot.restore" => {
+                            sources.rebase(engine)
+                        }
+                        "asset.load" => sources.imported(engine),
+                        "session.save" => sources.refresh(engine),
+                        _ => Ok(()),
+                    };
+                    // Unavailable disk inputs block the next GPU call, never authoring.
+                    if let Err(err) = inspection {
+                        val["render_input_error"] = Value::String(err.message);
+                    }
+                }
                 ctx.state.command_count += 1;
                 if ba_spec::accepts_detail(spec) && !compact::wants_detail(&clean_params) {
                     compact::compact(cmd, &clean_params, &mut val);
@@ -180,6 +225,9 @@ impl HandlerRegistry {
                 Ok(val)
             }
             Err(e) => {
+                if simple_fit || cmd == "mesh.bmesh_ops" {
+                    ctx.state.mirror.invalidate();
+                }
                 ctx.state.dirty = prev_dirty;
                 Err(e)
             }

@@ -414,6 +414,46 @@ fn assert_running(view: &Value) {
     );
 }
 
+/// Wait up to [`PROMPT`] for `ready`, failing with `what`.
+#[cfg(unix)]
+fn until(what: &str, ready: impl Fn() -> bool) {
+    let start = Instant::now();
+    while !ready() {
+        assert!(start.elapsed() < PROMPT, "{what}");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// A launcher that stalls every boot at a barrier: it records the worker's pid, then
+/// waits for a line on the runtime's `barrier` FIFO. Sessions started through it stay
+/// half-booted until the test ends, holding their startup slot.
+#[cfg(unix)]
+fn block_boots(runtime: &Runtime) {
+    use std::os::unix::fs::PermissionsExt;
+    let fifo = runtime.dir.join("barrier");
+    let cpath = std::ffi::CString::new(fifo.to_str().unwrap()).unwrap();
+    assert_eq!(unsafe { libc::mkfifo(cpath.as_ptr(), 0o600) }, 0);
+    let wrapper = runtime.dir.join("worker");
+    std::fs::write(
+        &wrapper,
+        format!(
+            "#!/bin/sh\necho $$ > '{0}/'$BAKU_SESSION.pid\nread line < '{0}/barrier'\n",
+            runtime.dir.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o700)).unwrap();
+}
+
+/// Whether the pid [`block_boots`] recorded for `session` is still alive.
+#[cfg(unix)]
+fn booted(runtime: &Runtime, session: &str) -> bool {
+    std::fs::read_to_string(runtime.dir.join(format!("{session}.pid")))
+        .ok()
+        .and_then(|s| s.trim().parse::<i32>().ok())
+        .is_some_and(|pid| unsafe { libc::kill(pid, 0) == 0 })
+}
+
 /// A background script that holds the session until `path` exists (or a minute passes), so the
 /// test, not a timer, decides when the job ends.
 fn hold_until_file(path: &Path) -> String {
@@ -726,57 +766,24 @@ fn a_legacy_process_exits_with_an_error_when_stdout_breaks() {
 #[test]
 #[cfg(unix)]
 fn capacity_waits_leave_live_work_runnable_and_cancel_on_disconnect() {
-    use ba_supervisor::{Permit, SessionManager, ba_protocol::BaConfig};
-    use std::os::unix::fs::PermissionsExt;
     let runtime = Runtime::new("capacity");
-    let prefix = runtime.dir.join("slots/slot");
-    let manager = SessionManager::new(Some(runtime.dir.join("runtime")), BaConfig::default());
     let mut client = Mcp::start(&runtime, true);
     client.call(1, "session_reset", json!({"session":"live"}), meta());
     client.close_stdin();
     assert!(client.wait_for_exit(EOF_EXIT).success());
 
-    std::fs::write(
-        runtime.dir.join("config.json"),
-        json!({"gpu":false,"gpu_slot_prefix":prefix,"max_gpu_sessions":1}).to_string(),
-    )
-    .unwrap();
-    let daemon = std::env::var_os("BAKU_DAEMON_BIN")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| Path::new(env!("CARGO_BIN_EXE_ba")).with_file_name("ba-daemon"));
+    // Hold a real launcher before exec. GPU permits no longer gate
+    // author startup, so they cannot be used as the boot barrier.
+    block_boots(&runtime);
     let wrapper = runtime.dir.join("worker");
-    std::fs::write(
-        &wrapper,
-        format!(
-            "#!/bin/sh\nexec '{}' --no-gpu --residency \"$@\"\n",
-            daemon.display()
-        ),
-    )
-    .unwrap();
-    std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o700)).unwrap();
-    let held = Permit::acquire_with_prefix(1, &prefix).unwrap();
     let mut client = Mcp::start(&runtime, true);
     let create =
         |id: u64| json!({"session":format!("boot-{id}"),"request_key":format!("retry-{id}")});
-    let alive = |id| manager.liveness(&format!("boot-{id}")).unwrap().is_alive();
+    let alive = |id| booted(&runtime, &format!("boot-{id}"));
     for id in 2..=9 {
         client.send_call(id, "session_reset", create(id), meta());
     }
-    let until = |what: &str, ready: &dyn Fn() -> bool| {
-        let start = Instant::now();
-        while !ready() {
-            assert!(start.elapsed() < PROMPT, "{what}");
-            std::thread::sleep(Duration::from_millis(20));
-        }
-    };
-    until("boots did not reach residency", &|| {
-        (2..=9).all(|id| {
-            alive(id)
-                && std::fs::read_to_string(manager.log_path(&format!("boot-{id}")).unwrap())
-                    .unwrap()
-                    .contains("boot: residency")
-        })
-    });
+    until("boots did not reach the barrier", || (2..=9).all(&alive));
     client.send_call(
         10,
         "script_run",
@@ -789,27 +796,139 @@ fn capacity_waits_leave_live_work_runnable_and_cancel_on_disconnect() {
         "{reply}"
     );
     client.send_call(11, "session_reset", create(11), meta());
-    let (busy, _) = client.recv_until(11, PROMPT);
-    assert_eq!(
-        busy["result"]["structuredContent"]["code"], "SERVER_BUSY",
-        "{busy}"
+    client.send_call(
+        12,
+        "script_run",
+        json!({"session":"boot-11","code":"return 99"}),
+        meta(),
+    );
+    client.send_call(
+        13,
+        "script_run",
+        json!({"session":"live","code":"return 3"}),
+        meta(),
+    );
+    let (answer, _) = client.recv_until(13, PROMPT);
+    assert_eq!(answer["result"]["structuredContent"]["result"], 3);
+    assert!(
+        !client
+            .seen
+            .iter()
+            .any(|r| matches!(r["id"].as_u64(), Some(11 | 12))),
+        "creator rejected or edit overtook it: {:?}",
+        client.seen
     );
     client
         .send(json!({"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":2}}));
-    until("cancelled boot was not reaped", &|| !alive(2));
-    held.idle(true);
-    until("no park request before EOF", &|| held.requested());
+    until("cancelled boot was not reaped", || !alive(2));
+    until("next queued creator did not start", || alive(11));
     client.close_stdin();
     assert!(client.wait_for_exit(EOF_EXIT).success());
-    let dir = ba_supervisor::residency::residency_dir(&prefix);
-    assert!(
-        !dir.join("slot-1.request").exists(),
-        "EOF stranded a park request"
-    );
-    assert!(!held.requested());
-    assert!((2..=9).all(|id| !alive(id)), "a waiting boot survived EOF");
-    drop(held);
+    assert!((2..=9).all(|id| !alive(id)) && !alive(11));
+    std::fs::remove_file(wrapper).unwrap();
     let mut retry = Mcp::start(&runtime, true);
     let (created, _) = retry.call(1, "session_reset", create(2), meta());
     assert_eq!(created["session"], "boot-2");
+}
+
+/// A reset of a live session must not queue behind starts parked at the boot barrier: it
+/// needs no startup slot, so it answers at once, in order, and leaves the blocked starts
+/// exactly where they were. Unix-only for the barrier launcher.
+#[test]
+#[cfg(unix)]
+fn a_live_reset_answers_while_every_start_is_blocked() {
+    let runtime = Runtime::new("live-reset");
+    // Build the live session before installing the barrier: it must be a real daemon.
+    let mut client = Mcp::start(&runtime, true);
+    client.call(
+        1,
+        "session_reset",
+        json!({"session":"live","width":320}),
+        meta(),
+    );
+    client.close_stdin();
+    assert!(client.wait_for_exit(EOF_EXIT).success());
+
+    block_boots(&runtime);
+    let mut client = Mcp::start(&runtime, true);
+    let create =
+        |id: u64| json!({"session":format!("boot-{id}"),"request_key":format!("retry-{id}")});
+    for id in 2..=9 {
+        client.send_call(id, "session_reset", create(id), meta());
+    }
+    until("boots did not reach the barrier", || {
+        (2..=9).all(|id| booted(&runtime, &format!("boot-{id}")))
+    });
+
+    // Every startup slot is held by a start that cannot finish. The live session needs
+    // none, so its reset runs now instead of at the end of the barrier.
+    client.send_call(
+        10,
+        "session_reset",
+        json!({"session":"live","width":640}),
+        meta(),
+    );
+    let (reply, _) = client.recv_until(10, PROMPT);
+    assert_eq!(reply["result"]["isError"], false, "{reply}");
+    let reset = &reply["result"]["structuredContent"];
+    assert_eq!(reset["session"], "live", "{reply}");
+    assert_eq!(reset["resolution"][0], 640, "{reply}");
+
+    // It ran in its session's order: the edit queued behind it sees the reset scene.
+    client.send_call(
+        11,
+        "script_run",
+        json!({"session":"live","code":"return C.scene.render.resolution_x;"}),
+        meta(),
+    );
+    let (edit, _) = client.recv_until(11, PROMPT);
+    assert_eq!(edit["result"]["structuredContent"]["result"], 640, "{edit}");
+    // And it passed them without displacing them: every blocked start still waits.
+    for id in 2..=9 {
+        assert!(
+            booted(&runtime, &format!("boot-{id}")),
+            "the live reset cost blocked start boot-{id} its slot"
+        );
+    }
+
+    client.close_stdin();
+    assert!(client.wait_for_exit(EOF_EXIT).success());
+    for id in 2..=9 {
+        assert!(
+            !booted(&runtime, &format!("boot-{id}")),
+            "boot-{id} outlived EOF"
+        );
+    }
+}
+
+#[test]
+fn a_burst_of_ten_producers_can_reset_and_edit_in_order() {
+    let runtime = Runtime::new("burst");
+    let mut client = Mcp::start(&runtime, true);
+    for i in 1..=10 {
+        client.send_call(
+            i,
+            "session_reset",
+            json!({"session":format!("shot-{i}")}),
+            meta(),
+        );
+    }
+    for i in 1..=10 {
+        client.send_call(i+10,"script_run",json!({"session":format!("shot-{i}"),"code":format!("C.scene.frame_set({i});return C.scene.frame_current")}),meta());
+    }
+    let (results, _) = client.recv_all(&(1..=20).collect::<Vec<_>>(), TIMEOUT);
+    for i in 1..=10 {
+        assert_eq!(
+            response(&results, i)["result"]["structuredContent"]["session"],
+            format!("shot-{i}"),
+            "{:?}",
+            response(&results, i)
+        );
+        assert_eq!(
+            response(&results, i + 10)["result"]["structuredContent"]["result"],
+            i,
+            "{:?}",
+            response(&results, i + 10)
+        );
+    }
 }
