@@ -162,8 +162,14 @@ impl Roots {
     }
 
     /// Write text atomically (a temporary file renamed over the target), creating parent
-    /// directories. Returns the file's absolute path.
-    pub fn write(&self, path: &str, text: &str) -> Result<PathBuf, CommandError> {
+    /// directories. `before` sees the target once it is resolved and confined, before anything
+    /// is created; its error refuses the write. Returns the file's absolute path.
+    pub fn write(
+        &self,
+        path: &str,
+        text: &str,
+        before: &mut dyn FnMut(&Path) -> Result<(), CommandError>,
+    ) -> Result<PathBuf, CommandError> {
         if text.len() as u64 > self.max_bytes {
             return Err(invalid(format!(
                 "fs.write '{path}': {} bytes, over config.script_max_source_bytes ({})",
@@ -175,6 +181,7 @@ impl Roots {
         if full.is_dir() {
             return Err(invalid(format!("fs.write '{path}' is a directory")));
         }
+        before(&full)?;
         let dir = full
             .parent()
             .ok_or_else(|| invalid(format!("fs.write '{path}': no file name")))?;
@@ -327,18 +334,18 @@ mod tests {
             max_bytes: 1024,
         };
         for name in ["NUL", "con.txt", "COM1", "aux.log"] {
-            let err = roots.write(name, "x").expect_err(name);
+            let err = roots.write(name, "x", &mut |_| Ok(())).expect_err(name);
             assert!(err.message.contains("device"), "{name}: {err:?}");
         }
         for name in ["notes.txt:stream", "x.txt:"] {
-            let err = roots.write(name, "x").expect_err(name);
+            let err = roots.write(name, "x", &mut |_| Ok(())).expect_err(name);
             assert!(
                 err.message.contains("alternate data stream"),
                 "{name}: {err:?}"
             );
         }
         // A real file still reads and writes.
-        roots.write("notes.txt", "text").unwrap();
+        roots.write("notes.txt", "text", &mut |_| Ok(())).unwrap();
         assert_eq!(roots.read("notes.txt").unwrap(), "text");
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -366,12 +373,12 @@ mod tests {
             .expect_err("outside");
         assert!(err.message.contains("outside the root"), "{err:?}");
         let err = roots
-            .write(r"D:\outside.txt", "x")
+            .write(r"D:\outside.txt", "x", &mut |_| Ok(()))
             .expect_err("another drive");
         assert!(err.message.contains("outside the root"), "{err:?}");
         // A drive-relative path is not the relative path it looks like.
         let err = roots
-            .write("C:relative.txt", "x")
+            .write("C:relative.txt", "x", &mut |_| Ok(()))
             .expect_err("drive-relative");
         assert!(err.message.contains("leaves the root"), "{err:?}");
         let _ = std::fs::remove_dir_all(&dir);

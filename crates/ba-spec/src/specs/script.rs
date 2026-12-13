@@ -99,7 +99,7 @@ pub fn specs() -> Vec<CommandSpec> {
                 "atomic": {
                     "type": "boolean",
                     "default": true,
-                    "description": "Roll the scene back to before the run when the run fails, bpy.app writes included; false keeps the changes made up to the failure. Files the run saved with session.save keep its state; the error's details.saved lists them; config.set changes stay. When the run opened, reset or restored the file, or started from an empty scene, details.scene is what the session holds after the rollback (filepath, objects, camera) and details.undone the call it undid."
+                    "description": "Roll the scene back to before the run when the run fails, bpy.app writes and the files image.save and fs.write wrote included (details.files); false keeps the changes made up to the failure. Files the run saved with session.save, renders and exports keep its state; details.saved lists the saves; config.set changes stay. When the run opened, reset or restored the file, or started from an empty scene, details.scene is what the session holds after the rollback (filepath, objects, camera) and details.undone the call it undid."
                 },
                 "post": {
                     "title": "Read-back, preview and checkpoint after the program",

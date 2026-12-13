@@ -1,13 +1,14 @@
 use crate::schema::{CommandExample, CommandPlane, CommandSpec};
 use ba_protocol::config::{
-    CYCLES_DEVICES, DEFAULT_GPU_SLOTS, DEFAULT_MAX_GPU_SESSIONS, DEFAULT_MAX_PARKED_BYTES,
-    DEFAULT_PARKED_TTL_SECS, DEFAULT_SCRIPT_MAX_SOURCE_BYTES, DEFAULT_SHADER_CACHE_SIZE,
-    HOST_POLICY_KEYS, MAX_GPU_SESSIONS_CEILING, MAX_PARKED_BYTES_CEILING, PARKED_TTL_SECS_CEILING,
+    CYCLES_DEVICES, DEFAULT_FILE_ROLLBACK_MAX_BYTES, DEFAULT_GPU_SLOTS, DEFAULT_MAX_GPU_SESSIONS,
+    DEFAULT_MAX_PARKED_BYTES, DEFAULT_PARKED_TTL_SECS, DEFAULT_SCRIPT_MAX_SOURCE_BYTES,
+    DEFAULT_SHADER_CACHE_SIZE, FILE_ROLLBACK_MAX_BYTES_CEILING, HOST_POLICY_KEYS,
+    MAX_GPU_SESSIONS_CEILING, MAX_PARKED_BYTES_CEILING, PARKED_TTL_SECS_CEILING,
     SCRIPT_MAX_SOURCE_BYTES_CEILING, SHADER_CACHE_SIZE_CEILING,
 };
 use serde_json::{Value, json};
 
-const CONFIG_KEYS: [&str; 19] = [
+const CONFIG_KEYS: [&str; 20] = [
     "gpu",
     "default_engine",
     "cycles_device",
@@ -23,6 +24,7 @@ const CONFIG_KEYS: [&str; 19] = [
     "gpu_priority",
     "script_max_source_bytes",
     "script_module_paths",
+    "file_rollback_max_bytes",
     "tasks",
     "max_gpu_sessions",
     "max_parked_bytes",
@@ -126,6 +128,13 @@ fn config_properties() -> Value {
             "maximum": SCRIPT_MAX_SOURCE_BYTES_CEILING,
             "default": DEFAULT_SCRIPT_MAX_SOURCE_BYTES,
             "description": "Cap on a script.run program's UTF-8 source and on each module file it imports. Env BAKU_SCRIPT_MAX_SOURCE_BYTES."
+        },
+        "file_rollback_max_bytes": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": FILE_ROLLBACK_MAX_BYTES_CEILING,
+            "default": DEFAULT_FILE_ROLLBACK_MAX_BYTES,
+            "description": "Cap on the previous contents kept of files image.save and fs.write overwrite, for script.run atomic and snapshot.restore."
         },
         "script_module_paths": {
             "type": "array",

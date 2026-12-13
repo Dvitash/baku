@@ -64,6 +64,11 @@ pub fn handle_save(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Value
             "Use one of those extensions; the format follows from it.",
         )
     })?;
+    // The file's previous state is kept first when a restore point needs it; an atomic run that
+    // cannot keep it refuses the write before anything is touched.
+    let tracked = ctx
+        .state
+        .before_file_write(&path, ctx.config.file_rollback_max_bytes)?;
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
     {
@@ -78,9 +83,11 @@ pub fn handle_save(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Value
             .with_hint("Check that the destination is writable, or save to an existing directory.")
         })?;
     }
-    ctx.engine
-        .image_save(image, &path, format)
-        .map_err(|e| match e.code {
+    let saved = ctx.engine.image_save(image, &path, format);
+    if tracked {
+        ctx.state.after_file_write(&path);
+    }
+    saved.map_err(|e| match e.code {
             blender_sys::BA_ERR_NOT_FOUND => map_shim_err(e)
                 .with_hint("Pass the exact name of an image in bpy.data.images (D.images in a script)."),
             blender_sys::BA_ERR_INVALID_STATE => map_shim_err(e).with_hint(
