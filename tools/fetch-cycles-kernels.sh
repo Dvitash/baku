@@ -20,5 +20,6 @@ curl -fsSL --retry 3 -o "$tmp/blender.tar.xz" "$URL"
 echo "$SHA256  $tmp/blender.tar.xz" | sha256sum -c --quiet -
 mkdir -p "$dir"
 tar -xJf "$tmp/blender.tar.xz" -C "$dir" --strip-components=1 --wildcards \
-  "*/$KERNELS/kernel_sm_*.cubin.zst" "*/$KERNELS/kernel_compute_*.ptx.zst" "*/$KERNELS/kernel_optix*.ptx.zst"
+  "*/$KERNELS/kernel_sm_*.cubin.zst" "*/$KERNELS/kernel_compute_*.ptx.zst" "*/$KERNELS/kernel_optix*.ptx.zst" \
+  "*/$KERNELS/kernel_gfx*.fatbin.zst"
 echo "Cycles kernels: $(find "$dir/$KERNELS" -type f | wc -l) files in $dir/$KERNELS"

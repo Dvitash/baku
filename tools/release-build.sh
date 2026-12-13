@@ -84,9 +84,9 @@ if [ "$platform" = linux-x64 ]; then
     if [ -n "$glibcxx" ] && newer "$glibcxx" 3.4.25; then bad="$bad\n$rel needs GLIBCXX_$glibcxx (floor 3.4.25)"; fi
   done < <(find "$pkg" -type f)
   echo "Checked $elves ELF files: search paths relative, glibc 2.28 and libstdc++ 3.4.25 at most."
-  # Cycles on NVIDIA GPUs needs the official kernels (build-blender.sh installs them).
+  # Cycles on NVIDIA and AMD GPUs needs the official kernels (build-blender.sh installs them).
   kernels="$pkg/lib/5.3/scripts/addons_core/cycles/lib"
-  for pattern in 'kernel_sm_*.cubin.zst' 'kernel_compute_*.ptx.zst' 'kernel_optix*.ptx.zst'; do
+  for pattern in 'kernel_sm_*.cubin.zst' 'kernel_compute_*.ptx.zst' 'kernel_optix*.ptx.zst' 'kernel_gfx*.fatbin.zst'; do
     compgen -G "$kernels/$pattern" > /dev/null || bad="$bad
 no Cycles kernels $pattern in lib/5.3/scripts/addons_core/cycles/lib"
   done
