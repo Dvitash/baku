@@ -1,16 +1,17 @@
-//! A GPU session resolves Cycles' compute device type at session start, so Blender's own
-//! `scene.cycles.device` alone decides where a Cycles render runs, reports the resolved device
-//! as `gpu.cycles_device`, names the GPU module in `gpu.backend` after a render instead of
-//! "lazy", and admits only renders that use the card: GPU takes a slot, CPU takes none.
+//! A GPU session reports policy permission and a lazy isolated renderer until its first GPU work;
+//! session.ping init_gpu starts that renderer and resolves Cycles' compute device type, so
+//! Blender's own `scene.cycles.device` alone decides where a Cycles render runs, `gpu.cycles_device`
+//! names the resolved device, `gpu.backend` names the GPU module instead of "lazy", and only
+//! renders that use the card are admitted: GPU takes a slot, CPU takes none. The editor process
+//! authors on the CPU and never opens a GPU device, even while the renderer does.
 //!
 //! Machine-generic: when this machine has no usable compute device (no CUDA/OptiX/HIP/oneAPI/
-//! Metal), the session reports CPU with a reason and no Cycles render waits for the card, which
-//! is what this checks instead.
+//! Metal), session.ping init_gpu is refused with INVALID_STATE, the session turns the GPU off with
+//! a reason, and no Cycles render waits for the card, which is what this checks instead.
 //!
 //! Run with: cargo test -p ba-daemon --test gpu_cycles_device -- --ignored
 
-use ba_daemon::ServerOptions;
-use ba_protocol::{Request, Response, write_frame};
+use ba_protocol::{ErrorCode, Request, Response, write_frame};
 use serde_json::{Value, json};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -41,7 +42,7 @@ fn connect(socket: &Path) -> ba_protocol::transport::Stream {
     }
 }
 
-fn ok(stream: &mut ba_protocol::transport::Stream, cmd: &str, params: Value) -> Value {
+fn reply(stream: &mut ba_protocol::transport::Stream, cmd: &str, params: Value) -> Response {
     let request = Request {
         id: Some(cmd.to_string()),
         cmd: cmd.to_string(),
@@ -50,9 +51,13 @@ fn ok(stream: &mut ba_protocol::transport::Stream, cmd: &str, params: Value) -> 
         protocol: ba_protocol::PROTOCOL_VERSION,
     };
     write_frame(stream, &request).expect("write request");
-    let response = Response::read(stream, &mut |_| {})
+    Response::read(stream, &mut |_| {})
         .expect("read response")
-        .expect("daemon closed the connection");
+        .expect("daemon closed the connection")
+}
+
+fn ok(stream: &mut ba_protocol::transport::Stream, cmd: &str, params: Value) -> Value {
+    let response = reply(stream, cmd, params.clone());
     assert!(response.ok, "{cmd} {params}: {:?}", response.error);
     response.result.unwrap_or(Value::Null)
 }
@@ -61,8 +66,32 @@ fn ok(stream: &mut ba_protocol::transport::Stream, cmd: &str, params: Value) -> 
 fn gpu_state(stream: &mut ba_protocol::transport::Stream) -> Value {
     let ping = ok(stream, "session.ping", json!({}));
     let info = ok(stream, "session.info", json!({}));
-    assert_eq!(ping["gpu"], info["gpu"], "one gpu block, one shape");
-    ping["gpu"].clone()
+    for field in ["enabled", "worker_pid", "backend", "cycles_device"] {
+        assert_eq!(ping["gpu"][field], info["gpu"][field], "{field}");
+    }
+    assert!(ping["gpu"].get("mirror").is_none());
+    assert!(ping["gpu"].get("released").is_none());
+    info["gpu"].clone()
+}
+
+fn editor_pid(stream: &mut ba_protocol::transport::Stream) -> u32 {
+    ok(stream, "session.info", json!({}))["pid"]
+        .as_u64()
+        .expect("the editor's pid") as u32
+}
+
+fn assert_editor_has_no_gpu(editor: u32) {
+    common::assert_gpu_free(editor);
+}
+
+fn assert_worker_has_gpu(worker: u32) {
+    match ba_test_support::gpu_devices_open(worker) {
+        Ok(devices) => assert!(
+            !devices.is_empty(),
+            "the isolated renderer {worker} holds no GPU device: {devices:?}"
+        ),
+        Err(error) => eprintln!("cannot observe renderer {worker}'s GPU devices: {error}"),
+    }
 }
 
 fn set_scene_device(stream: &mut ba_protocol::transport::Stream, device: &str) {
@@ -102,18 +131,20 @@ fn took_a_slot(result: &Value) -> bool {
 fn client_scenario(socket: &Path, root: &Path) {
     let mut stream = connect(socket);
 
-    // Session start resolved the compute device type: no render, no init_gpu, no extra call.
+    // Before any GPU work the editor reports the policy: permission, a lazy isolated renderer,
+    // and AUTO or the configured compute device. The editor authors on the CPU.
     let gpu = gpu_state(&mut stream);
     assert_eq!(gpu["enabled"], true, "{gpu}");
-    let device = gpu["cycles_device"]
-        .as_str()
-        .unwrap_or_default()
-        .to_string();
+    assert_eq!(gpu["backend"], "lazy", "{gpu}");
+    assert_eq!(gpu["cycles_device"], "AUTO", "{gpu}");
+    assert_eq!(gpu["authoring_enabled"], false, "{gpu}");
     assert!(
-        !matches!(device.as_str(), "" | "NONE" | "lazy"),
-        "the gpu block must name the resolved Cycles device: {gpu}"
+        gpu.get("worker_pid").is_some_and(Value::is_null),
+        "no renderer yet: {gpu}"
     );
-    let on_card = device != "CPU";
+
+    // session.ping init_gpu starts the isolated renderer and answers with its real GPU state.
+    let init = reply(&mut stream, "session.ping", json!({"init_gpu": true}));
 
     ok(
         &mut stream,
@@ -142,13 +173,18 @@ fn client_scenario(socket: &Path, root: &Path) {
             return sc.render.engine;"}),
     );
 
-    if !on_card {
-        // No usable compute device here: the reason says so, and a Cycles render neither takes
-        // a slot nor waits for one. That is the whole contract on such a machine.
-        let reason = gpu["reason"].as_str().unwrap_or_default();
+    if !init.ok {
+        // No usable compute device or driver: the renderer refuses to start, the session turns
+        // the GPU off, and a Cycles render neither takes a slot nor waits for one. That is the
+        // whole contract on such a machine.
+        let error = init.error.expect("the renderer's refusal");
+        assert_eq!(error.code, ErrorCode::InvalidState, "{error:?}");
+        let gpu = gpu_state(&mut stream);
+        assert_eq!(gpu["enabled"], false, "{gpu}");
+        let reason = gpu["reason"].as_str().unwrap_or_default().to_lowercase();
         assert!(
-            reason.contains("Cycles compute device"),
-            "a GPU session without a compute device must say why: {gpu}"
+            reason.contains("device") || reason.contains("gpu"),
+            "a GPU session without a renderer must say why: {gpu}"
         );
         set_scene_device(&mut stream, "GPU");
         let cpu = cycles_frame(&mut stream, &root.join("f1.png"));
@@ -156,6 +192,33 @@ fn client_scenario(socket: &Path, root: &Path) {
         assert!(!took_a_slot(&cpu), "{cpu}");
         return;
     }
+
+    let started = init.result.expect("init result")["gpu"].clone();
+    assert_eq!(started["enabled"], true, "{started}");
+    assert_ne!(
+        started["backend"], "lazy",
+        "the renderer has started: {started}"
+    );
+    let device = started["cycles_device"]
+        .as_str()
+        .unwrap_or_default()
+        .to_string();
+    assert!(
+        !matches!(device.as_str(), "" | "AUTO" | "NONE" | "lazy"),
+        "the gpu block must name the renderer's Cycles device: {started}"
+    );
+    let worker = started["worker_pid"].as_u64().expect("the renderer's pid") as u32;
+    let editor = editor_pid(&mut stream);
+    assert_ne!(worker, editor, "the renderer is not the editor: {started}");
+    assert_editor_has_no_gpu(editor);
+    assert_worker_has_gpu(worker);
+
+    // session.info reports the same renderer once it exists (its VRAM is a live measurement).
+    let gpu = ok(&mut stream, "session.info", json!({}))["gpu"].clone();
+    assert_eq!(gpu["enabled"], true, "{gpu}");
+    assert_eq!(gpu["worker_pid"], worker as u64, "{gpu}");
+    assert_eq!(gpu["backend"], started["backend"], "{gpu}");
+    assert_eq!(gpu["cycles_device"], device.as_str(), "{gpu}");
 
     // scene.cycles.device = GPU alone renders on the resolved compute device and takes a slot.
     set_scene_device(&mut stream, "GPU");
@@ -174,6 +237,18 @@ fn client_scenario(socket: &Path, root: &Path) {
     let after = gpu_state(&mut stream);
     assert_ne!(after["backend"], "lazy", "{after}");
     assert_eq!(after["cycles_device"], device.as_str(), "{after}");
+    assert_eq!(
+        after["worker_pid"], worker as u64,
+        "the same renderer: {after}"
+    );
+    if let Some(usage) = ba_supervisor::vram::process_vram_mib() {
+        let held = usage.get(&worker).copied().unwrap_or(0);
+        assert!(held > 0, "the renderer {worker} holds no VRAM: {usage:?}");
+        assert!(
+            after["vram_mib"].as_u64().is_some_and(|mib| mib > 0),
+            "gpu.vram_mib is the renderer's VRAM: {after}"
+        );
+    }
 
     // Blender's own property is honoured the other way: CPU renders on the CPU, takes no slot
     // and waits for nothing, without changing the session's compute device.
@@ -198,6 +273,32 @@ fn client_scenario(socket: &Path, root: &Path) {
     );
     assert_eq!(eevee["device"], "GPU", "{eevee}");
     assert!(took_a_slot(&eevee), "{eevee}");
+
+    // A rejected device is a configuration error, not a crashed lane.
+    if device == "OPTIX" {
+        let invalid = reply(
+            &mut stream,
+            "config.set",
+            json!({"cycles_device":"HIP","persist":false}),
+        );
+        assert!(!invalid.ok, "HIP accepted on OptiX");
+        assert!(
+            invalid
+                .error
+                .unwrap()
+                .fix_hint
+                .unwrap_or_default()
+                .contains("apply_engine")
+        );
+        assert_eq!(gpu_state(&mut stream)["worker_pid"], worker);
+        let bad = reply(
+            &mut stream,
+            "render.frame",
+            json!({"camera":"not-a-camera","engine":"BLENDER_EEVEE","path":root.join("bad.png")}),
+        );
+        assert!(!bad.ok);
+        assert_eq!(gpu_state(&mut stream)["worker_pid"], worker);
+    }
 
     // Back to the GPU: the device and its admission come back, and render.sequence agrees.
     set_scene_device(&mut stream, "GPU");
@@ -233,29 +334,34 @@ fn a_gpu_session_resolves_reports_and_admits_its_cycles_device() {
     )
     .expect("write config");
 
-    let client_socket = socket.clone();
-    let client_root = root.clone();
-    let clients = thread::spawn(move || client_scenario(&client_socket, &client_root));
-
-    let served = ba_daemon::serve_session_with(ServerOptions {
-        socket_path: socket.clone(),
-
-        runtime_root: socket.parent().unwrap().to_path_buf(),
-        session_id: "teartest-fix-cycles-gpu-device".to_string(),
-        token: None,
-        gpu: true,
-        idle_shutdown: Some(Duration::from_secs(1)),
-        config_path: Some(config_path),
-        max_jobs_retained: 16,
-        log_level: Some("error".to_string()),
-    });
-
-    let client_result = clients.join();
-    assert!(
-        served.is_ok(),
-        "daemon returned an error: {:?}",
-        served.err()
-    );
-    client_result.expect("client scenario failed");
-    let _ = fs::remove_dir_all(&root);
+    let mut daemon = std::process::Command::new(env!("CARGO_BIN_EXE_ba-daemon"))
+        .args(["--gpu", "--session", "device-check", "--socket"])
+        .arg(&socket)
+        .env("BAKU_RUNTIME_DIR", &root)
+        .env("BAKU_CONFIG", &config_path)
+        .env_remove("BAKU_GPU_SLOT_PREFIX")
+        .env_remove("BAKU_TOKEN")
+        .spawn()
+        .unwrap();
+    let result = std::panic::catch_unwind(|| client_scenario(&socket, &root));
+    if let Ok(mut stream) = ba_protocol::transport::connect(&socket) {
+        let _ = write_frame(&mut stream, &Request::new("session.shutdown", json!({})));
+    }
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        if let Some(status) = daemon.try_wait().unwrap() {
+            assert!(status.success());
+            break;
+        }
+        if Instant::now() >= deadline {
+            let _ = daemon.kill();
+            let _ = daemon.wait();
+            panic!("editor failed to exit");
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    let _ = fs::remove_dir_all(root);
+    if let Err(panic) = result {
+        std::panic::resume_unwind(panic);
+    }
 }

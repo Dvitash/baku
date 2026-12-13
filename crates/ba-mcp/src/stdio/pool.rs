@@ -20,7 +20,7 @@ use crate::server::{McpServer, ProgressSink};
 use crate::tools::{ToolIndex, ToolPolicy, policy};
 use ba_spec::schema::CommandPlane;
 use serde_json::{Value, json};
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::{self, BufRead, Write};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::mpsc::{self, Receiver, SyncSender};
@@ -33,7 +33,8 @@ use std::time::{Duration, Instant};
 pub(crate) const MAX_FRAME_BYTES: usize = 32 * 1024 * 1024;
 
 /// Keep eight workers available for live sessions even when all
-/// startup waits are occupied. One work call at a time per session.
+/// startup waits are occupied. One work call at a time per session; a reset or open
+/// of a session that is already live needs no startup slot at all.
 const START_WAITS: usize = 8;
 const WORK_SLOTS: usize = 8 + START_WAITS;
 /// Control answers (list, status, cancel, describe, task/put): reserved so they never
@@ -83,6 +84,19 @@ impl Lane {
     }
 }
 
+/// The registry name of the tool a request calls, resolved to its dotted spelling;
+/// `""` when it calls none.
+fn tool_name<'a>(tools: &'a ToolIndex, message: &'a Value) -> &'a str {
+    let name = message
+        .get("params")
+        .and_then(|params| params.get("name"))
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    tools
+        .resolve(name)
+        .map_or(name, |entry| entry.spec.name.as_str())
+}
+
 /// Which lane a modern request takes, and (work only) the session whose FIFO it joins;
 /// `""` is a sessionless call, which gets a key of its own at admission.
 ///
@@ -99,19 +113,13 @@ fn classify(tools: &ToolIndex, message: &Value) -> (Lane, String) {
         return (Lane::Quick, String::new());
     }
     let params = message.get("params");
-    let name = params
-        .and_then(|params| params.get("name"))
-        .and_then(Value::as_str)
-        .unwrap_or_default();
     let arguments = params.and_then(|params| params.get("arguments"));
     let session = arguments
         .and_then(|arguments| arguments.get("session"))
         .and_then(Value::as_str)
         .unwrap_or_default()
         .to_string();
-    let name = tools
-        .resolve(name)
-        .map_or(name, |entry| entry.spec.name.as_str());
+    let name = tool_name(tools, message);
     if name == "job.wait" || name == "wait" {
         (Lane::Wait, String::new())
     } else if policy(name) == ToolPolicy::Local || quick_command(tools, name) {
@@ -119,6 +127,16 @@ fn classify(tools: &ToolIndex, message: &Value) -> (Lane, String) {
     } else {
         (Lane::Work, session)
     }
+}
+
+/// Where a validated modern request runs: its lane (see [`classify`]), the session whose
+/// FIFO it joins, and whether a creation request finds that session already live.
+struct Target {
+    lane: Lane,
+    session: String,
+    /// The session is running, so a reset or open answers over its socket and takes no
+    /// startup slot.
+    live: bool,
 }
 
 /// A registry control command that runs beside scene work: it neither creates nor
@@ -162,6 +180,10 @@ struct Job {
     seq: u64,
     key: String,
     lane: Lane,
+    /// A creation request that may have to start its session, and so takes one of the
+    /// startup slots. A reset or open of a live session does not: it answers over that
+    /// session's socket like any work call.
+    may_start: bool,
     /// Session whose per-session FIFO the work joins; unique for a sessionless call.
     session: String,
     message: Value,
@@ -172,6 +194,8 @@ struct Job {
 struct Inner {
     /// Work, quick and wait queues in admission order.
     queues: [VecDeque<Job>; 3],
+    /// Jobs that may start a session are queued before they can exhaust the boot budget.
+    starting: usize,
     /// Work sessions currently served: at most one job of a session at a time.
     running: HashMap<String, usize>,
     /// Request id key to its in-flight admission, for duplicate detection.
@@ -287,6 +311,19 @@ impl Pool {
     /// frame order.
     pub fn admit(&self, server: &McpServer, message: Value, bytes: usize) -> Result<(), Value> {
         let (lane, session) = classify(server.tool_index(), &message);
+        // A creation request only competes for a startup slot while its session
+        // might start: a reset or open naming a live session answers over that
+        // session's socket, so it must never queue behind another session's start.
+        // Asked here, off the shared lock, and only for creators.
+        let live = lane == Lane::Work
+            && !session.is_empty()
+            && policy(tool_name(server.tool_index(), &message)) == ToolPolicy::CreateOrReplace
+            && server.session_is_live(&session);
+        let target = Target {
+            lane,
+            session,
+            live,
+        };
         let cancel = Cancellation::default();
         let mut fork = server.fork(cancel.clone());
         fork.set_progress_sink(Some(self.sink(Some(cancel.clone()))));
@@ -294,7 +331,7 @@ impl Pool {
         let flag = cancel.flag.clone();
         let run: Run =
             Box::new(move |message| waits.run(flag.clone(), || fork.handle_message(message)));
-        self.admit_with(message, bytes, lane, session, cancel, run)
+        self.admit_with(message, bytes, target, cancel, run)
     }
 
     /// The admission checks and enqueue, shared with the tests' fake runs.
@@ -302,14 +339,24 @@ impl Pool {
         &self,
         message: Value,
         bytes: usize,
-        lane: Lane,
-        session: String,
+        target: Target,
         cancel: Cancellation,
         run: Run,
     ) -> Result<(), Value> {
+        let Target {
+            lane,
+            session,
+            live,
+        } = target;
         let id = message.get("id").cloned().unwrap_or(Value::Null);
         self.started.call_once(|| self.start_workers());
         let key = id.to_string();
+        let creator = lane == Lane::Work
+            && message
+                .pointer("/params/name")
+                .and_then(Value::as_str)
+                .is_some_and(|name| policy(name) == ToolPolicy::CreateOrReplace);
+        let may_start = creator && !live;
         let progress = message.pointer("/params/_meta/progressToken").cloned();
         let mut inner = self.shared.inner.lock().unwrap();
         if inner.inflight.contains_key(&key) {
@@ -375,6 +422,7 @@ impl Pool {
             },
         );
         inner.queues[lane.index()].push_back(Job {
+            may_start,
             bytes,
             seq,
             key,
@@ -537,25 +585,30 @@ fn next_job(shared: &Shared, lane: Lane) -> Option<Job> {
 /// Oldest job of `lane` whose session is free.
 fn startable(inner: &mut Inner, lane: Lane) -> Option<Job> {
     let index = lane.index();
-    let mut position = 0;
-    while position < inner.queues[index].len() {
-        // A session's earlier call runs first: never start its next one beside it.
-        if lane == Lane::Work
-            && inner
-                .running
-                .contains_key(&inner.queues[index][position].session)
-        {
-            position += 1;
-            continue;
+    // Keep excess starts in the bounded FIFO rather than launching them into a
+    // full wait budget. A live session may pass a blocked start, but that
+    // start's own subsequent edit may never pass it.
+    let mut deferred = HashSet::new();
+    let position = inner.queues[index].iter().position(|job| {
+        if lane != Lane::Work {
+            return true;
         }
-        let job = inner.queues[index].remove(position).unwrap();
-        unqueue(inner, &job);
-        if lane == Lane::Work {
-            *inner.running.entry(job.session.clone()).or_default() += 1;
+        if inner.running.contains_key(&job.session) {
+            return false;
         }
-        return Some(job);
+        if job.may_start && inner.starting >= START_WAITS {
+            deferred.insert(job.session.as_str());
+            return false;
+        }
+        !deferred.contains(job.session.as_str())
+    })?;
+    let job = inner.queues[index].remove(position).unwrap();
+    unqueue(inner, &job);
+    if lane == Lane::Work {
+        *inner.running.entry(job.session.clone()).or_default() += 1;
+        inner.starting += usize::from(job.may_start);
     }
-    None
+    Some(job)
 }
 
 /// Account for a job that left its queue without running.
@@ -582,6 +635,7 @@ fn complete(shared: &Shared, job: &Job) -> bool {
     if ours {
         inner.inflight.remove(&job.key);
     }
+    inner.starting -= usize::from(job.may_start);
     if job.lane == Lane::Work
         && let Some(running) = inner.running.get_mut(&job.session)
     {
@@ -811,11 +865,20 @@ mod tests {
         pool.admit_with(
             message,
             bytes,
-            lane,
-            session.unwrap_or_default().to_string(),
+            Target {
+                lane,
+                session: session.unwrap_or_default().to_string(),
+                live: false,
+            },
             Cancellation::default(),
             run,
         )
+    }
+
+    /// A `session_reset` for `session`: a creation request that may have to start it.
+    fn reset(id: i64, session: &str) -> Value {
+        json!({"jsonrpc": "2.0", "id": id, "method": "tools/call",
+               "params": {"name": "session_reset", "arguments": {"session": session}}})
     }
 
     /// Occupy every work slot with a blocked job on its own session.
@@ -1007,6 +1070,44 @@ mod tests {
         gate.open();
         sink.wait(3);
         assert_eq!(*log.lock().unwrap(), ["save", "shutdown"]);
+    }
+
+    /// A creation request naming a live session takes no startup slot: it starts while
+    /// every slot is held by a start that cannot finish, instead of queueing behind it.
+    /// That a start which may boot keeps its slot is held by the pooled stdio gate.
+    #[test]
+    fn a_live_creation_request_passes_a_full_startup_budget() {
+        let sink = Sink::default();
+        let pool = Pool::start(sink.clone());
+        let gate = Gate::new();
+        for index in 0..START_WAITS {
+            let session = format!("boot-{index}");
+            submit(
+                &pool,
+                reset(100 + index as i64, &session),
+                1,
+                Lane::Work,
+                Some(session.as_str()),
+                blocked(gate.clone(), 100 + index as i64),
+            )
+            .unwrap();
+        }
+        gate.wait_started(START_WAITS);
+        pool.admit_with(
+            reset(1, "live"),
+            1,
+            Target {
+                lane: Lane::Work,
+                session: "live".to_string(),
+                live: true,
+            },
+            Cancellation::default(),
+            blocked(gate.clone(), 1),
+        )
+        .unwrap();
+        gate.wait_started(START_WAITS + 1);
+        gate.open();
+        sink.wait(START_WAITS + 1);
     }
 
     #[test]

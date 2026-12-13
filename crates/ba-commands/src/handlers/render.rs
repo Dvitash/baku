@@ -2744,6 +2744,33 @@ fn fit_sheet_tiles(
 /// Frames of an automatic sheet of an animated range without shots or several cameras.
 const AUTO_SHEET_FRAMES: i32 = 8;
 
+fn explicit_sheet(params: &Value) -> bool {
+    [
+        "shots",
+        "per_shot",
+        "frames",
+        "count",
+        "labels_from_markers",
+    ]
+    .iter()
+    .any(|key| params.get(*key).is_some_and(|v| !v.is_null()))
+}
+
+// Only implicit shots default to a GPU preview in a CPU Cycles scene.
+// Do not build the camera list or choose tiles in the author for routing.
+fn sheet_preview(eng: &BlenderEngine, p: &Value) -> Result<bool, CommandError> {
+    if explicit_sheet(p) {
+        return Ok(get_bool(p, "shots")? == Some(true));
+    }
+    let start = get_i32(p, "frame_start")?
+        .or_else(|| rna_i32(eng, "scene.frame_start"))
+        .unwrap_or(1);
+    let end = get_i32(p, "frame_end")?
+        .or_else(|| rna_i32(eng, "scene.frame_end"))
+        .unwrap_or(250);
+    Ok(end >= start && !crate::shots::scene_shots(eng, start, end).0.is_empty())
+}
+
 /// What a sheet shows. Explicit shots, frames, count or labels_from_markers keep their meaning
 /// ("shots" / "frames"). Without them the scene decides: its shots when markers have cameras
 /// bound, else one tile per camera at the current frame when it has several cameras, else
@@ -2759,16 +2786,7 @@ fn sheet_source(
     if get_bool(params, "shots")? == Some(true) {
         return Ok((None, "shots", Vec::new()));
     }
-    let explicit = [
-        "shots",
-        "per_shot",
-        "frames",
-        "count",
-        "labels_from_markers",
-    ]
-    .iter()
-    .any(|key| params.get(*key).is_some_and(|v| !v.is_null()));
-    if explicit {
+    if explicit_sheet(params) {
         return Ok((None, "frames", Vec::new()));
     }
     let start = get_i32(params, "frame_start")?.unwrap_or(scene_start);
@@ -4184,17 +4202,89 @@ pub fn handle_sequence(
 // Registration
 // --------------------------------------------------------------------------- //
 
+/// Choose a process without enumerating devices in the editor. Explicit
+/// CPU and a CPU Cycles scene stay local. File-only sheets need no engine.
+fn dispatch(
+    ctx: &mut CommandContext<'_>,
+    p: &Value,
+    op: crate::render_executor::Operation,
+    local: crate::HandlerFn,
+) -> Result<Value, CommandError> {
+    use crate::render_executor::{self, Operation};
+    if render_executor::enabled() && !(matches!(op, Operation::Sheet) && !p["images"].is_null()) {
+        let preview = p["preset"].as_str().is_some_and(|v| v != "scene");
+        let cycles = !preview
+            && p["engine"]
+                .as_str()
+                .map(str::to_owned)
+                .or_else(|| rna_str(ctx.engine, "scene.render.engine"))
+                .as_deref()
+                == Some("CYCLES");
+        let cpu = cycles
+            && match p["device"]
+                .as_str()
+                .unwrap_or("AUTO")
+                .to_uppercase()
+                .as_str()
+            {
+                "CPU" => true,
+                "GPU" => false,
+                _ => {
+                    ctx.config.cycles_device == "CPU"
+                        || cycles_device_state(ctx.engine).scene_device != "GPU"
+                }
+            };
+        if !cpu
+            || (matches!(op, Operation::Sheet)
+                && p["preset"].is_null()
+                && sheet_preview(ctx.engine, p)?)
+        {
+            return render_executor::dispatch(ctx, op, p);
+        }
+    }
+    // Blender renders at an integral frame and restores cfra but not
+    // subframe. It isn't covered by the tile digest. Put it back on both
+    // success and error before a mirror can accept another patch.
+    let subframe = rna_f64(ctx.engine, "scene.frame_subframe").filter(|v| *v != 0.);
+    let result = run_captured(|| local(ctx, p));
+    if let Some(old) = subframe
+        && rna_f64(ctx.engine, "scene.frame_subframe") != Some(old)
+    {
+        ctx.engine
+            .rna_set_f64("scene.frame_subframe", old)
+            .map_err(map_err)?;
+        ctx.engine.depsgraph_update().map_err(map_err)?;
+    }
+    result
+}
+
 pub fn register(reg: &mut HandlerRegistry) {
     reg.register("render.frame", |ctx, p| {
-        run_captured(|| handle_frame(ctx, p)).map_err(|e| with_gpu_free_retry(e, "render.frame"))
+        dispatch(
+            ctx,
+            p,
+            crate::render_executor::Operation::Frame,
+            handle_frame,
+        )
+        .map_err(|e| with_gpu_free_retry(e, "render.frame"))
     });
     reg.register("render.contact_sheet", |ctx, p| {
-        run_captured(|| handle_contact_sheet(ctx, p))
-            .map_err(|e| with_gpu_free_retry(e, "render.contact_sheet"))
+        dispatch(
+            ctx,
+            p,
+            crate::render_executor::Operation::Sheet,
+            handle_contact_sheet,
+        )
+        .map_err(|e| with_gpu_free_retry(e, "render.contact_sheet"))
     });
     reg.register("render.sequence", |ctx, p| {
-        run_captured(|| handle_sequence(ctx, p))
-            .map_err(|e| with_gpu_free_retry(e, "render.sequence"))
+        dispatch(
+            ctx,
+            p,
+            crate::render_executor::Operation::Sequence,
+            handle_sequence,
+        )
+        .map_err(|e| with_gpu_free_retry(e, "render.sequence"))
     });
 }
 

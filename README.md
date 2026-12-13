@@ -55,35 +55,71 @@ Set up Baku, a headless Blender for agents
 5. Learn it from the tool: ba guide, ba --help, ba describe <command>.
 ```
 
-## Keeping scenes warm
+## Editing and rendering
 
-One Blender process owns each resident scene. By default up to three GPU
-workers can stay resident, independently of the render-slot limit. When a
-slot is needed, Baku checkpoints a safe idle scene and exits that worker.
-Use the same session id to continue. `ba session.list` shows parked scenes;
-listing, closing and reading completed jobs do not wake them. Retained job
-previews follow the checkpoint. If a manifest is corrupt, `session.list`
-reports its name and reason under `quarantined` and leaves its files intact.
+Each document has its own CPU-only Blender process. Opening, scripting,
+saving and restoring scenes never reserve GPU capacity. You can keep editing
+other documents while the card is busy. A job still owns its own session
+until it finishes. Use `job.wait` or `job.cancel` with that session.
 
-A scene parked on a GPU worker can resume with `--no-gpu` or a GPU-free
-configuration. The waking reply flags this in `_recovery.warning`. Rendering
-then uses the CPU where supported. A scene parked on a CPU worker stays
-GPU-free, even if a later client auto-selects a GPU.
+EEVEE, Workbench, GPU Cycles and GPU image bakes use isolated render workers.
+The first GPU call starts one; the next can reuse its loaded scene, shaders
+and persistent render data. `render.frame`, `render.sequence` and
+`render.contact_sheet` use the same parameters as before. A Cycles CPU
+render runs in the editor. `device: "CPU"` always bypasses GPU admission.
+`bake.physics` and `bake.clear` modify the live scene and stay local.
 
-Host config file settings: `max_gpu_sessions` (3), `max_parked_bytes`
-(4294967296), `parked_ttl_secs` (86400). Checkpoints live under
-`<runtime>/sessions/logical/<id>/`. Waking a scene releases its checkpoint
-space. Parking is temporary: on a new park, expired checkpoints (including
-unsaved edits) are collected first. Before expiry, only replaceable copies
-are evicted for space, oldest first. A quota refusal explains how to free
-storage. An expired name reports why it was evicted. Explicitly open or
-reset that name to start a new document. Save work to a `.blend` before leaving it idle.
+`session.info.pid` identifies the editor. `gpu.enabled` reports whether
+GPU rendering is allowed, not ownership of a GPU context. `gpu.worker_pid`
+is null until a renderer is running. `gpu.vram_mib` is the renderer's
+latest measured usage where the driver supports it. `session.ping` with
+`init_gpu: true` explicitly warms the renderer. A failed renderer leaves
+the editor and its undo history alive. Retry a failed render explicitly.
 
-A running job always keeps its worker. If all slots are busy, new workers
-wait up to 120 seconds. Non-portable state (for example unsaved image
-pixels or process-global settings) prevents an early eviction. At the idle
-deadline a GPU worker parks an eligible scene, logs `parked on idle timeout`
-and exits to release VRAM. The scene stays listed as `parked`. A worker
-that cannot park shuts down and loses unsaved edits.
-`idle_shutdown_secs: 0` disables this timer. GPU-free workers normally use
-idle shutdown; `ba-daemon --residency` opts them into the same worker cap.
+Two host policies are independent: `gpu_slots` (default 2 concurrent GPU
+renders) and `max_gpu_sessions` (default 3 warm GPU processes). When a new
+renderer needs capacity, the least recently used idle replica exits. The
+author keeps the scene, snapshots, job history and preview files. Only
+GPU work waits for a renderer. Under VRAM pressure an idle renderer can
+also release render data without unloading its scene. A renderer is idle
+between GPU calls even if its author is still computing inside a script.
+
+`config.set` never starts a renderer. A running renderer validates a
+`cycles_device` change immediately unless `apply_engine` is false. A cold
+session checks the preference on its first GPU call. Worker heartbeats
+cover both slot waits and long frames; `script.run` still enforces its
+own work budget, excluding GPU admission waits.
+
+`gpu.cycles_device` can be `AUTO` until the first GPU request. Render
+timings start on the worker: `first_render_in_session` is per engine and
+rendering process; `gpu_wait_ms` covers the render slot and free VRAM.
+Neither accounts for worker startup, residency admission or scene transfer.
+
+Inside scripts use `await ba.render.frame(...)` or `await ba.render.sequence(...)`.
+Raw `render.render` and `render.opengl` are refused in GPU-enabled sessions.
+Isolated bakes return internal image pixels. Vertex colours, external
+destinations and dirty tiled images cannot be transferred and are refused.
+The renderer checks size and modification time for external inputs,
+including image sequences, movie files, UDIM tiles, volumes and disk
+caches. Reload or reopen files that change on disk. Inputs that cannot
+be verified prevent rendering, not editing. Mesh Edit Mode is flushed
+without leaving it. Exit sculpt or paint mode before rendering.
+
+### Idle checkpoints
+
+At idle timeout a GPU-enabled session parks an eligible scene and exits.
+`ba-daemon --park-on-idle` opts a CPU-only session into this behavior.
+Other idle sessions shut down. `idle_shutdown_secs: 0` disables the timer.
+Save first: unparkable unsaved changes will be lost.
+
+`ba session.list` shows parked documents and quarantined manifests. Listing,
+closing and reading completed jobs do not wake a scene. Continue by id; an
+explicit open/reset replaces the scene. A CPU-only wake of a GPU-enabled
+document reports `_recovery.warning`. A CPU-only document stays GPU-free.
+
+Checkpoints live in `<runtime>/sessions/logical/<id>/`. Waking releases
+the space. At the next park, expired checkpoints including unsaved edits
+are collected first (`parked_ttl_secs`, default 86400; 0 disables expiry).
+The `max_parked_bytes` limit (default 4294967296) evicts replaceable copies
+oldest first and protects unexpired unsaved changes. An expired name reports
+the eviction reason; explicitly open/reset it to start over.

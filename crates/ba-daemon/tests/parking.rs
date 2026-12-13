@@ -1,20 +1,6 @@
-//! Bounded GPU residency meets durable parking: five logical sessions on one GPU host with
-//! default cap 3 on CPU, 2 in the hardware gate. Extra sessions park the oldest idle workers, a
-//! running job is never evicted, and the parked worker's exact unsaved scene, packed image with
-//! a relative path and snapshots come back before it answers the waking call. The parked job
-//! event tail replays whole, and waking keeps the session's command count.
-//!
-//! A park the host refuses (parking disabled, or a live scratch output such as an auto-named render
-//! that cannot follow the checkpoint) must never pin the worker: on idle expiry the session
-//! exits anyway and its residency slot is free for the next one.
-//!
-//! The GPU test is opt-in because it needs a real GPU and real daemons:
-//!
-//!   cargo test -p ba-daemon --test parking -- --ignored
-//!
-//! Its CPU variant boots the same five sessions without a GPU. The other tests
-//! start their own GPU-free daemons: refused-park idle exits, the snapshot "scene" round trip,
-//! and crash recovery after a wake. The host policy test only reads the file.
+//! Idle checkpoints protect authoring state. The independent GPU test
+//! rotates five live authors through two renderer permits. Both exercise
+//! real daemons with isolated config, runtime, scratch and slot prefixes.
 
 use ba_supervisor::ba_protocol::config::{
     DEFAULT_MAX_GPU_SESSIONS, DEFAULT_MAX_PARKED_BYTES, DEFAULT_PARKED_TTL_SECS, HOST_POLICY_KEYS,
@@ -74,7 +60,7 @@ fn manager(root: &Path, gpu: bool) -> SessionManager {
     manager_with(root, gpu, if gpu { 2 } else { K }, 3600, 4 * GIB)
 }
 
-/// A manager whose daemons take residency permits out of `max_sessions` slots, park on idle and
+/// A manager whose renderers share `max_sessions` slots. Authors park on idle and
 /// end after `idle_secs` idle, storing at most `max_parked_bytes` per parked session.
 fn manager_with(
     root: &Path,
@@ -117,12 +103,10 @@ fn manager_with(
         .env("BAKU_GPU_MIN_FREE_MIB", "0")
         .env("HOME", root.join("home").as_os_str())
         .env("XDG_CACHE_HOME", root.join("cache").as_os_str());
-    // A CPU worker takes residency permits too: an explicit launch flag, never a build-config
-    // test hook. --gpu already implies a managed (permit-holding) worker.
     manager.set_daemon_launcher(if gpu {
         launcher
     } else {
-        launcher.arg("--residency")
+        launcher.arg("--park-on-idle")
     });
     manager.set_init_gpu(gpu);
     manager
@@ -161,6 +145,103 @@ fn daemon_pid(manager: &SessionManager, name: &str) -> u32 {
 
 fn process_gone(pid: u32) -> bool {
     common::process_gone(pid)
+}
+
+/// The renderer pid a session.ping reports (None before it has one, or after it retired).
+fn worker_pid(pong: &Value) -> Option<u32> {
+    pong["gpu"]["worker_pid"]
+        .as_u64()
+        .map(|pid| u32::try_from(pid).expect("renderer pid"))
+}
+
+/// A plain ping reports the latest renderer pid, or null; it never invents one.
+fn plain_worker_pid(client: &SessionClient) -> Option<u32> {
+    let pong = call(client, "session.ping", json!({}));
+    assert!(
+        pong["gpu"].get("worker_pid").is_some(),
+        "session.ping has no gpu.worker_pid: {pong}"
+    );
+    worker_pid(&pong)
+}
+
+/// Start (or reuse) the session's GPU renderer child and return its pid.
+fn init_renderer(client: &SessionClient) -> (Value, u32) {
+    let pong = call(client, "session.ping", json!({"init_gpu": true}));
+    assert_eq!(pong["gpu"]["enabled"], true, "no GPU renderer: {pong}");
+    assert_ne!(
+        pong["gpu"]["backend"], "lazy",
+        "init_gpu did not start a renderer: {pong}"
+    );
+    let pid =
+        worker_pid(&pong).unwrap_or_else(|| panic!("init_gpu returned no gpu.worker_pid: {pong}"));
+    assert!(
+        ba_supervisor::vram::process_vram_mib().is_none() || pong["gpu"]["vram_mib"].is_u64(),
+        "init_gpu returned no vram_mib: {pong}"
+    );
+    (pong, pid)
+}
+
+/// The session authors on the CPU; the GPU worker is only its renderer child.
+fn assert_cpu_author(info: &Value) {
+    assert_eq!(
+        info["gpu"]["authoring_enabled"], false,
+        "the authoring process is not CPU: {info}"
+    );
+}
+
+/// The editor never holds the GPU, not even while its renderer child renders.
+fn assert_editor_has_no_gpu(pid: u32) {
+    if let Some(usage) = ba_supervisor::vram::process_vram_mib() {
+        assert_eq!(
+            usage.get(&pid).copied().unwrap_or(0),
+            0,
+            "the CPU author {pid} holds VRAM: {usage:?}"
+        );
+    }
+    common::assert_gpu_free(pid);
+}
+
+/// The renderer child owns a GPU context, so the driver attributes VRAM to its pid.
+fn assert_renderer_memory(pid: u32) {
+    if ba_supervisor::vram::process_vram_mib().is_some() {
+        wait_for(
+            "the renderer to allocate VRAM",
+            Duration::from_secs(30),
+            || {
+                ba_supervisor::vram::process_vram_mib()
+                    .is_some_and(|usage| usage.get(&pid).copied().unwrap_or_default() > 0)
+            },
+        );
+    }
+}
+
+/// The pids published in the prefix's residency slot files (empty when every slot is free).
+fn residency_state_pids(root: &Path) -> Vec<u32> {
+    let dir = ba_supervisor::residency::residency_dir(&slot_prefix(root));
+    let Ok(entries) = std::fs::read_dir(&dir) else {
+        return Vec::new();
+    };
+    let mut pids = Vec::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let name = path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or("");
+        if !(name.starts_with("slot-") && name.ends_with(".state")) {
+            continue;
+        }
+        let Ok(raw) = std::fs::read(&path) else {
+            continue;
+        };
+        let Ok(state) = serde_json::from_slice::<Value>(&raw) else {
+            continue;
+        };
+        if let Some(pid) = state["pid"].as_u64() {
+            pids.push(u32::try_from(pid).expect("slot pid"));
+        }
+    }
+    pids
 }
 
 fn wait_for(what: &str, timeout: Duration, mut done: impl FnMut() -> bool) {
@@ -214,68 +295,35 @@ fn wait_until_parked(manager: &SessionManager, name: &str) {
     );
 }
 
-/// Starts a session while sampling the live count, so no stage can hold K+1 workers.
-fn open_sampling(manager: &SessionManager, name: &str) -> SessionClient {
-    let starter = manager.clone();
-    let wanted = name.to_string();
-    let handle = std::thread::spawn(move || starter.ensure_running(&wanted));
-    let mut peak = 0;
-    loop {
-        peak = peak.max(live_pids(manager).len());
-        if handle.is_finished() {
-            break;
-        }
-        std::thread::sleep(Duration::from_millis(20));
-    }
-    let client = handle.join().expect("start thread").unwrap_or_else(|e| {
-        panic!(
-            "start {name}: {e}\n{}",
-            NAMES.map(|name| log_tail(manager, name)).join("\n")
-        )
-    });
-    peak = peak.max(live_pids(manager).len());
-    assert!(
-        peak <= manager.config.max_gpu_sessions,
-        "more than {} GPU residents while {name} started (peak {peak})",
-        manager.config.max_gpu_sessions
-    );
-    client
-}
-
-/// Runs a manager call (which may wake and restore a parked session) while sampling the live
-/// count, so a restore can never overlap a fourth resident.
-fn call_sampling(manager: &SessionManager, name: &str, cmd: &str, params: Value) -> Value {
-    let caller = manager.clone();
-    let wanted = name.to_string();
-    let command = cmd.to_string();
-    let sent = params.clone();
-    let handle = std::thread::spawn(move || caller.call(&wanted, &command, sent));
-    let mut peak = 0;
-    loop {
-        peak = peak.max(live_pids(manager).len());
-        if handle.is_finished() {
-            break;
-        }
-        std::thread::sleep(Duration::from_millis(20));
-    }
-    let result = handle.join().expect("call thread").unwrap_or_else(|e| {
-        panic!(
-            "{cmd} on {name}: {e}
-{}",
-            log_tail(manager, name)
-        )
-    });
-    peak = peak.max(live_pids(manager).len());
-    assert!(
-        peak <= manager.config.max_gpu_sessions,
-        "more than {} GPU residents while {cmd} ran on {name} (peak {peak})",
-        manager.config.max_gpu_sessions
-    );
-    result
+fn open(manager: &SessionManager, name: &str) -> SessionClient {
+    manager
+        .ensure_running(name)
+        .unwrap_or_else(|e| panic!("open {name}: {e}\n{}", log_tail(manager, name)))
 }
 
 fn job_state(client: &SessionClient, job_id: &str) -> Value {
     call(client, "job.status", json!({"job_id": job_id}))
+}
+
+/// A real EEVEE render: EEVEE is GPU-only, so the call must reach a renderer child.
+fn render_eevee(client: &SessionClient, path: &Path) -> Value {
+    let rendered = call(
+        client,
+        "render.frame",
+        json!({
+            "engine": "BLENDER_EEVEE",
+            "samples": 1,
+            "width": 64,
+            "height": 36,
+            "path": path.display().to_string(),
+        }),
+    );
+    assert!(
+        path.is_file(),
+        "render.frame wrote no image at {}",
+        path.display()
+    );
+    rendered
 }
 
 /// A terminal job's whole retained event tail, exactly what job.wait streams from this process:
@@ -295,19 +343,6 @@ fn job_events(client: &SessionClient, job_id: &str) -> Vec<Value> {
         .expect("job.wait answered");
     assert!(response.ok, "job.wait failed: {:?}", response.error);
     events
-}
-
-fn wait_until_running(client: &SessionClient, job_id: &str) {
-    wait_for("the job to run", Duration::from_secs(30), || {
-        let view = job_state(client, job_id);
-        match view["state"].as_str() {
-            Some("running") if view["frames_done"].as_u64().unwrap_or(0) > 0 => true,
-            Some("succeeded") | Some("failed") | Some("cancelled") => {
-                panic!("job {job_id} ended before it could be seen running: {view}")
-            }
-            _ => false,
-        }
-    });
 }
 
 fn wait_until_state(client: &SessionClient, job_id: &str, wanted: &str) {
@@ -483,7 +518,7 @@ fn a_refused_park_still_ends_an_idle_worker_and_frees_its_slot() {
     let manager = manager_with(&root, false, 1, IDLE, 0);
     let _cleanup = Cleanup(manager.clone());
 
-    let a = open_sampling(&manager, NAMES[0]);
+    let a = open(&manager, NAMES[0]);
     script(&a, BUILD);
     wait_until_clean_exit(&manager, NAMES[0]);
     assert!(
@@ -502,7 +537,7 @@ fn a_refused_park_still_ends_an_idle_worker_and_frees_its_slot() {
     );
 
     // The one slot the exited worker held is free: the next session takes it and answers.
-    let b = open_sampling(&manager, NAMES[1]);
+    let b = open(&manager, NAMES[1]);
     assert_eq!(call(&b, "session.info", json!({}))["session_id"], NAMES[1]);
 }
 
@@ -515,7 +550,7 @@ fn a_render_then_idle_ends_the_worker_instead_of_pinning_it() {
     let manager = manager_with(&root, false, 1, IDLE, 4 * GIB);
     let _cleanup = Cleanup(manager.clone());
 
-    let a = open_sampling(&manager, NAMES[0]);
+    let a = open(&manager, NAMES[0]);
     script(&a, BUILD);
     // GPU-free Cycles already renders on the CPU; the auto-named output and its preview land in
     // the session's scratch dir.
@@ -549,7 +584,7 @@ fn a_render_then_idle_ends_the_worker_instead_of_pinning_it() {
         "a refused park left a checkpoint"
     );
 
-    let b = open_sampling(&manager, NAMES[1]);
+    let b = open(&manager, NAMES[1]);
     assert_eq!(call(&b, "session.info", json!({}))["session_id"], NAMES[1]);
 }
 
@@ -562,7 +597,7 @@ fn a_snapshot_named_scene_round_trips_a_park() {
     let manager = manager_with(&root, false, 1, IDLE, 4 * GIB);
     let _cleanup = Cleanup(manager.clone());
 
-    let a = open_sampling(&manager, NAMES[0]);
+    let a = open(&manager, NAMES[0]);
     script(&a, BUILD);
     let saved = call(&a, "snapshot.save", json!({"name": "scene"}));
     assert_eq!(saved["name"], "scene");
@@ -575,7 +610,7 @@ fn a_snapshot_named_scene_round_trips_a_park() {
 
     wait_until_parked(&manager, NAMES[0]);
 
-    let a2 = open_sampling(&manager, NAMES[0]);
+    let a2 = open(&manager, NAMES[0]);
     let after = call(&a2, "session.info", json!({"digest": true}));
     assert_eq!(after["dirty"], true, "unsaved edits lost: {after}");
     assert_eq!(
@@ -614,13 +649,13 @@ fn a_wake_killed_after_restore_recovers_the_crash_snapshot() {
     let manager = manager_with(&root, false, 1, IDLE, 4 * GIB);
     let _cleanup = Cleanup(manager.clone());
 
-    let a = open_sampling(&manager, NAMES[0]);
+    let a = open(&manager, NAMES[0]);
     script(&a, BUILD);
     script(&a, MOVE);
     call(&a, "snapshot.save", json!({"name": "after-edit"}));
     wait_until_parked(&manager, NAMES[0]);
 
-    let a2 = open_sampling(&manager, NAMES[0]);
+    let a2 = open(&manager, NAMES[0]);
     let live = script(&a2, PROBE);
     assert_eq!(live["x"], 2.5, "{live}");
     let pid = daemon_pid(&manager, NAMES[0]);
@@ -663,16 +698,16 @@ fn a_wake_killed_after_restore_recovers_the_crash_snapshot() {
     );
 }
 
-/// A wake killed while it waits for a residency slot: the life lock is the claim, so the death
+/// A wake killed while it waits for a checkpoint lock: the life lock is the claim, so the death
 /// releases it and the parked checkpoint stays retryable.
 #[test]
-fn a_wake_killed_while_waiting_for_a_slot_still_restores() {
+fn a_wake_killed_before_consuming_the_scene_still_restores() {
     let tmp = Tmp::new("mid-rehydrate");
     let root = tmp.0.clone();
     let manager = manager_with(&root, false, 1, IDLE, 4 * GIB);
     let _cleanup = Cleanup(manager.clone());
 
-    let a = open_sampling(&manager, NAMES[0]);
+    let a = open(&manager, NAMES[0]);
     script(&a, BUILD);
     script(&a, MOVE);
     call(&a, "snapshot.save", json!({"name": "keep"}));
@@ -680,9 +715,12 @@ fn a_wake_killed_while_waiting_for_a_slot_still_restores() {
     let count = before["command_count"].as_u64().expect("command_count");
     wait_until_parked(&manager, NAMES[0]);
 
-    // Hold the only slot, idle so the woken worker asks for it and waits instead of failing.
-    let held = Permit::acquire_with_prefix(1, &slot_prefix(&root)).expect("hold the only slot");
-    held.idle(true);
+    // Hold the generation lock across the attempted load. The worker
+    // owns its life lock, but cannot consume the parked scene.
+    let held = ba_supervisor::FileLock::acquire(
+        &manager.locks_dir.join(format!("parking/{}.lock", NAMES[0])),
+    )
+    .unwrap();
     let starter = manager.clone();
     let handle = std::thread::spawn(move || starter.call(NAMES[0], "session.info", json!({})));
     let waiting = {
@@ -697,11 +735,6 @@ fn a_wake_killed_while_waiting_for_a_slot_still_restores() {
         );
         pid.expect("a waiting worker")
     };
-    wait_for(
-        "the waiting worker to publish a park request",
-        Duration::from_secs(10),
-        || held.requested(),
-    );
     let lock = manager.life_lock_path(NAMES[0]).unwrap();
     assert!(matches!(
         ba_supervisor::signal(&lock, ba_supervisor::liveness::KILL).expect("kill the waiting worker"),
@@ -717,16 +750,10 @@ fn a_wake_killed_while_waiting_for_a_slot_still_restores() {
         Duration::from_secs(30),
         || !manager.liveness(NAMES[0]).unwrap().is_alive(),
     );
-    let dir = ba_supervisor::residency::residency_dir(&slot_prefix(&root));
-    assert!(
-        !dir.join("slot-1.request").exists(),
-        "killed wake stranded a park request"
-    );
-    assert!(!held.requested());
     drop(held);
 
     // The verified checkpoint was never consumed: the same wake works and restores it exactly.
-    let a2 = open_sampling(&manager, NAMES[0]);
+    let a2 = open(&manager, NAMES[0]);
     let after = call(&a2, "session.info", json!({"digest": true}));
     assert_eq!(after["dirty"], true, "unsaved edits lost: {after}");
     assert_eq!(
@@ -750,16 +777,13 @@ fn a_wake_killed_while_waiting_for_a_slot_still_restores() {
 #[test]
 #[ignore = "needs a real GPU; cargo test -p ba-daemon --test parking -- --ignored"]
 fn five_sessions_share_two_gpu_residents_and_restore_the_parked_exactly() {
-    exercise_parking(true)
+    exercise_gpu_authoring()
 }
 #[test]
-fn five_logical_sessions_use_at_most_three_workers() {
-    exercise_parking(false)
-}
-fn exercise_parking(gpu: bool) {
+fn idle_checkpoint_restores_packed_edits_jobs_and_snapshots() {
     let tmp = Tmp::new("gpu");
     let root = tmp.0.clone();
-    let manager = manager(&root, gpu);
+    let manager = manager_with(&root, false, K, IDLE, 4 * GIB);
     let _cleanup = Cleanup(manager.clone());
 
     let png = root.join("assets").join("source.png");
@@ -776,7 +800,7 @@ fn exercise_parking(gpu: bool) {
     .unwrap();
     let png_literal = serde_json::to_string(&png.display().to_string()).unwrap();
 
-    let a = open_sampling(&manager, NAMES[0]);
+    let a = open(&manager, NAMES[0]);
     let submitted = call(
         &a,
         "daemon.selftest",
@@ -813,24 +837,6 @@ fn exercise_parking(gpu: bool) {
     assert_eq!(edited["marker"], "edited");
 
     let pid_a = daemon_pid(&manager, NAMES[0]);
-    if gpu {
-        if let Some(usage) = ba_supervisor::vram::process_vram_mib() {
-            let mib = usage.get(&pid_a).copied().unwrap_or_default();
-            eprintln!("park-a PID {pid_a} before park: {mib} MiB");
-            assert!(
-                mib > 0,
-                "expected a measurable context for the resident GPU worker"
-            );
-        }
-        let ping = call(&a, "session.ping", json!({"init_gpu": true}));
-        assert_eq!(ping["gpu"]["enabled"], true, "a GPU resident: {ping}");
-        let devices = ba_test_support::gpu_devices_open(pid_a).expect("observe the GPU daemon");
-        assert!(
-            !devices.is_empty(),
-            "a GPU resident must hold a GPU device: {devices:?}"
-        );
-    }
-    // init_gpu:true dispatches real actor work, unlike a liveness ping.
     // session.info reports the count *before* its own successful dispatch
     // is recorded. Keep it the last actor command on A before parking.
     let before = call(&a, "session.info", json!({"digest": true}));
@@ -843,80 +849,7 @@ fn exercise_parking(gpu: bool) {
     );
     let digest = before["digest"].clone();
     let count = before["command_count"].as_u64().expect("command_count");
-    let b = open_sampling(&manager, NAMES[1]);
-    let pid_b = daemon_pid(&manager, NAMES[1]);
-    let _ = call(&b, "session.ping", json!({}));
-
-    // A long, deterministic job in C: parking must never pick a busy worker.
-    let c = open_sampling(&manager, NAMES[2]);
-    let pid_c = daemon_pid(&manager, NAMES[2]);
-    let job = call(
-        &c,
-        "daemon.selftest",
-        json!({"steps": 6000, "step_ms": 50, "background": true, "job_name": "park-busy"}),
-    );
-    let job_id = job["job_id"].as_str().expect("job_id").to_string();
-    wait_until_running(&c, &job_id);
-    let frames_before = job_state(&c, &job_id)["frames_done"]
-        .as_u64()
-        .expect("frames_done");
-
-    // The oldest idle (A) parks and exits first.
-    let _d = open_sampling(&manager, NAMES[3]);
-    wait_for("A to park", Duration::from_secs(20), || {
-        manager.liveness(NAMES[0]).unwrap().pid().is_none()
-    });
-    wait_for("A's process to exit", Duration::from_secs(20), || {
-        process_gone(pid_a)
-    });
-    if gpu && ba_supervisor::vram::process_vram_mib().is_some() {
-        wait_for(
-            "the driver to release the context",
-            Duration::from_secs(15),
-            || {
-                ba_supervisor::vram::process_vram_mib()
-                    .is_some_and(|u| u.get(&pid_a).copied().unwrap_or_default() == 0)
-            },
-        );
-        eprintln!("park-a PID {pid_a} after park: 0 MiB");
-    }
-    assert!(
-        ba_test_support::gpu_devices_open(pid_a).is_err(),
-        "A's dead process still holds a GPU device"
-    );
-    assert_eq!(
-        daemon_pid(&manager, NAMES[2]),
-        pid_c,
-        "the busy worker moved"
-    );
-    let running = job_state(&c, &job_id);
-    assert_eq!(
-        running["state"], "running",
-        "the running job was evicted: {running}"
-    );
-
-    // B parks next. C must keep running even after it becomes oldest.
-    let _e = open_sampling(&manager, NAMES[4]);
-    wait_for("B to park", Duration::from_secs(20), || {
-        manager.liveness(NAMES[1]).unwrap().pid().is_none()
-    });
-    wait_for("B's process to exit", Duration::from_secs(20), || {
-        process_gone(pid_b)
-    });
-    assert!(ba_test_support::gpu_devices_open(pid_b).is_err());
-    assert_eq!(live_pids(&manager).len(), manager.config.max_gpu_sessions);
-    assert!(live_pids(&manager).contains(&pid_c));
-    assert_eq!(daemon_pid(&manager, NAMES[2]), pid_c);
-    let later = job_state(&c, &job_id);
-    assert_eq!(
-        later["state"], "running",
-        "the running job was evicted: {later}"
-    );
-    assert!(
-        later["frames_done"].as_u64().unwrap_or(0) > frames_before,
-        "the running job made no progress during parking: {later}"
-    );
-
+    wait_until_parked(&manager, NAMES[0]);
     let mut offline_events = Vec::new();
     let done = ba_supervisor::parking::job_streaming(
         &manager.runtime_root,
@@ -935,9 +868,11 @@ fn exercise_parking(gpu: bool) {
         !manager.liveness(NAMES[0]).unwrap().is_alive(),
         "result retrieval woke a worker"
     );
-    // Waking A parks another idle worker, restores the exact unsaved checkpoint and answers.
-    let after = call_sampling(&manager, NAMES[0], "session.info", json!({"digest": true}));
-    let a2 = open_sampling(&manager, NAMES[0]);
+    // A CPU editor restores the exact unsaved checkpoint on first use.
+    let after = manager
+        .call(NAMES[0], "session.info", json!({"digest":true}))
+        .unwrap();
+    let a2 = open(&manager, NAMES[0]);
     assert_eq!(after["session_id"], NAMES[0]);
     assert_eq!(job_state(&a2, terminal_id)["state"], "succeeded");
     assert_eq!(after["dirty"], true, "unsaved edits lost: {after}");
@@ -997,51 +932,91 @@ fn exercise_parking(gpu: bool) {
         "snapshot restore did not rewind: {rewound}"
     );
     assert_eq!(rewound["marker"], "kept");
+}
 
-    // The busy worker survived every wake and park.
-    assert_eq!(daemon_pid(&manager, NAMES[2]), pid_c);
-    assert_eq!(job_state(&c, &job_id)["state"], "running");
-    call(&c, "job.cancel", json!({"job_id": job_id}));
-    wait_until_state(&c, &job_id, "cancelled");
-
-    if gpu {
-        // B was parked by a real GPU worker. A CPU client can continue
-        // the same scene without competing for the two occupied slots.
+/// Five CPU authors, two GPU renderers: every author edits, renders rotate the renderers, an
+/// evicted renderer leaves the authors and their documents untouched, and a warm edit keeps its
+/// renderer. No author is ever parked or killed.
+fn exercise_gpu_authoring() {
+    let tmp = Tmp::new("gpu-authoring");
+    let m = manager(&tmp.0, true);
+    let _cleanup = Cleanup(m.clone());
+    let clients: Vec<_> = NAMES.iter().map(|id| open(&m, id)).collect();
+    let editors = live_pids(&m);
+    assert_eq!(editors.len(), 5);
+    for (i, c) in clients.iter().enumerate() {
+        assert_cpu_author(&call(c, "session.info", json!({})));
+        assert_eq!(plain_worker_pid(c), None);
+        assert_editor_has_no_gpu(editors[i]);
+        script(c, BUILD);
+        call(c, "snapshot.save", json!({"name":"original"}));
+    }
+    assert!(residency_state_pids(&tmp.0).is_empty());
+    let mut workers = Vec::new();
+    let mut previews = Vec::new();
+    for (i, c) in clients.iter().enumerate() {
+        let base = render_eevee(c, &tmp.0.join(format!("{i}.png")));
+        let pid = plain_worker_pid(c).unwrap();
+        assert!(!editors.contains(&pid));
+        assert_renderer_memory(pid);
         assert_eq!(
-            ba_supervisor::parking::worker_gpu(&manager.runtime_root, NAMES[1]).unwrap(),
-            Some(true)
+            call(c, "session.info", json!({}))["gpu"]["mirror"]["changed_ids"],
+            Value::Null
         );
-        let mut cpu = manager.clone();
-        cpu.set_init_gpu(false);
-        let info = cpu
-            .call(NAMES[1], "session.info", json!({}))
-            .expect("wake the GPU checkpoint without a GPU");
-        assert_eq!(info["gpu"]["enabled"], false, "{info}");
-        assert_eq!(info["_recovery"]["cause"], "gpu_downgrade", "{info}");
-        let warning = info["_recovery"]["warning"].as_str().unwrap();
-        assert!(
-            warning.contains("GPU") && warning.contains("CPU"),
-            "{warning}"
+        let preview = PathBuf::from(base["preview"]["path"].as_str().unwrap());
+        previews.push((preview.clone(), std::fs::read(preview).unwrap()));
+        script(c, "D.objects.get('ParkedCube').location.x=2.5; return 1");
+        let edited = render_eevee(c, &tmp.0.join(format!("{i}-edited.png")));
+        assert_eq!(
+            call(c, "session.info", json!({}))["gpu"]["mirror"]["changed_ids"],
+            1,
+            "{edited}"
         );
-        eprintln!("CPU wake: {}", info["_recovery"]);
-        let next = cpu.call(NAMES[1], "session.info", json!({})).unwrap();
-        assert!(next.get("_recovery").is_none(), "repeated wake warning");
-        cpu.stop(NAMES[1]).unwrap();
+        assert_eq!(plain_worker_pid(c), Some(pid));
+        if i >= 2 {
+            wait_for("oldest idle lane retired", Duration::from_secs(10), || {
+                process_gone(workers[i - 2])
+            });
+            assert!(!process_gone(workers[i - 1]));
+        }
+        workers.push(pid);
+        assert_eq!(residency_state_pids(&tmp.0).len(), workers.len().min(2));
+        assert_eq!(live_pids(&m), editors);
     }
-    let pids = live_pids(&manager);
-    for name in NAMES {
-        let _ = manager.stop(name);
+    // An integral frame transition is incremental on a warm lane.
+    let last = clients.last().unwrap();
+    script(last, "C.scene.frame_set(12); return 1");
+    let stepped = render_eevee(last, &tmp.0.join("stepped.png"));
+    assert_eq!(stepped["frame"], 12);
+    assert_eq!(
+        call(last, "session.info", json!({}))["gpu"]["mirror"]["changed_ids"],
+        1
+    );
+    assert_eq!(plain_worker_pid(last), workers.last().copied());
+
+    // Keep a distinct negative case: an unsupported global setting
+    // still requires a fresh base, even on that same renderer.
+    script(last, "C.scene.render.film_transparent=true;return true");
+    let full = render_eevee(last, &tmp.0.join("global.png"));
+    assert_eq!(
+        call(last, "session.info", json!({}))["gpu"]["mirror"]["changed_ids"],
+        Value::Null
+    );
+    assert_eq!(full["frame"], 12);
+    for (i, c) in clients.iter().enumerate() {
+        assert_editor_has_no_gpu(editors[i]);
+        assert_eq!(script(c, PROBE)["x"], 2.5);
+        assert_eq!(std::fs::read(&previews[i].0).unwrap(), previews[i].1);
+        call(c, "snapshot.restore", json!({"name":"original"}));
+        assert_eq!(script(c, PROBE)["x"], 1.25);
+        m.stop(NAMES[i]).unwrap();
     }
-    wait_for("every daemon to exit", Duration::from_secs(30), || {
-        live_pids(&manager).is_empty() && pids.iter().all(|pid| process_gone(*pid))
-    });
-    for pid in pids {
-        assert!(process_gone(pid), "pid {pid} kept running");
-        assert!(
-            ba_test_support::gpu_devices_open(pid).is_err(),
-            "pid {pid} still holds GPU device nodes"
-        );
-    }
+    wait_for(
+        "all five editors and their lanes exited",
+        Duration::from_secs(20),
+        || workers.iter().chain(&editors).all(|p| process_gone(*p)),
+    );
+    assert!(residency_state_pids(&tmp.0).is_empty());
 }
 
 /// Block the real commit just before publication. A simultaneous client must
@@ -1053,7 +1028,7 @@ fn a_request_during_checkpoint_joins_the_handoff_and_edits_once() {
     let manager = manager_with(&tmp.0, false, 1, 2, 4 * GIB);
     let _cleanup = Cleanup(manager.clone());
     let id = NAMES[0];
-    let live = open_sampling(&manager, id);
+    let live = open(&manager, id);
     script(&live, BUILD);
     let budget =
         ba_supervisor::FileLock::acquire(&manager.locks_dir.join("parking/.budget.lock")).unwrap();
@@ -1108,7 +1083,8 @@ fn a_request_during_checkpoint_joins_the_handoff_and_edits_once() {
     );
 }
 
-/// A refusal is a temporary pin, never a permanent reservation.
+/// A refusal is a temporary pin, never a permanent reservation. The author keeps authoring on
+/// the CPU; the GPU context belongs to its renderer child, and both are gone after idle expiry.
 #[test]
 #[ignore = "requires a GPU and an isolated hardware permit"]
 fn refused_idle_park_frees_the_gpu_context() {
@@ -1116,31 +1092,57 @@ fn refused_idle_park_frees_the_gpu_context() {
     let manager = manager_with(&tmp.0, true, 1, 3, 0);
     let _cleanup = Cleanup(manager.clone());
     let id = NAMES[0];
-    let worker = open_sampling(&manager, id);
-    let pid = daemon_pid(&manager, id);
-    let ping = call(&worker, "session.ping", json!({"init_gpu":true}));
-    assert_eq!(ping["gpu"]["enabled"], true);
-    let measured =
-        ba_supervisor::vram::process_vram_mib().map(|usage| usage.get(&pid).copied().unwrap_or(0));
+    let worker = open(&manager, id);
+    let editor = daemon_pid(&manager, id);
+    let info = call(&worker, "session.info", json!({}));
+    assert_cpu_author(&info);
+    assert_editor_has_no_gpu(editor);
+
+    let (ping, renderer) = init_renderer(&worker);
+    assert_eq!(ping["gpu"]["enabled"], true, "{ping}");
+    assert_ne!(
+        renderer, editor,
+        "the CPU author and the GPU renderer are one process"
+    );
+    assert_renderer_memory(renderer);
+    assert_eq!(plain_worker_pid(&worker), Some(renderer));
+    assert_editor_has_no_gpu(editor);
+    let measured = ba_supervisor::vram::process_vram_mib()
+        .map(|usage| usage.get(&renderer).copied().unwrap_or(0));
     if let Some(mib) = measured {
         assert!(mib > 0);
-        eprintln!("refused park PID {pid} before idle expiry: {mib} MiB");
+        eprintln!("refused park renderer {renderer} before idle expiry: {mib} MiB");
     }
+
     wait_until_clean_exit(&manager, id);
     assert!(log_contains(&manager, id, "parking refused"));
-    wait_for("expired process to exit", Duration::from_secs(15), || {
-        process_gone(pid)
-    });
+    wait_for(
+        "the expired author to exit",
+        Duration::from_secs(15),
+        || process_gone(editor),
+    );
+    wait_for(
+        "the renderer to exit with its author",
+        Duration::from_secs(15),
+        || process_gone(renderer),
+    );
     if measured.is_some() {
         wait_for(
-            "driver to release refused worker",
+            "the driver to release the refused renderer",
             Duration::from_secs(15),
             || {
                 ba_supervisor::vram::process_vram_mib()
-                    .is_some_and(|usage| usage.get(&pid).copied().unwrap_or(0) == 0)
+                    .is_some_and(|usage| usage.get(&renderer).copied().unwrap_or(0) == 0)
             },
         );
-        eprintln!("refused park PID {pid} after idle expiry: 0 MiB");
+        eprintln!("refused park renderer {renderer} after idle expiry: 0 MiB");
+    }
+    for pid in [editor, renderer] {
+        assert!(process_gone(pid), "pid {pid} kept running");
+        assert!(
+            ba_test_support::gpu_devices_open(pid).is_err(),
+            "pid {pid} still holds GPU device nodes"
+        );
     }
     let _free = Permit::acquire_until(1, &slot_prefix(&tmp.0), Instant::now())
         .expect("only slot is reusable");
@@ -1154,7 +1156,7 @@ fn retained_job_preview_survives_parking_and_wake() {
     let manager = manager_with(&tmp.0, false, 1, IDLE, 4 * GIB);
     let _cleanup = Cleanup(manager.clone());
     let name = NAMES[0];
-    let client = open_sampling(&manager, name);
+    let client = open(&manager, name);
     script(&client, BUILD);
     let job = call(
         &client,
@@ -1190,7 +1192,7 @@ fn retained_job_preview_survives_parking_and_wake() {
         )
         .unwrap();
         assert_eq!(image(&offline), expected);
-        let woken = open_sampling(&manager, name);
+        let woken = open(&manager, name);
         assert_eq!(image(&call(&woken, "job.wait", args.clone())), expected);
     }
 }

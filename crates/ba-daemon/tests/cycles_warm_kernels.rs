@@ -1,7 +1,8 @@
-//! A GPU session compiles the Cycles kernels GPU renders load in the background from session
-//! start, into Cycles' own cache, so the first GPU render after a cold start doesn't pay the
-//! compile: commands answer while it runs, and once `gpu.cycles_kernels` says ready the first
-//! render compiles no generic kernel. Cycles writes a kernel's archive
+//! A GPU session compiles the Cycles kernels GPU renders load in the background once
+//! session.ping init_gpu has started its isolated renderer, into Cycles' own cache, so the first
+//! GPU render after a cold start doesn't pay the compile: commands answer while it runs, and once
+//! `gpu.cycles_kernels` says ready the first render compiles no generic kernel. The CPU authoring
+//! editor only reports the policy before that call. Cycles writes a kernel's archive
 //! (`kernels/<device>/<kernel>/PSO_GENERIC/<md5>.bin`) before it counts as loaded, so the
 //! archives on disk say what was compiled. The cache starts empty.
 //!
@@ -10,7 +11,6 @@
 //!
 //! Run with: cargo test -p ba-daemon --test cycles_warm_kernels -- --ignored
 
-use ba_daemon::ServerOptions;
 use ba_protocol::{Request, Response, read_frame, write_frame};
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
@@ -97,6 +97,23 @@ fn client_scenario(socket: &Path, cache: &Path) {
     let _shutdown = ShutdownOnDrop(socket);
     let mut stream = connect(socket);
     let gpu = ok(&mut stream, "session.ping", json!({}))["gpu"].clone();
+    assert_eq!(gpu["enabled"], true, "{gpu}");
+    assert_eq!(gpu["backend"], "lazy", "{gpu}");
+    assert_eq!(gpu["cycles_device"], "AUTO", "{gpu}");
+    assert_eq!(
+        ok(&mut stream, "session.info", json!({}))["gpu"]["authoring_enabled"],
+        false
+    );
+    assert!(
+        gpu.get("worker_pid").is_some_and(Value::is_null),
+        "no renderer yet: {gpu}"
+    );
+
+    // The isolated renderer starts now, and the warm-up runs in it, not in the editor.
+    let gpu = ok(&mut stream, "session.ping", json!({"init_gpu": true}))["gpu"].clone();
+    assert_eq!(gpu["enabled"], true, "{gpu}");
+    assert_ne!(gpu["backend"], "lazy", "{gpu}");
+    assert!(gpu["worker_pid"].is_u64(), "the renderer's pid: {gpu}");
     if gpu["cycles_device"] != "METAL" {
         assert!(
             gpu.get("cycles_kernels").is_none(),
@@ -175,25 +192,34 @@ fn the_first_gpu_render_finds_the_kernels_compiled() {
     )
     .unwrap();
 
-    let client_socket = socket.clone();
-    let client_cache = cache.clone();
-    let clients = thread::spawn(move || client_scenario(&client_socket, &client_cache));
-    let served = ba_daemon::serve_session_with(ServerOptions {
-        socket_path: socket.clone(),
-        runtime_root: root.clone(),
-        session_id: "teartest-warm-kernels".to_string(),
-        token: None,
-        gpu: true,
-        // Longer than any warm-up: the client stops the daemon when it is done or has failed.
-        idle_shutdown: Some(Duration::from_secs(900)),
-        config_path: Some(config_path),
-        max_jobs_retained: 16,
-        log_level: None,
-    });
-    let outcome = clients.join();
-    let _ = fs::remove_dir_all(&root);
-    if let Err(panic) = outcome {
+    let mut daemon = std::process::Command::new(env!("CARGO_BIN_EXE_ba-daemon"))
+        .args(["--gpu", "--session", "device-check", "--socket"])
+        .arg(&socket)
+        .env("BAKU_RUNTIME_DIR", &root)
+        .env("BAKU_CONFIG", &config_path)
+        .env_remove("BAKU_GPU_SLOT_PREFIX")
+        .env_remove("BAKU_TOKEN")
+        .spawn()
+        .unwrap();
+    let result = std::panic::catch_unwind(|| client_scenario(&socket, &cache));
+    if let Ok(mut stream) = ba_protocol::transport::connect(&socket) {
+        let _ = write_frame(&mut stream, &Request::new("session.shutdown", json!({})));
+    }
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        if let Some(status) = daemon.try_wait().unwrap() {
+            assert!(status.success());
+            break;
+        }
+        if Instant::now() >= deadline {
+            let _ = daemon.kill();
+            let _ = daemon.wait();
+            panic!("editor failed to exit");
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    let _ = fs::remove_dir_all(root);
+    if let Err(panic) = result {
         std::panic::resume_unwind(panic);
     }
-    served.expect("daemon served");
 }

@@ -24,7 +24,7 @@ Model
 
 Sessions
   Names are shared within a runtime root. Use a unique name like film7-shot04.
-  GPU workers park safe scenes on idle; otherwise they shut down (default 10 minutes).
+  Editing needs no GPU slot. Idle scenes park or exit (default 10 minutes).
   Save first: temporary checkpoints expire. Close only your own sessions.
 
 The loop

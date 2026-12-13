@@ -807,7 +807,15 @@ fn handle_set(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Value, Com
     // A GPU-free session stays on the CPU: a GPU device is only stored as the preference for
     // GPU sessions (querying CUDA/OptiX devices would already open the GPU).
     let gpu_device_in_gpu_free = !ctx.engine.gpu_enabled() && next.cycles_device != "CPU";
-    if apply_engine && !gpu_device_in_gpu_free && next.cycles_device != ctx.config.cycles_device {
+    if apply_engine
+        && next.cycles_device != ctx.config.cycles_device
+        && crate::render_executor::enabled()
+    {
+        crate::render_executor::configure(&next)?;
+    } else if apply_engine
+        && !gpu_device_in_gpu_free
+        && next.cycles_device != ctx.config.cycles_device
+    {
         super::render::activate_cycles_device(ctx.engine, &next.cycles_device).map_err(|e| {
             CommandError::new(
                 ErrorCode::BlenderError,

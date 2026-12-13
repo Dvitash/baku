@@ -534,6 +534,7 @@ fn describe_search_and_unknown_command() {
     assert_eq!(exit_of("NOT_FOUND"), 3);
     assert_eq!(exit_of("INVALID_STATE"), 5);
     assert_eq!(exit_of("BLENDER_ERROR"), 1);
+    assert_eq!(exit_of("SESSION_CAPACITY"), 1);
 }
 
 // ---------------------------------------------------------------------------

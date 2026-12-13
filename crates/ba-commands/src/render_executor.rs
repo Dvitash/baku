@@ -1,0 +1,202 @@
+//! Actor-side render dispatch. The author owns the public job, session and
+//! scratch. The lane owns device initialization, admission and rendering.
+//! Local lanes use private files, a future remote executor must seal these into
+//! an immutable bundle and materialize its results before returning.
+use crate::{CommandContext, mirror::Delta};
+use ba_protocol::{BaConfig, CommandError, ErrorCode};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::{cell::RefCell, path::PathBuf};
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+pub enum Operation {
+    Frame,
+    Sequence,
+    Sheet,
+    Bake,
+    BakeImage,
+}
+
+#[derive(Serialize, Deserialize)]
+pub enum Scene {
+    Exact { revision: u64, digest: u64 },
+    Patch(Delta),
+}
+
+#[derive(Serialize, Deserialize)]
+pub struct Task {
+    pub op: Operation,
+    pub params: Value,
+    pub scene: Scene,
+    pub scratch: PathBuf,
+    pub config: BaConfig,
+}
+
+pub enum Outcome {
+    Rendered(Value),
+    /// Sync succeeded but the handler rejected the parameters before rendering.
+    Rejected(CommandError),
+    /// The replica did not match before rendering started. Never retry
+    /// after dispatching pixels or losing the renderer's reply.
+    NeedBase,
+}
+
+/// The local implementation leases a process through the owning actor.
+/// A remote backend maps the same revision and operation to a sealed
+/// bundle; Task and its host paths are deliberately not a network protocol.
+pub trait RenderExecutor {
+    /// Reserve a lane. True only if it still holds this connection's mirror.
+    fn reserve(&mut self, config: &BaConfig) -> Result<bool, CommandError>;
+    fn configure(&mut self, device: &str) -> Result<(), CommandError>;
+    fn execute(&mut self, task: Task) -> Result<Outcome, CommandError>;
+    fn tick(&mut self);
+}
+
+thread_local! {
+    static EXECUTOR: RefCell<Option<Box<dyn RenderExecutor>>> = const { RefCell::new(None) };
+}
+pub fn install(executor: Option<Box<dyn RenderExecutor>>) {
+    EXECUTOR.with_borrow_mut(|slot| *slot = executor);
+}
+pub fn enabled() -> bool {
+    EXECUTOR.with_borrow(Option::is_some)
+}
+pub fn tick() {
+    EXECUTOR.with_borrow_mut(|e| {
+        if let Some(e) = e {
+            e.tick()
+        }
+    })
+}
+fn using<T>(
+    f: impl FnOnce(&mut dyn RenderExecutor) -> Result<T, CommandError>,
+) -> Result<T, CommandError> {
+    EXECUTOR.with_borrow_mut(|slot| {
+        let executor = slot
+            .as_deref_mut()
+            .ok_or_else(|| CommandError::new(ErrorCode::InternalError, "renderer not installed"))?;
+        let result = f(executor);
+        // Also runs for a nested render, before the rest of a script.
+        executor.tick();
+        result
+    })
+}
+pub fn probe(config: &BaConfig) -> Result<(), CommandError> {
+    using(|e| e.reserve(config).map(|_| ()))
+}
+pub fn configure(config: &BaConfig) -> Result<(), CommandError> {
+    using(|e| e.configure(&config.cycles_device))
+}
+
+fn cleanup(result: std::io::Result<()>) {
+    if let Err(err) = result
+        && err.kind() != std::io::ErrorKind::NotFound
+    {
+        eprintln!("[baku] renderer scratch cleanup: {err}")
+    }
+}
+
+pub fn dispatch(
+    ctx: &mut CommandContext<'_>,
+    op: Operation,
+    params: &Value,
+) -> Result<Value, CommandError> {
+    if !ctx.state.mirror.active() && crate::handlers::script::rna_active() {
+        ctx.state.inputs.refresh(ctx.engine)?;
+    }
+    ctx.state.inputs.verify()?;
+    let result = using(|executor| {
+        let same = executor.reserve(ctx.config)?;
+        let scratch = ctx.state.scratch_dir.clone();
+        let task = |scene| Task {
+            op,
+            params: params.clone(),
+            scene,
+            scratch: scratch.clone(),
+            config: ctx.config.clone(),
+        };
+        if same && let Some(delta) = ctx.state.mirror.delta() {
+            let outcome = executor.execute(task(Scene::Patch(delta)))?;
+            if !matches!(outcome, Outcome::NeedBase) {
+                return Ok(outcome);
+            }
+        }
+        ctx.state.mirror.invalidate();
+        let path = scratch.join(".render.blend");
+        let pixels = scratch.join(".render-pixels");
+        let staged = (|| {
+            crate::render_flush::prepare(ctx.engine)?;
+            ctx.state.inputs.refresh(ctx.engine)?;
+            let bytes = ctx
+                .engine
+                .file_save_exact_bytes(&path)
+                .map_err(crate::handlers::session::map_shim_err)?;
+            let digest = crate::blend_digest::digest_blend(&bytes, &[])
+                .map_err(|e| CommandError::new(ErrorCode::InvalidState, e))?
+                .global;
+            std::fs::write(&path, bytes).map_err(|e| {
+                CommandError::new(ErrorCode::InternalError, format!("stage render scene: {e}"))
+            })?;
+            crate::render_bake::capture_scoped(&pixels)?;
+            ctx.state.inputs.verify()?;
+            executor.execute(task(Scene::Exact {
+                revision: ctx.state.mirror.revision(),
+                digest,
+            }))
+        })();
+        cleanup(std::fs::remove_file(&path));
+        cleanup(std::fs::remove_dir_all(&pixels));
+        staged
+    });
+    match result {
+        Ok(Outcome::Rendered(value)) => {
+            ctx.state.mirror.acknowledge();
+            Ok(value)
+        }
+        Ok(Outcome::Rejected(err)) => {
+            ctx.state.mirror.acknowledge();
+            Err(err)
+        }
+        Ok(Outcome::NeedBase) => Err(CommandError::new(
+            ErrorCode::InternalError,
+            "Renderer refused exact scene",
+        )),
+        Err(err) => {
+            ctx.state.mirror.invalidate();
+            Err(err)
+        }
+    }
+}
+
+pub fn bake(
+    ctx: &mut CommandContext<'_>,
+    name: &str,
+    args: &Value,
+    overrides: &Value,
+) -> Result<Value, CommandError> {
+    let op = match name {
+        "object.bake" => Operation::Bake,
+        "object.bake_image" => Operation::BakeImage,
+        _ => {
+            return Err(CommandError::new(
+                ErrorCode::ValidationError,
+                "Unknown bake operation",
+            ));
+        }
+    };
+    crate::render_bake::validate_op(ctx.engine, name, args, overrides)?;
+    ctx.state.mirror.invalidate();
+    let raw = dispatch(
+        ctx,
+        op,
+        &serde_json::json!({"args":args,"overrides":overrides}),
+    )?;
+    ctx.state.mirror.invalidate();
+    if raw["ok"] == true && raw["polled"] == true {
+        let dir = ctx.state.scratch_dir.join(".baked-pixels");
+        let result = crate::render_bake::restore(&dir);
+        cleanup(std::fs::remove_dir_all(&dir));
+        result?;
+    }
+    Ok(raw)
+}

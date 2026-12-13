@@ -186,7 +186,7 @@ impl Engine {
 
     /// scene.cycles.device for this engine: the Cycles engines pick the processor, the GPU
     /// engines have no such choice. Which compute device GPU means is the session's, resolved
-    /// at start from config.cycles_device.
+    /// by the renderer from config.cycles_device.
     fn device(self) -> Option<&'static str> {
         match self {
             Engine::CyclesCpu => Some("CPU"),
@@ -769,8 +769,8 @@ fn key_location(
 
 /// The stock script: only the output (path, 8-bit PNG in the scene's colour mode) and, for GPU
 /// Cycles, the compute device type this session itself renders with (a preference, not stored
-/// in the file: OPTIX on Linux, METAL on macOS, read from `session.ping`'s
-/// `gpu.cycles_device` rather than named here) are set. The second argument adds samples (the
+/// in the file: OPTIX on Linux, METAL on macOS, read from the
+/// `render.frame` result rather than named here) are set. The second argument adds samples (the
 /// stock-samples plant).
 const STOCK: &str = r#"
 import bpy, sys
@@ -804,7 +804,7 @@ fn stock_bin() -> PathBuf {
 }
 
 /// Ok(false) when stock Blender ran out of GPU memory (the card is shared): no verdict.
-/// `device` is the session's Cycles compute device type (`gpu.cycles_device`), empty when it
+/// `device` is the frame's Cycles compute device type, empty when it
 /// has none. With `gpu`, stock Blender takes a slot of the run's own GPU slots through ba's
 /// queue, like the trials' daemons' renders, and holds it while it runs: it never renders beside
 /// them, and the run as a whole holds one of the machine's slots (`ba-tear --hold-gpu-slot`).
@@ -1268,19 +1268,25 @@ impl Render {
         if dither {
             set(&mut app.ca, "C.scene.render.dither_intensity", json!(1.0))?;
         }
-        // Stock Blender needs the same Cycles compute device ba's session resolved: it lives in
-        // the process's preferences, not in the .blend, so it must be applied again here.
-        let device = app.ca.call("session.ping", json!({}))?.ok()?["gpu"]["cycles_device"]
-            .as_str()
-            .unwrap_or_default()
-            .to_string();
         m.renders += 1;
         let ours_path = app.a.dir().join(format!("ours-{}.png", m.renders));
-        let Some((_, ours)) = frame(&mut app.ca, json!({}), &ours_path, plant_blank)? else {
+        let Some((rendered, ours)) = frame(&mut app.ca, json!({}), &ours_path, plant_blank)? else {
             if dither {
                 set(&mut app.ca, "C.scene.render.dither_intensity", json!(0.0))?;
             }
             return Ok(json!(NO_VERDICT));
+        };
+        // A plain ping before the first render reports policy (possibly
+        // AUTO). Stock needs the concrete backend that rendered this frame.
+        let device = if e == Engine::CyclesGpu {
+            rendered["device"]
+                .as_str()
+                .filter(|d| !matches!(*d, "" | "CPU" | "GPU" | "AUTO"))
+                .ok_or_else(|| {
+                    Failure::assert("stock", format!("unresolved GPU device: {rendered}"))
+                })?
+        } else {
+            ""
         };
         m.stocks += 1;
         let blend = app.a.dir().join(format!("stock-{}.blend", m.stocks));
@@ -1291,7 +1297,7 @@ impl Render {
             set(&mut app.ca, "C.scene.render.dither_intensity", json!(0.0))?;
         }
         let stock_path = app.a.dir().join(format!("stock-{}.png", m.stocks));
-        if !stock_render(&blend, &stock_path, extra, &device, self.gpu)? {
+        if !stock_render(&blend, &stock_path, extra, device, self.gpu)? {
             return Ok(json!("stock out of GPU memory: no verdict"));
         }
         let stock = Img::read(&stock_path)?;

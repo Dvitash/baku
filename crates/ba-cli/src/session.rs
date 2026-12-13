@@ -669,6 +669,23 @@ mod tests {
         ));
     }
 
+    /// The supervisor answers a full GPU residency domain with `SESSION_CAPACITY: ...`;
+    /// the logical layer must keep that code (and its retryability) instead of INTERNAL_ERROR.
+    #[test]
+    fn a_capacity_refusal_keeps_its_code() {
+        let error = logical_error("SESSION_CAPACITY: all 2 GPU residency slots are held".into());
+        assert_eq!(error.code, "SESSION_CAPACITY");
+        assert_eq!(error.exit, ba_protocol::error::EXIT_FAILURE);
+        let body = error.to_value();
+        assert_eq!(body["error"]["code"], "SESSION_CAPACITY");
+        assert_eq!(
+            body["error"]["message"],
+            "all 2 GPU residency slots are held"
+        );
+        assert_eq!(body["error"]["retryable"], true);
+        assert_eq!(code_of("SESSION_CAPACITY"), "SESSION_CAPACITY");
+    }
+
     #[test]
     fn job_and_shutdown_are_attach_only() {
         assert_eq!(

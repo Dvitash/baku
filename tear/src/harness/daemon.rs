@@ -265,6 +265,10 @@ pub fn wait_for_cycles_kernels() -> Result<String, Failure> {
     let waited = (|| {
         let mut d = Daemon::start(&ctx, DaemonOpts::direct("cycles-kernels").gpu(true))?;
         let start = Instant::now();
+        // Device resolution is lazy; a plain liveness probe must never initialize it.
+        d.client()?
+            .call("session.ping", json!({"init_gpu":true}))?
+            .expect_ok("start renderer")?;
         let state = wait_kernels(&mut d)?;
         d.finish()?;
         Ok(format!("{state} after {} s", start.elapsed().as_secs()))

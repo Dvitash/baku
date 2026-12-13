@@ -133,7 +133,7 @@ fn render_warnings_schema() -> Value {
 }
 
 fn first_render_schema() -> Value {
-    json!({"type": "boolean", "description": "True when this was the first render with this engine in this daemon process, so its time includes EEVEE shader compilation / Cycles kernel loading; later renders reuse compiled shaders except for new or changed materials."})
+    json!({"type": "boolean", "description": "First use of this engine in the rendering process. Render time excludes worker startup, residency wait and scene sync."})
 }
 
 /// Param choosing render.frame's settings: the scene's, or a fast preview strategy.
@@ -154,7 +154,7 @@ fn device_schema() -> Value {
         "type": "string",
         "enum": ["AUTO", "GPU", "CPU"],
         "default": "AUTO",
-        "description": "Processor this Cycles render runs on, whatever the session's device (config cycles_device, session.info gpu.cycles_device) and the scene's cycles.device are. AUTO: that device. CPU: render on the CPU, taking no GPU slot and not waiting for GPU admission, so it goes ahead while other sessions hold the slots. GPU: a Cycles GPU backend (OPTIX, CUDA, HIP, METAL, ONEAPI), INVALID_STATE when none is usable. Cycles only: with EEVEE or Workbench (GPU engines) anything but AUTO fails. The scene's own device and the session's are restored after the call; switching device drops Blender's persistent render data, so the next render in the session prepares the scene again."
+        "description": "Processor this Cycles render runs on, whatever the session's device (config cycles_device, session.info gpu.cycles_device) and the scene's cycles.device are. AUTO: that device. CPU: render on the CPU, taking no GPU slot and not waiting for GPU admission, so it goes ahead while other sessions hold the slots. GPU: a Cycles GPU backend (OPTIX, CUDA, HIP, METAL, ONEAPI), INVALID_STATE when none is usable. Cycles only: with EEVEE or Workbench (GPU engines) anything but AUTO fails. The override leaves the scene unchanged."
     })
 }
 
@@ -240,7 +240,7 @@ pub fn specs() -> Vec<CommandSpec> {
         CommandSpec {
             name: "render.frame".into(),
             category: "render".into(),
-            summary: "Renders one frame to an image: the scene's settings plus overrides, or a fast preview. → render.contact_sheet: several frames; render.sequence: animation.".into(),
+            summary: "One still with overrides or fast preview. → render.contact_sheet: grid; render.sequence: animation.".into(),
             description: "Overrides (width, height, percentage, samples, engine, camera, file_format, film_transparent) and the rendered frame are restored after the call; persistent scene settings are unchanged.\nIn a GPU session the call takes a machine-wide GPU slot itself; call it directly, not inside a GPU lock script.\nGPU allocation failure fails the call with BLENDER_ERROR, details.gpu_out_of_memory=true, details.gpu_messages and the would-be result in details.result.".into(),
             side_effects: "Writes one image file to disk.".into(),
             cost_hint: "Grows with resolution, samples and scene complexity; preview presets are cheap.".into(),
@@ -317,7 +317,7 @@ pub fn specs() -> Vec<CommandSpec> {
         CommandSpec {
             name: "render.contact_sheet".into(),
             category: "render".into(),
-            summary: "Renders one labelled grid of the scene's shots, cameras or sampled frames, of given frames, or of existing images. → render.sequence: every frame.".into(),
+            summary: "Labelled grid of shots, cameras, sampled or explicit frames, or images. → render.sequence: every frame.".into(),
             description: "Source order without shots/frames/count/labels_from_markers: shots when timeline markers have cameras bound; else, when the scene has several cameras, one tile per camera at the current frame, labelled with the camera; else 8 frames sampled across the frame range when an action exists; else the current frame.\nVariant grids: one variant per frame, camera switched by camera-bound timeline markers, properties keyed CONSTANT.\nTiles are rendered with as few render calls as possible; tiling and labels are composed in Rust.\nUnset tile_width and tile_height make the sheet 1024 pixels wide with tiles of the scene's aspect, and the tiles shrink so the composed sheet fits 1536x1300 however many rows the grid has (past that an image is downscaled before it is read, so the pixels cost tokens and show nothing); a tile_width or tile_height you pass is used exactly.\nUse render.frame for a single still.".into(),
             side_effects: "Writes the sheet PNG, its cells.json sidecar and temporary per-tile files; overrides resolution (and samples, engine, simplify in the preview presets) and the current frame during the call, then restores them.".into(),
             cost_hint: "One render per tile; grows with tile count, tile size and preset.".into(),
@@ -422,7 +422,7 @@ pub fn specs() -> Vec<CommandSpec> {
                     "steady_frame_ms": {"type": ["number", "null"], "description": "Mean wall time of the tiles after the first; null with a single tile."},
                     "warmup_ms": {"type": ["number", "null"], "description": "first_frame_ms - steady_frame_ms, never below zero: the one-off warm-up the first tile paid, mostly shader compilation; an estimate."},
                     "warmup_render_ms": {"type": ["number", "null"], "description": "Wall time of the throwaway warm-up frame; null unless warmup was set."},
-                    "first_render_in_session": {"type": "boolean", "description": "True when this was the first render with this engine in the daemon process and warmup was off."},
+                    "first_render_in_session": {"type": "boolean", "description": "First use of this engine in the rendering process with warmup off."},
                     "elapsed_ms": {"type": "number", "description": "Wall time of the whole call."},
                     "bytes": {"type": "integer"},
                     "preview": preview_result(),
@@ -490,7 +490,7 @@ pub fn specs() -> Vec<CommandSpec> {
         CommandSpec {
             name: "render.sequence".into(),
             category: "render".into(),
-            summary: "Renders a frame range to numbered PNGs in out_dir, optionally encoded to MP4. → render.contact_sheet: motion review; render.frame: a still.".into(),
+            summary: "Numbered PNGs in out_dir, optional MP4. → render.contact_sheet: review; render.frame: still.".into(),
             description: "Chunks are contiguous; one ba_render_anim call per chunk reuses the render depsgraph and compiled shaders. Every expected frame file is verified to exist.\nRenders in this session, one contiguous slice at a time; output is identical whatever the chunk size, and job.cancel cancels the remaining frames.\nOccupies this session even as a background job; use another session for other scene work meanwhile and job.wait for the result.\nQueues for its own GPU slot (gpu_wait_ms); do not wrap it in a GPU lock script.\nThe compact result leaves the per-frame rows and per-chunk timings out, since they grow with the range, and keeps the frames ba found blank.".into(),
             side_effects: "Writes one PNG per rendered frame into out_dir (overwriting existing frame_####.png) plus the optional MP4, and temporarily overrides resolution/samples/engine before restoring them.".into(),
             cost_hint: "One full render per frame; grows with frames and samples. Use background:true with job.wait.".into(),
@@ -565,7 +565,7 @@ pub fn specs() -> Vec<CommandSpec> {
                     "first_frame_ms": {"type": ["number", "null"], "description": "First frame, from render call start to its file write; includes depsgraph sync and shader compilation."},
                     "steady_frame_ms": {"type": ["number", "null"], "description": "Mean wall time of the frames that were not first in their chunk; null when every chunk has one frame."},
                     "warmup_ms": {"type": ["number", "null"], "description": "first_frame_ms - steady_frame_ms (>= 0): estimated one-off warm-up the first frame paid, mostly shader compilation on a cold daemon."},
-                    "first_render_in_session": {"type": "boolean", "description": "True when this was the first render with this engine in this daemon process."},
+                    "first_render_in_session": {"type": "boolean", "description": "First use of this engine in the rendering process."},
                     "elapsed_ms": {"type": "number", "description": "Wall time of the whole call."},
                     "video_path": {"type": ["string", "null"]},
                     "engine": {"type": "string"},

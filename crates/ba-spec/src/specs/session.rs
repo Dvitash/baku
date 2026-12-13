@@ -3,17 +3,20 @@ use serde_json::json;
 
 const GPU_INFO: &str = r#"{
     "type": "object",
-    "description": "Whether this session holds the GPU, and GPU module status.",
+    "description": "Render capability and worker state. Editing stays CPU-only.",
     "properties": {
-        "enabled": {"type": "boolean", "description": "Daemon uses the GPU (--gpu, BAKU_GPU or config.gpu, auto by default). false: GPU-free, so EEVEE/Workbench renders and GPU Cycles are refused."},
-        "backend": {"type": "string", "description": "NONE when GPU-free; 'lazy' until the GPU module initialises (init_gpu or the first GPU render); 'failed' when init_gpu could not initialise it; then VULKAN, OPENGL or METAL."},
-        "cycles_device": {"type": "string", "description": "Cycles compute device type: OPTIX, CUDA, HIP, ONEAPI, METAL or CPU. Resolved at session start from config.cycles_device (AUTO takes the first usable of OPTIX, CUDA, HIP, ONEAPI, METAL). Which device a render uses is scene.cycles.device: GPU means this one, CPU means the CPU and takes no GPU slot. A fresh scene says CPU, as in Blender, and a .blend carries its own scene.cycles.device, so a scene with CPU renders on the CPU even in a GPU session; set the property from script.run (D and C) or pass render.frame's device. Which devices of the type are used is Blender's own list, preferences.addons[\"cycles\"].preferences.devices, filled at session start with use set: switch one off there to leave that device out, and Cycles renders on the CPU when none is left on. CPU in a GPU-free session, and when the machine has no usable compute device, which reason then says."},
+        "enabled": {"type": "boolean", "description": "GPU rendering permitted. false: Cycles CPU only."},
+        "mirror": {"type":"object","description":"Last renderer sync: revision, changed_ids (null for a new base)."},
+        "authoring_enabled": {"type": "boolean", "description": "The editor never initializes a GPU."},
+        "worker_pid": {"type": ["integer","null"], "description": "Isolated renderer PID, or null before use or after eviction."},
+        "backend": {"type": "string", "description": "NONE when disabled, lazy until first GPU work or init_gpu, then VULKAN, OPENGL or METAL."},
+        "cycles_device": {"type": "string", "description": "Configured backend until the first GPU request, then resolved OPTIX, CUDA, HIP, ONEAPI, METAL or CPU. A fresh scene uses CPU. Set C.scene.cycles.device to GPU or pass device GPU to render on the card."},
         "reason": {"type": "string", "description": "Why the session has the GPU or not, e.g. 'config gpu=false', 'env BAKU_GPU=0', 'config gpu=auto: no usable GPU device', 'init failed: ...'. Present whenever the daemon recorded it (always for ba-daemon)."},
-        "cycles_kernels": {"type": "string", "enum": ["compiling", "ready", "failed"], "description": "Metal only: the Cycles kernels GPU renders load, compiled in the background from session start into Cycles' own cache. A cold cache (a new machine, macOS update or Blender version) takes minutes, once; a GPU render started while compiling waits for the same compile. Absent when there is nothing to compile."},
+        "cycles_kernels": {"type": "string", "enum": ["compiling", "ready", "failed"], "description": "Metal only: the Cycles kernels GPU renders load, compiled in the background from renderer startup into Cycles' own cache. A cold cache (a new machine, macOS update or Blender version) takes minutes, once; a GPU render started while compiling waits for the same compile. Absent when there is nothing to compile."},
         "vendor": {"type": "string", "description": "Present once the GPU module is initialised."},
         "renderer": {"type": "string", "description": "Present once the GPU module is initialised."},
-        "vram_mib": {"type": "integer", "description": "VRAM this daemon's process holds now, read from the NVIDIA driver (NVML). Present once the GPU module is initialised, where it can be read (an NVIDIA driver)."},
-        "released": {"type": "object", "description": "The last time this daemon gave back the GPU render data its renders keep (render engine, its scene data on the GPU, image textures; the scene stays): only while idle, never inside a command, and only when a render elsewhere waited for VRAM it would free, the longest-idle daemon first. The next render here rebuilds it. Absent until it happens.", "properties": {"at_ms": {"type": "integer", "description": "When, in ms since the Unix epoch."}, "freed_mib": {"type": ["integer", "null"], "description": "VRAM given back; null where it cannot be measured."}, "elapsed_ms": {"type": "number", "description": "How long the release took."}, "missing_mib": {"type": "integer", "description": "The VRAM the waiting render still missed (by the admission test)."}}}
+        "vram_mib": {"type": "integer", "description": "Last measured renderer VRAM on NVIDIA, in MiB."},
+        "released": {"type": "object", "description": "The last time the renderer gave back the GPU render data its renders keep (render engine, its scene data on the GPU, image textures; the scene stays): only while idle, never inside a command, and only when a render elsewhere waited for VRAM it would free, the longest-idle daemon first. The next render here rebuilds it. Absent until it happens.", "properties": {"at_ms": {"type": "integer", "description": "When, in ms since the Unix epoch."}, "freed_mib": {"type": ["integer", "null"], "description": "VRAM given back; null where it cannot be measured."}, "elapsed_ms": {"type": "number", "description": "How long the release took."}, "missing_mib": {"type": "integer", "description": "The VRAM the waiting render still missed (by the admission test)."}}}
     },
     "required": ["enabled", "backend", "cycles_device"]
 }"#;
@@ -24,9 +27,9 @@ pub fn specs() -> Vec<CommandSpec> {
         CommandSpec {
             name: "session.ping".into(),
             category: "session".into(),
-            summary: "Checks the daemon is alive: Blender version, uptime, GPU status. → session.info: file and snapshots.".into(),
-            description: "Never reads scene data.\nWith init_gpu=false, answered immediately even while a job runs or others are queued; init_gpu=true runs after the jobs queued before it.\nUse scene.inspect or scene.validate for questions about scene content.".into(),
-            side_effects: "init_gpu=true initializes the daemon's GPU/offscreen render context; VRAM stays allocated until shutdown.".into(),
+            summary: "Liveness, Blender version, uptime, GPU. → session.info: file, snapshots.".into(),
+            description: "Never reads scene data. Plain ping reports compact GPU state; session.info includes mirror, VRAM and release details.\nWith init_gpu=false, answered immediately even while a job runs or others are queued; init_gpu=true runs after the jobs queued before it.\nUse scene.inspect or scene.validate for questions about scene content.".into(),
+            side_effects: "init_gpu=true warms a separate GPU renderer.".into(),
             cost_hint: "Cheap; init_gpu pays GPU setup on the first call.".into(),
             params_schema: json!({
                 "type": "object",
@@ -34,7 +37,7 @@ pub fn specs() -> Vec<CommandSpec> {
                     "init_gpu": {
                         "type": "boolean",
                         "default": false,
-                        "description": "Initialize Blender's GPU module before reporting status; no-op if already initialized, queues behind pending jobs, and answers INVALID_STATE when gpu.enabled is false."
+                        "description": "Warm the GPU renderer. Queues behind jobs; INVALID_STATE when GPU rendering is disabled."
                     }
                 },
                 "additionalProperties": false
@@ -66,7 +69,7 @@ pub fn specs() -> Vec<CommandSpec> {
         CommandSpec {
             name: "session.info".into(),
             category: "session".into(),
-            summary: "Returns this session's metadata: pid, uptime, open file (size, mtime), dirty flag, snapshots, build, GPU state, commands. → session.ping: a minimal check.".into(),
+            summary: "Editor pid, uptime, file size/mtime, dirty flag, snapshots, build, GPU worker, commands. → session.ping: liveness.".into(),
             description: "file reports the saved .blend's size and modification time: compare them with an earlier call's to tell whether another session or tool saved over it, without reading the scene.\nCompare two digests to detect whether anything that reaches a render changed.\nThe digest is the contact sheet's tile cache key.\nsnapshots lists the checkpoints in creation order; use scene.inspect for scene contents.".into(),
             side_effects: "".into(),
             cost_hint: "Cheap; digest=true costs a scene save.".into(),

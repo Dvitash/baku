@@ -28,12 +28,12 @@ fn usage() {
            --token TOKEN            Required request token (or BAKU_TOKEN)\n\
            --gpu | --init-gpu       Use Blender's GPU backend (Vulkan, Metal or OpenGL) and Cycles GPU devices.\n\
                                     Default: BAKU_GPU, else config gpu (auto = when a usable GPU\n\
-                                    device exists). Idle workers may checkpoint and exit to release VRAM.\n\
+                                    device exists). Editors stay GPU-free; render workers start on demand.\n\
            --no-gpu                 Force GPU-free mode\n\
            --idle-shutdown SECS     Exit after SECS idle with no clients/jobs (0 disables)\n\
            --no-idle                Disable idle shutdown\n\
            --config PATH            Config file to load/persist (default: the platform config folder)\n\
-           --residency              Count this worker against the residency limit even without GPU\n\
+           --park-on-idle           Checkpoint eligible scenes at idle timeout even in CPU-only mode\n\
            --max-jobs N             Finished jobs kept for job.list (default 256)\n\
            --log-level LEVEL        trace|debug|info|warn|error\n\
            -h, --help               Show this help\n",
@@ -42,6 +42,13 @@ fn usage() {
 }
 
 fn main() {
+    if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--render-worker")) {
+        if let Err(e) = ba_daemon::renderer::serve() {
+            eprintln!("render worker: {e}");
+            std::process::exit(1);
+        }
+        return;
+    }
     ba_supervisor::boot::enter(ba_supervisor::boot::Stage::Setup);
     let names = std::env::vars_os().filter_map(|(name, _)| name.into_string().ok());
     if let Some(notice) = ba_daemon::renamed_env_notice(names) {
@@ -55,7 +62,7 @@ fn main() {
         ..ServerOptions::default()
     };
     // --gpu / --no-gpu, or the deprecated BA_INIT_GPU; otherwise the config decides below.
-    let mut manage_cpu = false;
+    let mut park_on_idle = false;
     let mut gpu_flag: Option<(bool, String)> = None;
     if std::env::var_os("BAKU_GPU").is_none()
         && let Ok(raw) = std::env::var("BA_INIT_GPU")
@@ -94,8 +101,8 @@ fn main() {
                 gpu_flag = Some((true, "--gpu".to_string()));
                 index += 1;
             }
-            "--residency" => {
-                manage_cpu = true;
+            "--park-on-idle" => {
+                park_on_idle = true;
                 index += 1;
             }
             "--no-gpu" => {
@@ -217,7 +224,7 @@ fn main() {
     );
     point_temp_at(&session_dir);
 
-    let served = ba_daemon::serve_with_residency(opts, manage_cpu);
+    let served = ba_daemon::serve_with_parking(opts, park_on_idle);
     // What this daemon compiled counts against the bound too.
     trim_shader_cache(&shader_cache, config.shader_cache_size);
     if let Err(error) = served {

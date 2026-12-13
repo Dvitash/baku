@@ -1,13 +1,10 @@
-//! An idle daemon gives back the GPU render data its renders keep only under VRAM pressure, and
-//! never inside a command.
+//! An idle renderer gives back its data under VRAM pressure even while its
+//! CPU author continues computing. The editor stays CPU-only; `gpu.worker_pid` names the
+//! renderer and `gpu.vram_mib` is the VRAM that renderer holds.
 //!
 //! Pressure is a request in the GPU queue that waits for VRAM. Here it is simulated by a request
 //! on the test's own slot prefix that asks for more free VRAM than any card has, so it waits for
 //! as long as the test runs. Without it, a daemon that rendered and then sat idle keeps its data.
-//! With it, a script that renders, keeps the daemon busy past several pressure readings and
-//! renders again is never released in between (the script reads `session.info` itself at each
-//! step); once the script has returned, the daemon releases its data and the VRAM it holds drops.
-//!
 //!   cargo test -p ba-daemon --test gpu_idle_release -- --ignored
 
 use ba_supervisor::gpu_slot::{self, SlotRequest};
@@ -64,7 +61,8 @@ fn manager(root: &Path, slot_prefix: &Path) -> SessionManager {
     let mut manager = SessionManager::new(Some(root.join("rt")), base);
     manager.set_daemon_launcher(
         ba_supervisor::DaemonLauncher::new(env!("CARGO_BIN_EXE_ba-daemon"))
-            .env("BAKU_CONFIG", config_file.as_os_str()),
+            .env("BAKU_CONFIG", config_file.as_os_str())
+            .env("BAKU_GPU_SLOT_PREFIX", slot_prefix.as_os_str()),
     );
     manager.set_init_gpu(true);
     manager
@@ -104,7 +102,7 @@ true;";
 
 #[test]
 #[ignore = "needs the GPU"]
-fn render_data_is_released_only_under_pressure_and_never_inside_a_command() {
+fn renderer_releases_under_pressure_while_its_author_computes() {
     let tmp = Tmp::new("guard");
     let slot_prefix = tmp.0.join("slot");
     let manager = manager(&tmp.0, &slot_prefix);
@@ -126,6 +124,23 @@ fn render_data_is_released_only_under_pressure_and_never_inside_a_command() {
         "render.frame",
         json!({"path": out("a.png"), "samples": 4}),
     );
+    let gpu = call(&client, "session.info", json!({}))["gpu"].clone();
+    assert_eq!(gpu["enabled"], true, "{gpu}");
+    assert_ne!(gpu["backend"], "lazy", "the renderer has started: {gpu}");
+    let worker = gpu["worker_pid"].as_u64().expect("the renderer's pid") as u32;
+    let editor = call(&client, "session.info", json!({}))["pid"]
+        .as_u64()
+        .expect("the editor's pid") as u32;
+    assert_ne!(worker, editor, "the renderer is not the editor: {gpu}");
+    common::assert_gpu_free(editor);
+    if let Some(usage) = ba_supervisor::vram::process_vram_mib() {
+        let held = usage.get(&worker).copied().unwrap_or(0);
+        assert!(held > 0, "the renderer {worker} holds no VRAM: {usage:?}");
+        assert!(
+            gpu["vram_mib"].as_u64().is_some_and(|mib| mib > 0),
+            "gpu.vram_mib is the renderer's VRAM: {gpu}"
+        );
+    }
     std::thread::sleep(Duration::from_secs(3));
     let gpu = gpu_state(&client);
     assert!(
@@ -149,7 +164,7 @@ fn render_data_is_released_only_under_pressure_and_never_inside_a_command() {
     }
 
     // One script: render, stay busy past several pressure readings (one a second), render
-    // again. The daemon is inside a command throughout, so nothing is released in between.
+    // again. The renderer must have released by the second reservation.
     let script = format!(
         "const seen = [];
 const note = async (step) => {{ const info = await ba.session.info({{}}); seen.push([step, info.gpu.released === undefined ? null : info.gpu.released]); }};
@@ -164,20 +179,11 @@ seen;",
         second = out("b2.png")
     );
     let seen = call(&client, "script.run", json!({"code": script}));
-    for row in seen["result"].as_array().expect("the script's notes") {
-        assert!(row[1].is_null(), "released inside the script: {row}");
-    }
-
-    // The script has returned: the daemon is idle under pressure and gives its data back.
-    let deadline = Instant::now() + Duration::from_secs(20);
-    let released = loop {
-        let gpu = gpu_state(&client);
-        if !gpu["released"].is_null() {
-            break gpu["released"].clone();
-        }
-        assert!(Instant::now() < deadline, "never released once idle: {gpu}");
-        std::thread::sleep(Duration::from_millis(200));
-    };
+    let released = &seen["result"][2][1];
+    assert!(
+        released.is_object(),
+        "the busy editor prevented pressure release: {seen}"
+    );
     assert!(
         released["freed_mib"].as_u64().is_some_and(|mib| mib > 0),
         "the release gave no VRAM back: {released}"
