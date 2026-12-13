@@ -254,11 +254,7 @@ fn bake_and_assets_in_process() {
         ba_protocol::ErrorCode::ValidationError,
     );
     assert!(
-        blend_format
-            .fix_hint
-            .as_deref()
-            .unwrap_or("")
-            .contains("Supported formats"),
+        blend_format.message.contains(".glb, .gltf, .usd"),
         "{blend_format:?}"
     );
 
@@ -278,11 +274,8 @@ fn bake_and_assets_in_process() {
         ba_protocol::ErrorCode::ValidationError,
     );
     assert!(
-        unsupported
-            .fix_hint
-            .as_deref()
-            .unwrap_or("")
-            .contains("Supported formats")
+        unsupported.message.contains(".glb, .gltf, .usd"),
+        "{unsupported:?}"
     );
 
     let no_ext = expect_err(
@@ -297,7 +290,13 @@ fn bake_and_assets_in_process() {
         ),
         ba_protocol::ErrorCode::ValidationError,
     );
-    assert!(no_ext.fix_hint.as_deref().unwrap_or("").contains("format"));
+    assert!(
+        no_ext
+            .fix_hint
+            .as_deref()
+            .unwrap_or("")
+            .contains("extension")
+    );
 
     let bad_filter = expect_err(
         call(

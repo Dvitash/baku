@@ -8,14 +8,13 @@
 use crate::schema::{CommandExample, CommandPlane, CommandSpec};
 use serde_json::{Value, json};
 
-const EXPORT_FORMATS: &[&str] = &["AUTO", "GLTF", "USD", "ALEMBIC", "OBJ", "STL", "FBX"];
+const EXPORT_FORMATS: &[&str] = &["GLB", "GLTF", "USD", "ALEMBIC", "OBJ", "STL", "FBX"];
 
 fn format_description() -> Value {
     json!({
         "type": "string",
         "enum": EXPORT_FORMATS,
-        "default": "AUTO",
-        "description": "Exchange format. AUTO picks from the file extension: GLTF .glb (binary) or .gltf (text + .bin); USD .usd/.usda/.usdc/.usdz; ALEMBIC .abc; OBJ .obj; STL .stl; FBX .fbx."
+        "description": "Exchange format; omit it and the path's extension sets it: GLB .glb (binary glTF), GLTF .gltf (separate .gltf + .bin), USD .usd/.usda/.usdc/.usdz, ALEMBIC .abc, OBJ .obj, STL .stl, FBX .fbx. A format the extension does not match is rejected."
     })
 }
 
@@ -283,7 +282,7 @@ pub fn specs() -> Vec<CommandSpec> {
             name: "asset.export".into(),
             category: "asset".into(),
             summary: "Exports objects to glTF/GLB, USD, Alembic, OBJ, STL or FBX for another tool. → session.save: a .blend.".into(),
-            description: "Exporter animation default when export_animations is omitted: on for GLTF, FBX, ALEMBIC; off for USD, OBJ. OBJ writes one file per frame.\nExporter warnings (unsupported nodes, missing images) are surfaced, not dropped.\nNothing reads these formats back: asset.load brings in .blend data-blocks.".into(),
+            description: "The path's extension sets the format; an explicit format must match it.\nExporter animation default when export_animations is omitted: on for GLB, GLTF, FBX, ALEMBIC; off for USD, OBJ. OBJ writes one file per frame.\nExporter warnings (unsupported nodes, missing images) are surfaced, not dropped.\nNothing reads these formats back: asset.load brings in .blend data-blocks.".into(),
             side_effects: "Writes or overwrites the destination file plus sidecars (.bin, textures directory, .mtl).".into(),
             cost_hint: "Grows with geometry, animation length and format.".into(),
             params_schema: json!({
@@ -292,7 +291,7 @@ pub fn specs() -> Vec<CommandSpec> {
                     "path": {
                         "type": "string",
                         "minLength": 1,
-                        "description": "Destination file path; parent directories must exist."
+                        "description": "Destination file path; parent directories must exist. Its extension sets the format: .glb, .gltf, .usd, .usda, .usdc, .usdz, .abc, .obj, .stl or .fbx."
                     },
                     "format": format_description(),
                     "objects": {
@@ -335,7 +334,7 @@ pub fn specs() -> Vec<CommandSpec> {
             }),
             examples: vec![
                 CommandExample {
-                    params: json!({"path": "/tmp/export/hero.glb", "format": "GLTF", "objects": ["Hero"], "export_animations": true}),
+                    params: json!({"path": "/tmp/export/hero.glb", "format": "GLB", "objects": ["Hero"], "export_animations": true}),
                     note: "Export one animated character as binary glTF".into()
                 },
                 CommandExample {
