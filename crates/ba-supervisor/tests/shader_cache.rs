@@ -64,6 +64,71 @@ fn cache_lives_in_the_runtime_folder_unless_configured() {
 }
 
 #[test]
+fn supervised_cache_paths_match_the_daemon_home_and_empty_override_rules() {
+    let runtime = std::env::temp_dir().join("rt");
+    let mut config = BaConfig {
+        cache_dir: Some(PathBuf::new()),
+        ..BaConfig::default()
+    };
+    // A blank file setting is not an opt-in.
+    assert_eq!(
+        ShaderCache::resolve(&config, &runtime).root,
+        runtime.join("shader-cache")
+    );
+    if let Some(home) = ba_supervisor::ba_protocol::platform::home_dir() {
+        config
+            .apply_env_overrides_with(|name| (name == "BAKU_CACHE_DIR").then(|| "~/arm".into()))
+            .unwrap();
+        assert_eq!(
+            ShaderCache::resolve(&config, &runtime).root,
+            home.join("arm")
+        );
+    }
+}
+
+#[test]
+fn disabled_cache_does_not_require_access_to_an_arm_mount() {
+    let tmp = TempDir::new("off");
+    let blocked = tmp.0.join("unmounted");
+    fs::write(&blocked, b"unavailable").unwrap();
+    let config = BaConfig {
+        cache_dir: Some(blocked.join("arm")),
+        shader_cache_size: 0,
+        ..BaConfig::default()
+    };
+    ba_supervisor::SessionManager::try_new(Some(tmp.0.join("runtime")), config).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn shared_cache_never_follows_redirected_buckets_or_trim_lock() {
+    use std::os::unix::fs::symlink;
+
+    let tmp = TempDir::new("links");
+    let cache = ShaderCache {
+        root: tmp.0.join("cache"),
+    };
+    cache.ensure().unwrap();
+    let other = tmp.0.join("other");
+    spirv_entry(&other, "keep", 32, SystemTime::now(), 1);
+    symlink(other.join("blender"), cache.root.join("blender")).unwrap();
+    assert!(cache.trim(0).is_err());
+    assert_eq!(exists(&other, "keep"), (true, true));
+    fs::remove_file(cache.root.join("blender")).unwrap();
+
+    for bucket in ["optix", "cuda", "cycles/kernels", "blender/vk-spirv-cache"] {
+        let path = cache.root.join(bucket);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        symlink(&other, &path).unwrap();
+        assert!(cache.ensure().is_err(), "{bucket}");
+        fs::remove_file(path).unwrap();
+    }
+    symlink(other.join("lock"), cache.root.join(".trim.lock")).unwrap();
+    assert!(cache.trim(1).is_err());
+    assert!(!other.join("lock").exists());
+}
+
+#[test]
 fn trim_drops_least_recently_used_spirv_entries_until_the_cache_fits() {
     let tmp = TempDir::new("trim");
     let cache = ShaderCache {

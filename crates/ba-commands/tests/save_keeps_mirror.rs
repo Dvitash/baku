@@ -288,6 +288,35 @@ fn a_nested_render_after_a_copy_save_and_the_next_script_both_patch() {
     });
 }
 
+/// A posted copy is published under a different name from its staging file.
+/// Neither that publication nor appending the log changes the scene base.
+#[test]
+fn publishing_a_take_preserves_the_verified_light_patch() {
+    shared_engine(|eng| {
+        let mut s = Session::new(eng, "save-mirror-post");
+        let dir = s.dir("takes");
+        s.script(LAMP, json!({}));
+        let (log, _lane) = install(&s, "post-lane");
+        s.render();
+        for energy in [240, 120] {
+            let take = dir.join(format!("{energy}.blend"));
+            let receipt = s.ok(
+                "script.run",
+                json!({
+                    "root":dir, "code":"D.lights.get('Lamp').energy=params.energy;",
+                    "params":{"energy":energy},
+                    "post":{"save":take, "log":{"path":"takes.jsonl","entry":{"energy":energy}}}
+                }),
+            );
+            assert!(receipt["post"]["error"].is_null(), "{receipt}");
+            assert!(take.is_file());
+            s.render();
+        }
+        assert_eq!(log.borrow().kinds(), ["exact", "patch", "patch"]);
+        assert_replica_is_author(&mut s, &log);
+    });
+}
+
 /// What still fences, each after a control that patches so the fence is the save's own:
 /// a non-copy save to another folder (relative paths now resolve against it), a throw after a
 /// copy save (the rollback restores a scene no base describes) and autopack (the save packs

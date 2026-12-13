@@ -1133,6 +1133,42 @@ fn modern_fixed_and_no_start_refuse_implicit_creation() {
     let _ = std::fs::remove_dir_all(root);
 }
 
+/// Legacy selection is connection state. Switching or reconnecting under
+/// another name must not change a single byte of the model's cached prefix.
+#[test]
+fn a_session_name_never_enters_the_mcp_prefix() {
+    let prefix = |name: &str| {
+        let mut server = raw_registry(FakeClient::ok(json!({})));
+        server.set_output_schema(false);
+        server.enable_session_use(name, Box::new(|_| Box::new(FakeClient::ok(json!({})))));
+        let init = roundtrip(&mut server, &[initialize_message("2025-11-25")]);
+        let listing = legacy_list(&mut server);
+        let call = |id, args| {
+            json!({"jsonrpc":"2.0","method":"tools/call","id":id,
+            "params":{"name":"ba_session_use","arguments":args}})
+        };
+        let replies = roundtrip(
+            &mut server,
+            &[
+                call(2, json!({})),
+                call(3, json!({"name":"alternate"})),
+                call(4, json!({})),
+            ],
+        );
+        assert_eq!(text_payload(&replies[0])["session"], name);
+        assert_eq!(text_payload(&replies[2])["session"], "alternate");
+        assert_eq!(legacy_list(&mut server), listing);
+        (
+            init[0]["result"]["instructions"].clone(),
+            serde_json::to_vec(&listing).unwrap(),
+        )
+    };
+    let (instructions, listing) = prefix("shot-a");
+    let (other, other_listing) = prefix("different-shot");
+    assert_eq!(instructions, other);
+    assert_eq!(listing, other_listing);
+}
+
 /// Legacy keeps connection selection and gains the read-only logical list.
 #[test]
 fn legacy_catalog_has_no_routing_keys() {

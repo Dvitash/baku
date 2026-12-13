@@ -12,6 +12,9 @@ fn the_instructions_carry_the_primer_recipes() {
     for cue in [
         "fs.read, fs.write, fs.list",
         "One round = one script_run",
+        r#"save:"//take01.blend",preview:{reference:"//target.png"}"#,
+        "post.preview.reference.guide",
+        r#"attach:"none""#,
         "module_paths=[dir]",
         "m.row(i), m.col(i)",
         "im.pixels.foreach_get(px)",

@@ -345,7 +345,12 @@ impl SessionManager {
                 SupervisorError::io(format!("create runtime directory {}", dir.display()), e)
             })?;
         }
-        self.shader_cache.ensure()
+        if self.config.shader_cache_size != 0 {
+            // Reject a bad root here. The daemon validates the contents
+            // and can fall back to its own scratch if they are unusable.
+            self.shader_cache.ensure_root()?;
+        }
+        Ok(())
     }
 
     // -- configuration ----------------------------------------------------
@@ -770,7 +775,6 @@ impl SessionManager {
         let parked_gpu = crate::parking::worker_gpu(&self.runtime_root, session_id)
             .map_err(SupervisorError::Internal)?;
         let program = self.resolve_daemon_program()?;
-        self.shader_cache.ensure()?;
         if let Some(parent) = socket_path.parent() {
             ensure_private_dir(parent).map_err(|e| {
                 SupervisorError::io(format!("create socket directory {}", parent.display()), e)
@@ -833,6 +837,10 @@ impl SessionManager {
             .env("BAKU_GPU", if gpu.enabled { "1" } else { "0" })
             .env(ba_protocol::platform::ENV_GPU_REASON, &gpu.reason)
             .env("BAKU_CACHE_DIR", &self.shader_cache.root)
+            .env(
+                "BAKU_SHADER_CACHE_SIZE",
+                self.config.shader_cache_size.to_string(),
+            )
             .env("BAKU_RUNTIME_DIR", &self.runtime_root)
             .env(
                 "BAKU_IDLE_SHUTDOWN_SECS",

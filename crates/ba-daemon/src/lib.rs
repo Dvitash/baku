@@ -255,10 +255,12 @@ fn watch_session_files(
     }
 }
 
-/// The environment a daemon sets before Blender loads the GPU driver so that it uses the shared
-/// shader cache at `root`, bounded by `size` bytes (config.shader_cache_size).
+/// Cache environment installed before Blender starts and inherited by every render worker.
+/// `root` is session scratch when `size` is zero.
 ///
-/// Blender, Cycles and NVIDIA's driver keep their caches under XDG_CACHE_HOME. NVIDIA's driver
+/// Cycles' path_cache_get uses XDG_CACHE_HOME/cycles on Linux and macOS, including Metal binary
+/// archives where supported. The shim creates optix/ and cuda/ but only sets their paths if
+/// absent: pin both here so inherited paths can't bypass the selected root. NVIDIA's GL driver
 /// gets half of the bound (`nvidia_present`; other drivers ignore the variables); with 0 it keeps
 /// no cache. Without a bound of its own the driver keeps 1 GiB, shared by every program of the
 /// user: once other programs' shaders fill it, ours are evicted and each fresh daemon recompiles
@@ -268,14 +270,24 @@ pub fn shader_cache_env(
     size: u64,
     nvidia_present: bool,
 ) -> Vec<(&'static str, std::ffi::OsString)> {
-    let mut env = vec![("XDG_CACHE_HOME", root.as_os_str().to_owned())];
+    let mut env = vec![
+        ("XDG_CACHE_HOME", root.as_os_str().to_owned()),
+        ("OPTIX_CACHE_PATH", root.join("optix").into_os_string()),
+        ("CUDA_CACHE_PATH", root.join("cuda").into_os_string()),
+    ];
     if nvidia_present {
         if size == 0 {
             env.push(("__GL_SHADER_DISK_CACHE", "0".into()));
+            env.push(("OPTIX_CACHE_MAXSIZE", "0".into()));
+            env.push(("CUDA_CACHE_DISABLE", "1".into()));
         } else {
             let budget = ba_supervisor::ShaderCache::driver_budget(size);
             env.push(("__GL_SHADER_DISK_CACHE_SIZE", budget.to_string().into()));
         }
+    }
+    #[cfg(target_os = "macos")]
+    if size == 0 {
+        env.push(("CYCLES_METAL_DISABLE_BINARY_ARCHIVES", "1".into()));
     }
     env
 }
@@ -545,31 +557,32 @@ mod tests {
     fn shader_cache_env_points_every_cache_at_the_root_and_bounds_the_driver() {
         let root = Path::new("/runtime/shader-cache");
         let four_gib = ba_protocol::DEFAULT_SHADER_CACHE_SIZE;
-        let env = |size, nvidia| -> Vec<(&str, String)> {
-            shader_cache_env(root, size, nvidia)
-                .into_iter()
-                .map(|(name, value)| (name, value.to_string_lossy().into_owned()))
-                .collect()
+        let env = |size, nvidia| -> std::collections::HashMap<_, _> {
+            shader_cache_env(root, size, nvidia).into_iter().collect()
         };
-        assert_eq!(
-            env(four_gib, true),
-            [
-                ("XDG_CACHE_HOME", "/runtime/shader-cache".to_string()),
-                ("__GL_SHADER_DISK_CACHE_SIZE", "2147483648".to_string()),
-            ]
-        );
-        assert_eq!(
-            env(0, true),
-            [
-                ("XDG_CACHE_HOME", "/runtime/shader-cache".to_string()),
-                ("__GL_SHADER_DISK_CACHE", "0".to_string()),
-            ]
-        );
-        // Without an NVIDIA driver its variables are never set.
-        assert_eq!(
-            env(four_gib, false),
-            [("XDG_CACHE_HOME", "/runtime/shader-cache".to_string())]
-        );
+        let active = env(four_gib, true);
+        assert_eq!(active["XDG_CACHE_HOME"], root);
+        assert_eq!(active["OPTIX_CACHE_PATH"], root.join("optix"));
+        assert_eq!(active["CUDA_CACHE_PATH"], root.join("cuda"));
+        assert_eq!(active["__GL_SHADER_DISK_CACHE_SIZE"], "2147483648");
+        // Explicit driver opt-outs must survive a positive Baku budget.
+        for key in [
+            "OPTIX_CACHE_MAXSIZE",
+            "CUDA_CACHE_DISABLE",
+            "__GL_SHADER_DISK_CACHE",
+            "CYCLES_METAL_DISABLE_BINARY_ARCHIVES",
+        ] {
+            assert!(!active.contains_key(key), "{key}");
+        }
+        let off = env(0, true);
+        assert_eq!(off["__GL_SHADER_DISK_CACHE"], "0");
+        assert_eq!(off["OPTIX_CACHE_MAXSIZE"], "0");
+        assert_eq!(off["CUDA_CACHE_DISABLE"], "1");
+        let other = env(four_gib, false);
+        assert_eq!(other["XDG_CACHE_HOME"], root);
+        assert!(!other.contains_key("__GL_SHADER_DISK_CACHE_SIZE"));
+        #[cfg(target_os = "macos")]
+        assert_eq!(env(0, false)["CYCLES_METAL_DISABLE_BINARY_ARCHIVES"], "1");
     }
 
     #[test]

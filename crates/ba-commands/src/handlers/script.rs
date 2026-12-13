@@ -10,6 +10,9 @@ use crate::{CommandContext, HandlerRegistry};
 use ba_protocol::{BaConfig, CommandError, ErrorCode};
 use serde_json::Value;
 
+#[cfg(feature = "script")]
+mod post_files;
+
 /// The program's budget: timeout_ms, else config.default_timeout_ms. It bounds the run's own work,
 /// its wall time less what its commands wait for GPU admission.
 pub fn timeout_ms(params: &Value, config: &BaConfig) -> u64 {
@@ -124,18 +127,28 @@ pub fn handle_run(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Value,
     // a step never queues a second job or interprets another program.
     let handlers = vm::handlers();
     let mut steps = Vec::new();
+    let mut blend = None;
+    let mut image = None;
+    let new_outputs = post.get("save").is_some() || post.get("log").is_some();
     for (key, command) in [
         ("inspect", "scene.inspect"),
+        ("save", "session.save"),
         ("preview", "render.frame"),
         ("checkpoint", "snapshot.save"),
     ] {
         let Some(value) = post.get(key) else {
             continue;
         };
-        let args = if key == "checkpoint" {
-            json!({"name": value})
-        } else {
-            value.clone()
+        let mut args = match key {
+            "save" => json!({"path": value, "copy": true}),
+            "checkpoint" if value.as_str().is_some_and(|name| name.trim().is_empty()) => {
+                return Err(CommandError::new(
+                    ErrorCode::ValidationError,
+                    "post.checkpoint: expected a non-blank snapshot name",
+                ));
+            }
+            "checkpoint" => json!({"name": value}),
+            _ => value.clone(),
         };
         if ba_spec::job_options::JOB_OPTION_KEYS
             .iter()
@@ -146,20 +159,59 @@ pub fn handle_run(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Value,
                 format!("post.{key} runs in this call; drop background and job_name"),
             ));
         }
+        let at_step = |mut e: CommandError| {
+            e.message = format!("post.{key}: {}", e.message);
+            e
+        };
+        let output = if new_outputs && matches!(key, "save" | "preview") {
+            // Pin // before the program can switch files. A standalone preview still
+            // uses render.frame's ordinary path and overwrite behaviour.
+            if key == "preview" {
+                crate::expand_path_params(command, &mut args, &ctx.engine.file_path())
+                    .map_err(at_step)?;
+                // One new view per checkpoint. Measure the full image.
+                if blend.is_some() && args.get("attach").is_none() {
+                    args["attach"] = json!("small");
+                }
+            }
+            let output = post_files::Output::prepare(
+                key,
+                &mut args,
+                blend.as_deref(),
+                post,
+                &ctx.state.scratch_dir,
+            )
+            .map_err(at_step)?;
+            if key == "save" {
+                blend = Some(output.path.clone());
+            } else {
+                image = Some(output.path.clone());
+            }
+            Some(output)
+        } else {
+            None
+        };
         let admitted = handlers
             .admit(command, &args, ctx.registry)
-            .map_err(|mut e| {
-                e.message = format!("post.{key}: {}", e.message);
-                e
-            })?;
-        steps.push((key, admitted));
+            .map_err(at_step)?;
+        steps.push((key, admitted, output));
     }
+    let log = post_files::Log::prepare(ctx, params, blend.as_deref(), image.as_deref()).map_err(
+        |mut e| {
+            e.message = format!("post.log: {}", e.message);
+            e
+        },
+    )?;
 
     let budget = Duration::from_millis(timeout_ms(params, ctx.config));
     let start = Instant::now();
     // vm::run has committed the scene and produced the result (including any spill file).
     // A failed preview can be retried without repeating the edit.
     let mut out = vm::run(ctx, params)?;
+    let compact_take = blend.is_some() && params["detail"] != true;
+    if compact_take {
+        compact_edit(&mut out);
+    }
     let waited =
         Duration::from_secs_f64(out["summary"]["gpu_wait_ms"].as_f64().unwrap_or_default() / 1000.);
     // The executor's RendererWait updates this same thread-local meter during
@@ -177,12 +229,10 @@ pub fn handle_run(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Value,
         MAX_RESULT_BYTES.saturating_sub(program_bytes as usize)
     };
     let mut receipt = json!({});
+    let mut completed = Vec::new();
     let mut last = "post";
-    for (key, request) in steps {
-        last = key;
-        let step_start = Instant::now();
-        let queued = meter.total();
-        let result = if jobs::is_cancelled() {
+    let before_step = || {
+        if jobs::is_cancelled() {
             Err(CommandError::new(
                 ErrorCode::JobCancelled,
                 "Post step cancelled",
@@ -193,13 +243,39 @@ pub fn handle_run(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Value,
                 "Script budget spent before post step",
             ))
         } else {
-            gpu::with_admission_wait(Arc::clone(&meter), || {
-                handlers.run(&request, ctx.engine, ctx.state, ctx.config, ctx.registry)
-            })
-        };
+            Ok(())
+        }
+    };
+    for (key, request, output) in steps {
+        last = key;
+        let step_start = Instant::now();
+        let queued = meter.total();
+        let result = before_step().and_then(|()| {
+            let mut run = || {
+                gpu::with_admission_wait(Arc::clone(&meter), || {
+                    handlers.run(&request, ctx.engine, ctx.state, ctx.config, ctx.registry)
+                })
+            };
+            match output {
+                Some(output) => output.publish(|_| run()),
+                None => run(),
+            }
+        });
         match result {
             Ok(mut value) => {
-                if key == "preview" {
+                completed.push(key);
+                // A fresh review supersedes the program's trial pictures.
+                // Keep all on explicit detail or if the review itself failed.
+                if key == "preview"
+                    && compact_take
+                    && value["preview"]["path"].is_string()
+                    && let Some(trials) = out.get_mut("previews").and_then(Value::as_array_mut)
+                    && !trials.is_empty()
+                {
+                    value["trials_omitted"] = json!(trials.len());
+                    trials.clear();
+                }
+                if matches!(key, "save" | "preview") {
                     for (list, path) in [
                         ("previews", &value["preview"]["path"]),
                         ("files", &value["path"]),
@@ -209,12 +285,36 @@ pub fn handle_run(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Value,
                                 out[list] = json!([]);
                             }
                             if let Some(paths) = out[list].as_array_mut()
-                                && (list != "files" || paths.len() < MAX_FILES)
+                                && (list != "files" || paths.len() < MAX_FILES || new_outputs)
                                 && !paths.contains(path)
                             {
                                 paths.push(path.clone());
                             }
                         }
+                    }
+                }
+                if key == "preview" && compact_take {
+                    if let Some(reference) =
+                        value.get_mut("reference").and_then(Value::as_object_mut)
+                        && reference.contains_key("guide")
+                    {
+                        reference.retain(|key, _| key == "guide");
+                    }
+                    if let Some(stats) = value.get_mut("stats").and_then(Value::as_object_mut) {
+                        stats.retain(|key, _| {
+                            matches!(
+                                key.as_str(),
+                                "width" | "height" | "mean_luma" | "clipped_pct" | "is_blank"
+                            )
+                        });
+                        crate::compact::drop_unset(stats, &["is_blank"]);
+                    }
+                    super::scene::round_json_value(&mut value["stats"]);
+                    if let Some(fields) = value.as_object_mut() {
+                        crate::compact::drop_unset(
+                            fields,
+                            &["warnings", "first_render_in_session"],
+                        );
                     }
                 }
                 // Keep the facts needed to evaluate this edit. The image and output paths
@@ -229,10 +329,14 @@ pub fn handle_run(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Value,
                                 k.as_str(),
                                 "frame"
                                     | "camera"
+                                    | "samples"
                                     | "bytes"
                                     | "stats"
                                     | "reference"
                                     | "warnings"
+                                    | "problems"
+                                    | "trials_omitted"
+                                    | "elapsed_ms"
                                     | "render_ms"
                                     | "gpu_wait_ms"
                                     | "first_render_in_session"
@@ -250,6 +354,7 @@ pub fn handle_run(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Value,
                 }
                 receipt["error"] = json!({"code":ErrorCode::ScriptError,
                     "message":"Post result exceeds max_result_mb; the edit and completed steps stand.",
+                    "details":{"completed":completed},
                     "fix_hint":"Request less detail or raise max_result_mb."});
             }
             Err(e) => receipt["error"] = json!(e.to_body()),
@@ -259,21 +364,35 @@ pub fn handle_run(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Value,
         receipt["error"]["gpu_wait_ms"] = json!((meter.total() - queued).as_secs_f64() * 1000.);
         break;
     }
+    // A successful log row is the final publication. Budget its acknowledgement
+    // now, but append only after any receipt spill has itself succeeded.
     let bytes = receipt.to_string();
-    if bytes.len() > inline {
+    let mut size = bytes.len();
+    let log = log.filter(|_| receipt.get("error").is_none()).map(|log| {
+        last = "log";
+        let confirmation = log.receipt();
+        size +=
+            "\"log\":".len() + confirmation.to_string().len() + usize::from(!completed.is_empty());
+        (log, confirmation)
+    });
+    if (size > inline && (!completed.is_empty() || receipt.get("error").is_some()))
+        || size as u64 > remaining
+    {
         let path = ctx
             .state
             .scratch_dir
             .join(format!("script-post-{}.json", ctx.state.command_count));
         // A large error diagnostic is also subject to the cap. Return a bounded
         // status even when the program alone exhausted the budget.
-        if bytes.len() as u64 > remaining {
+        if size as u64 > remaining {
             receipt = json!({"error":{"code":ErrorCode::ScriptError,"failed":last,
-                "message":"Post result exceeds max_result_mb; the edit stands.",
+                "message":"Post result exceeds max_result_mb; the edit and completed steps stand.",
+                "details":{"completed":completed},
                 "elapsed_ms":start.elapsed().as_secs_f64()*1000., "gpu_wait_ms":meter.total().as_secs_f64()*1000.}});
         } else if let Err(err) = std::fs::write(&path, &bytes) {
             receipt = json!({"error":{"code":ErrorCode::InternalError,"failed":last,
                 "message":format!("Cannot write post result: {err}; the edit stands."),
+                "details":{"completed":completed},
                 "elapsed_ms":start.elapsed().as_secs_f64()*1000., "gpu_wait_ms":meter.total().as_secs_f64()*1000.}});
         } else {
             let mut file = json!({"result_file":path,"result_bytes":bytes.len()});
@@ -285,8 +404,58 @@ pub fn handle_run(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Value,
             receipt = file;
         }
     }
+    if let Some((log, confirmation)) = log
+        && receipt.get("error").is_none()
+    {
+        let step_start = Instant::now();
+        match before_step().and_then(|()| log.append()) {
+            Ok(()) => receipt["log"] = confirmation,
+            Err(e) => {
+                receipt["error"] = json!(e.to_body());
+                receipt["error"]["failed"] = json!("log");
+                receipt["error"]["elapsed_ms"] = json!(step_start.elapsed().as_secs_f64() * 1000.);
+                receipt["error"]["gpu_wait_ms"] = json!(0);
+            }
+        }
+    }
     out["post"] = receipt;
     Ok(out)
+}
+
+/// A take already reports its files, image and guide. Keep actual changes
+/// and actionable issues without repeating zero counters or advisory prose.
+#[cfg(feature = "script")]
+fn compact_edit(out: &mut Value) {
+    if let Some(changed) = out.get_mut("changed").and_then(Value::as_object_mut) {
+        let counts = |v: &mut Value| {
+            if let Some(row) = v.as_object_mut() {
+                row.retain(|_, v| v.as_u64() != Some(0));
+            }
+        };
+        for (key, value) in &mut *changed {
+            if key == "datablocks" {
+                if let Some(kinds) = value.as_object_mut() {
+                    kinds.values_mut().for_each(counts);
+                }
+            } else {
+                counts(value);
+            }
+        }
+        crate::compact::drop_unset(changed, &["objects", "materials", "datablocks"]);
+    }
+    if let Some(top) = out
+        .pointer_mut("/problems/top")
+        .and_then(Value::as_array_mut)
+    {
+        for issue in top {
+            if issue["severity"] == "info"
+                && issue.get("fix_hint").is_none()
+                && let Some(fields) = issue.as_object_mut()
+            {
+                fields.remove("message");
+            }
+        }
+    }
 }
 
 /// A nested render must use the script’s live handle table.

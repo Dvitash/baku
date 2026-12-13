@@ -78,6 +78,14 @@ fn compares_with_a_reference(eng: &BlenderEngine) {
     let errors = ba_spec::validate_params(&same, &schema);
     assert!(errors.is_empty(), "{errors:?}\n{same}");
     let r = &same["reference"];
+    let guide = &r["guide"];
+    assert_eq!(guide["geometry"], "aligned", "{r}");
+    assert_eq!(guide["residual"], "same", "{r}");
+    let target_luma = guide["target_luma"].as_f64().unwrap();
+    assert!((target_luma - same["stats"]["mean_luma"].as_f64().unwrap()).abs() < 1e-4);
+    assert_eq!(guide["edge_overlap"], 1.0, "{r}");
+    assert!(guide.get("if_camera").is_none(), "{r}");
+    assert!(guide.get("hotspot").is_none(), "{r}");
     assert_eq!(r["global"]["shift_px"], json!([0.0, 0.0]), "{r}");
     assert_eq!(r["global"]["scale"], json!(1.0), "{r}");
     assert_eq!(r["global"]["rotation_deg"], json!(0.0), "{r}");
@@ -99,6 +107,49 @@ fn compares_with_a_reference(eng: &BlenderEngine) {
         (json!(false), json!([0, 0, 192, 108]))
     );
 
+    // Same camera, darker reference: suggest darkening, not a pose change.
+    let dark = dir.join("dark.png");
+    let mut pixels = image::open(&target).unwrap().to_rgb8();
+    for p in pixels.pixels_mut() {
+        p.0 = p.0.map(|v| v / 2);
+    }
+    pixels.save(&dark).unwrap();
+    let darker = ok!(
+        "render.frame",
+        json!({"path": dir.join("light.png"), "reference": dark}),
+    );
+    let g = &darker["reference"]["guide"];
+    assert!(
+        (g["to_ref"]["ev_approx"].as_f64().unwrap() + 2.2).abs() < 0.05,
+        "{g}"
+    );
+    assert_eq!(g["residual"], "coherent", "{g}");
+    assert!(g.get("if_camera").is_none(), "{g}");
+    assert!(ba_spec::validate_params(&darker, &schema).is_empty());
+
+    // Fine detail can belong to either image. Ask for a check rather than
+    // attributing the residual to the scene or changing any settings.
+    let grain = dir.join("grain.png");
+    let mut pixels = image::open(&target).unwrap().to_rgb8();
+    let mut seed = 13u32;
+    for p in pixels.pixels_mut() {
+        seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+        p.0 =
+            p.0.map(|v| v.saturating_add_signed((seed >> 27) as i8 - 16));
+    }
+    pixels.save(&grain).unwrap();
+    let fine = ok!(
+        "render.frame",
+        json!({"path": dir.join("clean.png"), "reference": grain}),
+    );
+    let g = &fine["reference"]["guide"];
+    assert_eq!(g["residual"], "fine", "{g}");
+    assert_eq!(g["check"], "samples vs texture", "{g}");
+    let fine_luma = g["detail8"].as_array().expect("render and target detail");
+    assert!(fine_luma[1].as_f64() > fine_luma[0].as_f64(), "{g}");
+    assert!(g.get("if_camera").is_none(), "{g}");
+    assert!(ba_spec::validate_params(&fine, &schema).is_empty());
+
     // The camera moved right: the render shows the scene further left than the target does,
     // so the target shows the render's content to the right (dx > 0).
     ok!(
@@ -110,6 +161,15 @@ fn compares_with_a_reference(eng: &BlenderEngine) {
         json!({"path": dir.join("moved.png"), "reference": target}),
     );
     let shift = &moved["reference"]["global"]["shift_px"];
+    let guide = &moved["reference"]["guide"];
+    assert_eq!(guide["geometry"], "offset", "{moved}");
+    assert_eq!(guide["to_ref"]["shift_px"], *shift, "{moved}");
+    assert_eq!(
+        guide["if_camera"], "camera.fit({reference,render,apply:true})",
+        "{moved}"
+    );
+    assert!(guide["edge_overlap"].as_f64().unwrap() < 1.0, "{moved}");
+    assert!(ba_spec::validate_params(&moved, &schema).is_empty());
     assert!(shift[0].as_f64().unwrap() > 1.0, "{moved}");
     assert!(
         shift[0].as_f64().unwrap() > shift[1].as_f64().unwrap().abs(),
@@ -165,6 +225,13 @@ fn compares_with_a_reference(eng: &BlenderEngine) {
         (json!(400), json!(100))
     );
     assert_eq!(r["crop"], json!([111, 0, 178, 100]), "{r}");
+    assert_eq!(r["guide"]["reference_crop"], r["crop"], "{r}");
+    assert!(r["guide"]["to_ref"].get("shift_px").is_none(), "{r}");
+    assert_eq!(
+        r["guide"]["if_camera"], "camera.fit({points,apply:true})",
+        "{r}"
+    );
+    assert!(ba_spec::validate_params(&cropped, &schema).is_empty());
 
     // A missing reference fails before rendering.
     let err = call(
@@ -180,12 +247,13 @@ fn compares_with_a_reference(eng: &BlenderEngine) {
         "script.run",
         json!({"code": format!(
             "const r = await ba.render.frame({{path: {:?}, reference: {:?}}});\n\
-             return r.reference.global.shift_px;",
+             return [r.reference.global.shift_px,r.reference.guide];",
             dir.join("round.png"),
             target
         )}),
     );
-    assert_eq!(run["result"], shift.clone(), "{run}");
+    assert_eq!(run["result"][0], *shift, "{run}");
+    assert_eq!(run["result"][1], *guide, "{run}");
     let content =
         ba_mcp::result::tool_result(specs.get("script.run").unwrap(), &run)["content"].clone();
     let images: Vec<&Value> = content

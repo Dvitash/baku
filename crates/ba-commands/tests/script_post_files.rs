@@ -1,0 +1,478 @@
+//! A posted edit writes a fresh copy, its review image and one successful JSONL record.
+//! The scene and the copy can both be used for the next edit. Cycles CPU only.
+#![cfg(feature = "script")]
+
+use ba_commands::{HandlerRegistry, SessionState};
+use ba_protocol::{BaConfig, CommandError, ErrorCode, GpuMode};
+use ba_spec::{SpecRegistry, validate_params};
+use blender_sys::{BlenderEngine, shared_engine};
+use serde_json::{Value, json};
+use std::fs;
+use std::path::PathBuf;
+
+struct Session<'a> {
+    engine: &'a BlenderEngine,
+    handlers: HandlerRegistry,
+    specs: SpecRegistry,
+    state: SessionState,
+    config: BaConfig,
+    dir: PathBuf,
+}
+
+impl<'a> Session<'a> {
+    fn new(engine: &'a BlenderEngine) -> Self {
+        let state = SessionState::new("teartest-script-post-files");
+        let dir = state.scratch_dir.join("work");
+        fs::create_dir(&dir).unwrap();
+        let mut s = Self {
+            engine,
+            handlers: HandlerRegistry::new(),
+            specs: SpecRegistry::load_all(),
+            state,
+            config: BaConfig {
+                gpu: GpuMode::Off,
+                cycles_device: "CPU".into(),
+                ..BaConfig::default()
+            },
+            dir: dir.canonicalize().unwrap(),
+        };
+        s.ok(
+            "session.reset",
+            json!({"width":96, "height":64, "samples":1}),
+        );
+        s
+    }
+
+    fn call(&mut self, cmd: &str, params: Value) -> Result<Value, CommandError> {
+        self.handlers.dispatch(
+            cmd,
+            &params,
+            self.engine,
+            &mut self.state,
+            &mut self.config,
+            &self.specs,
+        )
+    }
+
+    fn ok(&mut self, cmd: &str, params: Value) -> Value {
+        let out = self
+            .call(cmd, params)
+            .unwrap_or_else(|e| panic!("{cmd}: {e:?}"));
+        if cmd == "script.run" {
+            let errors = validate_params(&out, &self.specs.get(cmd).unwrap().result_schema);
+            assert!(errors.is_empty(), "{errors:?}: {out}");
+        }
+        out
+    }
+}
+
+#[test]
+fn edit_save_preview_and_append_then_reopen_the_copy() {
+    shared_engine(|engine| {
+        let mut s = Session::new(engine);
+        let dir = s.dir.clone();
+        let source = dir.join("source.blend");
+        let log = dir.join("rounds.jsonl");
+        s.ok(
+            "script.run",
+            json!({"code": r#"
+            const sc = C.scene;
+            sc.render.engine = 'CYCLES';
+            sc.cycles.samples = 1;
+            sc.render.image_settings.file_format = 'JPEG';
+            bpy.ops.mesh.primitive_cube_add();
+            const cam = D.objects.new('Cam', D.cameras.new('Cam'));
+            sc.collection.objects.link(cam);
+            cam.location = [4, -4, 3];
+            cam.rotation_euler = [1.1, 0, 0.785];
+            sc.camera = cam;
+            const key = D.objects.new('Key', D.lights.new('Key', 'SUN'));
+            sc.collection.objects.link(key);
+            key.data.energy = 1;
+        "#}),
+        );
+        s.ok("session.save", json!({"path":source}));
+        let target = s.ok(
+            "render.frame",
+            json!({"path":dir.join("target.png"), "file_format":"PNG"}),
+        );
+        let first = s.ok(
+            "script.run",
+            json!({
+                "root":"//", "code":"D.lights['Key'].energy = 3; return 7;",
+                "post":{"save":"//take01.blend","preview":{"reference":"//target.png"},
+                        "log":{"path":"rounds.jsonl","entry":{"round":1,"rationale":"More\nlight"}}}
+            }),
+        );
+        let blend = dir.join("take01.blend");
+        let png = dir.join("take01.png");
+        let post = &first["post"];
+        assert!(post.get("error").is_none(), "{first}");
+        assert_eq!(first["result"], 7);
+        assert_eq!(first["summary"]["calls"], 0);
+        assert_eq!(
+            first["changed"]["datablocks"]["lights"]["changed"], 1,
+            "{first}"
+        );
+        assert_eq!(post["save"]["path"], json!(blend));
+        assert_eq!(first["files"], json!([blend, png]));
+        assert_eq!(post["save"]["bytes"], fs::metadata(&blend).unwrap().len());
+        assert_eq!(post["preview"]["bytes"], fs::metadata(&png).unwrap().len());
+        assert_eq!(post["preview"]["samples"], 1, "{first}");
+        assert_eq!(post["preview"]["camera"], "Cam");
+        assert!(
+            post["preview"]["stats"]["mean_luma"].as_f64().unwrap()
+                > target["stats"]["mean_luma"].as_f64().unwrap()
+        );
+        assert!(post["preview"]["stats"]["clipped_pct"].is_number());
+        assert!(post["preview"]["render_ms"].is_number());
+        let reference = post["preview"]["reference"]
+            .as_object()
+            .expect("comparison");
+        assert!(
+            reference.contains_key("guide") && reference.len() == 1,
+            "{first}"
+        );
+        assert!(fs::read(&png).unwrap().starts_with(b"\x89PNG\r\n\x1a\n"));
+        assert_eq!(ba_imaging::image_dimensions(&png).unwrap(), (96, 64));
+        let preview = first["previews"][0].as_str().expect("model image");
+        assert_eq!(
+            ba_imaging::image_dimensions(preview.as_ref()).unwrap(),
+            (96, 64)
+        );
+        let mcp = ba_mcp::result::tool_result(s.specs.get("script.run").unwrap(), &first);
+        assert_eq!(mcp["content"][1]["type"], "image");
+        assert!(first["changed"].get("materials").is_none(), "{first}");
+        assert!(first["changed"].get("objects").is_none(), "{first}");
+        assert!(post["preview"].get("warnings").is_none(), "{post}");
+        assert_eq!(
+            post["preview"]["stats"]["mean_luma"]
+                .as_f64()
+                .map(|v| (v * 1e4).round() / 1e4),
+            post["preview"]["stats"]["mean_luma"].as_f64()
+        );
+        assert_eq!(post["log"]["path"], json!(log));
+        let row = fs::read_to_string(&log).unwrap();
+        assert_eq!(row.lines().count(), 1);
+        assert!(row.ends_with('\n'));
+        assert_eq!(
+            serde_json::from_str::<Value>(&row).unwrap(),
+            json!({"round":1,"rationale":"More\nlight","blend":blend,"png":png})
+        );
+        assert_eq!(s.engine.file_path(), source.to_str().unwrap());
+        assert!(s.state.dirty);
+
+        // A new image with no explicit format must agree with its suffix,
+        // even though the saved scene itself uses JPEG.
+        let extensionless = s.ok(
+            "script.run",
+            json!({"code":"return (await ba.render.frame({path:'//trial.jpg'})).preview.path;",
+                   "post":{"save":"//take.blend","preview":{"path":"//image"}}}),
+        );
+        assert_eq!(extensionless["previews"].as_array().unwrap().len(), 1);
+        assert_ne!(extensionless["previews"][0], extensionless["result"]);
+        assert_eq!(extensionless["post"]["preview"]["trials_omitted"], 1);
+        assert!(
+            extensionless["post"].get("error").is_none(),
+            "{extensionless}"
+        );
+        assert!(
+            fs::read(dir.join("image.png"))
+                .unwrap()
+                .starts_with(b"\x89PNG\r\n\x1a\n")
+        );
+
+        s.ok("session.open", json!({"path":blend}));
+        let next = s.ok("script.run", json!({
+            "code":"const key = D.lights['Key']; const old = key.energy; await ba.render.frame({path:'//trial2.jpg'}); key.energy = 5; return [old,C.scene.render.image_settings.file_format];",
+            "root":"//", "detail":true,
+            "post":{"save":"//take02.blend","preview":{"path":"//other.png","file_format":"PNG","reference":"//target.png","attach":"full"},
+                    "checkpoint":"second","log":{"path":"rounds.jsonl","entry":{"round":2}}}
+        }));
+        assert_eq!(next["result"], json!([3, "JPEG"]), "{next}");
+        assert_eq!(next["previews"].as_array().unwrap().len(), 2);
+        let preview = next["previews"][1].as_str().unwrap();
+        assert!(ba_imaging::image_dimensions(preview.as_ref()).unwrap().0 >= 3 * 96);
+        assert!(
+            fs::read_dir(&dir).unwrap().all(|e| !e
+                .unwrap()
+                .file_name()
+                .to_string_lossy()
+                .starts_with(".ba-"))
+        );
+        assert!(
+            next["post"]["preview"]["reference"]["regions"].is_object(),
+            "{next}"
+        );
+        assert_eq!(next["post"]["checkpoint"]["name"], "second");
+        let rows = fs::read_to_string(&log).unwrap();
+        assert!(rows.starts_with(&row) && rows.ends_with('\n'));
+        assert_eq!(
+            serde_json::from_str::<Value>(&rows[row.len()..]).unwrap(),
+            json!({"round":2,"blend":dir.join("take02.blend"),"png":dir.join("other.png")})
+        );
+        for (path, energy) in [(source, 1), (blend, 3), (dir.join("take02.blend"), 5)] {
+            s.ok("session.open", json!({"path":path}));
+            assert_eq!(
+                s.ok(
+                    "script.run",
+                    json!({"code":"return D.lights['Key'].energy;"})
+                )["result"],
+                energy
+            );
+        }
+    });
+}
+
+#[test]
+fn an_invalid_destination_or_log_rejects_the_edit_before_it_runs() {
+    shared_engine(|engine| {
+        let mut s = Session::new(engine);
+        let dir = s.dir.clone();
+        let copy = dir.join("edit.blend");
+        let log = dir.join("rounds.jsonl");
+        let existing = dir.join("existing.blend");
+        fs::write(&existing, "kept").unwrap();
+        fs::write(dir.join("existing.png"), "kept").unwrap();
+        let check = |s: &mut Session<'_>, post: Value| {
+            let err = s.call("script.run", json!({
+                "code":"fs.write('ran','yes'); C.scene.frame_start = 4;", "root":dir, "post":post
+            })).unwrap_err();
+            assert!(
+                matches!(err.code, ErrorCode::ValidationError | ErrorCode::NotFound),
+                "{post}: {err:?}"
+            );
+            assert!(
+                !dir.join("ran").exists() && !copy.exists(),
+                "{post}: {err:?}"
+            );
+        };
+        for post in [
+            json!({"save":existing}),
+            json!({"save":dir.join("existing.blend/child.blend")}),
+            json!({"save":dir.join("not-a-blend.png")}),
+            json!({"save":copy,"preview":{"path":dir.join("existing.png")}}),
+            json!({"save":copy,"preview":{"path":copy}}),
+            json!({"save":dir.join("sub/../edit.blend"),"log":{"path":"edit.blend","entry":{}}}),
+            json!({"save":copy,"preview":{"reference":dir.join("missing.png")}}),
+            json!({"save":copy,"preview":{"width":-1}}),
+            json!({"save":copy,"checkpoint":"  "}),
+            json!({"save":s.state.scratch_dir.join(".render-pixels/take.blend")}),
+            // Even without post.checkpoint, snapshot.diff reuses and deletes this name.
+            json!({"save":s.state.scratch_dir.join("snapshot-diff.blend")}),
+            json!({"save":s.state.scratch_dir.join("snap-0001.blend")}),
+            json!({"preview":{},"log":{"path":"rounds.jsonl","entry":{}}}),
+            json!({"save":copy,"log":{"path":"../escape.jsonl","entry":{}}}),
+            json!({"save":copy,"log":{"path":"edit.blend","entry":{}}}),
+            json!({"save":copy,"preview":{},"log":{"path":"./edit.png","entry":{}}}),
+            json!({"save":copy,"log":{"path":"edit.blend/rows.jsonl","entry":{}}}),
+            json!({"save":copy,"log":{"path":"rounds.jsonl","entry":{"png":"fake.png"}}}),
+            json!({"save":copy,"log":{"path":"rounds.jsonl","entry":[]}}),
+            json!({"save":copy,"log":{"path":"rounds.jsonl"}}),
+        ] {
+            check(&mut s, post);
+        }
+        s.call(
+            "script.run",
+            json!({"code":"C.scene.frame_start = 4;",
+             "post":{"save":copy,"log":{"path":log,"entry":{}}}}),
+        )
+        .unwrap_err();
+        assert!(!s.state.dirty && !copy.exists() && !log.exists());
+        let ledger = json!({"save":copy,"log":{"path":"rounds.jsonl","entry":{"id":1}}});
+        for data in ["{\"old\":true}\n{\"cut\":", "{}\nbad\n", "{\"pending\":1}"] {
+            fs::write(&log, data).unwrap();
+            check(&mut s, ledger.clone());
+            assert_eq!(fs::read_to_string(&log).unwrap(), data);
+        }
+        fs::write(dir.join("edit.png"), "prior frame").unwrap();
+        check(&mut s, json!({"save":copy,"preview":{}}));
+        assert_eq!(
+            fs::read_to_string(dir.join("edit.png")).unwrap(),
+            "prior frame"
+        );
+        assert_eq!(fs::read_to_string(existing).unwrap(), "kept");
+        assert_eq!(
+            fs::read_to_string(dir.join("existing.png")).unwrap(),
+            "kept"
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            let target = dir.join("real.jsonl");
+            fs::write(&target, "{}\n").unwrap();
+            symlink(&target, dir.join("link.jsonl")).unwrap();
+            fs::hard_link(&target, dir.join("alias.jsonl")).unwrap();
+            symlink(&dir, dir.join("inside")).unwrap();
+            symlink("missing", dir.join("link.blend")).unwrap();
+            symlink("missing", dir.join("link.png")).unwrap();
+            for name in ["link.jsonl", "alias.jsonl", "inside/new.jsonl"] {
+                check(
+                    &mut s,
+                    json!({"save":copy,"log":{"path":dir.join(name),"entry":{}}}),
+                );
+            }
+            check(&mut s, json!({"save":dir.join("link.blend")}));
+            check(
+                &mut s,
+                json!({"save":copy,"preview":{"path":dir.join("link.png")}}),
+            );
+            check(&mut s, json!({"save":dir.join("inside/nested.blend")}));
+            assert_eq!(fs::read_to_string(target).unwrap(), "{}\n");
+            assert!(!dir.join("missing").exists());
+        }
+    });
+}
+
+#[test]
+fn a_copy_is_not_a_snapshot_and_the_log_uses_the_literal_fs_root() {
+    shared_engine(|engine| {
+        let mut s = Session::new(engine);
+        let dir = s.dir.clone();
+        let blend = dir.join("copy.blend");
+        let source = dir.join("source.blend");
+        s.ok("script.run", json!({"code":"D.materials.new('Loose');"}));
+        s.ok("session.save", json!({"path":source}));
+        s.ok(
+            "session.save",
+            json!({"path":dir.join("direct.blend"),"copy":true}),
+        );
+        assert!(!s.state.dirty, "a direct copy dirtied a clean session");
+        let run = s.ok(
+            "script.run",
+            json!({"code":"return 1;",
+               "post":{"save":blend,"checkpoint":"copy"}}),
+        );
+        assert!(run["post"].get("error").is_none(), "{run}");
+        assert!(!s.state.dirty, "copy:true dirtied a clean session");
+        assert_eq!(s.engine.file_path(), source.to_str().unwrap());
+        s.ok("session.open", json!({"path":blend}));
+        let loose = json!({"code":"return D.materials.get('Loose') !== null;"});
+        assert_eq!(s.ok("script.run", loose.clone())["result"], false);
+        s.ok("snapshot.restore", json!({"name":"copy"}));
+        assert_eq!(s.ok("script.run", loose)["result"], true);
+
+        let log = dir.join("~/notes.jsonl");
+        let call = json!({"root":dir, "code":"return 1;", "post":{"log":{"path":"~/notes.jsonl","entry":{"a":1}}}});
+        let run = s.ok("script.run", call.clone());
+        assert_eq!(run["post"]["log"]["path"], json!(log));
+        assert_eq!(fs::read_to_string(&log).unwrap(), "{\"a\":1}\n");
+        s.config.script_max_source_bytes = 12;
+        assert!(
+            s.call("script.run", call)
+                .unwrap_err()
+                .message
+                .contains("script_max_source_bytes")
+        );
+        assert_eq!(fs::read_to_string(log).unwrap(), "{\"a\":1}\n");
+    });
+}
+
+#[test]
+fn failed_program_rolls_back_but_failed_preview_keeps_the_saved_edit() {
+    shared_engine(|engine| {
+        let mut s = Session::new(engine);
+        let dir = s.dir.clone();
+        let blend = dir.join("new.blend");
+        let log = dir.join("rounds.jsonl");
+        let post = json!({"save":blend,"preview":{"camera":"Missing","engine":"CYCLES"},
+                          "checkpoint":"skipped","log":{"path":"rounds.jsonl","entry":{"id":1}}});
+        let err = s
+            .call(
+                "script.run",
+                json!({"root":dir, "post":post,
+            "code":"C.scene.frame_start = 4; throw new Error('stop');"}),
+            )
+            .unwrap_err();
+        assert_eq!(err.details.unwrap()["rolled_back"], true);
+        assert!(!blend.exists() && !log.exists());
+        let run = s.ok(
+            "script.run",
+            json!({"root":dir, "post":post,
+            "code":"const old = C.scene.frame_start; C.scene.frame_start = 7; return old;"}),
+        );
+        assert_eq!(run["result"], 1, "{run}");
+        assert_eq!(run["post"]["error"]["failed"], "preview", "{run}");
+        assert_eq!(run["post"]["save"]["path"], json!(blend), "{run}");
+        assert_eq!(run["files"], json!([blend]));
+        assert!(run["post"].get("log").is_none() && s.state.snapshots.is_empty());
+        assert!(blend.is_file() && !blend.with_extension("png").exists() && !log.exists());
+        assert_eq!(
+            s.ok("script.run", json!({"code":"return C.scene.frame_start;"}))["result"],
+            7
+        );
+        s.ok("session.open", json!({"path":blend}));
+        assert_eq!(
+            s.ok("script.run", json!({"code":"return C.scene.frame_start;"}))["result"],
+            7
+        );
+    });
+}
+
+#[test]
+fn post_rechecks_destinations_and_only_logs_a_complete_success() {
+    shared_engine(|engine| {
+        let mut s = Session::new(engine);
+        let dir = s.dir.clone();
+        let blend = dir.join("race.blend");
+        let log = dir.join("rounds.jsonl");
+        let entry = json!({"path":"rounds.jsonl","entry":{"id":1}});
+        let run = s.ok(
+            "script.run",
+            json!({"root":dir,"code":"fs.write('race.blend', 'claimed');",
+                       "post":{"save":blend,"log":entry}}),
+        );
+        assert_eq!(run["post"]["error"]["failed"], "save", "{run}");
+        assert_eq!(fs::read_to_string(&blend).unwrap(), "claimed");
+        assert!(!log.exists());
+        let over = s.ok(
+            "script.run",
+            json!({"root":dir, "code":"return 'x'.repeat(1048569);",
+                       "max_result_mb":1, "post":{"log":entry}}),
+        );
+        assert_eq!(over["post"]["error"]["failed"], "log", "{over}");
+        assert!(!log.exists());
+        let just_log = s.ok(
+            "script.run",
+            json!({"root":dir, "code":"return 'x'.repeat(32760);",
+                   "post":{"log":{"path":"only.jsonl","entry":{"id":0}}}}),
+        );
+        assert!(
+            just_log["post"].get("result_file").is_none(),
+            "nothing to spill"
+        );
+        assert_eq!(
+            fs::read_to_string(dir.join("only.jsonl")).unwrap(),
+            "{\"id\":0}\n"
+        );
+        // The inspection succeeds; the combined inline receipt needs a spill.
+        // A failed spill can't leave a success record either.
+        let spill = s
+            .state
+            .scratch_dir
+            .join(format!("script-post-{}.json", s.state.command_count + 1));
+        fs::create_dir(&spill).unwrap();
+        let run = s.ok(
+            "script.run",
+            json!({"root":dir, "code":"return 'x'.repeat(32760);",
+                "post":{"inspect":{"limit":1},"log":entry}}),
+        );
+        assert_eq!(run["post"]["error"]["code"], "INTERNAL_ERROR");
+        assert_eq!(
+            run["post"]["error"]["details"]["completed"],
+            json!(["inspect"])
+        );
+        assert!(!log.exists());
+        let save = dir.join("saved.blend");
+        fs::write(&log, "{\"id\":0}\n").unwrap();
+        let run = s.ok(
+            "script.run",
+            json!({"root":dir, "code":"fs.write('rounds.jsonl','in progress');",
+                      "post":{"save":save,"log":entry}}),
+        );
+        assert_eq!(run["post"]["error"]["failed"], "log", "{run}");
+        assert_eq!(run["post"]["save"]["path"], json!(save));
+        assert!(save.is_file());
+        assert_eq!(fs::read_to_string(log).unwrap(), "in progress");
+    });
+}

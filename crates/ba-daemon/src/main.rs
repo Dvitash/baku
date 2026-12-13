@@ -199,34 +199,50 @@ fn main() {
         &opts.session_id,
         ba_supervisor::life_lock_path(&opts.runtime_root, &opts.session_id),
     );
-    // Every GPU cache goes to the shared shader cache, within its bound, before Blender loads the
-    // GPU driver.
-    let shader_cache = ba_supervisor::ShaderCache::resolve(&config, &opts.runtime_root);
+    let session_dir = ba_commands::state::session_dir(
+        &ba_protocol::platform::scratch_dir_in(&opts.runtime_root),
+        &opts.session_id,
+    );
+    // A zero budget must neither reuse nor evict another session's entries. Blender still needs
+    // a cache location: the shim creates it after the daemon owns scratch, which cleans it up.
+    let mut shader_cache = ba_supervisor::ShaderCache::resolve(&config, &opts.runtime_root);
+    let mut cache_size = config.shader_cache_size;
+    if let Err(error) = trim_shader_cache(&shader_cache, cache_size) {
+        eprintln!(
+            "shader cache {}: {error}; using session scratch",
+            shader_cache.root.display()
+        );
+        cache_size = 0;
+    }
+    if cache_size == 0 {
+        shader_cache.root = session_dir.join("shader-cache");
+    }
+    // Let the GL/Vulkan driver derive its usual nvidia/ location from XDG, even if the
+    // launcher uses a different cache. Keep explicit driver opt-outs.
+    // SAFETY: no other threads exist yet.
+    unsafe { std::env::remove_var("__GL_SHADER_DISK_CACHE_PATH") };
     for (name, value) in ba_daemon::shader_cache_env(
         &shader_cache.root,
-        config.shader_cache_size,
-        ba_protocol::platform::gpu_vendor_present(ba_protocol::platform::GpuVendor::Nvidia),
+        cache_size,
+        opts.gpu
+            && ba_protocol::platform::gpu_vendor_present(ba_protocol::platform::GpuVendor::Nvidia),
     ) {
         // SAFETY: no other threads exist yet, so nothing reads the environment concurrently.
         unsafe { std::env::set_var(name, value) };
     }
-    trim_shader_cache(&shader_cache, config.shader_cache_size);
-
     // Blender's session temp dir (bpy.app.tempdir): BKE_tempdir_init makes it in $TMPDIR when the
     // preferences name no temp dir. Point the platform's temp variables at this daemon's own
     // session dir in the runtime folder's scratch, never the system temp folder: a daemon killed
     // without teardown leaves it where the session's scratch cleanup removes it. Child processes
     // (shader compilers) inherit them. serve_session_with makes the dir, owned, before Blender
     // starts.
-    let session_dir = ba_commands::state::session_dir(
-        &ba_protocol::platform::scratch_dir_in(&opts.runtime_root),
-        &opts.session_id,
-    );
     point_temp_at(&session_dir);
 
     let served = ba_daemon::serve_with_parking(opts, park_on_idle);
     // What this daemon compiled counts against the bound too.
-    trim_shader_cache(&shader_cache, config.shader_cache_size);
+    if let Err(error) = trim_shader_cache(&shader_cache, cache_size) {
+        eprintln!("shader cache {}: {error}", shader_cache.root.display());
+    }
     if let Err(error) = served {
         eprintln!("daemon error: {}", error);
         std::process::exit(1);
@@ -245,18 +261,24 @@ fn point_temp_at(dir: &Path) {
     }
 }
 
-/// Bring the shared shader cache within its bound; a failure is logged and never stops the
-/// daemon.
-fn trim_shader_cache(cache: &ba_supervisor::ShaderCache, size: u64) {
-    match cache.trim(size) {
-        Ok(report) if report.removed_entries > 0 => eprintln!(
+/// Verify the persistent cache before use and trim its SPIR-V entries. Never create or
+/// recreate session scratch outside the daemon's ownership window.
+fn trim_shader_cache(
+    cache: &ba_supervisor::ShaderCache,
+    size: u64,
+) -> Result<(), ba_supervisor::SupervisorError> {
+    if size == 0 {
+        return Ok(());
+    }
+    let report = cache.trim(size)?;
+    if report.removed_entries > 0 {
+        eprintln!(
             "shader cache {}: {} bytes over the bound of {size}: removed {} SPIR-V entries ({} bytes)",
             cache.root.display(),
             report.bytes_before.saturating_sub(size),
             report.removed_entries,
             report.removed_bytes
-        ),
-        Ok(_) => {}
-        Err(error) => eprintln!("shader cache {}: {error}", cache.root.display()),
+        );
     }
+    Ok(())
 }

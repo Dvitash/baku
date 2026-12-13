@@ -100,10 +100,11 @@ is refused for unbaked cloth, soft bodies, particles, dynamic paint and
 rigid bodies, and for simulation zones whose bake cannot be verified.
 Use a portable bake where supported, or Cycles CPU in the author.
 
-`gpu.cycles_device` can be `AUTO` until the first GPU request. Render
-timings start on the worker: `first_render_in_session` is per engine and
-rendering process; `gpu_wait_ms` covers the render slot and free VRAM.
-Neither accounts for worker startup, residency admission or scene transfer.
+`gpu.cycles_device` can be `AUTO` until the first GPU request.
+`elapsed_ms` includes worker startup, residency admission and scene transfer.
+`gpu_wait_ms` covers the GPU slot and VRAM wait. `first_render_in_session`
+is per engine and rendering process. The daemon log identifies exact vs
+patched scene transfers and their timings.
 
 Inside scripts use `await ba.render.frame(...)` or `await ba.render.sequence(...)`.
 Raw `render.render` and `render.opengl` are refused in GPU-enabled sessions.
@@ -114,6 +115,55 @@ including image sequences, movie files, UDIM tiles, volumes and disk
 caches. Reload or reopen files that change on disk. Inputs that cannot
 be verified prevent rendering, not editing. Mesh Edit Mode is flushed
 without leaving it. Exit sculpt or paint mode before rendering.
+
+### Review an edit in one call
+
+With a file open, put the edit in `script_run` and its outputs in `post`:
+
+```json
+{
+  "root": "//",
+  "code": "D.objects.get('Hero').location=[1,0,0]",
+  "post": {
+    "save": "//take01.blend",
+    "preview": {"reference": "//target.png"},
+    "log": {"path": "takes.jsonl", "entry": {"reason": "Move right"}}
+  }
+}
+```
+
+`//` means beside the open file. After commit, this writes a fresh copy,
+renders `take01.png`, and appends the absolute paths to the optional log.
+Use new outputs on a filesystem with hard links. On `post.error` earlier
+steps stand; check the receipt before retrying.
+
+Inspect the new view and `post.preview.reference.guide`. The saved frame
+stays full size. Set `preview.attach` to `full` for the comparison image,
+or use `attach: "none"` on intermediate `ba.render.frame` calls.
+
+### Reusing compiled shaders
+
+Sessions share `<runtime>/shader-cache`. If each task gets a new runtime,
+set `BAKU_CACHE_DIR` (or `cache_dir` in the host config) **before startup**
+to the same private, writable local directory. Mount just that directory
+read/write in each trusted sandbox; keep session directories separate.
+For example, with a read-only root in bubblewrap:
+
+```sh
+cache="$PWD/.cache/baku-shaders"
+mkdir -p -m 700 "$cache"
+# Add to the sandbox arguments, after any mounts that hide the parent:
+# --tmpfs /tmp --bind "$cache" /tmp/shaders --setenv BAKU_CACHE_DIR /tmp/shaders
+```
+
+This reuses Linux shader caches, OptiX and CUDA, and Cycles kernel
+archives, including eligible Metal pipelines on macOS 15.4+. Drivers and
+Cycles key their own entries. Let them manage their databases in place.
+`BAKU_SHADER_CACHE_SIZE=0` uses disposable session scratch for managed
+caches. An unusable bucket or trim lock also falls back to scratch and
+logs the reason. Windows-native Blender caches under `%LOCALAPPDATA%`
+follow platform policy. For paired benchmarks start each arm with a
+separate empty cache and count first use.
 
 ### Idle checkpoints
 
