@@ -115,7 +115,9 @@ fn handle_ping(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Value, Co
         .get("init_gpu")
         .and_then(|v| v.as_bool())
         .unwrap_or(false);
-    if init_gpu {
+    if init_gpu && crate::render_executor::enabled() {
+        crate::render_executor::probe(ctx.config)?;
+    } else if init_gpu {
         if !ctx.engine.gpu_enabled() {
             return Err(CommandError::new(
                 ErrorCode::InvalidState,
@@ -163,6 +165,9 @@ fn handle_info(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Value, Co
         "snapshots": crate::handlers::snapshot::snapshot_rows(ctx.state),
         "build": build_info(),
     });
+    if let Some(err) = ctx.state.inputs.inspection_error() {
+        info["gpu"]["input_error"] = json!(err);
+    }
     if let Some(file) = saved_file_state(&filepath) {
         info["file"] = file;
     }

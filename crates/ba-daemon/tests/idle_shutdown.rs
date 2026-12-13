@@ -1,5 +1,6 @@
 //! Idle shutdown end to end, GPU-free except the last test: real supervised daemons
-//! with a short `idle_shutdown_secs` must drop Blender (and its VRAM) on their own.
+//! with a short `idle_shutdown_secs` must drop Blender (and its VRAM) on their own. With the
+//! GPU, the CPU authoring editor parks and its isolated renderer child exits with it.
 //!
 //! Regression (the VRAM leak this file exists for): every socket connection used to
 //! restart the idle window and an open connection used to block the shutdown, so the
@@ -62,6 +63,11 @@ fn wait_exit(manager: &SessionManager, session: &str, pid: u32, timeout: Duratio
         std::thread::sleep(Duration::from_millis(10));
     }
     true
+}
+
+/// True once `pid` has exited: kill(2) fails for a pid that no longer exists.
+fn process_gone(pid: u32) -> bool {
+    common::process_gone(pid)
 }
 
 struct Cleanup(SessionManager);
@@ -256,7 +262,7 @@ fn idle_shutdown_zero_never_fires() {
 }
 
 /// `ba daemon status` / `ba daemon list` answer how long a session has really been
-/// unused and what its GPU state is, in `session.info`'s shape.
+/// unused and report the same compact GPU state as a plain ping.
 #[test]
 fn status_reports_idle_seconds_and_the_gpu_state() {
     let tmp = Tmp::new("fields");
@@ -267,10 +273,17 @@ fn status_reports_idle_seconds_and_the_gpu_state() {
 
     let info = call(&client, "session.info", json!({}));
     let fresh = status(&manager, &session);
-    assert_eq!(
-        fresh["gpu"], info["gpu"],
-        "daemon status gpu must be session.info's gpu, not a second shape: {fresh}"
-    );
+    assert_eq!(fresh["gpu"], client.ping().unwrap()["gpu"]);
+    for key in [
+        "enabled",
+        "backend",
+        "cycles_device",
+        "worker_pid",
+        "reason",
+    ] {
+        assert_eq!(fresh["gpu"][key], info["gpu"][key], "{key}: {fresh}");
+    }
+    assert!(fresh["gpu"].get("authoring_enabled").is_none());
     assert_eq!(fresh["gpu"]["enabled"], json!(false), "{fresh}");
     assert_eq!(fresh["gpu"]["backend"], json!("NONE"), "{fresh}");
     assert!(
@@ -475,8 +488,8 @@ fn an_mcp_client_reconnects_after_the_idle_shutdown() {
     client.close();
 }
 
-/// An eligible idle GPU scene remains addressable as parked. Its worker,
-/// socket and GPU context retire at the configured idle deadline.
+/// An eligible idle GPU scene remains addressable as parked: the CPU authoring editor parks and
+/// its isolated renderer child exits with the socket and GPU context at the configured deadline.
 ///
 ///   cargo test -p ba-daemon --test idle_shutdown -- --ignored --test-threads=1
 #[test]
@@ -494,24 +507,67 @@ fn gpu_idle_shutdown_releases_vram() {
     let log_file = record.log_file.clone();
 
     let ping = call(&client, "session.ping", json!({"init_gpu": true}));
-    assert_eq!(ping["gpu"]["enabled"], json!(true), "{ping}");
-    let held =
-        ba_supervisor::vram::process_vram_mib().map(|used| used.get(&pid).copied().unwrap_or(0));
-    if let Some(mib) = held {
-        assert!(mib > 0, "expected a GPU context before idle expiry");
+    let gpu = ping["gpu"].clone();
+    assert_eq!(gpu["enabled"], json!(true), "{ping}");
+    assert_eq!(gpu["authoring_enabled"], json!(false), "{ping}");
+    assert_ne!(gpu["backend"], "lazy", "the renderer has started: {ping}");
+    let worker = gpu["worker_pid"].as_u64().expect("the renderer's pid") as u32;
+    assert_ne!(worker, pid, "the renderer is a child of the editor: {ping}");
+    common::assert_gpu_free(pid);
+    if let Ok(devices) = ba_test_support::gpu_devices_open(worker) {
+        assert!(
+            !devices.is_empty(),
+            "the renderer {worker} holds no GPU device: {devices:?}"
+        );
+    }
+    // The renderer allocates its context some time after it starts. Use its own pid, never the
+    // editor's, and wait for the allocation instead of assuming it is already there.
+    let mut held = None;
+    if ba_supervisor::vram::process_vram_mib().is_some() {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            // session.info also keeps the editor inside its idle window while the child starts.
+            let info = call(&client, "session.info", json!({}));
+            let mib = ba_supervisor::vram::process_vram_mib()
+                .map(|used| used.get(&worker).copied().unwrap_or(0))
+                .unwrap_or(0);
+            if mib > 0 {
+                assert!(
+                    info["gpu"]["vram_mib"]
+                        .as_u64()
+                        .is_some_and(|vram| vram > 0),
+                    "gpu.vram_mib is the renderer's VRAM: {info}"
+                );
+                held = Some(mib);
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "renderer {worker} allocated no VRAM before idle expiry"
+            );
+            std::thread::sleep(Duration::from_millis(50));
+        }
     }
     drop(client);
     let start = Instant::now();
     assert!(
         wait_exit(&manager, &session, pid, Duration::from_secs(10 * IDLE_SECS)),
-        "GPU daemon {pid} outlived its {IDLE_SECS}s idle limit (holding {held:?} MiB)"
+        "GPU editor {pid} outlived its {IDLE_SECS}s idle limit (renderer holding {held:?} MiB)"
     );
+    let deadline = Instant::now() + Duration::from_secs(10 * IDLE_SECS);
+    while !process_gone(worker) {
+        assert!(
+            Instant::now() < deadline,
+            "renderer child {worker} outlived its parked editor {pid}"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
     let log = log_at(&log_file);
     assert!(log.contains("parked on idle timeout"), "{log}");
     assert!(!record.socket_path.exists());
     assert!(
         manager.read_record(&session).is_none(),
-        "the retired worker kept its physical record"
+        "the retired editor kept its physical record"
     );
     let listed = ba_supervisor::logical::list(&manager.runtime_root).unwrap();
     assert_eq!(listed["sessions"], json!([session]), "{listed}");
@@ -525,7 +581,7 @@ fn gpu_idle_shutdown_releases_vram() {
         "listing woke the scene"
     );
     eprintln!(
-        "idle timeout: worker {pid} exited in {:?}, {listed}",
+        "idle timeout: editor {pid} parked in {:?}, renderer {worker} exited, {listed}",
         start.elapsed()
     );
     if let Some(mib) = held {
@@ -533,16 +589,16 @@ fn gpu_idle_shutdown_releases_vram() {
         let deadline = Instant::now() + Duration::from_secs(10);
         loop {
             let left = ba_supervisor::vram::process_vram_mib()
-                .map(|used| used.get(&pid).copied().unwrap_or(0));
+                .map(|used| used.get(&worker).copied().unwrap_or(0));
             if left == Some(0) {
                 break;
             }
             assert!(
                 Instant::now() < deadline,
-                "exited worker {pid} VRAM: {left:?} MiB"
+                "exited renderer {worker} VRAM: {left:?} MiB"
             );
             std::thread::sleep(Duration::from_millis(50));
         }
-        eprintln!("idle worker {pid}: {mib} -> 0 MiB");
+        eprintln!("idle renderer {worker}: {mib} -> 0 MiB");
     }
 }

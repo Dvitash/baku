@@ -2102,6 +2102,26 @@ pub fn handle_fit(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Value,
         ));
     }
     if apply {
+        let mirror = &mut ctx.state.mirror;
+        let channel = lens_mode.then_some(if cam.perspective() {
+            "lens"
+        } else {
+            "ortho_scale"
+        });
+        let journal = if mirror.active()
+            && !crate::handlers::script::rna_active()
+            && blender_sys::rna::begin().is_ok()
+        {
+            let result = mirror.camera(ctx.engine, &camera, channel);
+            blender_sys::rna::end();
+            result
+        } else {
+            None
+        };
+        if journal.is_none() {
+            mirror.invalidate()
+        }
+
         if lens_mode {
             if !cam.perspective() && center {
                 ctx.engine
@@ -2128,6 +2148,9 @@ pub fn handle_fit(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Value,
                 .map_err(shim_err)?;
         }
         ctx.engine.depsgraph_update().map_err(shim_err)?;
+        if let Some(ids) = journal {
+            ctx.state.mirror.finish(ctx.engine, &ids)
+        }
     }
     let mut out = json!({
         "camera": camera,

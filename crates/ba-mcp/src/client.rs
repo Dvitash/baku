@@ -376,6 +376,7 @@ fn error_code_name(code: ErrorCode) -> &'static str {
         ErrorCode::JobCancelled => "JOB_CANCELLED",
         ErrorCode::Timeout => "TIMEOUT",
         ErrorCode::SessionStopping => "SESSION_STOPPING",
+        ErrorCode::SessionCapacity => "SESSION_CAPACITY",
         ErrorCode::ScriptError => "SCRIPT_ERROR",
         ErrorCode::InternalError => "INTERNAL_ERROR",
     }
@@ -725,7 +726,7 @@ impl SessionClient {
                 }
                 let message = error.to_string();
                 let code = if message.contains("SESSION_CAPACITY:") {
-                    "SESSION_CAPACITY"
+                    ErrorCode::SessionCapacity.as_str()
                 } else if self.restoring || message.contains("SESSION_RESTORE_FAILED:") {
                     "SESSION_RESTORE_FAILED"
                 } else {

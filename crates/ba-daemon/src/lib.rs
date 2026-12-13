@@ -12,7 +12,7 @@
 //!   ba-daemon --socket PATH --session NAME [--token T] [--gpu] [--idle-shutdown SECS]
 //!             [--config PATH] [--max-jobs N]
 //!   ```
-//!   Prints `READY <socket>` once Blender is initialised, Cycles' compute device is resolved
+//!   Prints `READY <socket>` once the CPU author is initialised
 //!   and the socket is bound (before serving). On Unix the socket directory is created 0700 and
 //!   the socket is 0600; on Windows the socket inherits the per-user runtime folder's ACL and the
 //!   session token is the authorization check.
@@ -31,11 +31,9 @@
 //!   read frames until one has `ok`.
 //! * **job.list / job.status / job.cancel** are answered from the thread-safe queue,
 //!   never through the actor, so they work while a render is in flight.
-//! * **GPU when available**: `--gpu` (ba-daemon decides from BAKU_GPU, else config
-//!   gpu, auto by default = when a usable GPU device exists). Without it Blender is
-//!   initialised with `init_gpu = 0`: no Vulkan device, no OptiX context. With it the GPU
-//!   module still initialises lazily, so an idle daemon holds no VRAM. session.info gpu (with
-//!   its reason) reports the choice.
+//! * **GPU policy**: `--gpu` permits isolated GPU workers. The author always starts
+//!   without a graphics context or Cycles compute device. A render, bake or
+//!   `session.ping` with `init_gpu:true` lazily starts a separate renderer.
 //!
 //! `daemon.selftest` is an internal, spec-less diagnostic job (submit with
 //! `"background": true`): it sleeps in steps, publishes progress and honours
@@ -62,6 +60,7 @@
 
 mod actor;
 mod jobs;
+pub mod renderer;
 mod server;
 
 use ba_commands::handlers::config;
@@ -85,7 +84,7 @@ pub struct ServerOptions {
     pub socket_path: PathBuf,
     pub session_id: String,
     pub token: Option<String>,
-    /// Initialise Blender's GPU backend (Vulkan/OptiX). Default: false (VRAM-free).
+    /// Permit GPU rendering in an isolated worker. Default: CPU-only.
     pub gpu: bool,
     /// Overrides `config.idle_shutdown_secs`; `Some(Duration::ZERO)` disables idle shutdown.
     pub idle_shutdown: Option<Duration>,
@@ -305,11 +304,11 @@ pub fn serve_session(
 /// Returns `Ok(())` after the engine has been dropped and the socket removed;
 /// any initialisation or bind failure is returned as a human-readable message.
 pub fn serve_session_with(opts: ServerOptions) -> Result<(), String> {
-    serve_with_residency(opts, false)
+    serve_with_parking(opts, false)
 }
 
-/// Explicitly share the host residency domain even for GPU-free workers.
-pub fn serve_with_residency(mut opts: ServerOptions, manage_cpu: bool) -> Result<(), String> {
+/// Optionally checkpoint at idle timeout even for CPU-only installations.
+pub fn serve_with_parking(opts: ServerOptions, park_on_idle: bool) -> Result<(), String> {
     let _ = ba_commands::BUILD.set((
         env!("BA_BUILD_VERSION"),
         env!("BA_BUILD_COMMIT"),
@@ -354,28 +353,10 @@ pub fn serve_with_residency(mut opts: ServerOptions, manage_cpu: bool) -> Result
     );
     let scratch = ba_supervisor::OwnedDir::create(&scratch)
         .map_err(|e| runtime_dir_error("create", &scratch, e))?;
-    // Acquire in the process that owns the context, before the first Blender
-    // call, including on direct daemon launches. The kernel releases a dead
-    // owner's permit; no parent/child transfer window exists.
+    // Only the isolated render lane owns a GPU permit.
     let (policy, _) = config::load_config();
     policy.validate_host_policy()?;
-    // Verify the launch decision again under the life lock, before
-    // reserving a permit or touching the GPU, including on direct launch.
     let parked_gpu = ba_supervisor::parking::worker_gpu(&opts.runtime_root, &opts.session_id)?;
-    if parked_gpu == Some(false) && opts.gpu {
-        return Err(
-            "SESSION_RESTORE_FAILED: a CPU document cannot be promoted to a GPU worker".into(),
-        );
-    }
-    let permit = if opts.gpu || manage_cpu {
-        boot::enter(Stage::Residency);
-        Some(ba_supervisor::Permit::acquire_with_prefix(
-            policy.max_gpu_sessions,
-            &ba_supervisor::gpu_slot_prefix(&policy),
-        )?)
-    } else {
-        None
-    };
     let mut restore = ba_supervisor::parking::document(&opts.runtime_root, &opts.session_id)?;
     if restore.is_none() && std::env::var_os("BAKU_REQUIRE_CHECKPOINT").is_some() {
         return Err(
@@ -394,15 +375,16 @@ pub fn serve_with_residency(mut opts: ServerOptions, manage_cpu: bool) -> Result
     }
     // MAIN THREAD: single-init rule. Every later Blender call happens on this thread.
     boot::enter(Stage::Blender);
-    let engine =
-        BlenderEngine::init_default(opts.gpu).map_err(|e| format!("ba_init failed: {}", e))?;
-    if opts.gpu && !engine.gpu_enabled() {
-        // No GPU backend came up (no Vulkan driver, or no device it can use): GPU-free, as a
-        // daemon started without the GPU. Blender's log above says what failed.
-        let why = "no GPU backend could be initialised (see the daemon log): GPU-free, Cycles renders on the CPU";
-        eprintln!("[ba-daemon] warning: {why}");
-        ba_commands::handlers::gpu::remember_init_error(why);
-        opts.gpu = false;
+    let engine = BlenderEngine::init_default(false).map_err(|e| format!("ba_init failed: {e}"))?;
+    ba_commands::handlers::gpu::renderer_state(
+        serde_json::json!({
+            "enabled":opts.gpu,"backend":if opts.gpu{"lazy"}else{"NONE"},
+            "cycles_device":if opts.gpu {policy.cycles_device.as_str()}else{"CPU"},
+        }),
+        None,
+    );
+    if opts.gpu {
+        ba_commands::render_executor::install(Some(Box::new(renderer::Local::new(&opts))));
     }
     boot::enter(Stage::Devices);
     let started = actor::start(&engine, &opts);
@@ -427,6 +409,7 @@ pub fn serve_with_residency(mut opts: ServerOptions, manage_cpu: bool) -> Result
         }
         ba_commands::checkpoint::restore(dir, meta, &engine, &mut state)
             .and_then(|()| queue.restore(&meta["job_history"]))
+            .and_then(|()| state.inputs.rebase(&engine).map_err(|e| e.message))
             .map_err(retained)?;
     }
     boot::enter(Stage::Socket);
@@ -506,9 +489,10 @@ pub fn serve_with_residency(mut opts: ServerOptions, manage_cpu: bool) -> Result
         state,
         Arc::clone(&shared),
         rx,
-        permit.as_ref(),
+        park_on_idle,
     );
 
+    ba_commands::render_executor::install(None);
     // Stop the watch first, so nothing binds the socket again once it is removed below.
     drop(stop_watch);
     let _ = watcher.join();

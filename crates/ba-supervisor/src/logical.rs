@@ -224,6 +224,14 @@ pub fn running(root: &Path) -> Result<Vec<String>, String> {
         .collect())
 }
 
+/// Cheap single-session admission probe. Do not scan the entire pool or
+/// mistake a starting daemon for one that can already serve a reset.
+pub fn is_running(root: &Path, id: &str) -> bool {
+    validate_session_id(id).is_ok()
+        && has_identity(root, id)
+        && liveness::probe(&liveness::life_lock_path(root, id)).is_alive()
+}
+
 fn live_entries(root: &Path) -> Result<Vec<(String, Value)>, String> {
     let dir = root.join("sessions");
     let read = match std::fs::read_dir(&dir) {

@@ -9,7 +9,7 @@ use serde_json::Value;
 /// changes (a new frame kind, error code or envelope shape), never for a release that leaves it
 /// alone; a daemon refuses a request with another (or no) version, before running it
 /// (`tests/wire_version.rs` fails until a wire change bumps it).
-pub const PROTOCOL_VERSION: u32 = 4;
+pub const PROTOCOL_VERSION: u32 = 5;
 
 /// How often a daemon writes [`keepalive`] on a connection whose request it is still working on.
 /// Clients therefore never bound how long a command runs (commands bound themselves: script.run's

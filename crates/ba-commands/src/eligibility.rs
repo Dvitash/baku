@@ -74,7 +74,7 @@ fn inspect() -> Result<(), String> {
 /// RNA handle cache: one property index per struct type, plus the collection properties of a
 /// struct for the generic override walk.
 #[derive(Default)]
-struct Rna {
+pub(crate) struct Rna {
     types: HashMap<u32, TypeInfo>,
 }
 
@@ -92,11 +92,10 @@ impl Rna {
 
     fn info(&mut self, ty: u32) -> Result<&TypeInfo, String> {
         if let std::collections::hash_map::Entry::Vacant(e) = self.types.entry(ty) {
-            let raw = rna::type_json(ty).map_err(|e| {
-                format!("cannot describe an RNA type before parking: {}", e.message)
-            })?;
+            let raw = rna::type_json(ty)
+                .map_err(|e| format!("cannot describe an RNA type: {}", e.message))?;
             let json: Json = serde_json::from_str(&raw)
-                .map_err(|e| format!("invalid RNA type description before parking: {e}"))?;
+                .map_err(|e| format!("invalid RNA type description: {e}"))?;
             let mut index = HashMap::new();
             let mut kinds = Vec::new();
             for (at, prop) in json["props"]
@@ -131,63 +130,75 @@ impl Rna {
             .index
             .get(name)
             .copied()
-            .ok_or_else(|| format!("RNA property '{name}' is unavailable before parking"))
+            .ok_or_else(|| format!("RNA property '{name}' is unavailable"))
     }
 
     fn get(&mut self, handle: f64, name: &str) -> Result<rna::Value, String> {
         let prop = self.prop(handle, name)?;
-        rna::get(handle, prop).map_err(|e| {
-            format!(
-                "cannot read RNA property '{name}' before parking: {}",
-                e.message
-            )
-        })
+        rna::get(handle, prop)
+            .map_err(|e| format!("cannot read RNA property '{name}': {}", e.message))
     }
 
-    fn text(&mut self, handle: f64, name: &str) -> Result<String, String> {
-        Ok(self.get(handle, name)?.text().into_owned())
+    pub(crate) fn text(&mut self, handle: f64, name: &str) -> Result<String, String> {
+        let v = self.get(handle, name)?;
+        if v.tag != rna::STRING {
+            return Err(format!("RNA property '{name}' is not text"));
+        }
+        Ok(v.text().into_owned())
     }
 
-    fn optional_text(&mut self, handle: f64, name: &str) -> Result<Option<String>, String> {
+    pub(crate) fn optional_text(
+        &mut self,
+        handle: f64,
+        name: &str,
+    ) -> Result<Option<String>, String> {
         if !self.has_prop(handle, name)? {
             return Ok(None);
         }
         Ok(Some(self.text(handle, name)?))
     }
 
-    fn flag(&mut self, handle: f64, name: &str) -> Result<bool, String> {
-        Ok(self.get(handle, name)?.num != 0.0)
+    pub(crate) fn flag(&mut self, handle: f64, name: &str) -> Result<bool, String> {
+        let v = self.get(handle, name)?;
+        if v.tag != rna::BOOL {
+            return Err(format!("RNA property '{name}' is not boolean"));
+        }
+        Ok(v.num != 0.)
     }
 
-    fn optional_flag(&mut self, handle: f64, name: &str) -> Result<Option<bool>, String> {
+    pub(crate) fn optional_flag(
+        &mut self,
+        handle: f64,
+        name: &str,
+    ) -> Result<Option<bool>, String> {
         if !self.has_prop(handle, name)? {
             return Ok(None);
         }
         Ok(Some(self.flag(handle, name)?))
     }
 
-    fn int(&mut self, handle: f64, name: &str) -> Result<i64, String> {
-        Ok(self.get(handle, name)?.num as i64)
+    pub(crate) fn int(&mut self, handle: f64, name: &str) -> Result<i64, String> {
+        let v = self.get(handle, name)?;
+        if v.tag != rna::NUMBER {
+            return Err(format!("RNA property '{name}' is not numeric"));
+        }
+        Ok(v.num as i64)
     }
 
-    fn optional_int(&mut self, handle: f64, name: &str) -> Result<Option<i64>, String> {
+    pub(crate) fn optional_int(&mut self, handle: f64, name: &str) -> Result<Option<i64>, String> {
         if !self.has_prop(handle, name)? {
             return Ok(None);
         }
         Ok(Some(self.int(handle, name)?))
     }
 
-    fn items(&mut self, handle: f64, name: &str) -> Result<Vec<f64>, String> {
+    pub(crate) fn items(&mut self, handle: f64, name: &str) -> Result<Vec<f64>, String> {
         let collection = self.get(handle, name)?;
         if collection.tag != rna::HANDLE {
-            return Ok(Vec::new());
+            return Err(format!("RNA property {name} is not a collection"));
         }
-        rna::coll_items(collection.num, |items| items.to_vec()).map_err(|e| {
-            format!(
-                "cannot read collection '{name}' before parking: {}",
-                e.message
-            )
-        })
+        rna::coll_items(collection.num, |items| items.to_vec())
+            .map_err(|e| format!("cannot read collection '{name}': {}", e.message))
     }
 
     fn optional_items(&mut self, handle: f64, name: &str) -> Result<Vec<f64>, String> {
@@ -197,12 +208,28 @@ impl Rna {
         self.items(handle, name)
     }
 
-    fn optional_pointer(&mut self, handle: f64, name: &str) -> Result<Option<f64>, String> {
+    pub(crate) fn optional_pointer(
+        &mut self,
+        handle: f64,
+        name: &str,
+    ) -> Result<Option<f64>, String> {
         if !self.has_prop(handle, name)? {
             return Ok(None);
         }
+        self.pointer(handle, name)
+    }
+    pub(crate) fn pointer(&mut self, handle: f64, name: &str) -> Result<Option<f64>, String> {
         let value = self.get(handle, name)?;
-        Ok((value.tag == rna::HANDLE).then_some(value.num))
+        match value.tag {
+            rna::HANDLE => Ok(Some(value.num)),
+            rna::NONE => Ok(None),
+            _ => Err(format!("RNA property {name} is not a pointer")),
+        }
+    }
+    /// Unlike parking an entire session, a render can use an up-to-date
+    /// baked point cache. Never infer a bake from its storage location.
+    pub(crate) fn cache_is_portable(&mut self, cache: f64) -> Result<bool, String> {
+        Ok(self.flag(cache, "is_baked")? && !self.flag(cache, "is_outdated")?)
     }
 
     /// The size of an ID's first packed file, if it has one. A zero-length packed payload is not
@@ -355,10 +382,7 @@ impl Rna {
             let name = self.text(group, "name")?;
             for node in self.optional_items(group, "nodes")? {
                 let idname = self.text(node, "bl_idname")?;
-                if matches!(
-                    idname.as_str(),
-                    "GeometryNodeSimulationOutput" | "GeometryNodeBake"
-                ) {
+                if is_simulation_node(&idname) {
                     return Err(format!(
                         "node group '{name}' has a {idname} node; live simulation/bake state is not verified for parking"
                     ));
@@ -454,7 +478,10 @@ impl Rna {
     }
 }
 
-fn is_simulation_modifier(kind: &str) -> bool {
+pub(crate) fn is_simulation_node(kind: &str) -> bool {
+    matches!(kind, "GeometryNodeSimulationOutput" | "GeometryNodeBake")
+}
+pub(crate) fn is_simulation_modifier(kind: &str) -> bool {
     matches!(
         kind,
         "CLOTH"

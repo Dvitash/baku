@@ -113,6 +113,30 @@ pub fn handle_run(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Value,
     vm::run(ctx, params)
 }
 
+/// A nested render must use the script’s live handle table.
+pub(crate) fn rna_active() -> bool {
+    #[cfg(feature = "script")]
+    {
+        vm::on_session_thread()
+    }
+    #[cfg(not(feature = "script"))]
+    {
+        false
+    }
+}
+
+/// The renderer waits on this same clock instead of imposing a second
+/// total runtime limit on nested calls.
+pub fn budget_expired() -> bool {
+    #[cfg(feature = "script")]
+    {
+        vm::budget_expired()
+    }
+    #[cfg(not(feature = "script"))]
+    {
+        false
+    }
+}
 #[cfg(feature = "script")]
 mod vm {
     use super::*;
@@ -782,6 +806,11 @@ export default Object.freeze({ data: __D, context: __C, ops: __ops, path: __path
         prerun_pixels: Vec<KeptPixels>,
         /// The run changed the scene (or was about to): report what changed.
         touched: bool,
+        mirrored: std::collections::BTreeSet<crate::mirror::Id>,
+        // The receipt always compares against the original pre-run copy.
+        // Nested renders diff consecutive checkpoints, not the whole run.
+        checkpoint: Option<BTreeMap<(String, String), u64>>,
+        since_checkpoint: bool,
         /// Every datablock's hash before the run's first change (crate::blend_digest).
         before_ids: Option<BTreeMap<(String, String), u64>>,
         /// The pre-run datablock hashes could not be read: the run must say "not verified".
@@ -829,7 +858,7 @@ export default Object.freeze({ data: __D, context: __C, ops: __ops, path: __path
     }
 
     /// Whether this thread is running a script: Blender (and the RNA binding) is reachable.
-    fn on_session_thread() -> bool {
+    pub(super) fn on_session_thread() -> bool {
         !ACTIVE.with(Cell::get).is_null()
     }
 
@@ -863,6 +892,7 @@ export default Object.freeze({ data: __D, context: __C, ops: __ops, path: __path
     /// changed) and, when atomic, a saved copy that a failure rolls back to.
     fn save_prerun(ctx: &mut CommandContext<'_>, run: &mut RunState) -> Result<(), CommandError> {
         run.touched = true;
+        run.since_checkpoint = true;
         if run.atomic && run.prerun.is_none() {
             let path = ctx.state.scratch_dir.join("script-prerun.blend");
             run.prerun_pixels = keep_unsaved_pixels();
@@ -899,10 +929,7 @@ export default Object.freeze({ data: __D, context: __C, ops: __ops, path: __path
 
     /// The index of property `name` of the handle's type (a handle is handle * 65536 + type id).
     fn rna_prop(h: f64, name: &str) -> Option<u32> {
-        let json = rna::type_json((h as u64 % 65536) as u32).ok()?;
-        let ty: Value = serde_json::from_str(&json).ok()?;
-        let index = ty["props"].as_array()?.iter().position(|p| p[0] == name)?;
-        Some(index as u32)
+        crate::mirror::prop(h, name)
     }
 
     /// bpy.data.images' handles and the indices of their is_dirty, name_full and pixels; None
@@ -996,6 +1023,7 @@ export default Object.freeze({ data: __D, context: __C, ops: __ops, path: __path
     fn prepare(write: bool) -> Result<(), CommandError> {
         with_run(|ctx, run| {
             if write {
+                ctx.state.mirror.invalidate();
                 save_prerun(ctx, run)?;
             }
             Ok(())
@@ -1408,9 +1436,19 @@ export default Object.freeze({ data: __D, context: __C, ops: __ops, path: __path
         };
         // Still inside the RNA table: a restore re-checks the program's handles.
         let result = after_run(ctx, &mut run, result);
+        if result.is_err() || !run.saved.is_empty() {
+            ctx.state.mirror.invalidate();
+        }
         if rna::end() {
             ctx.state.dirty = true;
             crate::eval::mark(ctx.state, Pending::Tagged);
+        }
+        if crate::render_executor::enabled()
+            && run.touched
+            && !ctx.state.mirror.active()
+            && let Err(err) = ctx.state.inputs.refresh(ctx.engine)
+        {
+            eprintln!("[baku] {}", err.message);
         }
         result
     }
@@ -1438,22 +1476,59 @@ export default Object.freeze({ data: __D, context: __C, ops: __ops, path: __path
         value["changed"] = describe_changes(ctx, run);
     }
 
+    /// Seal just the edits preceding a nested render. Blender's canonical ID
+    /// diff is the same one used by the final receipt. Never let a failed or
+    /// unaccounted write consume the previous generation.
+    fn checkpoint(ctx: &mut CommandContext<'_>, run: &mut RunState) {
+        if !run.since_checkpoint {
+            return;
+        }
+        let after = capture_ids_now(ctx);
+        if let (Some(before), Some(now)) =
+            (run.checkpoint.as_ref().or(run.before_ids.as_ref()), &after)
+        {
+            let diff = crate::blend_digest::diff_id_digests(before, now);
+            ctx.state.mirror.commit(ctx.engine, &run.mirrored, &diff);
+        } else {
+            ctx.state.mirror.invalidate()
+        }
+        run.mirrored.clear();
+        run.since_checkpoint = false;
+        run.checkpoint = after;
+    }
+
     /// What the run changed: every datablock is hashed before the first change and again
     /// after the program, and the difference is grouped by kind. When the hashes could not be
     /// read on a run that changed the scene, the result says "touched, not verified".
     fn describe_changes(ctx: &mut CommandContext<'_>, run: &RunState) -> Value {
         let mut changed = json!({});
-        let after_ids = if run.before_ids.is_some() {
+        let final_ids = if run.since_checkpoint && run.before_ids.is_some() {
             capture_ids_now(ctx)
         } else {
             None
         };
+        let after_ids = if run.since_checkpoint {
+            final_ids.as_ref()
+        } else {
+            run.checkpoint.as_ref()
+        };
         match (&run.before_ids, after_ids) {
             (Some(before_ids), Some(after_ids)) => {
-                let diff = crate::blend_digest::diff_id_digests(before_ids, &after_ids);
+                let diff = crate::blend_digest::diff_id_digests(before_ids, after_ids);
+                if run.since_checkpoint {
+                    if let Some(previous) = &run.checkpoint {
+                        let last = crate::blend_digest::diff_id_digests(previous, after_ids);
+                        ctx.state.mirror.commit(ctx.engine, &run.mirrored, &last);
+                    } else {
+                        ctx.state.mirror.commit(ctx.engine, &run.mirrored, &diff);
+                    }
+                }
                 merge_id_diff(&mut changed, &diff, 10);
             }
-            _ => changed["status"] = json!("touched, not verified"),
+            _ => {
+                ctx.state.mirror.invalidate();
+                changed["status"] = json!("touched, not verified")
+            }
         }
         changed
     }
@@ -1803,6 +1878,20 @@ export default Object.freeze({ data: __D, context: __C, ops: __ops, path: __path
         {
             return Err(invalid("face_vertices holds an index outside positions"));
         }
+        // Mesh topology cannot be written into an override operation.
+        // A save/reopen would silently replace it with the library topology.
+        let key = crate::handlers::scene::rna_key(&mesh.object);
+        if ["library.filepath", "override_library.reference.name"]
+            .iter()
+            .any(|field| {
+                crate::handlers::scene::rna_opt(ctx.engine, &format!("{key}.data.{field}"))
+                    .is_some_and(|v| v.is_string())
+            })
+        {
+            return Err(invalid(
+                "the mesh is linked or overridden; make a local copy before uploading vertices",
+            ));
+        }
         ctx.state.dirty = true;
         ctx.engine
             .mesh_upload(
@@ -2046,10 +2135,12 @@ export default Object.freeze({ data: __D, context: __C, ops: __ops, path: __path
         f()
     }
 
+    pub(super) fn budget_expired() -> bool {
+        BUDGET.with(|b| b.borrow().as_ref().is_some_and(|b| b.spent()))
+    }
     /// The run on this thread is to stop: cancelled, or its budget spent.
     fn run_stopped() -> bool {
-        crate::handlers::jobs::is_cancelled()
-            || BUDGET.with(|b| b.borrow().as_ref().is_some_and(|b| b.spent()))
+        crate::handlers::jobs::is_cancelled() || budget_expired()
     }
 
     /// A thread that suspends the run once it is cancelled or its budget is spent; it ends with
@@ -2164,6 +2255,15 @@ export default Object.freeze({ data: __D, context: __C, ops: __ops, path: __path
             })
             .map(|ready| ready.and_then(prepare))
             .and_then(|ready| {
+                if ready.is_ok()
+                    && crate::render_executor::enabled()
+                    && matches!(
+                        cmd.as_str(),
+                        "render.frame" | "render.contact_sheet" | "render.sequence"
+                    )
+                {
+                    with_run(checkpoint);
+                }
                 with_session(|ctx, stats| {
                     ready?;
                     // The command sees the script's RNA writes; a mutating one may change or
@@ -2923,7 +3023,16 @@ export default Object.freeze({ data: __D, context: __C, ops: __ops, path: __path
                                 "purge" => Some(true),
                                 _ => Some(false),
                             };
-                            if let Some(write) = write
+                            if name == "appset" {
+                                with_run(|ctx, _| ctx.state.mirror.invalidate());
+                            }
+                            if matches!(name, "set" | "seti" | "call")
+                                || (name == "foreach" && write == Some(true))
+                            {
+                                if let Some(Err(error)) = with_run(save_prerun) {
+                                    return Err(rna_error(cx, &error.message));
+                                }
+                            } else if let Some(write) = write
                                 && let Err(error) = prepare(write)
                             {
                                 return Err(rna_error(cx, &error.message));
@@ -3249,20 +3358,30 @@ export default Object.freeze({ data: __D, context: __C, ops: __ops, path: __path
             .with_hint("Prefer a curated command or bpy.data; alternatively supply context_override with active_object/object/selected_objects.")
             .with_details(json!({"op": op, "context_override": override_value})));
         }
-        if renders_on_gpu(op) {
-            crate::handlers::gpu::acquire()?;
-        }
         let started = Instant::now();
-        let raw = ctx
-            .engine
-            .op_call_json(op, &args.to_string(), Some(&override_value.to_string()))
-            .map_err(crate::handlers::scene::shim_err)?;
-        let outcome: Value = serde_json::from_str(&raw).map_err(|e| {
-            CommandError::new(
-                ErrorCode::InternalError,
-                format!("Invalid op_call JSON: {e}"),
-            )
-        })?;
+        let outcome: Value = if renders_on_gpu(op) && crate::render_executor::enabled() {
+            if !matches!(op, "object.bake" | "object.bake_image") {
+                return Err(CommandError::new(
+                    ErrorCode::InvalidState,
+                    "Use ba.render.frame or ba.render.sequence for isolated rendering",
+                ));
+            }
+            crate::render_executor::bake(ctx, op, &args, &override_value)?
+        } else {
+            if renders_on_gpu(op) {
+                crate::handlers::gpu::acquire()?;
+            }
+            let raw = ctx
+                .engine
+                .op_call_json(op, &args.to_string(), Some(&override_value.to_string()))
+                .map_err(crate::handlers::scene::shim_err)?;
+            serde_json::from_str(&raw).map_err(|e| {
+                CommandError::new(
+                    ErrorCode::InternalError,
+                    format!("Invalid op_call JSON: {e}"),
+                )
+            })?
+        };
         let elapsed_ms = round3(started.elapsed().as_secs_f64() * 1000.0);
         if outcome.get("ok").and_then(Value::as_bool) != Some(true) {
             let kind = outcome
@@ -3354,6 +3473,12 @@ export default Object.freeze({ data: __D, context: __C, ops: __ops, path: __path
             note_rna_writes(ctx);
             let started = Instant::now();
             let result = op_call(ctx, &op, op_args, override_);
+            if result.is_ok()
+                && crate::render_executor::enabled()
+                && (op.ends_with(".open") || op.contains("import"))
+            {
+                ctx.state.inputs.imported(ctx.engine)?;
+            }
             record(stats, &format!("bpy.ops.{shown}"), &result, None, started);
             rna::sync(true);
             result
@@ -3441,6 +3566,15 @@ export default Object.freeze({ data: __D, context: __C, ops: __ops, path: __path
             Ok(_) => return Err(rna_error(cx, "cannot assign undefined to an RNA property")),
             Err(want) => return Err(rna_error(cx, &format!("expected {want}"))),
         };
+        with_run(|ctx, run| {
+            if ctx.state.mirror.active() {
+                if let Some(name) = ctx.state.mirror.track(ctx.engine, h, prop) {
+                    run.mirrored.insert(name);
+                } else {
+                    ctx.state.mirror.invalidate();
+                }
+            }
+        });
         shim(cx, rna::set(h, prop, index, &value))?;
         Ok(Val::undefined())
     }
@@ -3526,8 +3660,33 @@ export default Object.freeze({ data: __D, context: __C, ops: __ops, path: __path
                 }
             }
         }
+        with_run(|ctx, _| {
+            let mirror = &mut ctx.state.mirror;
+            if mirror.active()
+                && (ctx.state.inputs.has_cache() || !mirror.frame_set(h, func, ctx.engine))
+                && !(values.iter().all(|v| v.tag == rna::UNSET) && mirror.updating_mesh(h, func))
+            {
+                mirror.invalidate()
+            }
+        });
         let value = shim(cx, rna::call(h, func, &values))?;
-        Ok(out_value(cx, &value))
+        let out = out_value(cx, &value);
+        // Capture what this RNA load read before returning control to
+        // JavaScript: fs.write can replace the file on the very next line.
+        if crate::render_executor::enabled() {
+            with_run(|ctx, run| {
+                if crate::mirror::descriptor(h)
+                    .is_some_and(|ty| ty["funcs"][func as usize][0] == "load")
+                {
+                    if let Err(e) = ctx.state.inputs.imported(ctx.engine) {
+                        run.warnings.push(e.message)
+                    }
+                } else {
+                    ctx.state.inputs.reloaded(h, func)
+                }
+            });
+        }
+        Ok(out)
     }
 
     /// Bytes per element of RNA's RawPropertyType.
@@ -3552,6 +3711,18 @@ export default Object.freeze({ data: __D, context: __C, ops: __ops, path: __path
         let result = match cx.bytes_mut(args.get(2)) {
             Some(bytes) => {
                 let count = (bytes.len() / size) as u32;
+                if set {
+                    with_run(|ctx, run| {
+                        let mirror = &mut ctx.state.mirror;
+                        if mirror.active() {
+                            if let Some(id) = mirror.vertices(h, &attr, raw_type) {
+                                run.mirrored.insert(id);
+                            } else {
+                                mirror.invalidate()
+                            }
+                        }
+                    });
+                }
                 rna::foreach(h, &attr, set, bytes, raw_type, count)
             }
             None => return Err(rna_error(cx, "foreach: expected a typed array")),
