@@ -7056,10 +7056,10 @@ index 00000000..3f7445a3
 +}  // extern "C"
 diff --git a/source/creator/ba_shim.h b/source/creator/ba_shim.h
 new file mode 100644
-index 00000000..e64a0336
+index 00000000..42f5eaf0
 --- /dev/null
 +++ b/source/creator/ba_shim.h
-@@ -0,0 +1,422 @@
+@@ -0,0 +1,423 @@
 +/* SPDX-FileCopyrightText: 2026 Baku contributors
 + * SPDX-License-Identifier: GPL-3.0-or-later
 + *
@@ -7204,7 +7204,8 @@ index 00000000..e64a0336
 + * image; BA_ERR_INVALID_STATE: it has no pixels; BA_ERR_IO: the write failed. */
 +BA_API int32_t ba_image_save(const char *image_name, const char *filepath, const char *file_format);
 +
-+/* --- Blend file I/O --- */BA_API int32_t ba_file_reset(int32_t width, int32_t height, int32_t samples, int32_t fps);
++/* --- Blend file I/O --- */
++BA_API int32_t ba_file_reset(int32_t width, int32_t height, int32_t samples, int32_t fps);
 +/* Scripts in the file never run (G_script_autoexec). */
 +BA_API int32_t ba_file_open(const char *filepath, int32_t *out_object_count);
 +/* Restore the scene from an exact copy (ba_file_save exact): its paths as they were, and the file
