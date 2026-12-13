@@ -138,9 +138,11 @@ function Test-Package([string] $Package, [string] $Version) {
         foreach ($line in $headers) {
             $import = $line.Trim()
             if ($import -match '^Dump of file ' -or $import -notmatch '\.dll$') { continue }
-            # Only the optional NVIDIA denoiser imports the display driver's CUDA API.
-            # OIDN loads this plugin dynamically on NVIDIA machines, never on CPU.
+            # Only optional GPU plugins import a display driver's API, loaded dynamically on
+            # machines with that GPU, never on CPU: OIDN's NVIDIA denoiser (the CUDA driver API)
+            # and the Unified Runtime's Intel Level Zero adapter (the Level Zero loader).
             if ($file.Name -eq 'OpenImageDenoise_device_cuda.dll' -and $import -eq 'nvcuda.dll') { continue }
+            if ($file.Name -match '^ur_adapter_level_zero(_v2)?\.dll$' -and $import -eq 'ze_loader.dll') { continue }
             if ($import -match '[\\/:]') {
                 $bad.Add("$($file.Name) imports a path: $import")
             } elseif (!(Test-Path -LiteralPath "$bin\$import" -PathType Leaf) -and
@@ -155,7 +157,7 @@ function Test-Package([string] $Package, [string] $Version) {
         Stop-Build ("the package is not complete, relocatable or portable:`n  " + ($first -join "`n  "))
     }
 
-    Write-Output ("Checked {0} PE files: x64, imports resolve to bin/ or Windows (optional nvcuda.dll from the NVIDIA driver), none absolute." -f $checked)
+    Write-Output ("Checked {0} PE files: x64, imports resolve to bin/ or Windows (optional nvcuda.dll and ze_loader.dll from GPU drivers), none absolute." -f $checked)
     Write-Output ("Cycles kernels: {0} files in lib/5.3/scripts/addons_core/cycles/lib." -f $kernelCount)
 
     # The packed binaries, with only the system directories on PATH: the loader must find baku.dll
