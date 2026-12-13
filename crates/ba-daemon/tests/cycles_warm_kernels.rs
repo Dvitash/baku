@@ -113,14 +113,16 @@ fn client_scenario(socket: &Path, cache: &Path) {
         "a Metal session warms Cycles' kernels from the start: {gpu}"
     );
 
-    // Commands answer while the kernels compile.
-    let asked = Instant::now();
-    ok(&mut stream, "script.run", json!({"code": "return 1;"}));
-    assert!(
-        asked.elapsed() < Duration::from_secs(10),
-        "a command waited {:?} for the warm-up",
-        asked.elapsed()
-    );
+    // Commands answer while the kernels compile: the warm-up is still compiling once the reply
+    // is in (a command that waited for it would find it ready).
+    if state == "compiling" {
+        ok(&mut stream, "script.run", json!({"code": "return 1;"}));
+        let after = ok(&mut stream, "session.ping", json!({}))["gpu"].clone();
+        assert_eq!(
+            after["cycles_kernels"], "compiling",
+            "the command was answered only after the warm-up: {after}"
+        );
+    }
 
     // Ready without any render (a cold system shader cache takes minutes).
     let deadline = Instant::now() + Duration::from_secs(900);

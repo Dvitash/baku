@@ -26,6 +26,9 @@ mod common;
 const TOKEN: &str = "teartest-fix-jobs-contract-token";
 const SESSION: &str = "teartest-fix-jobs-contract";
 
+/// How long a call may go unanswered before the test calls it hung; never a speed check.
+const HUNG: Duration = Duration::from_secs(60);
+
 fn temp_root() -> PathBuf {
     common::root("jobs-contract")
 }
@@ -62,6 +65,12 @@ impl Client {
     }
 
     fn call(&mut self, cmd: &str, params: Value) -> Response {
+        self.call_within(cmd, params, HUNG)
+    }
+
+    /// `call`, failing as hung when no reply has come after `hang`: a waiting daemon sends
+    /// keepalives, so the read timeout alone never ends a wait that ignores its deadline.
+    fn call_within(&mut self, cmd: &str, params: Value, hang: Duration) -> Response {
         self.next_id += 1;
         let request = Request {
             id: Some(format!("req-{}", self.next_id)),
@@ -71,9 +80,12 @@ impl Client {
             protocol: ba_protocol::PROTOCOL_VERSION,
         };
         write_frame(&mut self.stream, &request).expect("write request");
-        Response::read(&mut self.stream, &mut |_| {})
-            .expect("read response frame")
-            .expect("daemon closed the connection")
+        let sent = Instant::now();
+        Response::read_heard(&mut self.stream, &mut |_| {}, &mut || {
+            assert!(sent.elapsed() < hang, "{cmd} hung: no reply after {hang:?}");
+        })
+        .expect("read response frame")
+        .expect("daemon closed the connection")
     }
 }
 
@@ -168,66 +180,64 @@ fn client_scenario(socket: &Path) {
     }
 
     // --- BUG-2: timeout_ms is honoured -------------------------------------
-    // ~1.5 s of CPU-only work, so a 200 ms wait must return long before the job.
-    let submitted = ok(
+    // A job that runs until the test cancels it (5000 steps of 20 ms, past the HUNG deadline): a
+    // wait that returns at all, timed out with the job still running, was ended by its
+    // timeout_ms, and one that ignored it is reported hung.
+    let held = job_id_from(&ok(
         client.call(
             "daemon.selftest",
-            json!({ "steps": 60, "step_ms": 25, "background": true }),
+            json!({ "steps": 5000, "step_ms": 20, "background": true }),
+        ),
+        "submit held selftest",
+    ));
+    wait_until_running(&mut client, &held);
+    let timed_out_running = |client: &mut Client, timeout_ms: u64| {
+        let started = Instant::now();
+        let view = ok(
+            client.call(
+                "job.wait",
+                json!({ "job_id": held, "timeout_ms": timeout_ms }),
+            ),
+            &format!("job.wait timeout_ms {timeout_ms}"),
+        );
+        let waited = started.elapsed();
+        assert_eq!(view["state"], "running", "the job is still running: {view}");
+        assert_eq!(view["timed_out"], true, "a timed out wait says so: {view}");
+        validate_result(&registry, "job.wait", &view);
+        waited
+    };
+    // It waits at least its timeout (load only lengthens a wait).
+    let waited = timed_out_running(&mut client, 200);
+    assert!(
+        waited >= Duration::from_millis(150),
+        "timeout_ms 200 waited {waited:?}"
+    );
+    // timeout_ms 0 is a non-blocking poll, not a wait for the job.
+    timed_out_running(&mut client, 0);
+    let waited = timed_out_running(&mut client, 100);
+    assert!(
+        waited >= Duration::from_millis(80),
+        "timeout_ms 100 waited {waited:?}"
+    );
+    let stop = ok(
+        client.call("job.cancel", json!({ "job_id": held })),
+        "job.cancel held",
+    );
+    assert_eq!(stop["cancelled"], true, "{stop}");
+    let stopped = ok(
+        client.call("job.wait", json!({ "job_id": held })),
+        "job.wait held to its end",
+    );
+    assert_eq!(stopped["state"], "cancelled", "{stopped}");
+    assert_eq!(stopped["timed_out"], false);
+
+    let job = job_id_from(&ok(
+        client.call(
+            "daemon.selftest",
+            json!({ "steps": 60, "step_ms": 5, "background": true }),
         ),
         "submit selftest",
-    );
-    let job = job_id_from(&submitted);
-    wait_until_running(&mut client, &job);
-
-    let started = Instant::now();
-    let partial = ok(
-        client.call("job.wait", json!({ "job_id": job, "timeout_ms": 200 })),
-        "job.wait timeout_ms 200",
-    );
-    let elapsed = started.elapsed();
-    assert_eq!(partial["state"], "running", "the job must still be running");
-    assert_eq!(
-        partial["timed_out"], true,
-        "a timed out wait must say so: {}",
-        partial
-    );
-    assert!(
-        elapsed >= Duration::from_millis(150) && elapsed < Duration::from_millis(1100),
-        "timeout_ms 200 must wait roughly 200 ms, not the job's ~1.5 s (took {:?})",
-        elapsed
-    );
-    validate_result(&registry, "job.wait", &partial);
-
-    // timeout_ms 0 is a non-blocking poll, not a 60 s wait.
-    let started = Instant::now();
-    let poll = ok(
-        client.call("job.wait", json!({ "job_id": job, "timeout_ms": 0 })),
-        "job.wait timeout_ms 0",
-    );
-    assert!(
-        started.elapsed() < Duration::from_millis(250),
-        "timeout_ms 0 must return immediately (took {:?})",
-        started.elapsed()
-    );
-    assert_eq!(poll["state"], "running");
-    assert_eq!(poll["timed_out"], true);
-    validate_result(&registry, "job.wait", &poll);
-
-    // A short timeout_ms waits roughly that long and reports the job still running.
-    let started = Instant::now();
-    let short = ok(
-        client.call("job.wait", json!({ "job_id": job, "timeout_ms": 100 })),
-        "job.wait timeout_ms 100",
-    );
-    assert!(
-        started.elapsed() >= Duration::from_millis(80)
-            && started.elapsed() < Duration::from_millis(1100),
-        "timeout_ms 100 must wait roughly 100 ms (took {:?})",
-        started.elapsed()
-    );
-    assert_eq!(short["state"], "running");
-    assert_eq!(short["timed_out"], true);
-    validate_result(&registry, "job.wait", &short);
+    ));
 
     // A completed wait reports timed_out=false and the full record.
     let done = ok(
