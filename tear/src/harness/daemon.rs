@@ -1126,8 +1126,8 @@ mod tests {
         assert!(kernels_state(&ping(json!(null))).is_err());
     }
 
-    /// A daemon that died while the kernels compiled fails the wait at once: no ping reaches it,
-    /// and none starts another.
+    /// A daemon that died while the kernels compiled fails the wait with that, from its lock and
+    /// before any ping (a ping would fail as a connection error or retry), and none starts another.
     #[test]
     fn a_dead_daemon_fails_the_kernel_wait() {
         if !have_bins() {
@@ -1137,10 +1137,21 @@ mod tests {
         let mut d = Daemon::start(&ctx, DaemonOpts::direct("harness-kernels-dead")).unwrap();
         assert!(d.signal(SIGKILL));
         wait_gone(d.life_lock(), Instant::now() + Duration::from_secs(10));
-        let started = Instant::now();
-        let error = wait_kernels(&mut d).unwrap_err();
-        assert!(error.message.contains("died"), "{error}");
-        assert!(started.elapsed() < Duration::from_secs(2));
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let error = wait_kernels(&mut d).map(|state| state.to_string());
+            let _ = tx.send((error, d));
+        });
+        let (result, d) = rx
+            .recv_timeout(Duration::from_secs(60))
+            .expect("the kernel wait on a dead daemon hung");
+        let error = result.unwrap_err();
+        assert!(
+            error
+                .message
+                .starts_with(&format!("the daemon (pid {}) died while", d.pid())),
+            "{error}"
+        );
         assert!(!d.alive(), "the wait started a daemon");
     }
     fn have_bins() -> bool {

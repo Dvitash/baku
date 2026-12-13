@@ -1714,17 +1714,27 @@ fn daemon_stop_reports_stopped_only_once_the_process_is_gone() {
         "pid {pid} still holds the session"
     );
 
-    // A daemon that ignores session.shutdown: still "stopping" when the wait ends, its
-    // record kept for the next stop; --kill then ends it.
+    // A daemon that ignores session.shutdown: the wait ends on its own, without signalling it,
+    // and it is still "stopping", its record kept for the next stop; --kill then ends it. Only
+    // the daemon's end could release a wait that never ended, so the hang deadline kills it; it
+    // is under the stub's 60 s idle shutdown, which would end that wait first.
     ok_json(&run(&["--session", &session, "daemon", "start"]));
     let stuck = record_pid(runtime.path(), &session);
     raw_call(runtime.path(), &session, "test.ignore_shutdown");
-    let started = Instant::now();
-    let stop = ok_json(&run(&["daemon", "stop", "--session", &session]));
-    assert!(
-        started.elapsed() < Duration::from_secs(30),
-        "the wait is bounded"
-    );
+    let (stop, hung) = std::thread::scope(|scope| {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let (run, session) = (&run, &session);
+        scope.spawn(move || tx.send(run(&["daemon", "stop", "--session", session])));
+        match rx.recv_timeout(Duration::from_secs(30)) {
+            Ok(output) => (Some(output), false),
+            Err(_) => {
+                kill_pid(stuck);
+                (rx.recv().ok(), true)
+            }
+        }
+    });
+    assert!(!hung, "daemon stop of a daemon ignoring its shutdown hung");
+    let stop = ok_json(&stop.expect("daemon stop ran"));
     assert_eq!(stop["stopped"], false, "{stop}");
     assert_eq!(stop["state"], "stopping", "{stop}");
     assert_eq!(stop["pid"], stuck, "{stop}");

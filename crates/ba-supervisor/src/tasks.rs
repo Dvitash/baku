@@ -1455,17 +1455,22 @@ mod tests {
     #[test]
     fn a_blocked_wait_stops_when_it_is_cancelled() {
         let (s, _t) = store("cancelblocked");
-        let started = Instant::now();
-        let out = s
-            .wait_cancellable(&json!({"as": "ink"}), &mut || {}, &|| {
-                started.elapsed() > WAIT_SLICE * 2
-            })
-            .unwrap();
-        assert_eq!(out["cancelled"], true);
-        assert!(
-            started.elapsed() < WAIT_SLICE * 25,
-            "it stopped on a slice, not at a timeout: {:?}",
-            started.elapsed()
-        );
+        // Cancelled at its third check, so it was blocked for two slices first; with no
+        // timeout_ms only the cancel can end it.
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let checks = std::sync::atomic::AtomicUsize::new(0);
+            let out = s.wait_cancellable(&json!({"as": "ink"}), &mut || {}, &|| {
+                checks.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 2
+            });
+            let _ = tx.send((out, checks.into_inner()));
+        });
+        let (out, checks) = rx
+            .recv_timeout(Duration::from_secs(60))
+            .expect("the cancelled wait hung");
+        let out = out.unwrap();
+        assert_eq!(out["cancelled"], true, "{out}");
+        assert_eq!(out["timed_out"], false, "{out}");
+        assert_eq!(checks, 3, "it returned at the check that saw the cancel");
     }
 }
