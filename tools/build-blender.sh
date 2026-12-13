@@ -48,6 +48,7 @@ case "$(uname -s)" in
       -DWITH_CYCLES_DEVICE_METAL=ON
       -DWITH_CYCLES_DEVICE_CUDA=OFF
       -DWITH_CYCLES_DEVICE_OPTIX=OFF
+      -DWITH_CYCLES_DEVICE_HIP=OFF
     )
     ;;
   *)
@@ -61,6 +62,9 @@ case "$(uname -s)" in
       -DWITH_CYCLES_CUDA_BINARIES=OFF
       -DWITH_CUDA_DYNLOAD=ON
       -DOPTIX_ROOT_DIR="${OPTIX_DIR}"
+      -DWITH_CYCLES_DEVICE_HIP=ON
+      -DWITH_CYCLES_HIP_BINARIES=OFF
+      -DWITH_CYCLES_DEVICE_HIPRT=OFF
       -DWITH_CYCLES_DEVICE_METAL=OFF
       -DWITH_GHOST_WAYLAND=OFF
       -DWITH_GHOST_X11=OFF
@@ -123,7 +127,6 @@ cmake -S "${BLENDER_DIR}" -B "${BUILD_DIR}" -G Ninja \
   -DWITH_PYTHON=ON \
   -DWITH_PYTHON_INSTALL=ON \
   -DWITH_CYCLES=ON \
-  -DWITH_CYCLES_DEVICE_HIP=OFF \
   -DWITH_CYCLES_DEVICE_ONEAPI=OFF \
   -DWITH_XR_OPENXR=OFF \
   -DWITH_SDL=OFF \
@@ -165,19 +168,19 @@ rm -rf "${INSTALL_DIR}/5.3/python/bin"
   # without its Python bindings above), VR (built WITH_XR_OPENXR=OFF), translation and node-editor UI.
   rm -rf scripts/addons_core/{rigify,hydra_storm,viewport_vr_preview,ui_translate,node_wrangler}
 )
-# Cycles' precompiled CUDA/OptiX kernels (Linux), from the official Blender 5.3.0 at
+# Cycles' precompiled CUDA/OptiX and HIP kernels (Linux), from the official Blender 5.3.0 at
 # PORTABLE_BLENDER_DIR (tools/fetch-cycles-kernels.sh fetches just them): this build makes none
-# (WITH_CYCLES_CUDA_BINARIES=OFF), and without them Cycles has no NVIDIA GPU, so missing ones fail.
+# (WITH_CYCLES_{CUDA,HIP}_BINARIES=OFF); without them Cycles has no NVIDIA/AMD GPU, so missing ones fail.
 if [ "${PLATFORM_LIBS}" = "linux_x64" ]; then
   KERNELS="${PORTABLE_BLENDER}/5.3/scripts/addons_core/cycles/lib"
-  for pattern in 'kernel_sm_*.cubin.zst' 'kernel_compute_*.ptx.zst' 'kernel_optix*.ptx.zst'; do
+  for pattern in 'kernel_sm_*.cubin.zst' 'kernel_compute_*.ptx.zst' 'kernel_optix*.ptx.zst' 'kernel_gfx*.fatbin.zst'; do
     if ! compgen -G "${KERNELS}/${pattern}" > /dev/null; then
       echo "No Cycles kernels ${pattern} in ${KERNELS}: set PORTABLE_BLENDER_DIR to an official Blender 5.3.0, or run tools/fetch-cycles-kernels.sh <dir> and set it to <dir>" >&2
       exit 1
     fi
   done
   mkdir -p "${INSTALL_DIR}/5.3/scripts/addons_core/cycles/lib"
-  cp -f "${KERNELS}"/kernel_sm_*.cubin.zst "${KERNELS}"/kernel_compute_*.ptx.zst "${KERNELS}"/kernel_optix*.ptx.zst \
+  cp -f "${KERNELS}"/kernel_sm_*.cubin.zst "${KERNELS}"/kernel_compute_*.ptx.zst "${KERNELS}"/kernel_optix*.ptx.zst "${KERNELS}"/kernel_gfx*.fatbin.zst \
         "${INSTALL_DIR}/5.3/scripts/addons_core/cycles/lib/"
 fi
 
