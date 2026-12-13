@@ -203,24 +203,33 @@ MCP primer
   ba_describe {"topic":"Actions, slots, keys"} shows the animation recipe. For RNA and operators
   use schema_search and schema_describe. See topics 'bpy to JS' and 'Blender 5.3 itself'.
   Edit in script_run: JavaScript, D=bpy.data, C=bpy.context, no Python. Pass code or an existing
-  file path. Example with output paths and a target image in params:
+  file path. One round = one script_run: edit, await ba.session.save, await ba.render.frame;
+  MCP attaches the render, so no separate render_frame. Example with paths and a target in params:
   const ob=D.objects.get('Hero'); ob.location=[1,0,0]; C.view_layer.update();
   const p=await ba.camera.project({objects:[ob.name],exact:true});
   await ba.session.save({path:params.blend});
   const result=await ba.render.frame({path:params.image,preset:'scene',reference:params.target});
   return {objects:p.objects,stats:result.stats,reference:result.reference};
-  Render inline when the program needs the result. For work only after commit, use
+  For work only after commit, use
   post:{inspect:{name_prefix:"Hero"},preview:{width:512,height:512},checkpoint:"take1"}.
-  post.error stops the steps; the edit stands. MCP attaches previews. Judge lighting by
+  post.error stops the steps; the edit stands. Judge lighting by
   stats.mean_luma and stats.clipped_pct; compare a target with result.reference (shift_px).
+  Refine a close camera from its last render: await ba.camera.fit({reference:target, render:lastPng, apply:true});
+  rms_px says the solve converged, not that the view matches: render again.
+  Reuse helpers: root=dir, module_paths=[dir], fs.write('h.js',src) once, then import {f} from './h.js'.
   Use render_contact_sheet for a grid or render_sequence for every frame.
   A throw rolls back scene edits by default, not files. Check details.rolled_back. Errors:
   {code,fix_hint,retryable,details}; apply details.fix. Retry only if retryable.
   Jobs: background:true is refused inside script_run. Submit outside, job_wait with job_id.
   A job holds its session; work in another. Without GPU use Cycles CPU. Save before session_shutdown. Close only your sessions.
   JS: v*2 throws; use v.mul(2), v.add(u), m.matmul(v). Use Vector([1,2,3]) and Array.from(D.objects).
+  Matrix, Euler, Quaternion and Color are functions, no new; m.row(i), m.col(i) are methods.
   f(k=v) becomes f({k:v}); temp_override is an operator's second argument. Use coll.get(name)
   for keys like keys/get/new; ob.typo=v is refused, ob['k']=v sets a custom property.
-  Update the view layer before reading matrix_world. Set root for fs: read/write UTF-8 text,
-  stat accepts binary files. For binary glTF use a .glb path and omit format. To append:
+  Update the view layer before reading matrix_world. Set root for fs.read, fs.write, fs.list,
+  fs.exists, fs.stat: read/write UTF-8 text, stat accepts binary files. No writeFile or appendFile;
+  append with fs.write(p,(fs.exists(p)?fs.read(p):'')+text).
+  Pixels: const px=new Float32Array(im.pixels.length); im.pixels.foreach_get(px), not Array.from.
+  Save an Image with await ba.image.save({image:im.name,path}), not im.save().
+  For binary glTF use a .glb path and omit format. To append:
   const got=D.libraries.load(path,{objects:[name]}); C.scene.collection.objects.link(got.objects[0]);
