@@ -43,7 +43,7 @@ fn png_bytes() -> Vec<u8> {
 
 fn temp_dir(tag: &str) -> PathBuf {
     let unique = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
-    let dir = ba_protocol::transport::test_root()
+    let dir = ba_test_support::test_root()
         .join(format!("ba-mcp-rs17-{tag}-{}-{unique}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();

@@ -106,6 +106,7 @@ dependencies = [
  "ba-protocol",
  "ba-spec",
  "ba-supervisor",
+ "ba-test-support",
  "base64",
  "serde",
  "serde_json",
@@ -125,6 +126,7 @@ dependencies = [
 name = "ba-protocol"
 version = "0.4.30"
 dependencies = [
+ "ba-test-support",
  "serde",
  "serde_json",
  "thiserror",
@@ -147,6 +149,7 @@ name = "ba-supervisor"
 version = "0.4.30"
 dependencies = [
  "ba-protocol",
+ "ba-test-support",
  "blake3",
  "getrandom",
  "libc",
