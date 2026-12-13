@@ -62,6 +62,10 @@ pub trait RenderExecutor {
     fn configure(&mut self, device: &str) -> Result<(), CommandError>;
     fn execute(&mut self, task: Task) -> Result<Outcome, CommandError>;
     fn tick(&mut self);
+    /// The identity of the renderer that last ran a task for this session (GPU, driver, compute
+    /// runtimes, Cycles devices), as that renderer reported it; None before the first. Never
+    /// reserves or starts a renderer.
+    fn identity(&self) -> Option<Value>;
 }
 
 thread_local! {
@@ -92,6 +96,10 @@ fn using<T>(
         executor.tick();
         result
     })
+}
+/// [`RenderExecutor::identity`] of the installed executor; None in a session without one.
+pub fn identity() -> Option<Option<Value>> {
+    EXECUTOR.with_borrow(|e| e.as_ref().map(|e| e.identity()))
 }
 pub fn probe(config: &BaConfig) -> Result<(), CommandError> {
     using(|e| e.reserve(config).map(|_| ()))
@@ -168,6 +176,7 @@ fn dispatch_timed(
         state.mirror.invalidate();
         return Err(error);
     }
+    let renderer = identity().flatten();
     let result = using(|executor| {
         let started = Instant::now();
         let same = executor.reserve(ctx.config)?;
@@ -222,6 +231,11 @@ fn dispatch_timed(
         cleanup(std::fs::remove_dir_all(&pixels));
         staged
     });
+    // A different renderer took over (another GPU, driver or runtime): a recipe probed before
+    // this render may not record what the new one produced.
+    if renderer.is_some() && identity().flatten() != renderer {
+        ctx.state.producer_generation = ctx.state.producer_generation.wrapping_add(1);
+    }
     match result {
         Ok(reply) => {
             ctx.state.mirror.acknowledge();

@@ -193,39 +193,24 @@ fn handle_info(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Value, Co
                     format!("Cannot enumerate dependencies: {e}"),
                 )
             })?;
-        let gpu = if crate::render_executor::enabled() {
-            // The editor is CPU-only. Reserve even a cold worker to obtain its
-            // actual backend and driver. Volatile PID, VRAM and mirror state
-            // must not change the content key from probe to record.
-            crate::render_executor::probe(ctx.config)?;
-            let state = super::gpu::state(false, false);
-            if !state["worker_pid"].is_number()
-                || !state["version"].is_string()
-                || !state["renderer"].is_string()
-            {
+        // The editor renders nothing on a GPU itself: what this session produced on one came from
+        // the renderer that last ran its tasks. Read that, never reserve or start one here.
+        let gpu = match crate::render_executor::identity() {
+            None => json!("cpu session"),
+            Some(None) => json!("gpu session, nothing rendered on a GPU yet"),
+            Some(Some(identity)) if identity["error"].is_null() && identity.is_object() => identity,
+            Some(Some(identity)) => {
                 return Err(CommandError::new(
                     ErrorCode::InvalidState,
-                    "Cannot identify the renderer for this recipe",
-                ));
+                    format!(
+                        "The GPU renderer could not report its identity: {}",
+                        identity["error"]
+                            .as_str()
+                            .unwrap_or("no identity in its reply")
+                    ),
+                )
+                .with_hint("Omit recipe and publish with a plain put."));
             }
-            let identity = json!([
-                state["backend"],
-                state["vendor"],
-                state["renderer"],
-                state["version"],
-                state["cycles_device"]
-            ]);
-            info["gpu"] = state;
-            identity
-        } else if ctx.engine.gpu_enabled() {
-            let raw = ctx.engine.gpu_info_json().map_err(map_shim_err)?;
-            json!([
-                raw,
-                ctx.engine.cycles_get_device().map_err(map_shim_err)?,
-                super::render::last_cycles_device()
-            ])
-        } else {
-            json!("CPU")
         };
         let context = json!([
             digest,
@@ -233,14 +218,16 @@ fn handle_info(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Value, Co
             blender_sys::lib_patch(),
             info["blender_version"],
             filepath,
-            ctx.config,
-            gpu
+            ctx.config
         ]);
         info["producer"] = json!(ba_supervisor::tasks::Producer::capture(
             &context,
+            &gpu,
             ctx.state.producer_generation,
             paths
         )?);
+        // Readable, so a caller can tell why a recipe key changed: what `gpu` hashes.
+        info["producer"]["renderer"] = gpu;
     }
     Ok(info)
 }
