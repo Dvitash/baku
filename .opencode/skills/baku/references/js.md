@@ -24,6 +24,8 @@ Everything not listed here is spelled as in bpy: `coll['name']`, `coll[0]`, `ob[
 - **ID properties:** a new property set to a whole number (`2` or `2.0`, the same number in JS) is an INT; an existing FLOAT stays FLOAT. Create a float property with a non-integer value first. `ctrl['k'] = v` tags the owner for drivers.
 - **Bulk data:** `foreach_get`/`foreach_set` take typed or plain arrays (vertices, UVs, shape keys, `Image.pixels`, `keyframe_points`). `bulk.mesh_upload`, `bulk.vertex_groups` and `bulk.vertex_group_weights` take typed arrays; `ba describe bulk.<name>` gives their shapes.
 - **Evaluated data:** `ob.evaluated_get(dg).data` and `ob.to_mesh()` stay valid until an evaluation (`dg.update()`, `C.view_layer.update()`, `C.scene.frame_set()`) or `to_mesh_clear()` frees them, as in bpy; then using them throws an error naming that call, and you get them again from `ob.evaluated_get(dg)`. `D.meshes.get(...)`, `ob.data` and their vertices stay valid across those calls.
+- `Image.pixels` is bottom row first, as in bpy; a byte image reads back `byte/255`, with no colour transform.
+- To write an image file, use `image.save`, not a hand-rolled encoder.
 - **Smooth shading:** `ob.data.shade_smooth()` (`shade_flat()` back).
 - **Operators that run Python are refused.**
 
