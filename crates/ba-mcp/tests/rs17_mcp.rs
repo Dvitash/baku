@@ -397,7 +397,7 @@ fn check_modern_catalog(
             "{name}"
         );
     }
-    assert_eq!(required, if creation_takes_a_name { 30 } else { 32 });
+    assert_eq!(required, if creation_takes_a_name { 31 } else { 33 });
     let creations_omitted = if creation_takes_a_name { 2 } else { 0 };
     assert_eq!(
         optional,

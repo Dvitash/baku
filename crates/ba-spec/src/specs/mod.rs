@@ -2,6 +2,7 @@ pub mod asset;
 pub mod bake;
 pub mod bulk;
 pub mod config;
+pub mod image;
 pub mod jobs;
 pub mod mesh;
 pub mod render;
@@ -16,7 +17,7 @@ use crate::job_options;
 use crate::schema::CommandSpec;
 
 /// Fast single-command lookup that constructs only the matching module's specs
-/// instead of allocating all 34 command schemas on every CLI invocation.
+/// instead of allocating all 35 command schemas on every CLI invocation.
 pub fn find_spec(name: &str) -> Option<CommandSpec> {
     let prefix = name.split('.').next()?;
     let candidates: Vec<CommandSpec> = match prefix {
@@ -34,6 +35,7 @@ pub fn find_spec(name: &str) -> Option<CommandSpec> {
         "render" => render::specs(),
         "bake" => bake::specs(),
         "asset" => asset::specs(),
+        "image" => image::specs(),
         "schema" => schema::specs(),
         "script" => script::specs(),
         _ => return None,
@@ -62,6 +64,7 @@ pub fn all_specs() -> Vec<CommandSpec> {
     out.extend(render::specs());
     out.extend(bake::specs());
     out.extend(asset::specs());
+    out.extend(image::specs());
     out.extend(schema::specs());
     out.extend(script::specs());
     out.extend(spatial::specs());
