@@ -1039,18 +1039,26 @@ fn staged_position_reaches_the_warm_renderer() {
         return true;
     "#,
     );
-    // Even before the first frame, producer identity must come from the GPU
-    // worker. A normal render changes mirror state, not the fingerprint.
+    // Before the first frame no renderer has run: the fingerprint keys the session's GPU class,
+    // and taking it starts none. The author never holds the GPU itself.
     let producer = || call(&client, "session.info", json!({"producer":true}));
     let cold = producer();
-    assert!(
-        cold["gpu"]["renderer"].is_string() && cold["gpu"]["version"].is_string(),
+    assert_eq!(
+        cold["producer"]["renderer"], "gpu session, nothing rendered on a GPU yet",
         "{cold}"
     );
+    assert!(cold["gpu"]["worker_pid"].is_null(), "{cold}");
     assert_eq!(cold["gpu"]["authoring_enabled"], false);
     common::assert_gpu_free(manager.liveness(SESSION).unwrap().pid().unwrap());
     let base = render_current(&client, &root.join("base.png"));
-    assert_eq!(cold["producer"], producer()["producer"]);
+    // The renderer that ran now keys the recipe; the scene part is the same.
+    let first = producer();
+    assert!(first["producer"]["renderer"]["gpu"].is_array(), "{first}");
+    assert_ne!(first["producer"]["gpu"], cold["producer"]["gpu"], "{first}");
+    assert_eq!(first["producer"]["content"], cold["producer"]["content"]);
+    // A further render changes mirror state, not the fingerprint.
+    render_current(&client, &root.join("again.png"));
+    assert_eq!(producer()["producer"], first["producer"]);
     let warm = worker(&client);
     remember(&pids, warm);
     let edit = call(
@@ -1060,6 +1068,8 @@ fn staged_position_reaches_the_warm_renderer() {
     );
     assert_eq!(edit["changed"]["objects"]["changed_names"], json!(["P"]));
     let moved = patched_loop("staged", &client, &base, &root);
+    // The edit changed the scene part; the same warm renderer still keys the GPU part.
+    assert_eq!(producer()["producer"]["gpu"], first["producer"]["gpu"]);
     let path = root.join("post.png");
     // Hold this private session's only admission slot past the script budget.
     // The editor must see the renderer queue and still start the next post step.
