@@ -451,10 +451,12 @@ fn trial_paths_survive_the_files_cap_and_a_spilled_post_receipt() {
             .filter(|s| s.contains("not attached"))
             .collect();
         assert_eq!(omitted.len(), 1);
-        for path in &previews[..21] {
+        for (i, path) in previews[..21].iter().enumerate() {
             let path = path.as_str().unwrap();
-            assert!(std::path::Path::new(path).is_file() && omitted[0].contains(path));
+            assert!(std::path::Path::new(path).is_file());
+            assert_eq!(omitted[0].contains(path), i < 5);
         }
+        assert!(omitted[0].contains("+16 more"), "{}", omitted[0]);
         assert!(!omitted[0].contains(previews[21].as_str().unwrap()));
         let waited = ba_mcp::result::tool_result(
             s.specs.get("job.wait").unwrap(),

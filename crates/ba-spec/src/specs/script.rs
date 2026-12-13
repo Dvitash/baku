@@ -168,12 +168,12 @@ pub fn specs() -> Vec<CommandSpec> {
                 "result_file": {"type": "string", "description": "The JSON file in the session's scratch dir holding a result past 32 KiB."},
                 "result_bytes": {"type": "integer", "description": "result_file's size."},
                 "truncated": {"type": "boolean", "description": "Whether max_output_bytes cut the logs."},
-                "warnings": {"type": "array", "items": {"type": "string"}, "description": "Up to 20 command warnings, plus one naming any trial previews omitted from attachment."},
+                "warnings": {"type": "array", "items": {"type": "string"}, "description": "Up to 20 command warnings, plus one listing up to five omitted trial paths."},
                 "files": {"type": "array", "items": {"type": "string"}, "description": "Image, video and .blend paths (at most 20 from the program's commands), plus fs.write files and posted saves and renders."},
-                "previews": {"type": "array", "items": {"type": "string"}, "description": "All preview paths in call order. On post.save + preview, MCP attaches only the final view unless detail:true; trials_omitted counts earlier paths. Download trials before rendering to the same path again. The next posted view replaces the previous scratch preview; saved images persist. attach:none makes no preview."},
+                "previews": {"type": "array", "items": {"type": "string"}, "description": "All preview paths in call order. On post.save + preview, MCP attaches only the final view unless detail:true; trials_omitted counts earlier paths. Read trials before rendering to the same path again. The next posted view replaces the previous scratch preview; saved images persist. attach:none makes no preview."},
                 "post": {
                     "type": "object",
-                    "description": "Completed steps under their keys. On error, failed names the step that stopped the rest. The program's result, scene and completed files stand.",
+                    "description": "Completed steps under their keys. On error, failed names the step that stopped the rest. The result, scene and completed files stand. Posted copies, rendered images and log entries persist across snapshot restores.",
                     "properties": {
                         "result_file": {"type":"string","description":"Post command receipts when they and the inline return exceed 32 KiB. Log confirmation stays inline. A return in result_file uses no inline space."},
                         "result_bytes":{"type":"integer"},

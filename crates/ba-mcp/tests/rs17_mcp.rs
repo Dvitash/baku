@@ -2520,6 +2520,35 @@ fn stateless_lines(tag: &str, reply: Value) -> Vec<String> {
     lines
 }
 
+#[test]
+fn posted_review_skips_only_the_trials_on_both_mcp_routes() {
+    let dir = temp_dir("post-images");
+    let trial = dir.join("trial.jpg");
+    let selected = dir.join("take.png");
+    std::fs::write(&trial, [0xff, 0xd8, 0xff, 0xd9]).unwrap();
+    std::fs::write(&selected, png_bytes()).unwrap();
+    // The missing trial must not even be opened: that would add another warning.
+    let result = json!({
+        "previews":[dir.join("missing.png"),trial,selected],
+        "post":{"preview":{"trials_omitted":2}},
+        "warnings":["Two trials not attached"]
+    });
+    let spec = SpecRegistry::find_command("script.run").unwrap();
+    let mut legacy = server(FakeClient::ok(result.clone()), vec![spec]);
+    for lines in [
+        serve_lines(&mut legacy, &[legacy_script_call(), legacy_ping()]),
+        stateless_lines("post-images-modern", result.clone()),
+    ] {
+        let reply = reply_to(&lines, 1);
+        let payload = &reply["result"];
+        assert_eq!(payload["structuredContent"]["previews"], result["previews"]);
+        assert_eq!(payload["structuredContent"]["warnings"], result["warnings"]);
+        assert_eq!(payload["content"].as_array().unwrap().len(), 2);
+        assert_eq!(payload["content"][1]["data"], PNG_B64);
+    }
+    let _ = std::fs::remove_dir_all(dir);
+}
+
 /// L2/9: one script rendered 20 distinct 512² comparisons. Their images are bounded together,
 /// over legacy and stateless MCP alike, instead of a frame the client cannot read.
 #[test]

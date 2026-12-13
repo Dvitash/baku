@@ -141,8 +141,9 @@ On `post.error` earlier steps stand; retry only the missing work.
 Inspect the new view and `post.preview.reference.guide`. The saved frame
 stays full size. Set `preview.attach` to `full` for the comparison image,
 or use `attach: "none"` on intermediate `ba.render.frame` calls. The
-reference must be a different file from the output. Trial paths stay in
-`previews`; a warning names any trials skipped in favor of the final view.
+reference must be a different file from the output. Use literal frame
+numbers instead of `#` in JPEG and EXR still paths. Trial paths stay in
+`previews`; a warning lists up to five skipped paths and counts any others.
 `detail: true` requests all views within the reply limit. The next posted
 review replaces the previous scratch preview, not its saved image.
 
@@ -174,7 +175,8 @@ its SPIR-V share. Drivers manage their own databases; explicit kernel
 limits and independent archives can change total usage. Zero disables
 persistent caching. If a bucket or trim lock fails, `session.info` reports
 `gpu.cache_fallback` with the reason and scratch root. Renderer restarts
-can reuse that cache until the session closes.
+can reuse that cache until the session closes. If even the scratch
+cache is unavailable, editing continues with disk caching disabled.
 
 ### Idle checkpoints
 

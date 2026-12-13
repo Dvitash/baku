@@ -445,13 +445,20 @@ fn omit_trial_attachments(out: &mut Value) -> usize {
         return 0;
     };
     let count = trials.len();
+    const MAX_NAMED: usize = 5;
     let names = trials
         .iter()
+        .take(MAX_NAMED)
         .filter_map(Value::as_str)
         .collect::<Vec<_>>()
         .join(", ");
+    let more = if count > MAX_NAMED {
+        format!(", +{} more in previews", count - MAX_NAMED)
+    } else {
+        String::new()
+    };
     let warning = format!(
-        "Trial previews not attached ({count}): {names}. Read the files or use detail:true to include trials."
+        "Trial previews not attached ({count}): {names}{more}. Read the files or use detail:true to include trials."
     );
     if let Some(warnings) = out["warnings"].as_array_mut() {
         warnings.push(json!(warning));

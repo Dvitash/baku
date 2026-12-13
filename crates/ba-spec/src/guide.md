@@ -204,7 +204,7 @@ return out;
 MCP primer
   Baku: one live scene/session. Open once; never reset or reopen to inspect.
   Start: scene_inspect {} (type_filter, name_prefix, limit); scene_object_inspect for one.
-  In script_run: await ba.scene.inspect({}) (compact: {detail:false}).
+  In script_run: await ba.scene.inspect({}).
   MCP: typed JSON, underscored names. Code Mode: await tools.baku.<tool>(args).
   Results: structuredContent, text, images. isError: code then JSON; Code Mode throws the text.
   ba_describe {"command":"render.frame","full":true} for schemas/examples, {"errors":true} for codes.
