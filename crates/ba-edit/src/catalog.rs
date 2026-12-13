@@ -1,0 +1,489 @@
+//! Portable catalog. `project.json` names immutable metadata pages by BLAKE3.
+//! Timelines hold only placements and per-cut pick overrides; every cut sees
+//! the same scene, media and take registry.
+use crate::{
+    mix::{Role, Stem},
+    time::Rate,
+    *,
+};
+use anyhow::{Context, Result, ensure};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use std::{collections::BTreeMap, path::PathBuf};
+
+pub type Pages = BTreeMap<String, String>;
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Catalog {
+    pub active: String,
+    pub scenes: Pages,
+    pub media: Pages,
+    pub shots: Pages,
+    pub timelines: Pages,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct RenderSettings {
+    pub engine: String,
+    pub samples: u32,
+    pub canvas: [u32; 2],
+    pub rate: Rate,
+    pub device: String,
+}
+impl Default for RenderSettings {
+    fn default() -> Self {
+        Self {
+            engine: "CYCLES".into(),
+            samples: 64,
+            canvas: [1920, 1080],
+            rate: Rate::default(),
+            device: "AUTO".into(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Scene {
+    pub origin: String,
+    pub blend: Blob,
+    pub revision: u64,
+    pub scene: String,
+    pub camera: String,
+    pub available: [i32; 2],
+    pub settings: RenderSettings,
+    /// Pin exact bin revisions, including textures and references.
+    pub dependencies: Pages,
+}
+
+pub(crate) fn valid_id(id: &str) -> Result<()> {
+    ensure!(
+        !id.trim().is_empty() && id.len() <= 256 && !id.chars().any(char::is_control),
+        "invalid project ID"
+    );
+    Ok(())
+}
+
+impl Project {
+    fn page_path(&self, kind: &str, hash: &str) -> Result<PathBuf> {
+        ensure!(
+            hash.len() == 64 && hash.bytes().all(|c| c.is_ascii_hexdigit()),
+            "invalid page digest"
+        );
+        let dir = self.root.join("history").join(kind);
+        ensure!(!dir.is_symlink(), "invalid history page directory");
+        Ok(if kind == "timelines" {
+            dir.join(hash).join("timeline.json")
+        } else {
+            dir.join(format!("{hash}.json"))
+        })
+    }
+
+    pub(crate) fn put_page(&self, kind: &str, value: &impl Serialize) -> Result<String> {
+        let data = serde_json::to_vec(value)?;
+        let id = blake3::hash(&data).to_hex().to_string();
+        let path = self.page_path(kind, &id)?;
+        if !path.try_exists()? {
+            ba_frames::atomic(&path, &data)?;
+        } else {
+            ensure!(std::fs::read(&path)? == data, "damaged {kind} page {id}");
+        }
+        Ok(id)
+    }
+
+    pub(crate) fn get_page<T: DeserializeOwned + Serialize>(
+        &self,
+        kind: &str,
+        id: &str,
+    ) -> Result<T> {
+        let bytes = std::fs::read(self.page_path(kind, id)?)?;
+        ensure!(
+            blake3::hash(&bytes).to_hex().as_str() == id,
+            "damaged {kind} page {id}"
+        );
+        Ok(serde_json::from_slice(&bytes)?)
+    }
+
+    pub fn asset(&self, id: &str) -> Result<Asset> {
+        self.get_page(
+            "media",
+            self.catalog()?.media.get(id).context("unknown media")?,
+        )
+    }
+    pub fn scene(&self, id: &str) -> Result<Scene> {
+        self.get_page(
+            "scenes",
+            self.catalog()?.scenes.get(id).context("unknown scene")?,
+        )
+    }
+    /// Follow the registration consumed by a take even if the scene has since advanced.
+    pub fn take_scene(&self, take: &Take) -> Result<Option<Scene>> {
+        take.scene_hash
+            .as_deref()
+            .map(|h| self.get_page("scenes", h))
+            .transpose()
+    }
+    /// Resolve pinned external inputs, never the bin's latest versions.
+    pub fn scene_inputs(&self, scene: &Scene) -> Result<BTreeMap<String, Asset>> {
+        scene
+            .dependencies
+            .iter()
+            .map(|(id, h)| Ok((id.clone(), self.get_page("media", h)?)))
+            .collect()
+    }
+    pub(crate) fn resolve(&self, index: &Catalog, name: &str, revision: u64) -> Result<Timeline> {
+        let mut t: Timeline = self.get_page(
+            "timelines",
+            index.timelines.get(name).context("unknown timeline")?,
+        )?;
+        t.name = name.to_owned();
+        materialize(t, self.load_shots(index)?, revision)
+    }
+
+    fn load_shots(&self, index: &Catalog) -> Result<BTreeMap<String, Shot>> {
+        index
+            .shots
+            .iter()
+            .map(|(id, hash)| Ok((id.clone(), self.get_page("shots", hash)?)))
+            .collect()
+    }
+
+    fn pin_take(&self, index: &Catalog, take: &mut Take, size: [u32; 2]) -> Result<()> {
+        let [a, b] = take.available;
+        ensure!(
+            a < b && i64::from(b) - i64::from(a) <= 1_000_000,
+            "take frame limit"
+        );
+        if let Some(name) = &take.scene {
+            let id = index
+                .scenes
+                .get(name)
+                .context("unknown scene registration")?;
+            ensure!(
+                take.scene_hash.as_ref().is_none_or(|h| h == id),
+                "stale scene registration"
+            );
+            let scene: Scene = self.get_page("scenes", id)?;
+            ensure!(
+                scene.available[0] <= a && b <= scene.available[1] && scene.settings.canvas == size,
+                "take outside registered scene raster or handles"
+            );
+            take.scene_hash = Some(id.clone());
+        }
+        if let Source::Image { media, asset_hash } = &mut take.source {
+            let id = index.media.get(media).context("missing bin image")?;
+            let asset: Asset = self.get_page("media", id)?;
+            ensure!(
+                matches!(
+                    asset.kind,
+                    MediaKind::Image | MediaKind::Title | MediaKind::Texture
+                ) && (asset_hash.is_empty() || asset_hash == id),
+                "invalid bin image"
+            );
+            asset_hash.clone_from(id);
+        }
+        self.seal_reel(size, take)?;
+        if let Source::Reel { index } = &take.source {
+            self.get_page::<reel::Reel>("reels", index)?
+                .validate([a, b], size)?;
+        }
+        Ok(())
+    }
+
+    fn pin_stem(&self, index: &mut Catalog, s: &mut Stem, revision: u64) -> Result<()> {
+        let id = if let Some(id) = &s.media {
+            id.clone()
+        } else {
+            let id = format!("stem:{}", s.id);
+            let kind = match s.role {
+                Role::Dialogue => MediaKind::Dialogue,
+                Role::Music => MediaKind::Music,
+                Role::Sfx => MediaKind::Sfx,
+                Role::Ambience => MediaKind::Ambience,
+            };
+            self.register_asset(index, &id, kind, &s.source, revision)?;
+            id
+        };
+        let asset: Asset = self.get_page(
+            "media",
+            index.media.get(&id).context("unknown audio asset")?,
+        )?;
+        ensure!(
+            s.sha256.is_empty() || s.sha256 == asset.blob.sha256,
+            "stale stem digest"
+        );
+        bind(s, &id, &asset)
+    }
+
+    fn register_asset(
+        &self,
+        index: &mut Catalog,
+        id: &str,
+        kind: MediaKind,
+        path: &str,
+        revision: u64,
+    ) -> Result<Asset> {
+        valid_id(id)?;
+        let blob = self.ingest(path)?;
+        let file = self.media(&blob.path)?;
+        let duration_samples = match kind {
+            MediaKind::Music | MediaKind::Dialogue | MediaKind::Sfx | MediaKind::Ambience => {
+                Some(sound::wave_length(&file)?)
+            }
+            MediaKind::Video => Some(mp4::inspect(&file)?.audio_samples),
+            _ => None,
+        };
+        let asset = Asset {
+            origin: path.into(),
+            blob,
+            duration_samples,
+            kind,
+            revision,
+        };
+        index
+            .media
+            .insert(id.into(), self.put_page("media", &asset)?);
+        Ok(asset)
+    }
+
+    pub(crate) fn initial(&self, mut t: Timeline) -> Result<Catalog> {
+        let mut index = Catalog {
+            active: "main".into(),
+            ..Default::default()
+        };
+        for s in &mut t.stems {
+            self.pin_stem(&mut index, s, 0)?;
+        }
+        let mut shots = std::mem::take(&mut t.shots);
+        for shot in shots.values_mut() {
+            for take in shot.takes.values_mut() {
+                self.pin_take(&index, take, t.canvas)?;
+            }
+        }
+        self.persist(index, shots, BTreeMap::from([("main".into(), t)]), 0)
+    }
+
+    /// Only an actual content edit resolves and revalidates placements.
+    /// Undo/redo and named snapshots operate directly on catalog references.
+    pub(crate) fn edit(&self, old: &Catalog, rev: u64, ops: &mut [Op]) -> Result<Catalog> {
+        let mut index = old.clone();
+        let mut shots = self.load_shots(old)?;
+        let mut cuts: BTreeMap<String, Timeline> = old
+            .timelines
+            .iter()
+            .map(|(id, key)| Ok((id.clone(), self.get_page("timelines", key)?)))
+            .collect::<Result<_>>()?;
+        let mut new_notes = Vec::new();
+        for op in ops {
+            match op {
+                Op::Media { id, kind, path } => {
+                    let asset = self.register_asset(&mut index, id, *kind, path, rev)?;
+                    for stem in cuts
+                        .values_mut()
+                        .flat_map(|t| &mut t.stems)
+                        .filter(|s| s.media.as_ref() == Some(id))
+                    {
+                        bind(stem, id, &asset)?;
+                    }
+                }
+                Op::Scene {
+                    id,
+                    path,
+                    scene,
+                    camera,
+                    available,
+                    settings,
+                    dependencies,
+                } => {
+                    for id in [id.as_str(), scene.as_str(), camera.as_str()] {
+                        valid_id(id)?;
+                    }
+                    settings.rate.validate()?;
+                    ensure!(
+                        path.to_lowercase().ends_with(".blend")
+                            && available[0] < available[1]
+                            && settings.samples > 0
+                            && settings.canvas.iter().all(|n| (4..=16384).contains(n))
+                            && !settings.engine.is_empty()
+                            && !settings.device.is_empty(),
+                        "invalid scene source"
+                    );
+                    let pins = dependencies
+                        .iter()
+                        .map(|d| {
+                            Ok((
+                                d.clone(),
+                                index
+                                    .media
+                                    .get(d)
+                                    .context("unknown scene dependency")?
+                                    .clone(),
+                            ))
+                        })
+                        .collect::<Result<_>>()?;
+                    let source = Scene {
+                        origin: path.clone(),
+                        blend: self.ingest(path)?,
+                        revision: rev,
+                        scene: scene.clone(),
+                        camera: camera.clone(),
+                        available: *available,
+                        settings: settings.clone(),
+                        dependencies: pins,
+                    };
+                    index
+                        .scenes
+                        .insert(id.clone(), self.put_page("scenes", &source)?);
+                }
+                Op::TimelineAdd { id, copy_from } => {
+                    valid_id(id)?;
+                    ensure!(!cuts.contains_key(id), "timeline already exists");
+                    let cut = if let Some(src) = copy_from {
+                        cuts.get(src).context("unknown timeline to copy")?.clone()
+                    } else {
+                        let current = &cuts[&index.active];
+                        Timeline {
+                            canvas: current.canvas,
+                            rate: current.rate,
+                            ..Default::default()
+                        }
+                    };
+                    cuts.insert(id.clone(), cut);
+                }
+                Op::Select { id } => {
+                    ensure!(cuts.contains_key(id), "unknown timeline");
+                    index.active.clone_from(id);
+                }
+                Op::RemoveTimeline { id } => {
+                    ensure!(
+                        *id != index.active && cuts.remove(id).is_some(),
+                        "select another timeline before removing this cut"
+                    );
+                }
+                Op::Add { shot, take, media } => {
+                    valid_id(shot)?;
+                    valid_id(take)?;
+                    let slot = shots.entry(shot.clone()).or_insert_with(|| Shot {
+                        pick: take.clone(),
+                        takes: BTreeMap::new(),
+                    });
+                    ensure!(!slot.takes.contains_key(take), "take {take} already sealed");
+                    self.pin_take(&index, media, cuts[&index.active].canvas)?;
+                    slot.takes.insert(take.clone(), media.clone());
+                }
+                Op::Pick { shot, take } => {
+                    ensure!(
+                        shots.get(shot).is_some_and(|s| s.takes.contains_key(take)),
+                        "unknown take {shot}/{take}"
+                    );
+                    cuts.get_mut(&index.active)
+                        .unwrap()
+                        .picks
+                        .insert(shot.clone(), take.clone());
+                }
+                Op::Note {
+                    id,
+                    record_frame,
+                    text,
+                } => {
+                    if !old.timelines.contains_key(&index.active) {
+                        // There is no previous review frame for a cut being
+                        // created in this batch. Anchor it to the final cut.
+                        new_notes.push((
+                            index.active.clone(),
+                            id.clone(),
+                            *record_frame,
+                            text.clone(),
+                        ));
+                        continue;
+                    }
+                    let before = self.resolve(old, &index.active, rev - 1)?;
+                    cuts.get_mut(&index.active)
+                        .unwrap()
+                        .notes
+                        .push(before.anchor(id.clone(), *record_frame, text.clone())?);
+                }
+                _ => {
+                    if let Op::Stem { stem } = op {
+                        self.pin_stem(&mut index, stem, rev)?;
+                    }
+                    project::change(cuts.get_mut(&index.active).unwrap(), op.clone())?;
+                }
+            }
+        }
+        for (name, id, frame, text) in new_notes {
+            let t = cuts
+                .get_mut(&name)
+                .context("reviewed timeline was removed")?;
+            let final_cut = materialize(t.clone(), shots.clone(), rev)?;
+            t.notes.push(final_cut.anchor(id, frame, text)?);
+        }
+        self.persist(index, shots, cuts, rev)
+    }
+
+    fn persist(
+        &self,
+        mut index: Catalog,
+        shots: BTreeMap<String, Shot>,
+        mut cuts: BTreeMap<String, Timeline>,
+        revision: u64,
+    ) -> Result<Catalog> {
+        for (id, s) in &shots {
+            index.shots.insert(id.clone(), self.put_page("shots", s)?);
+        }
+        index.timelines.clear();
+        for (name, t) in &mut cuts {
+            t.revision = 0;
+            materialize(t.clone(), shots.clone(), revision)?;
+            index
+                .timelines
+                .insert(name.clone(), self.put_page("timelines", t)?);
+        }
+        Ok(index)
+    }
+}
+
+fn bind(s: &mut Stem, id: &str, a: &Asset) -> Result<()> {
+    ensure!(
+        matches!(
+            a.kind,
+            MediaKind::Music | MediaKind::Dialogue | MediaKind::Sfx | MediaKind::Ambience
+        ),
+        "stem requires audio"
+    );
+    let remaining = a
+        .duration_samples
+        .context("unknown audio length")?
+        .checked_sub(s.source_in)
+        .context("audio in-point past end")?;
+    if s.samples == 0 {
+        s.samples = remaining;
+    }
+    ensure!(
+        s.samples <= remaining,
+        "insufficient sound handles for {}",
+        s.id
+    );
+    s.media = Some(id.to_owned());
+    s.source.clone_from(&a.blob.path);
+    s.sha256.clone_from(&a.blob.sha256);
+    Ok(())
+}
+
+fn materialize(
+    mut t: Timeline,
+    mut shots: BTreeMap<String, Shot>,
+    revision: u64,
+) -> Result<Timeline> {
+    for (id, pick) in &t.picks {
+        shots
+            .get_mut(id)
+            .context("unknown shot pick")?
+            .pick
+            .clone_from(pick);
+    }
+    t.shots = shots;
+    t.revision = revision;
+    t.validate()?;
+    Ok(t)
+}

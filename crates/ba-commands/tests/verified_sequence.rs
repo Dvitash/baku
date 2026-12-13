@@ -102,6 +102,22 @@ fn sequence_child() {
         .unwrap();
     eng.rna_set_any_json("scene.cycles.use_denoising", "false")
         .unwrap();
+    eng.rna_set_any_json("scene.render.film_transparent", "true")
+        .unwrap();
+    blender_sys::rna::begin().unwrap();
+    let cube = blender_sys::rna::path_resolve(
+        blender_sys::rna::root(0).unwrap(),
+        r#"objects["Cube"]"#,
+        true,
+    )
+    .unwrap();
+    for (f, x) in [(1., -1.25), (7., 1.25)] {
+        eng.rna_set_f32_array(r#"objects["Cube"].location"#, &[x, 0., 0.])
+            .unwrap();
+        blender_sys::rna::keyframe_insert(cube.num, "location", 0, Some(f)).unwrap();
+    }
+    blender_sys::rna::end();
+    eng.scene_set_frame(1).unwrap();
     eng.depsgraph_update().unwrap();
     let mut call =
         |cmd: &str, params: &Value| reg.dispatch(cmd, params, &eng, &mut state, &mut cfg, &specs);
@@ -165,8 +181,13 @@ fn sequence_child() {
     assert!(ba_frames::path(&out, 3).metadata().unwrap().len() > 0);
     assert_eq!(first.frames, frozen().frames);
 
+    let store = ba_frames::Store::new(&cache);
     for i in [0, 1, 4] {
-        fs::remove_file(cache.join(format!("frames/{}.json", first.frames[i].key))).unwrap();
+        fs::write(
+            store.blob(&first.frames[i]).unwrap(),
+            if i == 4 { &b"truncated"[..] } else { &[] },
+        )
+        .unwrap();
     }
     let repair = sequence(&req);
     assert_eq!(repair["frames_rendered"], 3);
@@ -175,11 +196,58 @@ fn sequence_child() {
     for (r, expected) in frozen().frames.iter().zip(first.frames) {
         assert_eq!(r.pixels, expected.pixels);
     }
+    // With the native codec bundle, prove both directions across real
+    // handler/editor boundaries, including a completely cold second store.
+    let native = std::env::var_os("BAKU_EDIT_LIB_DIR").is_some();
+    if native {
+        let edit = ba_edit::Project::open(root).unwrap();
+        let blend = root.join("cube.blend");
+        let bytes = eng.file_save_exact_bytes(&blend).unwrap();
+        fs::write(&blend, &bytes).unwrap();
+        edit.init(ba_edit::Timeline {
+            canvas: [64, 40],
+            ..Default::default()
+        })
+        .unwrap();
+        edit.apply(
+            0,
+            "register",
+            serde_json::from_value(json!([
+                {"op":"scene.set","id":"set","path":"cube.blend","scene":"Scene","camera":"Camera",
+                    "available":[1,8],"settings":{"canvas":[64,40],"device":device,"samples":1}},
+                {"op":"take.add","shot":"cube","take":"v1","media":{"scene":"set","available":[1,8],
+                    "source":{"kind":"sequence","directory":"plates"}}},
+                {"op":"clip.set","clip":{"id":"a","shot":"cube","at":[0,7],"source_in":1}}
+            ]))
+            .unwrap(),
+        )
+        .unwrap();
+        fs::remove_file(blend).unwrap();
+        let sealed = edit.scene("set").unwrap();
+        let take = edit.snapshot().unwrap().selected("cube").unwrap().clone();
+        let pins = edit.take_frames(&take, [2, 5]).unwrap();
+        assert_eq!(pins.len(), 3);
+        assert_eq!(pins[0].receipt.frame, 2);
+        assert_eq!(edit.take_scene(&take).unwrap().unwrap().blend, sealed.blend);
+        assert_eq!(
+            fs::read(edit.check_blob(&sealed.blend).unwrap()).unwrap(),
+            bytes
+        );
+        let forward = edit.build(Some(1)).unwrap();
+        assert_eq!(forward.sources["cube"].hit_verified, 7);
+        fs::rename(&cache, root.join("first-store")).unwrap();
+        fs::rename(&out, root.join("original-plates")).unwrap();
+        let reverse = edit.build(Some(1)).unwrap();
+        assert_eq!(reverse.sources["cube"].rendered, 7);
+        assert_eq!(forward.movies[0].sha256, reverse.movies[0].sha256);
+        assert_eq!(sequence(&req)["frames_rendered"], 0);
+        eprintln!("native sequence <-> edit: 7 hits each way");
+    }
     let mut changed = req.clone();
     changed["samples"] = json!(2);
     assert_eq!(sequence(&changed)["frames_rendered"], 7);
     assert_eq!(
         render::SEQUENCE_FREEZES.load(std::sync::atomic::Ordering::Relaxed),
-        4
+        4 + u64::from(native)
     );
 }
