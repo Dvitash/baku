@@ -7055,10 +7055,10 @@ index 00000000..3f7445a3
 +}  // extern "C"
 diff --git a/source/creator/ba_shim.h b/source/creator/ba_shim.h
 new file mode 100644
-index 00000000..d1e54fce
+index 00000000..edad8b84
 --- /dev/null
 +++ b/source/creator/ba_shim.h
-@@ -0,0 +1,410 @@
+@@ -0,0 +1,414 @@
 +/* SPDX-FileCopyrightText: 2026 Baku contributors
 + * SPDX-License-Identifier: GPL-3.0-or-later
 + *
@@ -7463,6 +7463,10 @@ index 00000000..d1e54fce
 + * *out_json, NULL when none remain; freed with ba_free_string. Edits that keyframe the property
 + * and evaluations that replace the value clear their entry. Called at script exit. */
 +BA_API int32_t ba_rna_animated_writes(char **out_json);
++/* Keys keyframe_insert stored over a write to the same property that a frame change or update had
++ * already replaced with a different F-curve value: a JSON list (id, data_path, index, frame,
++ * written, keyed) in *out_json, NULL when none; freed with ba_free_string. Called at script exit. */
++BA_API int32_t ba_rna_clobbered_keys(char **out_json);
 +
 +#ifdef __cplusplus
 +}
@@ -12725,10 +12729,10 @@ index 00000000..bbef78dc
 +}  // extern "C"
 diff --git a/source/creator/ba_shim_rna.cc b/source/creator/ba_shim_rna.cc
 new file mode 100644
-index 00000000..42e1289b
+index 00000000..abd103c5
 --- /dev/null
 +++ b/source/creator/ba_shim_rna.cc
-@@ -0,0 +1,4614 @@
+@@ -0,0 +1,4781 @@
 +/* SPDX-FileCopyrightText: 2026 Baku contributors
 + * SPDX-License-Identifier: GPL-3.0-or-later
 + *
@@ -12751,7 +12755,9 @@ index 00000000..42e1289b
 +#include "ba_shim_internal.hh"
 +
 +#include <algorithm>
++#include <cmath>
 +#include <deque>
++#include <iomanip>
 +#include <limits>
 +#include <optional>
 +#include <unordered_map>
@@ -12873,8 +12879,35 @@ index 00000000..42e1289b
 +  std::string id_label;
 +  std::string data_path;
 +  int index;
++  /** The value it holds just before an evaluation (snapshot_pending_anim_writes; has_value: a
++   * number a keyframe can store). */
++  bool has_value;
++  double written;
 +};
 +std::vector<PendingAnimWrite> g_pending_anim_writes;
++
++/** A pending write an evaluation replaced with a different F-curve value (frame_set, an update):
++ * a keyframe_insert on the property now stores that value, not the written one. */
++struct ReplacedAnimWrite {
++  uint32_t owner_uid;
++  std::string data_path;
++  int index;
++  double written;
++  double evaluated;
++};
++std::vector<ReplacedAnimWrite> g_replaced_anim_writes;
++
++/** A keyframe_insert that stored a replaced write's F-curve value: the key the script meant to set
++ * holds the old value (reported by ba_rna_clobbered_keys). */
++struct ClobberedKey {
++  std::string id_label;
++  std::string data_path;
++  int index;
++  float frame;
++  double written;
++  double keyed;
++};
++std::vector<ClobberedKey> g_clobbered_keys;
 +
 +/** RNA functions that touch files: refused (see the design note), each with what a script can do
 + * instead: a real ba command or binding, or plainly none. */
@@ -14132,20 +14165,71 @@ index 00000000..42e1289b
 +  return action ? std::string(action->id.name + 2) : std::string();
 +}
 +
-+/** Remember a write that overrode an animated property, unless it is already remembered. */
++/** The number an animated property's element holds (index -1: the scalar itself), as a keyframe
++ * would store it; false when it has none. */
++bool anim_value(ID *owner_id, const std::string &data_path, int index, double *out)
++{
++  PointerRNA id_ptr = RNA_id_pointer_create(owner_id);
++  PointerRNA ptr;
++  PropertyRNA *prop = nullptr;
++  if (!RNA_path_resolve_property(&id_ptr, data_path.c_str(), &ptr, &prop)) {
++    return false;
++  }
++  const bool array = RNA_property_array_check(prop);
++  if (array && (index < 0 || index >= RNA_property_array_length(&ptr, prop))) {
++    return false;
++  }
++  switch (RNA_property_type(prop)) {
++    case PROP_FLOAT:
++      *out = array ? RNA_property_float_get_index(&ptr, prop, index) :
++                     RNA_property_float_get(&ptr, prop);
++      return true;
++    case PROP_INT:
++      *out = array ? RNA_property_int_get_index(&ptr, prop, index) :
++                     RNA_property_int_get(&ptr, prop);
++      return true;
++    case PROP_BOOLEAN:
++      *out = (array ? RNA_property_boolean_get_index(&ptr, prop, index) :
++                      RNA_property_boolean_get(&ptr, prop)) ?
++                 1.0 :
++                 0.0;
++      return true;
++    case PROP_ENUM:
++      if (array) {
++        return false;
++      }
++      *out = RNA_property_enum_get(&ptr, prop);
++      return true;
++    default:
++      return false;
++  }
++}
++
++/** Two values a key could store, equal within float precision. */
++bool same_anim_value(double a, double b)
++{
++  return std::fabs(a - b) <= 1e-6 * std::max({1.0, std::fabs(a), std::fabs(b)});
++}
++
++/** Remember a write that overrode an animated property, unless it is already remembered. A new
++ * write also answers a replaced write of the same element: the key will store the new value. */
 +void track_anim_write(ID *owner_id, const std::string &data_path, int index)
 +{
 +  if (!active_fcurve_action(owner_id, data_path, index)) {
 +    return;
 +  }
++  const uint32_t uid = owner_id->session_uid;
++  if (!g_replaced_anim_writes.empty()) {
++    std::erase_if(g_replaced_anim_writes, [&](const ReplacedAnimWrite &entry) {
++      return entry.owner_uid == uid && entry.index == index && entry.data_path == data_path;
++    });
++  }
 +  for (const PendingAnimWrite &entry : g_pending_anim_writes) {
-+    if (entry.owner_uid == owner_id->session_uid && entry.index == index &&
-+        entry.data_path == data_path)
-+    {
++    if (entry.owner_uid == uid && entry.index == index && entry.data_path == data_path) {
 +      return;
 +    }
 +  }
-+  g_pending_anim_writes.push_back({owner_id->session_uid, id_desc(owner_id), data_path, index});
++  g_pending_anim_writes.push_back({uid, id_desc(owner_id), data_path, index, false, 0.0});
 +}
 +
 +/** IDs a pending anim write can name: every ID in Main and the IDs they embed (a material's node
@@ -14229,11 +14313,68 @@ index 00000000..42e1289b
 +      return false;
 +    }
 +    const ID *evaluated = DEG_get_evaluated_id(depsgraph, found->second);
-+    return evaluated != found->second && (evaluated->recalc & ID_RECALC_ANIMATION) != 0;
++    if (evaluated == found->second || (evaluated->recalc & ID_RECALC_ANIMATION) == 0) {
++      return false;
++    }
++    /* The F-curve's value is back in the original: a different one is what a key stores now. */
++    double now = 0.0;
++    if (entry.has_value && anim_value(found->second, entry.data_path, entry.index, &now) &&
++        !same_anim_value(now, entry.written))
++    {
++      g_replaced_anim_writes.push_back(
++          {entry.owner_uid, entry.data_path, entry.index, entry.written, now});
++    }
++    return true;
 +  });
 +}
 +
++/** keyframe_insert on `id`'s data_path (index -1: every element) at `frame`: the replaced writes it
++ * keys become clobbered keys, named the way a script reaches the property. */
++void report_clobbered_keys(ID *id, const std::string &data_path, int index, float frame)
++{
++  if (g_replaced_anim_writes.empty()) {
++    return;
++  }
++  std::string id_label = id_desc(id);
++  std::string path_label = data_path;
++  std::string prefix;
++  if (ID *outer = embedded_owner_for_path(id, prefix)) {
++    id_label = id_desc(outer);
++    path_label = join_rna_path(prefix, data_path);
++  }
++  std::erase_if(g_replaced_anim_writes, [&](const ReplacedAnimWrite &entry) {
++    if (entry.owner_uid != id->session_uid || entry.data_path != data_path ||
++        !(index < 0 || entry.index == index || entry.index < 0))
++    {
++      return false;
++    }
++    g_clobbered_keys.push_back(
++        {id_label, path_label, entry.index, frame, entry.written, entry.evaluated});
++    return true;
++  });
++}
++
++/** Before an evaluation that may run animation: the value each pending write left, read once
++ * here rather than at every write, so drop_replaced_anim_writes can tell whether the F-curve
++ * replaced it with a different one. */
++void snapshot_pending_anim_writes(Main *bmain, PointerRNA ** /*pointers*/, int /*num*/, void * /*arg*/)
++{
++  if (g_pending_anim_writes.empty()) {
++    return;
++  }
++  const std::unordered_map<uint32_t, ID *> ids = ids_by_session_uid(bmain);
++  for (PendingAnimWrite &entry : g_pending_anim_writes) {
++    const auto found = ids.find(entry.owner_uid);
++    entry.has_value = found != ids.end() &&
++                      anim_value(found->second, entry.data_path, entry.index, &entry.written);
++  }
++}
++
 +/* Both evaluations that can run animation: a frame change, and an update of what was tagged. */
++bCallbackFuncStore g_frame_change_pre_cb = {
++    nullptr, nullptr, snapshot_pending_anim_writes, nullptr, 0};
++bCallbackFuncStore g_depsgraph_update_pre_cb = {
++    nullptr, nullptr, snapshot_pending_anim_writes, nullptr, 0};
 +bCallbackFuncStore g_frame_change_cb = {nullptr, nullptr, drop_replaced_anim_writes, nullptr, 0};
 +bCallbackFuncStore g_depsgraph_update_cb = {
 +    nullptr, nullptr, drop_replaced_anim_writes, nullptr, 0};
@@ -14939,7 +15080,11 @@ index 00000000..42e1289b
 +  g_tuple_strs.clear();
 +  g_tuple_arrs.clear();
 +  g_pending_anim_writes.clear();
++  g_replaced_anim_writes.clear();
++  g_clobbered_keys.clear();
 +  if (!g_anim_eval_cbs_added) {
++    BKE_callback_add(&g_frame_change_pre_cb, BKE_CB_EVT_FRAME_CHANGE_PRE);
++    BKE_callback_add(&g_depsgraph_update_pre_cb, BKE_CB_EVT_DEPSGRAPH_UPDATE_PRE);
 +    BKE_callback_add(&g_frame_change_cb, BKE_CB_EVT_FRAME_CHANGE_POST);
 +    BKE_callback_add(&g_depsgraph_update_cb, BKE_CB_EVT_DEPSGRAPH_UPDATE_POST);
 +    g_anim_eval_cbs_added = true;
@@ -14964,6 +15109,8 @@ index 00000000..42e1289b
 +  g_tuple_strs.clear();
 +  g_tuple_arrs.clear();
 +  g_pending_anim_writes.clear();
++  g_replaced_anim_writes.clear();
++  g_clobbered_keys.clear();
 +  return BA_OK;
 +}
 +
@@ -15755,10 +15902,12 @@ index 00000000..42e1289b
 +    fail_code("RNA_CALL", "keyframe_insert: could not insert a key for '" + path + "'");
 +    return BA_ERR_BLENDER;
 +  }
++  report_clobbered_keys(owner_id, path, index, cfra);
 +  clear_pending_anim_writes(owner_id->session_uid, path, index);
 +  /* A key on an embedded node tree also answers the write tracked on the ID that owns the tree. */
 +  std::string prefix;
 +  if (ID *outer = embedded_owner_for_path(owner_id, prefix)) {
++    report_clobbered_keys(outer, join_rna_path(prefix, path), index, cfra);
 +    clear_pending_anim_writes(outer->session_uid, join_rna_path(prefix, path), index);
 +  }
 +  /* The owner and its action must evaluate again for the new keys to show this script. */
@@ -17339,6 +17488,28 @@ index 00000000..42e1289b
 +  if (!g_pending_anim_writes.empty()) {
 +    *out_json = dup_cstr(details.str());
 +  }
++  return BA_OK;
++}
++
++BA_API int32_t ba_rna_clobbered_keys(char **out_json)
++{
++  *out_json = nullptr;
++  if (g_clobbered_keys.empty()) {
++    return BA_OK;
++  }
++  std::ostringstream details;
++  details << std::setprecision(9) << "[";
++  bool first = true;
++  for (const ClobberedKey &key : g_clobbered_keys) {
++    details << (first ? "" : ",") << "{\"id\":" << json_escape(key.id_label.c_str())
++            << ",\"data_path\":" << json_escape(key.data_path.c_str())
++            << ",\"index\":" << key.index << ",\"frame\":" << key.frame
++            << ",\"written\":" << key.written << ",\"keyed\":" << key.keyed << "}";
++    first = false;
++  }
++  details << "]";
++  g_clobbered_keys.clear();
++  *out_json = dup_cstr(details.str());
 +  return BA_OK;
 +}
 +
