@@ -471,3 +471,164 @@ fn render_elapsed_ms_encloses_the_editors_sync_and_the_workers_render() {
         assert_eq!(log.borrow().kinds(), ["exact", "patch", "patch"]);
     });
 }
+
+/// A library override: every save creates, restores and cleans up override operations
+/// (lib_override.cc), which can change overridden values. With any linked library a copy save
+/// fences. Controls: before the library a copy save patches; with it, an edit without a save
+/// still patches, so the fence is the save's.
+#[test]
+fn a_copy_save_with_a_library_override_fences() {
+    shared_engine(|eng| {
+        let mut s = Session::new(eng, "save-mirror-override");
+        let dir = s.dir("override");
+        let lib = dir.join("lib.blend");
+        s.script(
+            "const col = D.collections.new('Hero'); C.scene.collection.children.link(col);
+             col.objects.link(D.objects.new('HeroOb', D.meshes.new('HeroMesh')));
+             await ba.session.save({path: params.lib});
+             await ba.session.reset({});
+             return 1;",
+            json!({"lib": lib}),
+        );
+        s.script(LAMP, json!({}));
+        let (log, _lane) = install(&s, "override-lane");
+        s.render();
+        let energy = |s: &mut Session<'_>, w: u32| {
+            s.script(
+                "D.lights.get('Lamp').energy = params.w; return 1;",
+                json!({"w": w}),
+            );
+        };
+        energy(&mut s, 240);
+        s.ok(
+            "session.save",
+            json!({"path": dir.join("before.blend"), "copy": true}),
+        );
+        s.render();
+
+        let linked = s.script(
+            "D.libraries.load(params.lib, {collections: ['Hero'], link: true, override: true});
+             return [D.libraries.length, D.objects.filter(o => !!o.override_library).length];",
+            json!({"lib": lib}),
+        );
+        assert_eq!(linked["result"], json!([1, 1]), "one library, one override");
+        s.render();
+        energy(&mut s, 200);
+        s.render();
+        energy(&mut s, 160);
+        s.ok(
+            "session.save",
+            json!({"path": dir.join("after.blend"), "copy": true}),
+        );
+        assert!(
+            !s.state.mirror.active(),
+            "a save with a library override fences"
+        );
+        s.render();
+        assert_eq!(
+            log.borrow().kinds(),
+            ["exact", "patch", "exact", "patch", "exact"]
+        );
+        assert_replica_is_author(&mut s, &log);
+    });
+}
+
+/// An armature whose bones changed: every save runs BKE_pose_ensure on every armature
+/// (lib_override.cc:5092-5097), rebuilding a pose flagged POSE_RECALC, a flag RNA cannot read.
+/// With any armature a copy save fences. Controls as above.
+#[test]
+fn a_copy_save_with_an_armature_fences() {
+    shared_engine(|eng| {
+        let mut s = Session::new(eng, "save-mirror-armature");
+        let dir = s.dir("armature");
+        s.script(LAMP, json!({}));
+        let (log, _lane) = install(&s, "armature-lane");
+        s.render();
+        let energy = |s: &mut Session<'_>, w: u32| {
+            s.script(
+                "D.lights.get('Lamp').energy = params.w; return 1;",
+                json!({"w": w}),
+            );
+        };
+        energy(&mut s, 240);
+        s.ok(
+            "session.save",
+            json!({"path": dir.join("before.blend"), "copy": true}),
+        );
+        s.render();
+
+        let rig = s.script(
+            "await bpy.ops.object.armature_add({});
+             const rig = C.active_object; rig.name = 'Rig';
+             await bpy.ops.object.mode_set({mode: 'EDIT'});
+             const bone = rig.data.edit_bones.new('Tail'); bone.head = [0, 0, 1]; bone.tail = [0, 0, 2];
+             await bpy.ops.object.mode_set({mode: 'OBJECT'});
+             return [rig.type, rig.mode, rig.data.bones.length];",
+            json!({}),
+        );
+        assert_eq!(rig["result"], json!(["ARMATURE", "OBJECT", 2]));
+        s.render();
+        energy(&mut s, 200);
+        s.render();
+        energy(&mut s, 160);
+        s.ok(
+            "session.save",
+            json!({"path": dir.join("after.blend"), "copy": true}),
+        );
+        assert!(!s.state.mirror.active(), "a save with an armature fences");
+        s.render();
+        assert_eq!(
+            log.borrow().kinds(),
+            ["exact", "patch", "exact", "patch", "exact"]
+        );
+        assert_replica_is_author(&mut s, &log);
+    });
+}
+
+/// A view layer out of sync: every write resyncs it (writefile.cc:1818), the save's included.
+/// The exact copy that stages a base is such a write, and every edit that can unsync a layer
+/// (collection links, exclusion, new objects) is outside the patchable fields and fences on its
+/// own, so while a base is live the save's resync has nothing to do. Each such edit fences
+/// without a save; a copy save over the base that follows patches and the replica matches.
+#[test]
+fn edits_that_unsync_the_view_layer_fence_before_any_save() {
+    shared_engine(|eng| {
+        let mut s = Session::new(eng, "save-mirror-resync");
+        let dir = s.dir("resync");
+        s.script(LAMP, json!({}));
+        let (log, _lane) = install(&s, "resync-lane");
+        s.render();
+        for edit in [
+            "const col = D.collections.new('Props'); C.scene.collection.children.link(col);
+             col.objects.link(D.objects.new('Prop', D.meshes.new('PropMesh')));",
+            "C.view_layer.layer_collection.children.get('Props').exclude = true;",
+            "C.view_layer.layer_collection.children.get('Props').exclude = false;",
+            "C.scene.collection.objects.link(D.objects.get('Prop'));",
+        ] {
+            s.script(&format!("{edit} return 1;"), json!({}));
+            assert!(
+                !s.state.mirror.active(),
+                "unsyncs the view layer, fences: {edit}"
+            );
+            s.render();
+        }
+        s.script(
+            "D.lights.get('Lamp').energy = 210;
+             await ba.session.save({path: params.path, copy: true});
+             return 1;",
+            json!({"path": dir.join("copy.blend")}),
+        );
+        assert!(s.state.mirror.active(), "a copy save keeps the base");
+        s.render();
+        assert_eq!(
+            log.borrow().kinds(),
+            ["exact", "exact", "exact", "exact", "exact", "patch"]
+        );
+        let bases = s.script(
+            "return C.view_layer.objects.filter(o => o.name === 'Prop').length;",
+            json!({}),
+        );
+        assert_eq!(bases["result"], json!(1), "the new object has one base");
+        assert_replica_is_author(&mut s, &log);
+    });
+}
