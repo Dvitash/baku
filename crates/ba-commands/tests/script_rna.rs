@@ -1438,3 +1438,346 @@ fn an_id_is_one_object_across_function_calls() {
         let _ = std::fs::remove_file(&png);
     });
 }
+
+#[test]
+fn named_ids_follow_batch_edits_renames_removals_and_rollback() {
+    shared_engine(|eng| {
+        let mut s = Session::new(eng);
+        let out = s.run(
+            r#"
+            for (let i = 0; i < 120; i++) {
+                C.scene.collection.objects.link(D.objects.new('Batch' + i, null));
+            }
+            for (let i = 0; i < 120; i++) D.objects.get('Batch' + i).location.x = i;
+            for (let i = 0; i < 120; i += 2) {
+                const ob = D.objects.get('Batch' + i);
+                if (ob.location.x !== i) throw Error('wrong object');
+                ob.name = 'Moved' + i;
+                if (D.objects.get('Batch' + i) || D.objects.get('Moved' + i) !== ob) throw Error('rename');
+            }
+            const old = D.objects.get('Moved2');
+            D.objects.remove(old, {do_unlink: true});
+            const missing = D.objects.get('Moved2');
+            const fresh = D.objects.new('Moved2', null);
+            return [missing, D.objects.get('moved2'), D.objects.get('Moved2') === fresh,
+                    D.objects.get('Moved4').location.x, D.all_ids.get('Batch1').location.x];"#,
+        );
+        assert_eq!(out, json!([null, null, true, 4, 1]));
+        let err = s
+            .call(
+                "script.run",
+                json!({"code": r#"
+            D.objects.get('Batch1').name = 'Changed';
+            if (!D.objects.get('Changed')) throw Error('missing');
+            throw Error('rollback');"#}),
+            )
+            .unwrap_err();
+        assert!(err.message.contains("rollback"));
+        assert_eq!(
+            s.run("return [D.objects.get('Changed'), D.objects.get('Batch1').location.x]"),
+            json!([null, 1])
+        );
+    });
+}
+
+#[test]
+fn identical_names_in_libraries_keep_rna_list_order() {
+    shared_engine(|eng| {
+        let mut s = Session::new(eng);
+        let dir = s.state.scratch_dir.clone();
+        for (i, name) in ["a.blend", "b.blend"].iter().enumerate() {
+            s.ok("session.reset", json!({}));
+            s.ok(
+                "script.run",
+                json!({"params": {"id": i + 1}, "code": r#"
+                const ob=D.objects.new('Shared',null);
+                ob.pass_index=params.id;
+                C.scene.collection.objects.link(ob);"#}),
+            );
+            s.ok("session.save", json!({"path": dir.join(name)}));
+        }
+        let result = s.ok(
+            "script.run",
+            json!({"params": {"dir": dir}, "code": r#"
+            const previous = D.objects.get('Shared').pass_index;
+            await ba.session.open({path:params.dir+'/a.blend'});
+            const local = D.objects.get('Shared');
+            D.libraries.load(params.dir+'/b.blend',{objects:['Shared'],link:true});
+            return [previous, local.pass_index, D.objects.get('Shared') === local,
+                    D.objects.filter(o=>o.name === 'Shared').map(o=>o.pass_index)];"#}),
+        );
+        assert_eq!(result["result"], json!([2, 1, true, [1, 2]]));
+    });
+}
+
+/// The graph changes shape, hides an ID across several sparse passes, then updates
+/// every object in one batch. Constraints, drivers and descendants must all see the
+/// evaluated transforms, including after a relation rebuild.
+#[test]
+fn sparse_updates_reach_dependents_and_retain_hidden_work() {
+    shared_engine(|eng| {
+        let mut s = Session::new(eng);
+        let seen = s.run(
+            r#"
+            function empty(name) {
+                const ob = D.objects.new(name, null);
+                C.scene.collection.objects.link(ob);
+                return ob;
+            }
+            const root = empty('Root'), child = empty('Child'), follower = empty('Follower');
+            child.parent = root;
+            child.location = [1, 2, 3];
+            follower.constraints.new('COPY_LOCATION').target = child;
+            const driven = empty('Driven'), d = driven.driver_add('location', 0).driver;
+            d.type = 'SCRIPTED';
+            const v = d.variables.new();
+            v.type = 'TRANSFORMS'; v.name = 'x';
+            v.targets[0].id = follower; v.targets[0].transform_type = 'LOC_X';
+            d.expression = 'x * 1.5';
+            const leaf = empty('Leaf');
+            leaf.hide_viewport = true;
+            const rest = Array.from({length:64}, (_,i)=>empty('Item'+i));
+            C.view_layer.update();
+            leaf.location = [7,8,9];
+            for (let i=1; i<=16; i++) {
+                root.location.x = i;
+                if (i===6) rest[1].parent = root;
+                if (i===12) D.objects.remove(rest[0],{do_unlink:true});
+                C.view_layer.update();
+                if (child.matrix_world[0][3] !== i+1 ||
+                    follower.matrix_world[0][3] !== i+1 ||
+                    driven.matrix_world[0][3] !== (i+1)*1.5)
+                    throw Error('stale world transform at '+i);
+            }
+            leaf.hide_viewport = false;
+            for (let i=1;i<rest.length;i++) rest[i].location.z=i;
+            C.view_layer.update();
+            return [leaf.matrix_world.translation.toArray(),rest[1].matrix_world[0][3],
+                    rest.slice(1).every((o,i)=>o.matrix_world[2][3]===i+1)];
+        "#,
+        );
+        assert_eq!(seen, json!([[7, 8, 9], 16, true]));
+    });
+}
+
+#[test]
+fn script_errors_name_the_specific_repair_and_preserve_rollback() {
+    shared_engine(|eng| {
+        let mut s = Session::new(eng);
+        s.run("bpy.ops.mesh.primitive_cube_add()");
+        for (code, repair) in [
+            ("C.object.scale = 0.5", "[s, s, s]"),
+            ("C.object.location = 1", "ob.location.x"),
+            ("C.scene.render.engine = 'EEVEE'", "BLENDER_EEVEE"),
+            ("return D.objects.toArray()", "Array.from"),
+            ("return D.objects.get('Absent').name", "returns null"),
+            (
+                "bpy.ops.mesh.primitive_cube_add({siz:2})",
+                "id:'mesh.primitive_cube_add'",
+            ),
+        ] {
+            let error = s
+                .call(
+                    "script.run",
+                    json!({"code":format!("C.object.location.x = 4; {code};")}),
+                )
+                .unwrap_err();
+            assert!(
+                error
+                    .fix_hint
+                    .as_deref()
+                    .is_some_and(|h| h.contains(repair)),
+                "{code}: {error:?}"
+            );
+            assert_eq!(error.details.unwrap()["rolled_back"], true);
+            assert_eq!(s.run("return C.object.location.x;"), 0);
+        }
+        let err = s
+            .call(
+                "script.run",
+                json!({"code":"throw new Error('artist chose another take')"}),
+            )
+            .unwrap_err();
+        assert!(!err.fix_hint.unwrap_or_default().contains("D.objects"));
+    });
+}
+
+/// The exporter and script both read through foreach_get. Check against the RNA getter
+/// before and after geometry/material changes and for a temporary evaluated mesh.
+#[test]
+fn bulk_mesh_reads_follow_the_live_mesh_and_its_derived_caches() {
+    shared_engine(|eng| {
+        let mut s = Session::new(eng);
+        let result = s.run(r#"
+            const mesh = D.meshes.new('Facets');
+            mesh.from_pydata([[0,0,0],[1,0,0],[1,1,0],[0,1,0],[2,0,0]],[],[[0,1,2,3],[1,4,2]]);
+            const o = D.objects.new('Facets',mesh);
+            C.scene.collection.objects.link(o);
+            mesh.materials.append(D.materials.new('Red'));
+            mesh.materials.append(D.materials.new('Blue'));
+            function verify(m) {
+                m.calc_loop_triangles();
+                function check(list,prop,width,T) {
+                    const dst = new T(list.length*width);
+                    list.foreach_get(prop,dst);
+                    for(let i=0; i<list.length; i++) {
+                        const v = list[i][prop];
+                        for (let j=0; j<width; j++) {
+                            const expected = width===1 ? v : v[j];
+                            if (expected !== dst[width*i+j]) throw Error(prop+' mismatch '+i+','+j);
+                        }
+                    }
+                }
+                check(m.vertices,'co',3,Float32Array);
+                check(m.vertex_normals,'vector',3,Float32Array);
+                check(m.corner_normals,'vector',3,Float32Array);
+                check(m.loops,'vertex_index',1,Int32Array);
+                for (const key of ['loop_start','loop_total','material_index']) check(m.polygons,key,1,Int32Array);
+                check(m.loop_triangles,'loops',3,Int32Array);
+                for (const key of ['polygon_index','material_index']) check(m.loop_triangles,key,1,Int32Array);
+                return [m.vertices[2].co.z, m.polygons[1].material_index, m.loop_triangles.length];
+            }
+            const first = verify(mesh);
+            const coords=new Float32Array(mesh.vertices.length*3);
+            mesh.vertices.foreach_get('co',coords);
+            coords[8]=1;
+            mesh.vertices.foreach_set('co',coords);
+            const normals=new Float32Array(coords.length);
+            mesh.vertex_normals.foreach_get('vector',normals);
+            if (normals[2]===1) throw Error('stale normal after foreach_set');
+            if (normals[2]!==mesh.vertex_normals[0].vector.z) throw Error('normal disagrees with RNA');
+            mesh.polygons[1].material_index=1;
+            mesh.update();
+            C.view_layer.update();
+            const second = verify(mesh);
+            const ev=o.evaluated_get(C.evaluated_depsgraph_get());
+            const third=verify(ev.to_mesh());
+            ev.to_mesh_clear();
+            return [first,second,third];
+        "#);
+        assert_eq!(result, json!([[0, 0, 3], [1, 1, 3], [1, 1, 3]]));
+    });
+}
+
+/// Compare a long-lived dependency graph with a new graph built from the same
+/// persisted inputs for every sample. Reopening only happens on the oracle side.
+/// Requires stock Blender 5.3 (BA_STOCK_BLENDER or ~/opt/blender/blender) on CPU gate hosts.
+#[test]
+fn sparse_graph_matches_fresh_full_evaluation() {
+    shared_engine(|eng| {
+        let mut s = Session::new(eng);
+        let dir = s.state.scratch_dir.join("graph");
+        std::fs::create_dir_all(&dir).unwrap();
+        let setup = dir.join("setup.py");
+        std::fs::write(&setup, include_str!("fixtures/depsgraph.py")).unwrap();
+        let stock = std::env::var_os("BA_STOCK_BLENDER")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| {
+                std::path::PathBuf::from(std::env::var_os("HOME").unwrap())
+                    .join("opt/blender/blender")
+            });
+        let output = std::process::Command::new(stock)
+            .args([
+                "--background",
+                "--factory-startup",
+                "--disable-autoexec",
+                "--python-exit-code",
+                "1",
+                "--python",
+            ])
+            .arg(setup)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{} {}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let read = r#"
+            C.view_layer.update();
+            const graph=C.evaluated_depsgraph_get(), result={};
+            for(const name of ['Target','Cut','Wrap','Skin','Bent','Shape','Object','Collection','Instance','Linked','Emitter','Child']){
+                const ob=D.objects.get(name);
+                if(!ob.visible_get()){result[name]=null;continue;}
+                const ev=ob.evaluated_get(graph);
+                let hash=0, count=0;
+                const mix=x=>{hash=(Math.imul(hash,16777619)^Math.round(x*10000))>>>0;};
+                if(ev.type==='MESH'){
+                    count=ev.data.vertices.length;
+                    const co=new Float32Array(count*3);
+                    ev.data.vertices.foreach_get('co',co);
+                    for(const n of co)mix(n);
+                    for(const p of ev.data.polygons)for(const v of p.vertices)mix(v);
+                }
+                if(name==='Emitter'){
+                    const particles=ev.particle_systems[0].particles;
+                    if(particles.length!==5)throw Error('missing particles');
+                    for(const p of particles)for(const x of p.location)mix(x);
+                }
+                result[name]=[ev.matrix_world.toArray(),count,hash];
+            }
+            return result;
+        "#;
+        let edit = r#"
+            const t=D.objects.get('Target');
+            t.location.x=params.x;
+            t['drive']=params.x;
+            D.objects.get('Path').location.y=params.x;
+            D.objects.get('Rig').pose.bones[0].location.x=params.x;
+            if(params.dense) for(let i=0;i<128;i++)D.objects.get("Static"+i).location.z=params.x;
+            if(params.toggle) C.view_layer.layer_collection.children.get('Toggle').hide_viewport=params.hide;
+            if(params.collection) D.collections.get('Toggle').hide_viewport=params.hideCollection;
+            if(params.frame) C.scene.frame_set(params.frame);
+        "#;
+        s.ok("session.open", json!({"path":dir.join("fixture.blend")}));
+        let mut samples = Vec::new();
+        let mut seed = 163u32;
+        for step in 0..16 {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            let params = json!({
+                "x":(1+seed%30) as f64/32., "dense":step==7,
+                "toggle":step%4==0, "hide":step%8==0,
+                "collection":step==6 || step==7, "hideCollection":step==6,
+                "frame":if step%5==0 {1+step/5} else {0}
+            });
+            let path = dir.join(format!("sample-{step}.blend"));
+            let got = s.ok(
+                "script.run",
+                json!({"code":format!("{edit}{read}"),"params":params}),
+            )["result"]
+                .clone();
+            s.ok("session.save", json!({"path":path,"copy":true}));
+            assert_eq!(
+                got["Child"].is_null(),
+                step % 8 < 4 || step == 6,
+                "visibility at {step}"
+            );
+            samples.push((path, got));
+        }
+        for name in [
+            "Cut",
+            "Wrap",
+            "Skin",
+            "Bent",
+            "Shape",
+            "Object",
+            "Collection",
+            "Instance",
+            "Emitter",
+            "Child",
+        ] {
+            assert!(
+                samples.windows(2).any(|w| w[0].1[name] != w[1].1[name]),
+                "fixture did not exercise {name}"
+            );
+        }
+        for (path, expected) in samples {
+            s.ok("session.open", json!({"path":path}));
+            let full = s.run(read);
+            for (name, sparse) in expected.as_object().unwrap() {
+                assert_eq!(sparse, &full[name], "{path:?}: {name}");
+            }
+        }
+    });
+}

@@ -39,5 +39,5 @@ pub use stats::{
 };
 pub use thumbnail::{
     PngChannels, decode_rgba8, decode_tga, encode_png_rgb8, encode_png_rgba8, fit_image_rgb8,
-    image_dimensions,
+    image_dimensions, write_png_rgba8,
 };

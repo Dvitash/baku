@@ -2,17 +2,69 @@
 
 use image::codecs::png::{CompressionType, FilterType, PngEncoder};
 use image::{ExtendedColorType, ImageEncoder, RgbImage};
+use std::io::Write;
 use std::path::Path;
+
+/// Stream to an open file. A failed open never removes the previous file; a failed write
+/// or flush never leaves a partial PNG behind.
+fn write_png(
+    path: &Path,
+    encode: impl FnOnce(&mut std::io::BufWriter<std::fs::File>) -> Result<(), String>,
+) -> Result<u64, String> {
+    let file = std::fs::File::create(path).map_err(|e| e.to_string())?;
+    let mut writer = std::io::BufWriter::new(file);
+    if let Err(e) = encode(&mut writer).and_then(|_| writer.flush().map_err(|e| e.to_string())) {
+        drop(writer);
+        if let Err(cleanup) = std::fs::remove_file(path)
+            && cleanup.kind() != std::io::ErrorKind::NotFound
+        {
+            return Err(format!(
+                "{e}; could not remove partial PNG {}: {cleanup}",
+                path.display()
+            ));
+        }
+        return Err(e);
+    }
+    writer
+        .get_ref()
+        .metadata()
+        .map(|m| m.len())
+        .map_err(|e| e.to_string())
+}
+
+pub(crate) fn write_png_rgb8(path: &Path, img: &RgbImage) -> Result<u64, String> {
+    write_png(path, |writer| encode_png_rgb8_to(writer, img))
+}
+
+/// Write a full-resolution PNG without retaining another copy for a preview.
+pub fn write_png_rgba8(
+    path: &Path,
+    width: u32,
+    height: u32,
+    rgba: &[u8],
+    channels: PngChannels,
+) -> Result<u64, String> {
+    write_png(path, |writer| {
+        encode_png_rgba8_to(writer, width, height, rgba, channels)
+    })
+}
 
 /// PNG bytes for an RGB image, encoded with the fast profile used across
 /// ba-imaging.
 pub fn encode_png_rgb8(img: &RgbImage) -> Result<Vec<u8>, String> {
-    let (width, height) = img.dimensions();
     let mut out = Vec::new();
-    PngEncoder::new_with_quality(&mut out, CompressionType::Fast, FilterType::Adaptive)
-        .write_image(img.as_raw(), width, height, ExtendedColorType::Rgb8)
-        .map_err(|e| format!("failed to encode PNG: {e}"))?;
+    encode_png_rgb8_to(&mut out, img)?;
     Ok(out)
+}
+
+/// Write the PNG of an RGB image to `writer`, encoding as it goes: the encoded file is never
+/// held in memory, so a large image costs its pixels plus the encoder's buffers, not its pixels
+/// plus a second full copy of the file.
+fn encode_png_rgb8_to(writer: impl Write, img: &RgbImage) -> Result<(), String> {
+    let (width, height) = img.dimensions();
+    PngEncoder::new_with_quality(writer, CompressionType::Fast, FilterType::Adaptive)
+        .write_image(img.as_raw(), width, height, ExtendedColorType::Rgb8)
+        .map_err(|e| format!("failed to encode PNG: {e}"))
 }
 
 /// The channels a PNG of RGBA8 pixels keeps, as Blender's colour modes BW, RGB and RGBA write
@@ -31,28 +83,45 @@ pub fn encode_png_rgba8(
     rgba: &[u8],
     channels: PngChannels,
 ) -> Result<Vec<u8>, String> {
+    let mut out = Vec::new();
+    encode_png_rgba8_to(&mut out, width, height, rgba, channels)?;
+    Ok(out)
+}
+
+/// Write the PNG of row-major, top-down RGBA8 pixels with `channels` of them to `writer`,
+/// encoding as it goes: the encoded file is never held in memory, so a large image costs its
+/// pixels plus the encoder's buffers, not its pixels plus a second full copy of the file.
+fn encode_png_rgba8_to(
+    writer: impl Write,
+    width: u32,
+    height: u32,
+    rgba: &[u8],
+    channels: PngChannels,
+) -> Result<(), String> {
     if rgba.len() != width as usize * height as usize * 4 {
         return Err(format!(
             "RGBA buffer has {} bytes for a {width}x{height} image",
             rgba.len()
         ));
     }
-    let mut out = Vec::new();
-    let encoder =
-        PngEncoder::new_with_quality(&mut out, CompressionType::Fast, FilterType::Adaptive);
+    let encoder = PngEncoder::new_with_quality(writer, CompressionType::Fast, FilterType::Adaptive);
     let pixels = rgba.as_chunks::<4>().0.iter();
-    let (data, color) = match channels {
-        PngChannels::Rgba => (rgba.to_vec(), ExtendedColorType::Rgba8),
-        PngChannels::Rgb => (
-            pixels.flat_map(|px| [px[0], px[1], px[2]]).collect(),
-            ExtendedColorType::Rgb8,
-        ),
-        PngChannels::Grey => (pixels.map(|px| px[0]).collect(), ExtendedColorType::L8),
+    // RGBA needs no conversion buffer at all; RGB and BW do, as Blender's writer drops the rest.
+    let converted: Vec<u8>;
+    let (data, color): (&[u8], ExtendedColorType) = match channels {
+        PngChannels::Rgba => (rgba, ExtendedColorType::Rgba8),
+        PngChannels::Rgb => {
+            converted = pixels.flat_map(|px| [px[0], px[1], px[2]]).collect();
+            (&converted, ExtendedColorType::Rgb8)
+        }
+        PngChannels::Grey => {
+            converted = pixels.map(|px| px[0]).collect();
+            (&converted, ExtendedColorType::L8)
+        }
     };
     encoder
-        .write_image(&data, width, height, color)
-        .map_err(|e| format!("failed to encode PNG: {e}"))?;
-    Ok(out)
+        .write_image(data, width, height, color)
+        .map_err(|e| format!("failed to encode PNG: {e}"))
 }
 
 /// Decode a Blender TARGA/TARGA_RAW file (24/32-bit uncompressed or RLE) into
@@ -230,6 +299,21 @@ mod tests {
             assert_eq!(decoded[11], if with_alpha { 0 } else { 255 });
         }
         assert!(encode_png_rgba8(2, 2, &rgba[..15], PngChannels::Rgba).is_err());
+    }
+
+    #[test]
+    fn streamed_file_stats_agree_with_decoded_pixels_for_all_channel_modes() {
+        let path = std::env::temp_dir().join(format!("ba-stream-{}.png", std::process::id()));
+        let rgba: Vec<u8> = (0..(37 * 23 * 4)).map(|i| (i * 7 % 251) as u8).collect();
+        for channels in [PngChannels::Rgba, PngChannels::Rgb, PngChannels::Grey] {
+            let len = write_png_rgba8(&path, 37, 23, &rgba, channels).unwrap();
+            assert_eq!(len, std::fs::metadata(&path).unwrap().len());
+            let from_file = crate::compute_image_stats(&path).unwrap();
+            let from_pixels =
+                crate::compute_image_stats_from_pixels(37, 23, &rgba, channels).unwrap();
+            assert_eq!(from_file, from_pixels);
+        }
+        std::fs::remove_file(&path).unwrap();
     }
 
     #[test]

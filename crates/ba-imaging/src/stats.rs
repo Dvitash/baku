@@ -6,12 +6,13 @@
 //! alpha, so a transparent film reads as dark, and alpha itself counts towards
 //! "not blank" (an opaque black silhouette on transparent film is content).
 
+use crate::PngChannels;
 use image::RgbImage;
 use serde::{Deserialize, Serialize};
 use std::path::Path;
 
 /// Luminance statistics for one image.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ImageStats {
     pub width: u32,
     pub height: u32,
@@ -56,13 +57,12 @@ pub fn compute_image_stats(path: &Path) -> Result<ImageStats, String> {
     Ok(compute_image_stats_from_rgb8(&img.to_rgb8()))
 }
 
-/// Statistics of top-down RGBA8 pixels as they read back from an RGBA (`with_alpha`) or RGB PNG
-/// of them: without alpha, the alpha channel is dropped.
+/// Measure top-down RGBA8 pixels as written to a PNG of the requested color mode.
 pub fn compute_image_stats_from_pixels(
     width: u32,
     height: u32,
     rgba: &[u8],
-    with_alpha: bool,
+    channels: PngChannels,
 ) -> Result<ImageStats, String> {
     if rgba.len() != width as usize * height as usize * 4 {
         return Err(format!(
@@ -70,17 +70,17 @@ pub fn compute_image_stats_from_pixels(
             rgba.len()
         ));
     }
-    if with_alpha {
+    if channels == PngChannels::Rgba {
         return Ok(compute_image_stats_from_rgba8(width, height, rgba));
     }
-    let rgb = rgba
-        .as_chunks::<4>()
-        .0
-        .iter()
-        .flat_map(|px| [px[0], px[1], px[2]])
-        .collect();
-    let rgb = RgbImage::from_raw(width, height, rgb).ok_or("RGB buffer size mismatch")?;
-    Ok(compute_image_stats_from_rgb8(&rgb))
+    let pixels = rgba.as_chunks::<4>().0.iter().map(|p| {
+        if channels == PngChannels::Grey {
+            [p[0]; 3]
+        } else {
+            [p[0], p[1], p[2]]
+        }
+    });
+    Ok(rgb_stats(width, height, pixels))
 }
 
 /// Luma of one contact-sheet tile, on its 8-bit pixels (luma = 0.2126 R + 0.7152 G + 0.0722 B).
@@ -132,7 +132,10 @@ pub fn tile_luma(img: &RgbImage) -> TileLuma {
 /// Compute luminance statistics from an already decoded RGB image. Useful for
 /// render handlers that keep pixels in memory.
 pub fn compute_image_stats_from_rgb8(img: &RgbImage) -> ImageStats {
-    let (width, height) = img.dimensions();
+    rgb_stats(img.width(), img.height(), img.pixels().map(|p| p.0))
+}
+
+fn rgb_stats(width: u32, height: u32, pixels: impl Iterator<Item = [u8; 3]>) -> ImageStats {
     let n = width as f64 * height as f64;
     if n == 0.0 {
         return ImageStats {
@@ -153,7 +156,7 @@ pub fn compute_image_stats_from_rgb8(img: &RgbImage) -> ImageStats {
     let mut max_l = 0.0f64;
     let mut clipped: u64 = 0;
 
-    for px in img.pixels() {
+    for px in pixels {
         let l = (0.2126 * px[0] as f64 + 0.7152 * px[1] as f64 + 0.0722 * px[2] as f64) / 255.0;
         sum += l;
         sum_sq += l * l;

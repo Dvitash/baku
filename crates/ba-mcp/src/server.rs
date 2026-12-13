@@ -38,16 +38,16 @@ pub const DEFAULT_PROTOCOL_VERSION: &str = "2025-11-25";
 pub const SUPPORTED_PROTOCOL_VERSIONS: &[&str] =
     &["2024-11-05", "2025-03-26", "2025-06-18", "2025-11-25"];
 
-/// What is MCP-specific; [`instructions`] adds the guide's every-route part (`ba guide` without
-/// its CLI section).
-pub const MCP_INSTRUCTIONS: &str = r#"Baku: titles are commands. In code mode use await tools.baku.<tool>(args) with your configured prefix. ba_describe {"command":"render.frame"} gives types and examples (full:true for details); {"errors":true} lists errors. Results: structuredContent plus JSON text and any images. Errors: isError, code then JSON; code mode throws the text. Use typed JSON. For jobs pass background:true and optional job_name."#;
+/// MCP-only text lives alongside, but outside, the guide's route-neutral topics.
+pub static MCP_INSTRUCTIONS: std::sync::LazyLock<&str> =
+    std::sync::LazyLock::new(ba_spec::guide::mcp_primer);
 
-/// The server's `instructions`: [`MCP_INSTRUCTIONS`], then the guide's every-route part.
 pub fn instructions() -> String {
-    format!(
-        "{MCP_INSTRUCTIONS}\n\n{}",
-        ba_spec::guide::core().trim_end()
-    )
+    MCP_INSTRUCTIONS
+        .lines()
+        .map(str::trim_start)
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 /// Receives `notifications/progress` messages while a tools/call runs.
@@ -509,8 +509,9 @@ impl McpServer {
         let mut instructions = self.instructions.clone();
         if let Some(sessions) = &self.sessions {
             let current = &sessions.current;
+            instructions.push('\n');
             instructions.push_str(&format!(
-                r#" Session: '{current}'. Switch with {SESSION_TOOL} {{"name":"film7-shot04"}}."#
+                r#"Session: '{current}'. Switch with {SESSION_TOOL} {{"name":"film7-shot04"}}."#
             ));
         }
         Ok(json!({
@@ -774,7 +775,47 @@ impl McpServer {
         let store = ba_supervisor::tasks::Store::new(root);
         let outcome = match name {
             "task" => store.task(&args),
-            "put" => store.put(&args),
+            "put" if args.get("recipe").is_some() => {
+                let params = json!({"producer":true});
+                let info = if self.stateless() {
+                    let Some(id) = args["producer"].as_str() else {
+                        return tool_error_result(
+                            &ClientError::new(
+                                "VALIDATION_ERROR",
+                                "put with recipe requires the producer session id",
+                            ),
+                            Some(name),
+                        );
+                    };
+                    let mut options = self.routing.as_ref().expect("modern router").clone();
+                    options.session_id = id.into();
+                    options.autostart = false;
+                    sessions::logical_call(options, "session.info", params, None)
+                } else {
+                    self.client
+                        .as_mut()
+                        .expect("legacy client")
+                        .call("session.info", params)
+                };
+                let info = match info {
+                    Ok(info) => info,
+                    Err(e) => return tool_error_result(&e, Some(name)),
+                };
+                if let Some(expected) = args.get("producer")
+                    && expected != &info["session_id"]
+                {
+                    return tool_error_result(
+                        &ClientError::new(
+                            "VALIDATION_ERROR",
+                            "Select the producer session before using its recipe",
+                        ),
+                        Some(name),
+                    );
+                }
+                ba_supervisor::tasks::Producer::from_info(&info)
+                    .and_then(|producer| store.put(&args, Some(&producer)))
+            }
+            "put" => store.put(&args, None),
             "wait" => {
                 let mut sequence = 0u64;
                 let mut last: Option<Instant> = None;
@@ -879,6 +920,16 @@ impl McpServer {
     fn describe(&self, arguments: Option<&Value>) -> Value {
         if arguments.and_then(|arguments| arguments.get("errors")) == Some(&Value::Bool(true)) {
             return tool_text(&error_catalog());
+        }
+        if let Some(topic) = arguments.and_then(|a| a.get("topic")) {
+            if let Some((name, guide)) =
+                crate::tools::guide_sections().find(|(name, _)| topic == name)
+            {
+                return tool_text(&json!({"topic": name, "guide": guide}));
+            }
+            let error = ClientError::new("VALIDATION_ERROR", "Unknown guide topic")
+                .with_hint("Choose a topic from ba_describe's input schema.");
+            return tool_error_result(&error, None);
         }
         let command = arguments
             .and_then(|arguments| arguments.get("command"))

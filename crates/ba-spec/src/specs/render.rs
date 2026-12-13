@@ -240,7 +240,7 @@ pub fn specs() -> Vec<CommandSpec> {
         CommandSpec {
             name: "render.frame".into(),
             category: "render".into(),
-            summary: "Render a still with overrides or a fast preview.".into(),
+            summary: "Render a still with overrides or a fast preview. → render.contact_sheet: grid; render.sequence: animation.".into(),
             description: "Overrides (width, height, percentage, samples, engine, camera, file_format, film_transparent) and the rendered frame are restored after the call; persistent scene settings are unchanged.\nIn a GPU session the call takes a machine-wide GPU slot itself; call it directly, not inside a GPU lock script.\nGPU allocation failure fails the call with BLENDER_ERROR, details.gpu_out_of_memory=true, details.gpu_messages and the would-be result in details.result.".into(),
             side_effects: "Writes one image file to disk.".into(),
             cost_hint: "Grows with resolution, samples and scene complexity; preview presets are cheap.".into(),
@@ -317,7 +317,7 @@ pub fn specs() -> Vec<CommandSpec> {
         CommandSpec {
             name: "render.contact_sheet".into(),
             category: "render".into(),
-            summary: "Labelled grid of shots, cameras, frames or images.".into(),
+            summary: "Labelled grid of shots, cameras, frames or images. → render.sequence: every frame.".into(),
             description: "Source order without shots/frames/count/labels_from_markers: shots when timeline markers have cameras bound; else, when the scene has several cameras, one tile per camera at the current frame, labelled with the camera; else 8 frames sampled across the frame range when an action exists; else the current frame.\nVariant grids: one variant per frame, camera switched by camera-bound timeline markers, properties keyed CONSTANT.\nTiles are rendered with as few render calls as possible; tiling and labels are composed in Rust.\nUnset tile_width and tile_height make the sheet 1024 pixels wide with tiles of the scene's aspect, and the tiles shrink so the composed sheet fits 1536x1300 however many rows the grid has (past that an image is downscaled before it is read, so the pixels cost tokens and show nothing); a tile_width or tile_height you pass is used exactly.\nUse render.frame for a single still.".into(),
             side_effects: "Writes the sheet PNG, its cells.json sidecar and temporary per-tile files; overrides resolution (and samples, engine, simplify in the preview presets) and the current frame during the call, then restores them.".into(),
             cost_hint: "One render per tile; grows with tile count, tile size and preset.".into(),
@@ -490,7 +490,7 @@ pub fn specs() -> Vec<CommandSpec> {
         CommandSpec {
             name: "render.sequence".into(),
             category: "render".into(),
-            summary: "Numbered PNGs in out_dir, optional MP4.".into(),
+            summary: "Numbered PNGs in out_dir, optional MP4. → render.contact_sheet: review; render.frame: still.".into(),
             description: "Chunks are contiguous; one ba_render_anim call per chunk reuses the render depsgraph and compiled shaders. Every expected frame file is verified to exist.\nRenders in this session, one contiguous slice at a time; output is identical whatever the chunk size, and job.cancel cancels the remaining frames.\nOccupies this session even as a background job; use another session for other scene work meanwhile and job.wait for the result.\nQueues for its own GPU slot (gpu_wait_ms); do not wrap it in a GPU lock script.\nThe compact result leaves the per-frame rows and per-chunk timings out, since they grow with the range, and keeps the frames ba found blank.".into(),
             side_effects: "Writes one PNG per rendered frame into out_dir (overwriting existing frame_####.png) plus the optional MP4, and temporarily overrides resolution/samples/engine before restoring them.".into(),
             cost_hint: "One full render per frame; grows with frames and samples. Use background:true with job.wait.".into(),

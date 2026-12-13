@@ -26,6 +26,8 @@
 //!   expression), together with camera data and actions used only by such cameras. Each one
 //!   gets its own digest, so editing one shot's camera keeps the other shots' tiles.
 
+use blender_sys::ExactSave;
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::hash::{DefaultHasher, Hasher};
 
@@ -70,12 +72,13 @@ pub struct SceneDigest {
     pub datablocks: usize,
 }
 
+#[derive(PartialEq)]
 struct Block<'a> {
     code: [u8; 4],
     sdna: usize,
     old: u64,
     nr: usize,
-    data: &'a [u8],
+    data: Cow<'a, [u8]>,
 }
 
 struct SdnaStruct {
@@ -223,37 +226,35 @@ impl Sdna {
     }
 }
 
-fn parse_blocks(bytes: &[u8]) -> Result<Vec<Block<'_>>, String> {
-    if bytes.len() < 12 || &bytes[..7] != b"BLENDER" {
+fn parse_blocks<'a>(bytes: &'a ExactSave<'_>) -> Result<Vec<Block<'a>>, String> {
+    let file = bytes.get(0..17).ok_or("not a .blend file")?;
+    if &file[..7] != b"BLENDER" {
         return Err("not a .blend file".into());
     }
     // Legacy header "BLENDER-v###" (8-byte pointers, little endian) with SmallBHead8, or the
     // 5.x header "BLENDER17-01v####" with LargeBHead8.
-    let (mut pos, large) = match bytes[7] {
-        b'-' if bytes[8] == b'v' => (12, false),
-        b'1' if bytes.len() >= 17 && &bytes[7..13] == b"17-01v" => (17, true),
+    let (mut pos, large) = match file[7] {
+        b'-' if file[8] == b'v' => (12, false),
+        b'1' if &file[7..13] == b"17-01v" => (17, true),
         _ => return Err("unsupported .blend header (needs 64-bit little endian)".into()),
     };
     let mut blocks = Vec::new();
+    let head = if large { 32 } else { 24 };
     loop {
-        let head = if large { 32 } else { 24 };
-        if pos + head > bytes.len() {
-            return Err("truncated .blend file".into());
-        }
-        let code: [u8; 4] = bytes[pos..pos + 4].try_into().unwrap();
-        let (sdna, old, len, nr) = if large {
+        let h = bytes.get(pos..pos + head).ok_or("truncated .blend file")?;
+        let code = h[..4].try_into().map_err(|_| "missing block code")?;
+        let old = read_u64(&h, 8).unwrap();
+        let (sdna, len, nr) = if large {
             (
-                read_u32(bytes, pos + 4).unwrap() as usize,
-                read_u64(bytes, pos + 8).unwrap(),
-                read_u64(bytes, pos + 16).unwrap() as usize,
-                read_u64(bytes, pos + 24).unwrap() as usize,
+                read_u32(&h, 4).unwrap() as usize,
+                read_u64(&h, 16).unwrap() as usize,
+                read_u64(&h, 24).unwrap() as usize,
             )
         } else {
             (
-                read_u32(bytes, pos + 16).unwrap() as usize,
-                read_u64(bytes, pos + 8).unwrap(),
-                read_u32(bytes, pos + 4).unwrap() as usize,
-                read_u32(bytes, pos + 20).unwrap() as usize,
+                read_u32(&h, 16).unwrap() as usize,
+                read_u32(&h, 4).unwrap() as usize,
+                read_u32(&h, 20).unwrap() as usize,
             )
         };
         pos += head;
@@ -516,7 +517,7 @@ impl Canon<'_> {
             idp.group_first,
             idp.next,
         );
-        let data = self.blocks[bi].data;
+        let data = &self.blocks[bi].data;
         let Some(raw) = data.get(k * size..(k + 1) * size) else {
             return 0;
         };
@@ -539,7 +540,7 @@ impl Canon<'_> {
                     break;
                 }
                 children.push(self.idprop(gi, cbi, 0, record, seen, depth + 1));
-                child = read_u64(self.blocks[cbi].data, next_off).unwrap_or(0);
+                child = read_u64(&self.blocks[cbi].data, next_off).unwrap_or(0);
             }
             children.sort_unstable();
             children.iter().for_each(|c| h.write_u64(*c));
@@ -562,7 +563,7 @@ impl Canon<'_> {
                     h.write_u64(p);
                 }
             } else {
-                h.write(vb.data);
+                h.write(&vb.data);
             }
         }
         // UI data (descriptions, soft limits, defaults) never reaches a render.
@@ -573,7 +574,7 @@ impl Canon<'_> {
             let ub = &self.blocks[ubi];
             let pointers = self.layout(ub.sdna).pointers.clone();
             for p in pointers {
-                if let Some(t) = read_u64(ub.data, p).and_then(|v| self.local_block(gi, v)) {
+                if let Some(t) = read_u64(&ub.data, p).and_then(|v| self.local_block(gi, v)) {
                     seen.insert(t);
                 }
             }
@@ -606,7 +607,7 @@ impl Canon<'_> {
             let is_struct = size > 0 && b.data.len() == size * b.nr && st != "raw_data";
             if !is_struct || (pointers.is_empty() && masks.is_empty() && layout.strings.is_empty())
             {
-                h.write(b.data);
+                h.write(&b.data);
                 continue;
             }
             let record = scan && !MEMBERSHIP_STRUCTS.contains(&st);
@@ -686,12 +687,12 @@ struct Parsed<'a> {
     local_by_old: Vec<HashMap<u64, (usize, usize)>>,
 }
 
-fn parse_scene(bytes: &[u8]) -> Result<Parsed<'_>, String> {
+fn parse_scene<'a>(bytes: &'a ExactSave<'_>) -> Result<Parsed<'a>, String> {
     let blocks = parse_blocks(bytes)?;
     let dna = blocks
         .iter()
         .find(|b| &b.code == b"DNA1")
-        .and_then(|b| Sdna::parse(b.data))
+        .and_then(|b| Sdna::parse(&b.data))
         .ok_or("the .blend has no readable SDNA")?;
     let (name_off, name_len) = dna.member("ID", &["name"]).ok_or("SDNA lacks ID.name")?;
     let (flag_off, _) = dna.member("ID", &["flag"]).ok_or("SDNA lacks ID.flag")?;
@@ -709,7 +710,7 @@ fn parse_scene(bytes: &[u8]) -> Result<Parsed<'_>, String> {
                     name.get(1).copied().unwrap_or(b.code[1]),
                 ],
                 name: String::from_utf8_lossy(name).into_owned(),
-                embedded: read_u16(b.data, flag_off).unwrap_or(0) & ID_FLAG_EMBEDDED_DATA != 0,
+                embedded: read_u16(&b.data, flag_off).unwrap_or(0) & ID_FLAG_EMBEDDED_DATA != 0,
                 library: None,
                 blocks: i..i + 1,
             });
@@ -738,7 +739,7 @@ fn parse_scene(bytes: &[u8]) -> Result<Parsed<'_>, String> {
         local_by_old.push(local);
     }
     for gi in 0..groups.len() {
-        groups[gi].library = read_u64(blocks[groups[gi].blocks.start].data, lib_off)
+        groups[gi].library = read_u64(&blocks[groups[gi].blocks.start].data, lib_off)
             .filter(|p| *p != 0)
             .and_then(|p| id_by_old.get(&p).copied());
     }
@@ -758,6 +759,24 @@ fn is_ui(g: &Group) -> bool {
 
 /// Digest a saved .blend (see the module docs). `cameras` are the shot camera object names.
 pub fn digest_blend(bytes: &[u8], cameras: &[String]) -> Result<SceneDigest, String> {
+    digest_scene(bytes, cameras, false)
+}
+
+/// Unlike shot tiles, a general derivative has no separate frame/camera key.
+pub(crate) fn producer_digest(bytes: &[u8]) -> Result<u64, String> {
+    let scene = digest_scene(bytes, &[], true)?;
+    match scene.uncacheable {
+        Some(why) => Err(format!("Cannot cache a derivative: {why}")),
+        None => Ok(scene.global),
+    }
+}
+
+fn digest_scene(
+    bytes: &[u8],
+    cameras: &[String],
+    include_scene_routing: bool,
+) -> Result<SceneDigest, String> {
+    let bytes = ExactSave::from(bytes);
     let Parsed {
         blocks,
         dna,
@@ -765,7 +784,7 @@ pub fn digest_blend(bytes: &[u8], cameras: &[String]) -> Result<SceneDigest, Str
         owner,
         id_by_old,
         local_by_old,
-    } = parse_scene(bytes)?;
+    } = parse_scene(&bytes)?;
 
     let mut uncacheable = None;
     let node_idname = dna.member("bNode", &["idname"]);
@@ -813,8 +832,12 @@ pub fn digest_blend(bytes: &[u8], cameras: &[String]) -> Result<SceneDigest, Str
         layouts: HashMap::new(),
         idp: IdpLayout::new(&dna),
         referrers: vec![BTreeSet::new(); groups.len()],
-        scene_zero,
-        include_scene_routing: false,
+        scene_zero: if include_scene_routing {
+            Vec::new()
+        } else {
+            scene_zero
+        },
+        include_scene_routing,
     };
     let mut group_hash = vec![0u64; groups.len()];
     for (gi, g) in groups.iter().enumerate() {
@@ -835,7 +858,7 @@ pub fn digest_blend(bytes: &[u8], cameras: &[String]) -> Result<SceneDigest, Str
             continue;
         };
         for k in 0..b.nr {
-            if let Some(&target) = read_u64(b.data, k * size + off).and_then(|p| id_by_old.get(&p))
+            if let Some(&target) = read_u64(&b.data, k * size + off).and_then(|p| id_by_old.get(&p))
                 && owner[bi] != usize::MAX
             {
                 containers.entry(target).or_default().insert(owner[bi]);
@@ -1041,6 +1064,50 @@ fn id_category(code: &str) -> &'static str {
 /// modifier, mesh, material or scene setting is visible here. UI datablocks (window manager,
 /// screens, workspaces) are still left out: they never reach a render.
 pub fn digest_blend_ids(bytes: &[u8]) -> Result<BTreeMap<(String, String), u64>, String> {
+    let save = ExactSave::from(bytes);
+    Ok(id_digests(&parse_scene(&save)?, &[]))
+}
+
+/// Reuse an unchanged ID only if all its blocks and the interpretation of their pointers
+/// are identical. A rename, changed library, address reassignment or different SDNA
+/// invalidates the shortcut even for byte-identical payloads.
+pub fn diff_saved_ids(before: &[u8], after: &ExactSave<'_>) -> Result<IdDigestDiff, String> {
+    let source = ExactSave::from(before);
+    let old = parse_scene(&source)?;
+    let new = parse_scene(after)?;
+    let same_ids = old.id_by_old == new.id_by_old
+        && old.groups.len() == new.groups.len()
+        && old
+            .groups
+            .iter()
+            .zip(&new.groups)
+            .all(|(a, b)| a.name == b.name && a.code == b.code && a.library == b.library)
+        && old
+            .blocks
+            .iter()
+            .find(|b| &b.code == b"DNA1")
+            .map(|b| &b.data)
+            == new
+                .blocks
+                .iter()
+                .find(|b| &b.code == b"DNA1")
+                .map(|b| &b.data);
+    let unchanged = if same_ids {
+        old.groups
+            .iter()
+            .zip(&new.groups)
+            .map(|(a, b)| old.blocks[a.blocks.clone()] == new.blocks[b.blocks.clone()])
+            .collect::<Vec<_>>()
+    } else {
+        Vec::new()
+    };
+    Ok(diff_id_digests(
+        &id_digests(&old, &unchanged),
+        &id_digests(&new, &unchanged),
+    ))
+}
+
+fn id_digests(scene: &Parsed<'_>, unchanged: &[bool]) -> BTreeMap<(String, String), u64> {
     let Parsed {
         blocks,
         dna,
@@ -1048,16 +1115,16 @@ pub fn digest_blend_ids(bytes: &[u8]) -> Result<BTreeMap<(String, String), u64>,
         id_by_old,
         local_by_old,
         ..
-    } = parse_scene(bytes)?;
+    } = scene;
     let mut canon = Canon {
-        blocks: &blocks,
-        dna: &dna,
-        groups: &groups,
-        id_by_old: &id_by_old,
-        local_by_old: &local_by_old,
+        blocks,
+        dna,
+        groups,
+        id_by_old,
+        local_by_old,
         layouts: HashMap::new(),
-        idp: IdpLayout::new(&dna),
-        referrers: vec![BTreeSet::new(); groups.len()],
+        idp: IdpLayout::new(dna),
+        referrers: Vec::new(),
         scene_zero: Vec::new(),
         include_scene_routing: true,
     };
@@ -1068,9 +1135,15 @@ pub fn digest_blend_ids(bytes: &[u8]) -> Result<BTreeMap<(String, String), u64>,
         }
         let code = String::from_utf8_lossy(&group.code).into_owned();
         let name = group.name.get(2..).unwrap_or(&group.name).to_owned();
-        out.insert((code, name), canon.hash_group(gi, true));
+        // The same sentinel on both sides preserves last-name-wins even for duplicates.
+        let hash = if unchanged.get(gi) == Some(&true) {
+            0
+        } else {
+            canon.hash_group(gi, false)
+        };
+        out.insert((code, name), hash);
     }
-    Ok(out)
+    out
 }
 
 /// What changed between two [`digest_blend_ids`] maps, as added, removed and changed names

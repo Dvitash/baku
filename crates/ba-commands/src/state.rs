@@ -36,6 +36,9 @@ pub struct SessionState {
     /// This process's ownership of `scratch_dir`; None when the dir could not be made (the commands
     /// that write there report it).
     scratch_owner: Option<OwnedDir>,
+    /// Changes on a scene write or restart. A producer that observed an intervening
+    /// revision may not publish even if the final scene digest matches again.
+    pub(crate) producer_generation: u64,
     pub command_count: u64,
     pub dirty: bool,
     pub shutdown_requested: bool,
@@ -79,6 +82,10 @@ impl SessionState {
             started_at: Instant::now(),
             scratch_dir,
             scratch_owner,
+            producer_generation: std::hash::BuildHasher::hash_one(
+                &std::hash::RandomState::new(),
+                std::time::SystemTime::now(),
+            ),
             command_count: 0,
             inputs: Default::default(),
             mirror: Default::default(),

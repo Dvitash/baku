@@ -329,7 +329,7 @@ pub fn subcommand_help(command: &str, first: Option<&String>) -> Option<&'static
             "Legacy MCP: --session selects the initial session, ba_session_use switches it.\n",
             "The session's daemon starts on first use, with the GPU when the machine has one\n",
             "(BAKU_GPU=1/0 forces it). Keep the outputSchemas for code mode;\n",
-            "--no-output-schema halves tools/list for direct-MCP clients.\n"
+            "--no-output-schema omits result schemas from tools/list.\n"
         ),
         "daemon" => concat!(
             "Usage: ba daemon <start|stop|status|restart|list> [NAME] [--session NAME] [--all]\n\n",
@@ -344,12 +344,13 @@ pub fn subcommand_help(command: &str, first: Option<&String>) -> Option<&'static
         ),
         "script" => concat!(
             "Usage: ba script <FILE | -> [--params OBJ] [--module_paths DIRS] [--root DIR]\n",
-            "                 [--timeout_ms N]\n\n",
+            "                 [--post JSON] [--timeout_ms N]\n\n",
             "Run a JavaScript file (or stdin) with script.run in the session's daemon and\n",
             "print its result; ba describe script.run --full shows the program's globals. FILE's\n",
             "relative imports resolve next to it and errors name it. --module_paths takes a\n",
             "path list separated by the platform's path separator (or a JSON array); relative\n",
-            "paths are made absolute.\n"
+            "paths are made absolute. --post '{\"preview\": {\"path\": \"/tmp/p.png\"}}' renders one\n",
+            "preview after a successful program.\n"
         ),
         "guide" => {
             "Usage: ba guide\n\nPrint the guide: what to use when, the workflow, errors, jobs and sessions.\n"

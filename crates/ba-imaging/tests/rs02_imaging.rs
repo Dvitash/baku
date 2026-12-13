@@ -529,6 +529,7 @@ fn contact_sheet_custom_labels_strip_and_title_header() {
     let header = title_strip_height(Some("Lens sweep"), scale);
     assert_eq!(header, 66);
     assert_eq!((info.width, info.height), (966, header + 546));
+    assert_eq!(info.bytes, std::fs::metadata(&out).unwrap().len());
 
     let sheet = image::open(&out).expect("open").to_rgb8();
     let label = [255u8, 237, 140];

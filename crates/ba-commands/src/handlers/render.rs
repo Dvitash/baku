@@ -1262,23 +1262,43 @@ impl RgbaImage {
         })
     }
 
-    /// PNG bytes with `channels` of the pixels.
-    fn png(&self, channels: ba_imaging::PngChannels) -> Result<Vec<u8>, CommandError> {
-        ba_imaging::encode_png_rgba8(self.width, self.height, &self.data, channels).map_err(|e| {
-            CommandError::new(
-                ErrorCode::InternalError,
-                format!("Could not encode PNG: {e}"),
-            )
-        })
+    /// Only a model-sized PNG can double as the preview. Keep those bytes; stream a
+    /// larger frame directly to the file and size the preview from the render result.
+    fn write_png(
+        &self,
+        path: &Path,
+        channels: ba_imaging::PngChannels,
+    ) -> Result<(u64, Option<Vec<u8>>), CommandError> {
+        if self.width.max(self.height) <= ba_imaging::MODEL_IMAGE_MAX_EDGE {
+            let png = ba_imaging::encode_png_rgba8(self.width, self.height, &self.data, channels)
+                .map_err(|e| {
+                CommandError::new(
+                    ErrorCode::InternalError,
+                    format!("Could not encode PNG: {e}"),
+                )
+            })?;
+            write_bytes(path, &png)?;
+            return Ok((png.len() as u64, Some(png)));
+        }
+        ensure_parent(path)?;
+        let bytes =
+            ba_imaging::write_png_rgba8(path, self.width, self.height, &self.data, channels)
+                .map_err(|e| {
+                    io_err(
+                        format!("Could not write {}: {e}", path.display()),
+                        "Check that the output directory is writable and has free space.",
+                    )
+                })?;
+        Ok((bytes, None))
     }
 
-    /// Luminance statistics, as image_stats_json reads them from the PNG `png(with_alpha)` writes.
-    fn stats_json(&self, with_alpha: bool) -> Result<Value, CommandError> {
+    /// Luminance statistics of the pixels, as the written PNG reads back.
+    fn stats_json(&self, channels: ba_imaging::PngChannels) -> Result<Value, CommandError> {
         let stats = ba_imaging::compute_image_stats_from_pixels(
             self.width,
             self.height,
             &self.data,
-            with_alpha,
+            channels,
         )
         .map_err(|e| {
             CommandError::new(
@@ -2099,20 +2119,20 @@ pub fn handle_frame(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Valu
             simplify,
             &ctx.state.scratch_dir,
         )?;
-        // Rendered: the PNG encode, the statistics and the preview need no GPU.
+        // Rendered: the PNG encode, the statistics and the preview need no GPU. The file is
+        // encoded as it is written, so the encoded frame is never held in memory too.
         super::gpu::release_slot();
-        let png = image.png(channels)?;
-        write_bytes(&out, &png)?;
-        let stats = image_stats_json(&out)?;
-        let transparent =
-            alpha && ba_imaging::is_transparent(image.width, image.height, &image.data);
-        let picture = if ba_imaging::reaches_model_unchanged(
-            "image/png",
-            image.width,
-            image.height,
-            png.len() as u64,
-            transparent,
-        ) {
+        let (bytes, png) = image.write_png(&out, channels)?;
+        // The PNG is lossless. Measure exactly the channels that went into it.
+        let stats = image.stats_json(channels)?;
+        let picture = if let Some(png) = png
+            && ba_imaging::reaches_model_unchanged(
+                "image/png",
+                image.width,
+                image.height,
+                bytes,
+                alpha && ba_imaging::is_transparent(image.width, image.height, &image.data),
+            ) {
             preview_file(ctx, &out, "image/png", (image.width, image.height), &png)?
         } else {
             write_preview(
@@ -2125,7 +2145,7 @@ pub fn handle_frame(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Valu
             image.width as i32,
             image.height as i32,
             res.render_ms,
-            png.len() as u64,
+            bytes,
             stats,
             picture,
             Some(image),
@@ -2166,7 +2186,11 @@ pub fn handle_frame(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Valu
                 preview_of_file(ctx, &out, "image/jpeg", bytes)?,
             ),
             Some(image) => (
-                image.stats_json(alpha)?,
+                image.stats_json(if alpha {
+                    ba_imaging::PngChannels::Rgba
+                } else {
+                    ba_imaging::PngChannels::Rgb
+                })?,
                 write_preview(
                     ctx,
                     &out,
@@ -4346,10 +4370,11 @@ mod tests {
         let dir = temp_dir("png");
         let mut img = RgbaImage::filled(7, 5, [0, 0, 0, 255]);
         img.set_pixel(3, 2, [255, 128, 0, 255]);
-        let png = img.png(ba_imaging::PngChannels::Rgb).unwrap();
-        assert_eq!(&png[..8], &[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]);
         let path = dir.join("test.png");
-        std::fs::write(&path, &png).unwrap();
+        let (bytes, _) = img.write_png(&path, ba_imaging::PngChannels::Rgb).unwrap();
+        let png = std::fs::read(&path).unwrap();
+        assert_eq!(bytes, png.len() as u64);
+        assert_eq!(&png[..8], &[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]);
         let stats = ba_imaging::compute_image_stats(&path).unwrap();
         assert_eq!((stats.width, stats.height), (7, 5));
         assert!(!stats.is_blank);
@@ -4362,9 +4387,8 @@ mod tests {
         let dir = temp_dir("png_rgba");
         let mut img = RgbaImage::filled(3, 2, [10, 20, 30, 128]);
         img.set_pixel(1, 1, [200, 100, 50, 255]);
-        let png = img.png(ba_imaging::PngChannels::Rgba).unwrap();
         let path = dir.join("rgba.png");
-        std::fs::write(&path, &png).unwrap();
+        img.write_png(&path, ba_imaging::PngChannels::Rgba).unwrap();
         let stats = ba_imaging::compute_image_stats(&path).unwrap();
         assert_eq!((stats.width, stats.height), (3, 2));
         let _ = std::fs::remove_dir_all(&dir);

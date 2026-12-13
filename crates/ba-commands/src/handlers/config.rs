@@ -843,6 +843,9 @@ fn handle_set(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Value, Com
             .with_hint("Use AUTO or CPU when this machine has no GPU for that backend, or pass apply_engine: false to store the preference without touching this session.")
         })?;
     }
+    if *ctx.config != next {
+        ctx.state.producer_generation = ctx.state.producer_generation.wrapping_add(1);
+    }
     *ctx.config = next;
     let set: Vec<&str> = updates.keys().map(String::as_str).collect();
     let (persisted, path, bytes, persist_error) = persist_outcome(ctx.config, persist, &set, &[]);

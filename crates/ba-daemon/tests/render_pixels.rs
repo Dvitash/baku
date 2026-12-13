@@ -1002,3 +1002,104 @@ return D.objects.get('Hero').data.loops.length;
         keyed.path.display()
     );
 }
+/// A single staged write has neither a rollback file nor a nested render. The
+/// committed patch must still replace the old pose on the same renderer.
+#[test]
+#[ignore = "needs the GPU"]
+fn staged_position_reaches_the_warm_renderer() {
+    let root = common::root("staged-pose");
+    std::fs::create_dir_all(root.join("home")).unwrap();
+    let manager = manager(&root, &root.join("slots/gpu-slot"));
+    let pids = Arc::new(Mutex::new(Vec::new()));
+    let _guard = Guard {
+        root: root.clone(),
+        manager: manager.clone(),
+        pids: pids.clone(),
+    };
+    let client = manager.ensure_running(SESSION).expect("author");
+    remember(&pids, manager.liveness(SESSION).unwrap().pid().unwrap());
+    call(
+        &client,
+        "session.reset",
+        json!({"width":WIDTH,"height":HEIGHT,"samples":4}),
+    );
+    script(
+        &client,
+        r#"
+        const sc=C.scene;
+        sc.render.engine='BLENDER_EEVEE'; sc.eevee.taa_render_samples=4;
+        sc.render.film_transparent=true; sc.render.dither_intensity=0;
+        bpy.ops.mesh.primitive_cube_add({size:1.5}); C.object.name='P';
+        const cam=D.objects.new('Cam',D.cameras.new('Cam'));
+        sc.collection.objects.link(cam); sc.camera=cam;
+        cam.location.z=10; cam.data.type='ORTHO'; cam.data.ortho_scale=8;
+        return true;
+    "#,
+    );
+    // Even before the first frame, producer identity must come from the GPU
+    // worker. A normal render changes mirror state, not the fingerprint.
+    let producer = || call(&client, "session.info", json!({"producer":true}));
+    let cold = producer();
+    assert!(
+        cold["gpu"]["renderer"].is_string() && cold["gpu"]["version"].is_string(),
+        "{cold}"
+    );
+    assert_eq!(cold["gpu"]["authoring_enabled"], false);
+    common::assert_gpu_free(manager.liveness(SESSION).unwrap().pid().unwrap());
+    let base = render_current(&client, &root.join("base.png"));
+    assert_eq!(cold["producer"], producer()["producer"]);
+    let warm = worker(&client);
+    remember(&pids, warm);
+    let edit = call(
+        &client,
+        "script.run",
+        json!({"code":"D.objects.get('P').location.x = 2;"}),
+    );
+    assert_eq!(edit["changed"]["objects"]["changed_names"], json!(["P"]));
+    let moved = patched_loop("staged", &client, &base, &root);
+    let path = root.join("post.png");
+    // Hold this private session's only admission slot past the script budget.
+    // The editor must see the renderer queue and still start the next post step.
+    let slot = ba_supervisor::gpu_slot::try_acquire(&root.join("slots/gpu-slot"), 1)
+        .unwrap()
+        .expect("private slot");
+    let budget = 2000;
+    let result = std::thread::scope(|threads| {
+        let request = threads.spawn(|| {
+            call(
+                &client,
+                "script.run",
+                json!({
+                    "code":"D.objects.get('P').location.x = -2;",
+                    "timeout_ms":budget,
+                    "post":{"preview":{"path":path},"checkpoint":"approved"}
+                }),
+            )
+        });
+        let queued = common::wait_for(Duration::from_secs(30), || {
+            client.ping().is_ok_and(|info| {
+                info["gpu_queue"]["waited_ms"]
+                    .as_u64()
+                    .is_some_and(|ms| ms > budget)
+            })
+        });
+        drop(slot);
+        let reply = request.join().unwrap();
+        assert!(queued, "renderer didn't report its wait: {reply}");
+        reply
+    });
+    assert_eq!(result["post"]["checkpoint"]["name"], "approved", "{result}");
+    let preview = &result["post"]["preview"];
+    assert!(
+        preview["gpu_wait_ms"].as_f64().unwrap_or_default() > 0.0,
+        "{result}"
+    );
+    assert_eq!(preview["first_render_in_session"], false, "{result}");
+    let post = Shot::read(&path);
+    assert_patched("post", &client, &moved, &post, &root);
+    assert!(
+        result["post"]["preview"]["render_ms"].is_number(),
+        "{result}"
+    );
+    assert_eq!(worker(&client), warm);
+}

@@ -83,6 +83,8 @@ pub fn max_output_bytes(params: &Value) -> u64 {
 /// The most bytes of a run's compact JSON return value its result holds (~8k tokens); a larger
 /// one is written to a file in the session's scratch dir instead.
 pub const MAX_RESULT_BYTES: usize = 32 << 10;
+#[cfg(feature = "script")]
+const MAX_FILES: usize = 20;
 
 /// The JavaScript every run carries, by module id: the builtin modules as compiled and the
 /// program's first line ("<program>").
@@ -110,7 +112,181 @@ pub fn handle_run(_ctx: &mut CommandContext<'_>, _params: &Value) -> Result<Valu
 
 #[cfg(feature = "script")]
 pub fn handle_run(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Value, CommandError> {
-    vm::run(ctx, params)
+    use super::{gpu, jobs};
+    use serde_json::json;
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
+
+    let Some(post) = params.get("post") else {
+        return vm::run(ctx, params);
+    };
+    // Admit every step before the first write. The same admitted request runs on this actor;
+    // a step never queues a second job or interprets another program.
+    let handlers = vm::handlers();
+    let mut steps = Vec::new();
+    for (key, command) in [
+        ("inspect", "scene.inspect"),
+        ("preview", "render.frame"),
+        ("checkpoint", "snapshot.save"),
+    ] {
+        let Some(value) = post.get(key) else {
+            continue;
+        };
+        let args = if key == "checkpoint" {
+            json!({"name": value})
+        } else {
+            value.clone()
+        };
+        if ba_spec::job_options::JOB_OPTION_KEYS
+            .iter()
+            .any(|k| args.get(*k).is_some())
+        {
+            return Err(CommandError::new(
+                ErrorCode::ValidationError,
+                format!("post.{key} runs in this call; drop background and job_name"),
+            ));
+        }
+        let admitted = handlers
+            .admit(command, &args, ctx.registry)
+            .map_err(|mut e| {
+                e.message = format!("post.{key}: {}", e.message);
+                e
+            })?;
+        steps.push((key, admitted));
+    }
+
+    let budget = Duration::from_millis(timeout_ms(params, ctx.config));
+    let start = Instant::now();
+    // vm::run has committed the scene and produced the result (including any spill file).
+    // A failed preview can be retried without repeating the edit.
+    let mut out = vm::run(ctx, params)?;
+    let waited =
+        Duration::from_secs_f64(out["summary"]["gpu_wait_ms"].as_f64().unwrap_or_default() / 1000.);
+    // The executor's RendererWait updates this same thread-local meter during
+    // remote admission. A completed preview may therefore still have time to checkpoint.
+    let meter = Arc::new(gpu::AdmissionWait::default());
+    // Post steps share the program's result budget. Keep a separate spill file so
+    // result_file always contains exactly the return value, even after a post error.
+    let program_bytes = out["result_bytes"]
+        .as_u64()
+        .unwrap_or_else(|| out["result"].to_string().len() as u64);
+    let remaining = (max_result_mb(params) << 20).saturating_sub(program_bytes);
+    let inline = if out.get("result_file").is_some() {
+        MAX_RESULT_BYTES
+    } else {
+        MAX_RESULT_BYTES.saturating_sub(program_bytes as usize)
+    };
+    let mut receipt = json!({});
+    let mut last = "post";
+    for (key, request) in steps {
+        last = key;
+        let step_start = Instant::now();
+        let queued = meter.total();
+        let result = if jobs::is_cancelled() {
+            Err(CommandError::new(
+                ErrorCode::JobCancelled,
+                "Post step cancelled",
+            ))
+        } else if start.elapsed().saturating_sub(waited + meter.total()) >= budget {
+            Err(CommandError::new(
+                ErrorCode::Timeout,
+                "Script budget spent before post step",
+            ))
+        } else {
+            gpu::with_admission_wait(Arc::clone(&meter), || {
+                handlers.run(&request, ctx.engine, ctx.state, ctx.config, ctx.registry)
+            })
+        };
+        match result {
+            Ok(mut value) => {
+                if key == "preview" {
+                    for (list, path) in [
+                        ("previews", &value["preview"]["path"]),
+                        ("files", &value["path"]),
+                    ] {
+                        if path.is_string() {
+                            if out[list].is_null() {
+                                out[list] = json!([]);
+                            }
+                            if let Some(paths) = out[list].as_array_mut()
+                                && (list != "files" || paths.len() < MAX_FILES)
+                                && !paths.contains(path)
+                            {
+                                paths.push(path.clone());
+                            }
+                        }
+                    }
+                }
+                // Keep the facts needed to evaluate this edit. The image and output paths
+                // are already in the run's lists; the backing snapshot path is private.
+                if let Some(fields) = value.as_object_mut() {
+                    match key {
+                        "checkpoint" => {
+                            fields.retain(|k, _| matches!(k.as_str(), "name" | "bytes" | "parent"))
+                        }
+                        "preview" => fields.retain(|k, _| {
+                            matches!(
+                                k.as_str(),
+                                "frame"
+                                    | "camera"
+                                    | "bytes"
+                                    | "stats"
+                                    | "reference"
+                                    | "warnings"
+                                    | "render_ms"
+                                    | "gpu_wait_ms"
+                                    | "first_render_in_session"
+                            )
+                        }),
+                        _ => {}
+                    }
+                }
+                receipt[key] = value;
+                if receipt.to_string().len() as u64 <= remaining {
+                    continue;
+                }
+                if let Some(fields) = receipt.as_object_mut() {
+                    fields.remove(key);
+                }
+                receipt["error"] = json!({"code":ErrorCode::ScriptError,
+                    "message":"Post result exceeds max_result_mb; the edit and completed steps stand.",
+                    "fix_hint":"Request less detail or raise max_result_mb."});
+            }
+            Err(e) => receipt["error"] = json!(e.to_body()),
+        }
+        receipt["error"]["failed"] = json!(key);
+        receipt["error"]["elapsed_ms"] = json!(step_start.elapsed().as_secs_f64() * 1000.);
+        receipt["error"]["gpu_wait_ms"] = json!((meter.total() - queued).as_secs_f64() * 1000.);
+        break;
+    }
+    let bytes = receipt.to_string();
+    if bytes.len() > inline {
+        let path = ctx
+            .state
+            .scratch_dir
+            .join(format!("script-post-{}.json", ctx.state.command_count));
+        // A large error diagnostic is also subject to the cap. Return a bounded
+        // status even when the program alone exhausted the budget.
+        if bytes.len() as u64 > remaining {
+            receipt = json!({"error":{"code":ErrorCode::ScriptError,"failed":last,
+                "message":"Post result exceeds max_result_mb; the edit stands.",
+                "elapsed_ms":start.elapsed().as_secs_f64()*1000., "gpu_wait_ms":meter.total().as_secs_f64()*1000.}});
+        } else if let Err(err) = std::fs::write(&path, &bytes) {
+            receipt = json!({"error":{"code":ErrorCode::InternalError,"failed":last,
+                "message":format!("Cannot write post result: {err}; the edit stands."),
+                "elapsed_ms":start.elapsed().as_secs_f64()*1000., "gpu_wait_ms":meter.total().as_secs_f64()*1000.}});
+        } else {
+            let mut file = json!({"result_file":path,"result_bytes":bytes.len()});
+            if let Some(error) = receipt.get("error") {
+                file["error"] = json!({"failed":error["failed"],"code":error["code"],
+                    "message":"See post.result_file for the full step error.",
+                    "elapsed_ms":error["elapsed_ms"],"gpu_wait_ms":error["gpu_wait_ms"]});
+            }
+            receipt = file;
+        }
+    }
+    out["post"] = receipt;
+    Ok(out)
 }
 
 /// A nested render must use the script’s live handle table.
@@ -707,7 +883,7 @@ function __app() {
 export default Object.freeze({ data: __D, context: __C, ops: __ops, path: __path, get app() { return __app(); } });
 "#;
 
-    /// The builtin module "mathutils": pure-JS Vector, Matrix, Euler, Quaternion and Color.
+    /// The builtin module "mathutils": Vector, Matrix, Euler, Quaternion and Color.
     const MATHUTILS: &str = include_str!("mathutils.js");
 
     /// The builtin module "bpy_extras.object_utils": world_to_camera_view, as Blender's.
@@ -799,6 +975,7 @@ export default Object.freeze({ data: __D, context: __C, ops: __ops, path: __path
     #[derive(Default)]
     struct RunState {
         atomic: bool,
+        location: Option<LocationEdit>,
         prerun: Option<std::path::PathBuf>,
         prerun_filepath: Option<String>,
         prerun_dirty: Option<bool>,
@@ -809,9 +986,10 @@ export default Object.freeze({ data: __D, context: __C, ops: __ops, path: __path
         mirrored: std::collections::BTreeSet<crate::mirror::Id>,
         // The receipt always compares against the original pre-run copy.
         // Nested renders diff consecutive checkpoints, not the whole run.
-        checkpoint: Option<BTreeMap<(String, String), u64>>,
+        checkpoint: Option<Vec<u8>>,
+        checkpoint_diff: Option<crate::blend_digest::IdDigestDiff>,
         since_checkpoint: bool,
-        /// Every datablock's hash before the run's first change (crate::blend_digest).
+        /// A non-atomic run's pre-write hashes; atomic runs compare the rollback file directly.
         before_ids: Option<BTreeMap<(String, String), u64>>,
         /// The pre-run datablock hashes could not be read: the run must say "not verified".
         ids_unverified: bool,
@@ -830,6 +1008,30 @@ export default Object.freeze({ data: __D, context: __C, ops: __ops, path: __path
         /// first write to it: process state the pre-run file does not hold, which a rollback
         /// writes back.
         app_before: Vec<(String, String)>,
+    }
+
+    /// A one-entry journal. The only writes it plans are local, unanimated object locations,
+    /// using the binding's float32 conversion. A return or throw needs no scene copy. Any
+    /// operation except reading those same coordinates first takes the ordinary exact copy
+    /// and applies the write. The handle cannot cross a command, evaluation or file change.
+    struct LocationEdit {
+        handle: f64,
+        prop: u32,
+        index: i32,
+        xyz: [f64; 3],
+        changed_name: Option<String>,
+    }
+
+    impl LocationEdit {
+        fn apply(&self) -> Result<(), CommandError> {
+            let value = if self.index < 0 {
+                rna::Value::array_of(&self.xyz)
+            } else {
+                rna::Value::number(rna::NUMBER, self.xyz[self.index as usize])
+            };
+            rna::set(self.handle, self.prop, self.index, &value)
+                .map_err(crate::handlers::scene::shim_err)
+        }
     }
 
     thread_local! {
@@ -888,8 +1090,8 @@ export default Object.freeze({ data: __D, context: __C, ops: __ops, path: __path
         Some(f(ctx, &mut active.run))
     }
 
-    /// Before the run's first change to the scene: every datablock's hash (for what the run
-    /// changed) and, when atomic, a saved copy that a failure rolls back to.
+    /// Capture the preimage before the first published write. An atomic run uses this
+    /// same exact file for rollback and for the change report.
     fn save_prerun(ctx: &mut CommandContext<'_>, run: &mut RunState) -> Result<(), CommandError> {
         run.touched = true;
         run.since_checkpoint = true;
@@ -901,17 +1103,12 @@ export default Object.freeze({ data: __D, context: __C, ops: __ops, path: __path
             run.prerun_filepath = Some(ctx.engine.file_path());
             run.prerun_dirty = Some(ctx.state.dirty);
         }
-        // Every datablock's hash before the first change: the run must not claim "unchanged"
-        // about a light, camera, modifier, mesh, timeline marker or scene setting. The pre-run
-        // copy is hashed where its file is, mapped (no copy); without one, from an exact save
-        // kept in memory at the same place.
-        if run.before_ids.is_none() && !run.ids_unverified {
-            run.before_ids = match &run.prerun {
-                Some(path) => MappedFile::open(path).and_then(|file| digest_ids(file.bytes())),
-                None => save_scene(ctx, "script-digest-before.blend")
-                    .ok()
-                    .and_then(|bytes| digest_ids(&bytes)),
-            };
+        // An atomic run already has an exact preimage. Only compare it if the edit
+        // commits; a rollback needs neither hash. A non-atomic run has no such copy.
+        if !run.atomic && run.before_ids.is_none() && !run.ids_unverified {
+            run.before_ids = save_scene(ctx, "script-digest-before.blend")
+                .ok()
+                .and_then(|bytes| digest_ids(&bytes));
             run.ids_unverified = run.before_ids.is_none();
         }
         Ok(())
@@ -1019,12 +1216,23 @@ export default Object.freeze({ data: __D, context: __C, ops: __ops, path: __path
             .and_then(|bytes| digest_ids(&bytes))
     }
 
-    /// Before the program changes the scene, the pre-run state is kept.
+    /// Publish the staged setter only after its exact rollback image exists.
+    /// This is independent of whether the next operation can be mirrored.
+    fn materialize(ctx: &mut CommandContext<'_>, run: &mut RunState) -> Result<(), CommandError> {
+        save_prerun(ctx, run)?;
+        if let Some(edit) = run.location.take() {
+            edit.apply()?;
+        }
+        Ok(())
+    }
+
     fn prepare(write: bool) -> Result<(), CommandError> {
         with_run(|ctx, run| {
             if write {
                 ctx.state.mirror.invalidate();
-                save_prerun(ctx, run)?;
+            }
+            if write || run.location.is_some() {
+                materialize(ctx, run)?;
             }
             Ok(())
         })
@@ -1038,22 +1246,39 @@ export default Object.freeze({ data: __D, context: __C, ops: __ops, path: __path
         run: &mut RunState,
         result: Result<Value, CommandError>,
     ) -> Result<Value, CommandError> {
-        let result = result.map(|mut value| {
+        let result = result.and_then(|mut value| {
+            if let Some(edit) = &run.location {
+                #[cfg(debug_assertions)]
+                let before = capture_ids_now(ctx);
+                edit.apply()?;
+                // Detect any new side effect of the RNA update callback in debug builds.
+                #[cfg(debug_assertions)]
+                if let (Some(before), Some(after)) = (before, capture_ids_now(ctx)) {
+                    debug_assert_eq!(
+                        staged_diff(edit),
+                        crate::blend_digest::diff_id_digests(&before, &after)
+                    );
+                }
+            }
             if run.touched {
                 digest_into(ctx, run, &mut value);
             }
-            value
+            Ok(value)
         });
         let result = match result {
             Err(mut error) => {
                 let mut rolled = false;
-                if run.atomic
-                    && let Some(path) = run.prerun.clone()
-                {
-                    rolled = open_scene(ctx, &path).is_ok();
+                if run.atomic && (run.prerun.is_some() || run.location.is_some()) {
+                    // The staged value was never published; there is no file to reopen.
+                    rolled = run
+                        .prerun
+                        .as_ref()
+                        .is_none_or(|path| open_scene(ctx, path).is_ok());
                     let mut lost_pixels = Vec::new();
                     if rolled {
-                        lost_pixels = restore_unsaved_pixels(&run.prerun_pixels);
+                        if run.prerun.is_some() {
+                            lost_pixels = restore_unsaved_pixels(&run.prerun_pixels);
+                        }
                         if let Some(fp) = run.prerun_filepath.take() {
                             // Opening the pre-run copy made Blender report that copy's path: the
                             // file bpy.data.filepath names is the session's own again.
@@ -1162,7 +1387,8 @@ export default Object.freeze({ data: __D, context: __C, ops: __ops, path: __path
         Some((scene, sentence))
     }
 
-    fn handlers() -> &'static HandlerRegistry {
+    /// Every command with a handler: the run's calls and its post steps dispatch through it.
+    pub(super) fn handlers() -> &'static HandlerRegistry {
         static HANDLERS: OnceLock<HandlerRegistry> = OnceLock::new();
         HANDLERS.get_or_init(HandlerRegistry::new)
     }
@@ -1436,7 +1662,12 @@ export default Object.freeze({ data: __D, context: __C, ops: __ops, path: __path
         };
         // Still inside the RNA table: a restore re-checks the program's handles.
         let result = after_run(ctx, &mut run, result);
-        if result.is_err() || !run.saved.is_empty() {
+        // No successful exit may strand an unsealed write on an acknowledged base.
+        if result.is_err()
+            || !run.saved.is_empty()
+            || run.since_checkpoint
+            || !run.mirrored.is_empty()
+        {
             ctx.state.mirror.invalidate();
         }
         if rna::end() {
@@ -1456,9 +1687,9 @@ export default Object.freeze({ data: __D, context: __C, ops: __ops, path: __path
     /// What a run that changed the scene changed (objects and materials: counts, a few names;
     /// other datablocks under `datablocks`) and the scene's problems after it, most severe
     /// first, each with its fix when one is known (the facts scene.validate reports).
-    fn digest_into(ctx: &mut CommandContext<'_>, run: &RunState, value: &mut Value) {
+    fn digest_into(ctx: &mut CommandContext<'_>, run: &mut RunState, value: &mut Value) {
         use crate::handlers::health;
-        digest_changed(ctx, run, value);
+        value["changed"] = describe_changes(ctx, run);
         // What the run's last session.save warned the file loses on reopen, with the scene's
         // own problems.
         let mut issues = run.save_issues.clone();
@@ -1472,63 +1703,102 @@ export default Object.freeze({ data: __D, context: __C, ops: __ops, path: __path
         }
     }
 
-    fn digest_changed(ctx: &mut CommandContext<'_>, run: &RunState, value: &mut Value) {
-        value["changed"] = describe_changes(ctx, run);
+    /// A run has two baselines: the original scene for the user, and the
+    /// last acknowledged render for the worker. Seal each interval once.
+    fn seal(
+        ctx: &mut CommandContext<'_>,
+        run: &mut RunState,
+        diff: Option<&crate::blend_digest::IdDigestDiff>,
+    ) {
+        if let Some(diff) = diff {
+            ctx.state.mirror.commit(ctx.engine, &run.mirrored, diff);
+        } else {
+            ctx.state.mirror.invalidate();
+        }
+        run.mirrored.clear();
+        run.since_checkpoint = false;
     }
 
-    /// Seal just the edits preceding a nested render. Blender's canonical ID
-    /// diff is the same one used by the final receipt. Never let a failed or
-    /// unaccounted write consume the previous generation.
+    fn original_diff(run: &RunState, after: &[u8]) -> Option<crate::blend_digest::IdDigestDiff> {
+        if let Some(path) = &run.prerun {
+            let file = MappedFile::open(path)?;
+            crate::blend_digest::diff_saved_ids(file.bytes(), &after.into()).ok()
+        } else {
+            Some(crate::blend_digest::diff_id_digests(
+                run.before_ids.as_ref()?,
+                &digest_ids(after)?,
+            ))
+        }
+    }
+
+    /// Only nested renders need to retain a previous image. An ordinary
+    /// atomic edit borrows matching ranges from its mapped rollback file.
     fn checkpoint(ctx: &mut CommandContext<'_>, run: &mut RunState) {
         if !run.since_checkpoint {
             return;
         }
-        let after = capture_ids_now(ctx);
-        if let (Some(before), Some(now)) =
-            (run.checkpoint.as_ref().or(run.before_ids.as_ref()), &after)
-        {
-            let diff = crate::blend_digest::diff_id_digests(before, now);
-            ctx.state.mirror.commit(ctx.engine, &run.mirrored, &diff);
-        } else {
-            ctx.state.mirror.invalidate()
-        }
-        run.mirrored.clear();
-        run.since_checkpoint = false;
-        run.checkpoint = after;
+        let next = save_scene(ctx, "script-digest-after.blend").ok();
+        let diff = next.as_deref().and_then(|after| match &run.checkpoint {
+            Some(previous) => crate::blend_digest::diff_saved_ids(previous, &after.into()).ok(),
+            None => original_diff(run, after),
+        });
+        seal(ctx, run, diff.as_ref());
+        // A single render ending the program already computed the full receipt.
+        run.checkpoint_diff = if run.checkpoint.is_none() { diff } else { None };
+        run.checkpoint = next;
     }
 
-    /// What the run changed: every datablock is hashed before the first change and again
-    /// after the program, and the difference is grouped by kind. When the hashes could not be
-    /// read on a run that changed the scene, the result says "touched, not verified".
-    fn describe_changes(ctx: &mut CommandContext<'_>, run: &RunState) -> Value {
+    fn staged_diff(edit: &LocationEdit) -> crate::blend_digest::IdDigestDiff {
+        let mut diff = crate::blend_digest::IdDigestDiff::default();
+        if let Some(name) = &edit.changed_name {
+            diff.categories
+                .entry("objects")
+                .or_default()
+                .changed
+                .push(name.clone());
+        }
+        diff
+    }
+
+    fn describe_changes(ctx: &mut CommandContext<'_>, run: &mut RunState) -> Value {
         let mut changed = json!({});
-        let final_ids = if run.since_checkpoint && run.before_ids.is_some() {
-            capture_ids_now(ctx)
+        let diff = if !run.since_checkpoint {
+            run.checkpoint_diff
+                .take()
+                .or_else(|| original_diff(run, run.checkpoint.as_deref()?))
+        } else if let Some(previous) = run.checkpoint.take() {
+            let after = save_scene(ctx, "script-digest-after.blend").ok();
+            let last = after
+                .as_deref()
+                .and_then(|now| crate::blend_digest::diff_saved_ids(&previous, &now.into()).ok());
+            seal(ctx, run, last.as_ref());
+            after.as_deref().and_then(|now| original_diff(run, now))
         } else {
-            None
+            let diff = if let Some(edit) = &run.location {
+                Some(staged_diff(edit))
+            } else if let Some(path) = &run.prerun {
+                MappedFile::open(path).and_then(|file| {
+                    let target = ctx.state.scratch_dir.join("script-digest-after.blend");
+                    let after = ctx
+                        .engine
+                        .file_save_exact_against(target, file.bytes())
+                        .ok()?;
+                    crate::blend_digest::diff_saved_ids(file.bytes(), &after).ok()
+                })
+            } else {
+                run.before_ids.as_ref().and_then(|before| {
+                    capture_ids_now(ctx)
+                        .map(|after| crate::blend_digest::diff_id_digests(before, &after))
+                })
+            };
+            seal(ctx, run, diff.as_ref());
+            diff
         };
-        let after_ids = if run.since_checkpoint {
-            final_ids.as_ref()
+        if let Some(diff) = diff {
+            merge_id_diff(&mut changed, &diff, 10);
         } else {
-            run.checkpoint.as_ref()
-        };
-        match (&run.before_ids, after_ids) {
-            (Some(before_ids), Some(after_ids)) => {
-                let diff = crate::blend_digest::diff_id_digests(before_ids, after_ids);
-                if run.since_checkpoint {
-                    if let Some(previous) = &run.checkpoint {
-                        let last = crate::blend_digest::diff_id_digests(previous, after_ids);
-                        ctx.state.mirror.commit(ctx.engine, &run.mirrored, &last);
-                    } else {
-                        ctx.state.mirror.commit(ctx.engine, &run.mirrored, &diff);
-                    }
-                }
-                merge_id_diff(&mut changed, &diff, 10);
-            }
-            _ => {
-                ctx.state.mirror.invalidate();
-                changed["status"] = json!("touched, not verified")
-            }
+            ctx.state.mirror.invalidate();
+            changed["status"] = json!("touched, not verified");
         }
         changed
     }
@@ -1742,7 +2012,7 @@ export default Object.freeze({ data: __D, context: __C, ops: __ops, path: __path
                 && FILES
                     .iter()
                     .any(|ext| path.to_ascii_lowercase().ends_with(ext))
-                && run.files.len() < 20
+                && run.files.len() < MAX_FILES
                 && !run.files.iter().any(|f| f == path)
             {
                 run.files.push(path.to_string());
@@ -2325,10 +2595,8 @@ export default Object.freeze({ data: __D, context: __C, ops: __ops, path: __path
         // Not inside with_session: prepare reaches the run the same way.
         let ready = if run_stopped() {
             Err(cancelled())
-        } else if write {
-            prepare(true)
         } else {
-            Ok(())
+            prepare(write)
         };
         let result = with_session(|ctx, stats| {
             let started = Instant::now();
@@ -3026,24 +3294,69 @@ export default Object.freeze({ data: __D, context: __C, ops: __ops, path: __path
                             if name == "appset" {
                                 with_run(|ctx, _| ctx.state.mirror.invalidate());
                             }
-                            if matches!(name, "set" | "seti" | "call")
-                                || (name == "foreach" && write == Some(true))
+                            // A read of the staged coordinates cannot observe other scene state.
+                            // Copy the array out of the journal before allocating a VM value.
+                            if matches!(name, "get" | "geti")
+                                && let Some(Some(xyz)) = with_run(|_, run| {
+                                    let edit = run.location.as_ref()?;
+                                    (args.get(0).as_f64()? == edit.handle
+                                        && args.get(1).as_f64()? == edit.prop as f64)
+                                        .then_some(edit.xyz)
+                                })
                             {
-                                if let Some(Err(error)) = with_run(save_prerun) {
-                                    return Err(rna_error(cx, &error.message));
+                                if name == "get" {
+                                    return Ok(out_value(cx, &rna::Value::array_of(&xyz)));
                                 }
-                            } else if let Some(write) = write
-                                && let Err(error) = prepare(write)
-                            {
+                                if let Some(index) = args.get(2).as_f64()
+                                    && let Some(x) = xyz.get(index as i32 as usize)
+                                {
+                                    return Ok(Val::num(*x));
+                                }
+                            }
+                            // A previous staged location must be visible before the next
+                            // operation. Calls and bulk writes take the exact preimage now,
+                            // but their own hooks decide whether the mirror can be patched.
+                            // set_value makes the same decision after argument conversion.
+                            let patchable =
+                                name == "call" || (name == "foreach" && write == Some(true));
+                            let unknown_write = write == Some(true)
+                                && !patchable
+                                && !matches!(name, "set" | "seti");
+                            let ready = if patchable {
+                                with_run(materialize).unwrap_or(Ok(()))
+                            } else {
+                                prepare(unknown_write)
+                            };
+                            if let Err(error) = ready {
                                 return Err(rna_error(cx, &error.message));
                             }
                             f(cx, args)
                         })),
                     )
                 })
-                .chain([("windows".into(), HostValue::Bool(cfg!(windows)))])
+                .chain([
+                    ("windows".into(), HostValue::Bool(cfg!(windows))),
+                    (
+                        "Vector".into(),
+                        HostValue::Function(HostFunction::direct(vector).constructible()),
+                    ),
+                ])
                 .collect(),
         )
+    }
+
+    // Psychoscript allows 'new' on classes and constructible host functions, but not
+    // on a JS factory. Forward both call forms directly to the same JS Vector class.
+    // Keep the original values (including typed arrays and live RNA coordinates).
+    fn vector<'a>(cx: &mut HostCtx<'a>, args: Args<'a>) -> Result<Val<'a>, Val<'a>> {
+        let rna = cx.get_global("__rna")?;
+        let make = cx.get(rna, "makeVector")?;
+        if args.len() <= 4 {
+            let values = [args.get(0), args.get(1), args.get(2), args.get(3)];
+            return cx.call(make, Val::undefined(), &values[..args.len()]);
+        }
+        let values: Vec<_> = (0..args.len()).map(|i| args.get(i)).collect();
+        cx.call(make, Val::undefined(), &values)
     }
 
     fn rna_error<'a>(cx: &mut HostCtx<'a>, message: &str) -> Val<'a> {
@@ -3566,15 +3879,45 @@ export default Object.freeze({ data: __D, context: __C, ops: __ops, path: __path
             Ok(_) => return Err(rna_error(cx, "cannot assign undefined to an RNA property")),
             Err(want) => return Err(rna_error(cx, &format!("expected {want}"))),
         };
-        with_run(|ctx, run| {
+        let staged = with_run(|ctx, run| {
+            let plan = if run.atomic && run.prerun.is_none() && run.location.is_none() {
+                rna::plan_location(h, prop, index, &value)
+            } else {
+                None
+            };
+            if plan.is_none() {
+                // Converting the RHS can itself invoke a JS getter and stage a write.
+                materialize(ctx, run)?;
+            }
+            // Both publication paths must capture the worker's old value before
+            // calling the setter, including when the setter is deferred to commit.
             if ctx.state.mirror.active() {
-                if let Some(name) = ctx.state.mirror.track(ctx.engine, h, prop) {
-                    run.mirrored.insert(name);
+                if let Some(id) = ctx.state.mirror.track(ctx.engine, h, prop) {
+                    run.mirrored.insert(id);
                 } else {
                     ctx.state.mirror.invalidate();
                 }
             }
-        });
+            if let Some((xyz, changed_name)) = plan {
+                run.touched = true;
+                run.since_checkpoint = true;
+                run.location = Some(LocationEdit {
+                    handle: h,
+                    prop,
+                    index,
+                    xyz,
+                    changed_name,
+                });
+                Ok(true)
+            } else {
+                Ok(false)
+            }
+        })
+        .unwrap_or(Ok(false))
+        .map_err(|error: CommandError| rna_error(cx, &error.message))?;
+        if staged {
+            return Ok(Val::undefined());
+        }
         shim(cx, rna::set(h, prop, index, &value))?;
         Ok(Val::undefined())
     }
@@ -4100,7 +4443,9 @@ export default Object.freeze({ data: __D, context: __C, ops: __ops, path: __path
                     ),
                     _ => (ErrorCode::ScriptError, None),
                 };
-                let hint = hint.or_else(|| name_hint(&message));
+                let hint = hint
+                    .or_else(|| name_hint(&message))
+                    .or_else(|| repair_hint(raw_err));
                 let site = error_site(&message, diagnostic.location, shape);
                 let hint = match (&diagnostic.kind, hint) {
                     (_, Some(hint)) => Some(hint),
@@ -4299,6 +4644,50 @@ export default Object.freeze({ data: __D, context: __C, ops: __ops, path: __path
             }
             other => CommandError::new(ErrorCode::InternalError, format!("script.run: {other}")),
         }
+    }
+    /// Match the VM or binding diagnostic, not a word somewhere in the user's script.
+    fn repair_hint(first: &str) -> Option<String> {
+        if let Some(property) = first
+            .strip_prefix("Object.")
+            .and_then(|s| s.strip_suffix(": expected a sequence of 3 numbers"))
+        {
+            return match property {
+                "scale" => Some(
+                    "Use three components, e.g. ob.scale = [s, s, s] for uniform scale.".into(),
+                ),
+                "location" => {
+                    Some("Set ob.location = [x, y, z] or one component: ob.location.x = x.".into())
+                }
+                _ => None,
+            };
+        }
+        let hint = match first {
+            "enum \"EEVEE\" not found in 'engine'" => {
+                "Use C.scene.render.engine = 'BLENDER_EEVEE' (or 'CYCLES' on CPU)."
+            }
+            msg if msg.starts_with("TypeError: ")
+                && msg.ends_with(".toArray is not a function.") =>
+            {
+                "Use Array.from(D.objects) for a collection, or [v.x, v.y, v.z] for a 3D vector."
+            }
+            msg if msg.starts_with("TypeError: Cannot read properties of null") => {
+                "Check the reference before use. A collection lookup returns null on a miss; scene.inspect lists object names."
+            }
+            msg if msg.contains("collections are changed through their functions") => {
+                "Use the collection method, e.g. C.scene.collection.objects.link(ob) after D.objects.new(name, data)."
+            }
+            msg if msg.starts_with("StructRNA of type ") && msg.contains("has been removed") => {
+                "Get a fresh handle after removal or a file change, e.g. D.objects.get(name)."
+            }
+            msg if msg.starts_with("bpy.ops.") && msg.contains(": Unknown operator argument '") => {
+                let (op, _) = msg.strip_prefix("bpy.ops.")?.split_once(':')?;
+                return Some(format!(
+                    "Check this operator's parameters: await ba.schema.describe({{id:'{op}', kind:'operator'}})."
+                ));
+            }
+            _ => return None,
+        };
+        Some(hint.into())
     }
     /// For "ba.x.y is not a function": the closest ba command name.
     fn name_hint(message: &str) -> Option<String> {

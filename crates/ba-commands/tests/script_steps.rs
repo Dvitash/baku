@@ -3,8 +3,8 @@
 #![cfg(feature = "script")]
 
 use ba_commands::{HandlerRegistry, SessionState};
-use ba_protocol::{BaConfig, CommandError};
-use ba_spec::SpecRegistry;
+use ba_protocol::{BaConfig, CommandError, ErrorCode};
+use ba_spec::{SpecRegistry, validate_params};
 use blender_sys::{BlenderEngine, shared_engine};
 use serde_json::{Value, json};
 
@@ -43,6 +43,15 @@ impl<'a> Session<'a> {
     fn ok(&mut self, cmd: &str, params: Value) -> Value {
         self.call(cmd, params.clone())
             .unwrap_or_else(|e| panic!("{cmd} {params} failed: {e:?}"))
+    }
+
+    /// How many objects the scene holds.
+    fn objects(&mut self) -> u64 {
+        let out = self.ok(
+            "script.run",
+            json!({"code": "return C.scene.objects.length;"}),
+        );
+        out["result"].as_u64().unwrap()
     }
 
     fn names(&mut self) -> Vec<String> {
@@ -415,5 +424,215 @@ fn rollback_and_restore_keep_bpy_data_filepath() {
             "snapshot.restore set session.info filepath with no file open"
         );
         let _ = std::fs::remove_dir_all(&dir);
+    });
+}
+
+// --------------------------------------------------------------- post steps
+
+/// One call: the read-back, the checkpoint, and the receipt. The program's result and summary
+/// are its own (the steps are not in summary), and the checkpoint is exact and restorable.
+#[test]
+fn post_runs_after_the_program_and_returns_each_result() {
+    shared_engine(|eng| {
+        let mut s = Session::new(eng);
+        let out = s.ok(
+            "script.run",
+            json!({
+                "code": "C.scene.collection.objects.link(D.objects.new('Kept', null));\nreturn 7;",
+                "post": {"inspect": {"limit": 5}, "checkpoint": "post-checkpoint"}
+            }),
+        );
+        assert_eq!(out["result"], json!(7), "{out}");
+        assert_eq!(
+            out["post"]["inspect"]["objects"][0]["name"], "Kept",
+            "{out}"
+        );
+        assert_eq!(
+            out["post"]["checkpoint"]["name"], "post-checkpoint",
+            "{out}"
+        );
+        assert!(out["post"].get("error").is_none(), "{out}");
+        assert_eq!(out["summary"]["calls"], json!(0), "{out}");
+        let schema = &s.specs.get("script.run").expect("spec").result_schema;
+        assert!(validate_params(&out, schema).is_empty(), "{out}");
+        s.ok(
+            "script.run",
+            json!({"code": "C.scene.collection.objects.link(D.objects.new('Later', null));"}),
+        );
+        s.ok("snapshot.restore", json!({"name": "post-checkpoint"}));
+        assert_eq!(s.names(), vec!["Kept".to_string()], "an exact checkpoint");
+    });
+}
+
+/// A program that throws runs no step: no snapshot, and the scene rolled back.
+#[test]
+fn a_failed_program_runs_no_post_step() {
+    shared_engine(|eng| {
+        let mut s = Session::new(eng);
+        let code = "C.scene.collection.objects.link(D.objects.new('Half', null));\nthrow new Error('late');";
+        let call = json!({"code": code, "post": {"checkpoint": "after-failure"}});
+        let err = s.call("script.run", call).unwrap_err();
+        let details = err.details.as_ref().expect("details");
+        assert_eq!(details["rolled_back"], json!(true), "{err:?}");
+        assert_eq!(s.ok("session.info", json!({}))["snapshots_count"], json!(0));
+        assert_eq!(s.objects(), 0, "the link was rolled back");
+    });
+}
+
+/// A result over 32 KiB is spilled to a file: when that write fails the run fails, and a failed
+/// run runs no step (the spill happens after the program and before the steps).
+#[test]
+fn a_result_spill_that_fails_runs_no_post_step() {
+    shared_engine(|eng| {
+        let mut s = Session::new(eng);
+        let blocked = s
+            .state
+            .scratch_dir
+            .join(format!("script-result-{}.json", s.state.command_count));
+        std::fs::create_dir_all(&blocked).unwrap();
+        let code = "const a = []; for (let i = 0; i < 9000; i++) a.push(i); return a;";
+        let call = json!({"code": code, "post": {"checkpoint": "spilled"}});
+        let err = s.call("script.run", call).unwrap_err();
+        std::fs::remove_dir_all(&blocked).unwrap();
+        assert!(
+            err.message.contains("Could not write the result"),
+            "{err:?}"
+        );
+        assert_eq!(s.ok("session.info", json!({}))["snapshots_count"], json!(0));
+    });
+}
+
+/// A failing step stops the rest and is reported in post.error; the program's change stays and
+/// nothing is rolled back. Here the preview fails: no camera, so EEVEE refuses it before any
+/// checkpoint would run.
+#[test]
+fn a_failed_post_step_stops_the_rest_and_keeps_the_program() {
+    shared_engine(|eng| {
+        let mut s = Session::new(eng);
+        let out = s.ok(
+            "script.run",
+            json!({
+                "code": "C.scene.collection.objects.link(D.objects.new('Kept', null));\nreturn 'done';",
+                "post": {"preview": {"camera":"Missing"}, "checkpoint": "never"}
+            }),
+        );
+        assert_eq!(out["result"], json!("done"), "{out}");
+        assert_eq!(out["post"]["error"]["failed"], "preview", "{out}");
+        assert_eq!(
+            out["post"]["error"]["details"]["camera"], "Missing",
+            "{out}"
+        );
+        assert!(out["post"]["error"]["elapsed_ms"].is_number());
+        assert!(out["post"]["error"]["gpu_wait_ms"].is_number());
+        assert!(out["post"].get("preview").is_none(), "{out}");
+        assert!(out["post"].get("checkpoint").is_none(), "{out}");
+        assert_eq!(s.ok("session.info", json!({}))["snapshots_count"], json!(0));
+        assert_eq!(s.objects(), 1, "the program's object stands");
+    });
+}
+
+/// The preview is the run's image: attached once through previews, its file listed in files.
+#[test]
+fn a_post_preview_is_the_runs_image_and_file() {
+    shared_engine(|eng| {
+        let mut s = Session::new(eng);
+        s.cfg.cycles_device = "CPU".into();
+        s.ok("session.reset", json!({"width": 64, "height": 36}));
+        let picture = s.state.scratch_dir.join("post-preview.png");
+        let code = "const sc = C.scene;\nsc.render.engine = 'CYCLES';\nsc.cycles.samples = 1;\n\
+                    bpy.ops.mesh.primitive_cube_add();\n\
+                    const cam = D.objects.new('Cam', D.cameras.new('Cam'));\n\
+                    sc.collection.objects.link(cam);\ncam.location = [4, -4, 3];\n\
+                    cam.rotation_euler = [1.1, 0, 0.785];\nsc.camera = cam;\n\
+                    const sun = D.objects.new('Sun', D.lights.new('Sun', 'SUN'));\n\
+                    sc.collection.objects.link(sun);\nsun.data.energy = 3;\nreturn 1;";
+        let out = s.ok(
+            "script.run",
+            json!({"code": code, "post": {"preview": {"path": picture.clone()}}}),
+        );
+        let preview = &out["post"]["preview"];
+        assert!(preview["bytes"].as_u64().unwrap() > 0, "{out}");
+        assert_eq!(preview["stats"]["is_blank"], json!(false), "{out}");
+        let image = out["previews"][0].as_str().expect("model image");
+        assert_eq!(out["previews"], json!([image]), "{out}");
+        assert_eq!(out["files"], json!([picture]), "{out}");
+        assert!(std::path::Path::new(image).is_file(), "{image}");
+    });
+}
+
+/// A bad step is a parameter error before the program runs: its params through the registry's
+/// own schema, job options refused.
+#[test]
+fn bad_post_steps_change_nothing() {
+    shared_engine(|eng| {
+        let mut s = Session::new(eng);
+        let js = "C.scene.collection.objects.link(D.objects.new('Never', null));";
+        for p in [
+            json!({}),
+            json!({"nope": {}}),
+            json!({"inspect": {"nope": true}}),
+            json!({"preview": {"width": -1}}),
+            json!({"preview": {"background": true}}),
+        ] {
+            let call = json!({"code": js, "post": p.clone()});
+            let err = s.call("script.run", call).unwrap_err();
+            assert_eq!(err.code, ErrorCode::ValidationError, "{p}: {err:?}");
+            assert_eq!(s.objects(), 0, "{p}: the program did not run");
+        }
+    });
+}
+
+#[test]
+fn post_shares_the_result_budget_and_spills_separately() {
+    shared_engine(|eng| {
+        let mut s = Session::new(eng);
+        s.ok("script.run",json!({"code":"for(let i=0;i<600;i++) C.scene.collection.objects.link(D.objects.new('Dense'+i,null));"}));
+        let inspect = json!({"limit":600,"detail":true});
+        let out = s.ok(
+            "script.run",
+            json!({"code":"return 42","post":{"inspect":inspect}}),
+        );
+        assert_eq!(out["result"], 42);
+        let post = &out["post"];
+        let raw = std::fs::read(post["result_file"].as_str().expect("post spill")).unwrap();
+        assert!(raw.len() > 32768);
+        assert_eq!(post["result_bytes"], raw.len());
+        assert_eq!(
+            serde_json::from_slice::<Value>(&raw).unwrap()["inspect"]["objects"]
+                .as_array()
+                .unwrap()
+                .len(),
+            600
+        );
+        let small = s.ok(
+            "script.run",
+            json!({"code":"return 'x'.repeat(40000);","post":{"inspect":{"limit":1}}}),
+        );
+        assert!(small["result_file"].is_string());
+        assert_eq!(
+            small["post"]["inspect"]["objects"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
+        assert!(small["post"].get("result_file").is_none());
+        let over=s.ok("script.run",json!({"code":"D.objects.get('Dense0').location.x=3;return 'x'.repeat(1048500);","max_result_mb":1,"post":{"inspect":inspect,"checkpoint":"skipped"}}));
+        assert_eq!(over["post"]["error"]["failed"], "inspect", "{over}");
+        assert!(
+            over["post"]["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("max_result_mb")
+        );
+        assert!(over["result_file"].is_string());
+        assert_eq!(s.ok("session.info", json!({}))["snapshots_count"], 0);
+        assert_eq!(
+            s.ok(
+                "script.run",
+                json!({"code":"return D.objects.get('Dense0').location.x"})
+            )["result"],
+            3
+        );
     });
 }

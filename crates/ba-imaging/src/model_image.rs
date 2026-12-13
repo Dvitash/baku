@@ -107,13 +107,20 @@ pub fn model_image_rgba8(
     rgba: &[u8],
     alpha: bool,
 ) -> Result<ModelImage, String> {
-    let img = RgbaImage::from_raw(width, height, rgba.to_vec()).ok_or_else(|| {
-        format!(
-            "RGBA buffer has {} bytes for a {width}x{height} image",
-            rgba.len()
-        )
-    })?;
-    let img = capped(img);
+    let src = image::ImageBuffer::<image::Rgba<u8>, _>::from_raw(width, height, rgba).ok_or_else(
+        || {
+            format!(
+                "RGBA buffer has {} bytes for a {width}x{height} image",
+                rgba.len()
+            )
+        },
+    )?;
+    let (w, h) = model_image_size(width, height);
+    let img = if (w, h) == (width, height) {
+        RgbaImage::from_raw(width, height, rgba.to_vec()).expect("validated pixels")
+    } else {
+        image::imageops::resize(&src, w, h, image::imageops::FilterType::Lanczos3)
+    };
     if alpha && is_transparent(img.width(), img.height(), img.as_raw()) {
         return png_fitted(img);
     }

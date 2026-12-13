@@ -161,3 +161,102 @@ fn a_rolled_back_run_restores_the_scene_from_the_copy_kept_in_memory() {
         let _ = std::fs::remove_dir_all(&dir);
     });
 }
+
+/// A staged write can read itself and can fail without ever saving, tagging the graph or
+/// reloading the file. Block the exact copy's path so a fallback in these runs would fail.
+#[test]
+fn a_staged_position_commits_or_disappears_without_reopening_the_scene() {
+    shared_engine(|eng| {
+        let mut s = Session::new(eng, "teartest-staged-location");
+        s.run(
+            r#"
+            C.scene.collection.objects.link(D.objects.new('P', null));
+            const im = D.images.new('Paint', 2, 2); im.pack();
+            im.pixels.foreach_set(new Float32Array(16).fill(0.25));
+        "#,
+        );
+        let probe = "return [D.objects.get('P').location.toArray(), D.images.get('Paint').pixels[0], D.filepath]";
+        let before = s.run(probe)["result"].clone();
+        let blocked = s.state.scratch_dir.join("script-prerun.blend");
+        std::fs::create_dir_all(&blocked).unwrap();
+        let dirty = s.state.dirty;
+        let err = s
+            .call(
+                "script.run",
+                json!({"code": "const p=D.objects.get('P');p.location.x=2;throw Error('undo');"}),
+            )
+            .unwrap_err();
+        assert!(err.message.contains("undo"));
+        assert_eq!(err.details.unwrap()["rolled_back"], true);
+        assert_eq!(s.state.dirty, dirty);
+        assert_eq!(s.state.eval_pending, None);
+        assert_eq!(s.run(probe)["result"], before);
+
+        let target = s.state.scratch_dir.join("oracle.blend");
+        let digest = || {
+            ba_commands::blend_digest::digest_blend_ids(
+                &eng.file_save_exact_bytes(&target).unwrap(),
+            )
+            .unwrap()
+        };
+        let base = digest();
+        let result = s.run("const p=D.objects.get('P'); p.location=[1.25,2,3]; return [p.location.x,p.location.toArray()];");
+        assert_eq!(result["result"], json!([1.25, [1.25, 2, 3]]));
+        let diff = ba_commands::blend_digest::diff_id_digests(&base, &digest());
+        assert_eq!(diff.categories.len(), 1);
+        assert_eq!(diff.category("objects").unwrap().changed, ["P"]);
+        assert_eq!(result["changed"]["objects"]["changed_names"], json!(["P"]));
+        let noop = s.run("D.objects.get('P').location.x=1.25;");
+        assert_eq!(noop["changed"]["objects"]["changed"], 0);
+
+        // The second operation cannot run when the preimage cannot be saved.
+        let mixed = "const p=D.objects.get('P');p.location.z=7; C.scene.frame_current=12; throw Error('after both');";
+        let e = s.call("script.run", json!({"code":mixed})).unwrap_err();
+        assert!(!e.message.contains("after both"));
+        std::fs::remove_dir_all(&blocked).unwrap();
+        let after = s.run(probe)["result"].clone();
+        assert_eq!(after[0], json!([1.25, 2, 3]));
+        assert_eq!(after[1], before[1]);
+        let e = s.call("script.run", json!({"code":mixed})).unwrap_err();
+        assert!(e.message.contains("after both"));
+        assert_eq!(e.details.unwrap()["rolled_back"], true);
+        assert_eq!(s.run(probe)["result"], after);
+        assert_eq!(s.run("return C.scene.frame_current;")["result"], 1);
+    });
+}
+
+/// Compare the sparse writer with a full save and the two complete canonical hash maps.
+/// A renamed referent can change an ID's meaning even if its stored pointer is unchanged.
+#[test]
+fn incremental_diffs_equal_complete_digests_through_pointer_and_layout_changes() {
+    use ba_commands::blend_digest::{diff_id_digests, diff_saved_ids, digest_blend_ids};
+    shared_engine(|eng| {
+        let mut s = Session::new(eng, "teartest-delta-oracle");
+        let dir = temp_dir("delta-oracle");
+        varied_scene(&mut s, &dir);
+        let path = dir.join("oracle.blend");
+        for code in [
+            "C.scene.frame_current=6;",
+            "D.objects.get('Cube').location.x = 4; C.view_layer.update();",
+            "D.materials.get('M').name='NewName';",
+            "D.objects.get('Cube')['weight']=2;",
+            "D.objects.get('Cube').data.materials.clear();",
+            "D.objects.remove(D.objects.get('Cube'));",
+            "D.meshes.new('Loose');",
+            "await ba.session.reset({});",
+        ] {
+            let old = eng.file_save_exact_bytes(&path).unwrap();
+            s.run(code);
+            let after = eng.file_save_exact_against(&path, &old).unwrap();
+            let full = eng.file_save_exact_bytes(&path).unwrap();
+            let a = digest_blend_ids(&old).unwrap();
+            let b = digest_blend_ids(&full).unwrap();
+            assert_eq!(
+                diff_saved_ids(&old, &after).unwrap(),
+                diff_id_digests(&a, &b),
+                "{code}"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    });
+}

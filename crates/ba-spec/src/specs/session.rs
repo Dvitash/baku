@@ -24,12 +24,14 @@ const GPU_INFO: &str = r#"{
 pub fn specs() -> Vec<CommandSpec> {
     let gpu_info: serde_json::Value = serde_json::from_str(GPU_INFO).expect("valid GPU schema");
     let mut details = gpu_info.clone();
+    details["properties"]["version"] =
+        json!({"type":"string","description":"Renderer driver version once initialized."});
     details["properties"]["input_error"] = json!({"type":"string","description":"An unverified input or live simulation prevents isolated rendering."});
     vec![
         CommandSpec {
             name: "session.ping".into(),
             category: "session".into(),
-            summary: "Liveness, Blender version, uptime and GPU state.".into(),
+            summary: "Liveness, Blender version, uptime and GPU state. → session.info: worker and file.".into(),
             description: "Never reads scene data. Plain ping reports compact GPU state; session.info includes mirror, VRAM and release details.\nWith init_gpu=false, answered immediately even while a job runs or others are queued; init_gpu=true runs after the jobs queued before it.\nUse scene.inspect or scene.validate for questions about scene content.".into(),
             side_effects: "init_gpu=true warms a separate GPU renderer.".into(),
             cost_hint: "Cheap; init_gpu pays GPU setup on the first call.".into(),
@@ -74,10 +76,11 @@ pub fn specs() -> Vec<CommandSpec> {
             summary: "Editor pid, uptime, file size/mtime, dirty flag, snapshots, build, GPU worker, commands. → session.ping: liveness.".into(),
             description: "file reports the saved .blend's size and modification time: compare them with an earlier call's to tell whether another session or tool saved over it, without reading the scene.\nCompare two digests to detect whether anything that reaches a render changed.\nThe digest is the contact sheet's tile cache key.\nsnapshots lists the checkpoints in creation order; use scene.inspect for scene contents.".into(),
             side_effects: "".into(),
-            cost_hint: "Cheap; digest=true costs a scene save.".into(),
+            cost_hint: "Cheap by default; digest saves a scene copy, producer also hashes its file dependencies.".into(),
             params_schema: json!({
                 "type": "object",
                 "properties": {
+                    "producer": {"type":"boolean","description":"Fingerprint the live producer and its files. In a GPU session this probes the renderer, starting it if necessary."},
                     "digest": {"type": "boolean", "default": false, "description": "Also return the scene's content digest; saves a copy of the scene to hash it."}
                 },
                 "additionalProperties": false
@@ -91,6 +94,7 @@ pub fn specs() -> Vec<CommandSpec> {
                     "uptime_s": {"type": "number", "description": "Since daemon start."},
                     "idle_seconds": {"type": "number", "minimum": 0, "description": "As session.ping reports it; this call is itself a command, so it reports the gap before it."},
                     "gpu": details,
+                    "producer":{"type":"object","properties":{"content":{"type":"string"},"fence":{"type":"string"}},"required":["content","fence"]},
                     "command_count": {"type": "integer", "description": "Commands successfully executed in this session; session.ping, job.* and config.* are not counted."},
                     "registered_commands": {"type": "integer"},
                     "commands": {"type": "array", "items": {"type": "string"}, "description": "Registered command names."},

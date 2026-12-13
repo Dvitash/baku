@@ -14,10 +14,10 @@ pub fn specs() -> Vec<CommandSpec> {
     vec![CommandSpec {
         name: "script.run".into(),
         category: "script".into(),
-        summary: "Runs a JavaScript program in-process that edits Blender data via bpy (D, C), calls ba commands as awaitable functions and uses files through fs (read, write, list, exists, stat), returning one result.".into(),
-        description: "Globals: ba, bulk, bpy, D, C, globalThis, fs, params and console.\nIn GPU-enabled sessions use await ba.render.frame or ba.render.sequence. Raw render.render and render.opengl are refused (INVALID_STATE). Isolated bakes require internal, non-tiled image textures.\nD and C are bpy.data and bpy.context, with RNA properties, collections, ops and ID properties as in bpy.\nCollection members win over item names: use .get(name) for clashing or computed names. RNA functions take positional args or one trailing {name: value}.\nbulk (also ba.bulk) takes typed arrays without JSON: bulk.mesh_upload, bulk.vertex_groups and bulk.vertex_group_weights, each described by ba describe bulk.<name>.\nfs works under root (read and write) and the module paths (read only), by a relative path or an absolute one inside the base: read and write are UTF-8 text, the others work for any file, a .blend included.\nPython is not available inside a script: the VM has no Python runtime. bpy.ops runs Blender's own operators, those Blender writes in Python included, and refuses any that can run code or Python files, enable add-ons or extensions, change preferences or auto-run, or start programs, as well as Python operators that are not Blender's own.\nThe program comes one way: code with the source, or path with its file, which the daemon reads (path is how MCP or the socket runs a file, and it needs no shell, so a program with quotes or $' stays intact).\nConfined VM (psychoscript) in the daemon; ba calls make no socket round trip. INVALID_STATE on a ba-daemon built with --no-default-features.".into(),
-        side_effects: "Whatever the called commands and direct bpy writes change.".into(),
-        cost_hint: "The called commands' own time plus small per-call VM overhead.".into(),
+        summary: "Run JavaScript with bpy (D, C), await ba commands and access files via fs. Optional post: inspect, preview and checkpoint the edit in one call.".into(),
+        description: "Globals: ba, bulk, bpy, D, C, globalThis, fs, params and console.\nIn GPU-enabled sessions use await ba.render.frame or ba.render.sequence. Raw render.render and render.opengl are refused (INVALID_STATE). Isolated bakes require internal, non-tiled image textures.\nD and C are bpy.data and bpy.context, with RNA properties, collections, ops and ID properties as in bpy.\nCollection members win over item names: use .get(name) for clashing or computed names. RNA functions take positional args or one trailing {name: value}.\nbulk (also ba.bulk) takes typed arrays without JSON: bulk.mesh_upload, bulk.vertex_groups and bulk.vertex_group_weights, each described by ba describe bulk.<name>.\nfs works under root (read and write) and the module paths (read only), by a relative path or an absolute one inside the base: read and write are UTF-8 text, the others work for any file, a .blend included.\nPython is not available inside a script: the VM has no Python runtime. bpy.ops runs Blender's own operators, those Blender writes in Python included, and refuses any that can run code or Python files, enable add-ons or extensions, change preferences or auto-run, or start programs, as well as Python operators that are not Blender's own.\nThe program comes one way: code with the source, or path with its file, which the daemon reads (path is how MCP or the socket runs a file, and it needs no shell, so a program with quotes or $' stays intact).\npost is validated before execution. It runs after a successful commit. The summary describes the program alone.\nConfined VM (psychoscript) in the daemon; ba calls make no socket round trip. INVALID_STATE on a ba-daemon built with --no-default-features.".into(),
+        side_effects: "Whatever the called commands, the post steps and direct bpy writes change.".into(),
+        cost_hint: "The called commands and post steps plus small per-call VM overhead.".into(),
         params_schema: json!({
             "type": "object",
             "properties": {
@@ -37,7 +37,7 @@ pub fn specs() -> Vec<CommandSpec> {
                     "type": "integer",
                     "minimum": 1,
                     "maximum": MAX_TIMEOUT_MS,
-                    "description": "Budget of the run's own work: its wall time, commands included, less what they wait for GPU admission. A run past it stops with TIMEOUT (which splits the elapsed time) and is rolled back. Defaults to config.default_timeout_ms. The only limit on a run's length: the client waits as long as it works. On the CLI it follows the command: ba script --timeout_ms N."
+                    "description": "Budget of the run's own work: its wall time, commands included, less what they wait for GPU admission. A program past it stops with TIMEOUT (which splits the elapsed time) and is rolled back; post steps do not start after that budget, and a running step finishes. Defaults to config.default_timeout_ms. The only limit on a run's length: the client waits as long as it works. On the CLI it follows the command: ba script --timeout_ms N."
                 },
                 "max_heap_mb": {
                     "type": "integer",
@@ -51,7 +51,7 @@ pub fn specs() -> Vec<CommandSpec> {
                     "minimum": 1,
                     "maximum": 65536,
                     "default": 64,
-                    "description": "Cap on the JSON of the program's result in MiB; a result over it fails the run. A result past 32 KiB comes back whole in result_file."
+                    "description": "Shared JSON limit for the return value and post receipt. An oversized return fails the program; a post overflow stops the steps with post.error after commit. Over 32 KiB, read result_file or post.result_file."
                 },
                 "max_objects": {
                     "type": "integer",
@@ -100,6 +100,31 @@ pub fn specs() -> Vec<CommandSpec> {
                     "default": true,
                     "description": "Roll the scene back to before the run when the run fails, bpy.app writes included; false keeps the changes made up to the failure. Files the run saved with session.save keep its state; the error's details.saved lists them; config.set changes stay. When the run opened, reset or restored the file, or started from an empty scene, details.scene is what the session holds after the rollback (filepath, objects, camera) and details.undone the call it undid."
                 },
+                "post": {
+                    "title": "Read-back, preview and checkpoint after the program",
+                    "type": "object",
+                    "minProperties": 1,
+                    "description": "After a successful program, inspect, render and checkpoint in that order. No job options. The first failure stops the remaining steps and returns post.error; the edit stands.",
+                    "properties": {
+                        "inspect": {
+                            "type": "object",
+                            "additionalProperties": true,
+                            "description": "scene.inspect's params, for post.inspect."
+                        },
+                        "preview": {
+                            "type": "object",
+                            "additionalProperties": true,
+                            "description": "render.frame params; MCP attaches its preview."
+                        },
+                        "checkpoint": {
+                            "type": "string",
+                            "minLength": 1,
+                            "maxLength": 128,
+                            "description": "Snapshot name. Each named checkpoint saves a full .blend in scratch and protects the parked session from eviction."
+                        }
+                    },
+                    "additionalProperties": false
+                },
                 "detail": {
                     "type": "boolean",
                     "default": false,
@@ -130,9 +155,35 @@ pub fn specs() -> Vec<CommandSpec> {
                 "warnings": {"type": "array", "items": {"type": "string"}, "description": "Distinct command warnings, prefixed with the command; at most 20."},
                 "files": {"type": "array", "items": {"type": "string"}, "description": "Image, video and .blend paths the commands wrote or returned plus files fs.write wrote; at most 20 from commands."},
                 "previews": {"type": "array", "items": {"type": "string"}, "description": "The preview.path of each image the commands rendered (render.frame, render.contact_sheet), in call order: sized and encoded for a model. MCP attaches each as an image; on the CLI read these to look at the renders."},
+                "post": {
+                    "type": "object",
+                    "description": "With post: each step's result under its key, in the order run (inspect, preview, checkpoint). A failing step stops the rest and adds error {failed: inspect, preview or checkpoint, code, message, fix_hint, details, elapsed_ms, gpu_wait_ms}; the program's result, scene and saved files stand.",
+                    "properties": {
+                        "result_file": {"type":"string","description":"Complete post receipt when it and the inline return exceed 32 KiB. A return in result_file uses no inline space."},
+                        "result_bytes":{"type":"integer"},
+                        "inspect": {"type": "object", "description": "scene.inspect's result."},
+                        "preview": {"type": "object", "description": "Frame, camera, bytes, stats, reference, warnings, render_ms, gpu_wait_ms and first_render_in_session when reported. The image path is in previews; the output path is in files."},
+                        "checkpoint": {"type": "object", "description": "Snapshot name, parent and bytes."},
+                        "error": {
+                            "type": "object",
+                            "properties": {
+                                "details": {},
+                                "elapsed_ms":{"type":"number"},
+                                "gpu_wait_ms":{"type":"number"},
+                                "failed": {"type": "string", "enum": ["inspect", "preview", "checkpoint"]},
+                                "code": {"type": "string"},
+                                "message": {"type": "string"},
+                                "fix_hint": {"type": "string"}
+                            },
+                            "required": ["failed", "code", "message"],
+                            "additionalProperties": false
+                        }
+                    },
+                    "additionalProperties": false
+                },
                 "changed": {
                     "type": "object",
-                    "description": "Present when the run wrote to the scene: an RNA write, or a call whose spec's scene_write says it changes the scene with its parameters (camera.fit only with apply; config.set never), before which the run keeps its pre-run state for rollback. Objects and materials with added/removed/changed counts and up to 10 names; every other datablock kind under datablocks.",
+                    "description": "Present when the run wrote to the scene: an RNA write, or a call whose spec's scene_write says it changes the scene with its parameters (camera.fit only with apply; config.set never), for which the run can discard a staged position or restore its pre-run copy. Objects and materials with added/removed/changed counts and up to 10 names; every other datablock kind under datablocks.",
                     "properties": {"objects": {"type": "object"}, "materials": {"type": "object"}, "datablocks": {"type": "object"}}
                 },
                 "problems": {
@@ -219,6 +270,10 @@ pub fn specs() -> Vec<CommandSpec> {
             CommandExample {
                 params: json!({"code": "await ba.snapshot.save({name: 'before'});\nD.objects['Cube'].location[2] = 1;\nawait ba.session.save({path: '/tmp/out.blend'});\nreturn 'ok';"}),
                 note: "Checkpoint, edit data in place, then save".into(),
+            },
+            CommandExample {
+                params: json!({"code": "D.objects['Cube'].location[2] = 1;\nreturn 'raised';", "post": {"inspect": {"type_filter": ["MESH"], "limit": 20}, "preview": {"path": "/tmp/cube.png"}, "checkpoint": "raised"}}),
+                note: "Edit, then read back, preview and checkpoint in the same call (result.post)".into(),
             },
         ],
         mutating: true,

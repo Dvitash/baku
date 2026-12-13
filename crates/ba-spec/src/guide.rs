@@ -1,12 +1,23 @@
 //! `ba guide`: one page on what to use when. The hand-written page is `guide.md` next to this
 //! file; its CLI section's key-command signatures, command groups, config keys and exit statuses
-//! are filled in from the registry, so they can't drift from the code. MCP sends the page
-//! without its CLI section ([`core`]): there tools/list carries the commands and their params.
+//! are filled in from the registry, so they can't drift from the code. MCP serves sections of
+//! [`core`] on demand through ba_describe.
 
 use crate::registry::SpecRegistry;
 use serde_json::Value;
 
-const CORE: &str = include_str!("guide.md");
+const GUIDE: &str = include_str!("guide.md");
+
+/// The final block is specific to MCP. Never print it on the CLI or list it as a topic.
+fn sections() -> (&'static str, &'static str) {
+    GUIDE
+        .split_once("\nMCP primer\n")
+        .expect("guide.md ends with the MCP primer")
+}
+
+pub fn mcp_primer() -> &'static str {
+    sections().1.trim_end()
+}
 
 /// The commands whose signatures the guide shows: the loop's.
 pub const KEY_COMMANDS: &[&str] = &[
@@ -25,15 +36,20 @@ pub const KEY_COMMANDS: &[&str] = &[
 /// Heading of the guide's last section, the CLI's own.
 const CLI_SECTION: &str = "\nCLI\n";
 
-/// The guide without its CLI section: every route's part, the MCP server's instructions.
+/// The guide without its CLI section: also available through MCP's ba_describe.
 pub fn core() -> &'static str {
-    CORE.split_once(CLI_SECTION).map_or(CORE, |(core, _)| core)
+    let reference = sections().0;
+    reference
+        .split_once(CLI_SECTION)
+        .map_or(reference, |(core, _)| core)
 }
 
 /// The guide with the registry's command groups and config keys filled in.
 pub fn guide() -> String {
     let registry = SpecRegistry::load_all();
-    CORE.replace("{signatures}", &signatures(&registry))
+    sections()
+        .0
+        .replace("{signatures}", &signatures(&registry))
         .replace("{commands}", &commands(&registry))
         .replace("{config_keys}", &config_keys(&registry).join(", "))
         .replace("{exit_codes}", &exit_codes())

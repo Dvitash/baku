@@ -196,7 +196,13 @@ impl HandlerRegistry {
             registry: specs,
             registered_commands: &self.names,
         };
-        match handlers::gpu::run_command(gpu, || handler(&mut ctx, &clean_params)) {
+        let result = handlers::gpu::run_command(gpu, || handler(&mut ctx, &clean_params));
+        if spec.writes_scene(&clean_params)
+            && (!manages_dirty || !result.as_ref().is_ok_and(|v| v.get("changed").is_none()))
+        {
+            ctx.state.producer_generation = ctx.state.producer_generation.wrapping_add(1);
+        }
+        match result {
             Ok(mut val) => {
                 if let Some(guard) = fit_guard
                     && guard != mirror::RenderState::capture(engine)
