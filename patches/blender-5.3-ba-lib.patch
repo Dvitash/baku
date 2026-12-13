@@ -17838,10 +17838,10 @@ index 00000000..41be7f73
 +}
 diff --git a/source/creator/ba_shim_scene.cc b/source/creator/ba_shim_scene.cc
 new file mode 100644
-index 00000000..7b2c7a49
+index 00000000..51af79fd
 --- /dev/null
 +++ b/source/creator/ba_shim_scene.cc
-@@ -0,0 +1,463 @@
+@@ -0,0 +1,730 @@
 +/* SPDX-FileCopyrightText: 2026 Baku contributors
 + * SPDX-License-Identifier: GPL-3.0-or-later
 + *
@@ -18004,51 +18004,172 @@ index 00000000..7b2c7a49
 +  return BA_OK;
 +}
 +
-+/* Resolve the write set against this step's BMesh, not the source mesh or UI selection. */
-+static bool tag_vertex_selection(BMesh *bm, const DictionaryValue *op)
++/* The elements one op's selection names, tagged BM_ELEM_TAG on this step's BMesh: indices are
++ * resolved against the geometry the earlier ops made, not the source mesh or the UI selection.
++ * `takes` holds the kinds the op takes, `own` the kind 'all' and `indices` name. A selection maps
++ * down only, as edit mode flushes a face selection to its edges and vertices and an edge selection
++ * to its vertices (bmesh_marking.cc:645-706); a kind that would have to map up (vertices to the
++ * faces an inset needs: those around them, or only those they enclose?) is refused. Everything is
++ * checked before any tag is set; on false, err says what is wrong and no tag is left.
++ * 'all' or omitted: *r_all, nothing tagged, and the op acts on everything of its kind as it always
++ * did. Otherwise *r_kind is the kind named and *r_count how many were (0: the step does nothing). */
++static bool tag_selection(BMesh *bm,
++                          const DictionaryValue *op,
++                          const std::string &at,
++                          const std::string &op_name,
++                          const char takes,
++                          const char own,
++                          const char *hint,
++                          bool *r_all,
++                          char *r_kind,
++                          size_t *r_count,
++                          std::string &err)
 +{
++  *r_all = false;
++  *r_kind = own;
++  *r_count = 0;
 +  const auto *value = op->lookup("selection");
 +  if (!value || op->lookup_str("selection").value_or("") == "all") {
-+    BM_mesh_elem_hflag_enable_all(bm, BM_VERT, BM_ELEM_TAG, false);
++    *r_all = true;
 +    return true;
 +  }
++  const std::string what = at + " selection";
 +  const auto *selection = (*value)->as_dictionary_value();
-+  if (!selection || selection->elements().size() != 1) {
++  if (!selection) {
++    err = what + " must be 'all' or one of {verts | edges | faces | indices: [int]}";
 +    return false;
 +  }
-+  const auto &entry = selection->elements()[0];
-+  const auto *indices = entry.second->as_array_value();
-+  const auto &key = entry.first;
-+  if (!indices || (key != "verts" && key != "indices" && key != "edges" && key != "faces")) {
++  if (selection->elements().size() != 1) {
++    std::string keys;
++    for (const auto &entry : selection->elements()) {
++      keys += (keys.empty() ? "" : ", ") + entry.first;
++    }
++    err = what + " must name exactly one of verts, edges, faces or indices, not " +
++          (keys.empty() ? std::string("none") : keys);
 +    return false;
 +  }
-+  const char kind = key == "edges" ? BM_EDGE : key == "faces" ? BM_FACE : BM_VERT;
++  const auto &[key, list] = selection->elements()[0];
++  char kind;
++  if (key == "verts") {
++    kind = BM_VERT;
++  }
++  else if (key == "edges") {
++    kind = BM_EDGE;
++  }
++  else if (key == "faces") {
++    kind = BM_FACE;
++  }
++  else if (key == "indices") {
++    kind = own;
++  }
++  else {
++    err = what + " names '" + key + "'; use verts, edges, faces or indices";
++    return false;
++  }
++  auto kind_name = [](const char k) {
++    return k == BM_VERT ? "vertices" : k == BM_EDGE ? "edges" : "faces";
++  };
++  /* The kinds this kind maps down to, itself included. */
++  const char down = kind == BM_FACE ? (BM_VERT | BM_EDGE | BM_FACE) :
++                    kind == BM_EDGE ? (BM_VERT | BM_EDGE) :
++                                      BM_VERT;
++  if (!(takes & down)) {
++    std::string taken;
++    for (const char k : {BM_VERT, BM_EDGE, BM_FACE}) {
++      if (takes & k) {
++        taken += std::string(taken.empty() ? "" : " or ") + kind_name(k);
++      }
++    }
++    err = what + ": " + op_name + " takes " + taken + ", which " + key +
++          " cannot name (faces map to their edges and vertices, edges to their vertices)" +
++          (hint ? hint : "");
++    return false;
++  }
++  const auto *indices = list->as_array_value();
++  if (!indices) {
++    err = what + "." + key + " must be an array of indices";
++    return false;
++  }
 +  const int count = kind == BM_EDGE ? bm->totedge : kind == BM_FACE ? bm->totface : bm->totvert;
-+  BM_mesh_elem_hflag_disable_all(bm, BM_VERT, BM_ELEM_TAG, false);
-+  BM_mesh_elem_table_ensure(bm, kind);
-+  for (const auto &item : indices->elements()) {
-+    const auto *index = item->as_int_value();
-+    if (!index || index->value() < 0 || index->value() >= count) {
++  std::vector<int> picked;
++  picked.reserve(indices->elements().size());
++  for (size_t n = 0; n < indices->elements().size(); n++) {
++    const auto &item = *indices->elements()[n];
++    const std::string where = what + "." + key + "[" + std::to_string(n) + "]";
++    /* An integral number, as the request schema takes one (1.0 is 1). */
++    double index;
++    if (const auto *i = item.as_int_value()) {
++      index = double(i->value());
++    }
++    else if (const auto *f = item.as_double_value();
++             f && std::isfinite(f->value()) && f->value() == std::floor(f->value()))
++    {
++      index = f->value();
++    }
++    else {
++      err = where + " = " + serialize_json_val(item) + " is not an integer index";
 +      return false;
 +    }
-+    const int i = int(index->value());
-+    if (kind == BM_EDGE) {
-+      BMEdge *edge = BM_edge_at_index(bm, i);
-+      BM_elem_flag_enable(edge->v1, BM_ELEM_TAG);
-+      BM_elem_flag_enable(edge->v2, BM_ELEM_TAG);
++    if (index < 0 || index >= count) {
++      err = where + " = " + serialize_json_val(item) + " is out of range: the mesh has " +
++            std::to_string(count) + " " + kind_name(kind) + " at this step";
++      return false;
 +    }
-+    else if (kind == BM_FACE) {
-+      BMIter iter;
-+      BMVert *v;
-+      BM_ITER_ELEM (v, &iter, BM_face_at_index(bm, i), BM_VERTS_OF_FACE) {
-+        BM_elem_flag_enable(v, BM_ELEM_TAG);
++    picked.push_back(int(index));
++  }
++  BM_mesh_elem_hflag_disable_all(bm, BM_VERT | BM_EDGE | BM_FACE, BM_ELEM_TAG, false);
++  BM_mesh_elem_table_ensure(bm, kind);
++  const char tag = takes & down;
++  for (const int i : picked) {
++    BMIter iter;
++    if (kind == BM_FACE) {
++      BMFace *face = BM_face_at_index(bm, i);
++      if (tag & BM_FACE) {
++        BM_elem_flag_enable(face, BM_ELEM_TAG);
++      }
++      if (tag & BM_EDGE) {
++        BMEdge *e;
++        BM_ITER_ELEM (e, &iter, face, BM_EDGES_OF_FACE) {
++          BM_elem_flag_enable(e, BM_ELEM_TAG);
++        }
++      }
++      if (tag & BM_VERT) {
++        BMVert *v;
++        BM_ITER_ELEM (v, &iter, face, BM_VERTS_OF_FACE) {
++          BM_elem_flag_enable(v, BM_ELEM_TAG);
++        }
++      }
++    }
++    else if (kind == BM_EDGE) {
++      BMEdge *edge = BM_edge_at_index(bm, i);
++      if (tag & BM_EDGE) {
++        BM_elem_flag_enable(edge, BM_ELEM_TAG);
++      }
++      if (tag & BM_VERT) {
++        BM_elem_flag_enable(edge->v1, BM_ELEM_TAG);
++        BM_elem_flag_enable(edge->v2, BM_ELEM_TAG);
 +      }
 +    }
 +    else {
 +      BM_elem_flag_enable(BM_vert_at_index(bm, i), BM_ELEM_TAG);
 +    }
 +  }
++  *r_kind = kind;
++  *r_count = picked.size();
 +  return true;
++}
++
++/** Whether the BMesh operator that just ran cancelled or failed; err says so. Warnings pass. */
++static bool bmo_failed(BMesh *bm, const std::string &at, std::string &err)
++{
++  const char *msg = nullptr;
++  const bool failed = BMO_error_get_at_level(bm, BMO_ERROR_FATAL, &msg, nullptr) ||
++                      BMO_error_get_at_level(bm, BMO_ERROR_CANCEL, &msg, nullptr);
++  if (failed) {
++    err = at + " failed: " + (msg ? msg : "BMesh operator error");
++  }
++  BMO_error_clear(bm);
++  return failed;
 +}
 +
 +BA_API int32_t ba_bmesh_ops_json(const char *obj_name, const char *ops_json, char **out_json)
@@ -18076,97 +18197,218 @@ index 00000000..7b2c7a49
 +  BMeshCreateParams create_params{};
 +  create_params.use_toolflags = true;
 +  BMesh *bm = BM_mesh_create(&bm_mesh_allocsize_default, &create_params);
++  /* Without normals: the ops that read them (subdivide, bevel, triangulate, extrude, inset and
++   * the displacements) bring them up to date first, as bpy's BMesh.from_mesh and the editor's
++   * mesh have them. */
 +  BMeshFromMeshParams from_params{};
 +  BM_mesh_bm_from_me(bm, me, &from_params);
 +
 +  int ops_applied = 0;
-+  std::optional<bool> final_smooth;
++  size_t step = 0;
++  std::string err;
++  const char all_kinds = BM_VERT | BM_EDGE | BM_FACE;
++  /* No step leaves a tag of its own behind: 'all' clears the kinds it tagged, as before, and a
++   * selection every kind (it tagged up to three, and the op may have tagged others); a stray tag
++   * an operator leaves never reaches a later op, which tags all of its kinds or clears every kind
++   * first. A failing step also leaves the mesh as it was: the BMesh is freed before writeback. */
++  char tagged = 0;
++  auto clear_tags = [&]() {
++    if (tagged) {
++      BM_mesh_elem_hflag_disable_all(bm, tagged, BM_ELEM_TAG, false);
++      tagged = 0;
++    }
++  };
++  auto fail = [&](const int32_t code) {
++    tagged = all_kinds;
++    clear_tags();
++    BM_mesh_free(bm);
++    set_error(err);
++    return code;
++  };
 +
 +  for (const auto &op_val : ops_arr->elements()) {
 +    const auto *d = op_val->as_dictionary_value();
 +    if (!d) continue;
 +    std::string op_name = std::string(d->lookup_str("op").value_or(d->lookup_str("type").value_or("")));
++    const std::string at = "ops[" + std::to_string(step++) + "] " + op_name;
++    bool all = false;
++    char kind = 0;
++    size_t count = 0;
++    auto select = [&](const char takes, const char own, const char *hint = nullptr) {
++      if (!tag_selection(bm, d, at, op_name, takes, own, hint, &all, &kind, &count, err)) {
++        return false;
++      }
++      tagged = all ? 0 : all_kinds;
++      return true;
++    };
++    /* Whether the step has anything to act on; 'all' tags every element of `kinds`. */
++    auto act = [&](const char kinds) {
++      if (all) {
++        BM_mesh_elem_hflag_enable_all(bm, kinds, BM_ELEM_TAG, false);
++        tagged = kinds;
++      }
++      return all || count > 0;
++    };
 +
 +    if (op_name == "subdivide") {
 +      int cuts = static_cast<int>(d->lookup_int("cuts").value_or(1));
 +      float smoothness = static_cast<float>(d->lookup_double("smoothness").value_or(0.0));
 +      float fractal = static_cast<float>(d->lookup_double("fractal").value_or(0.0));
-+      BMO_op_callf(bm, 0,
-+                   "subdivide_edges edges=%he cuts=%i smooth=%f fractal=%f use_grid_fill=%b",
-+                   BM_ELEM_TAG, cuts, smoothness, fractal, true);
-+      /* Tag all edges first when no selection */
-+      BM_mesh_elem_hflag_enable_all(bm, BM_EDGE, BM_ELEM_TAG, false);
-+      BMO_op_callf(bm, 0,
-+                   "subdivide_edges edges=%he cuts=%i smooth=%f fractal=%f use_grid_fill=%b",
-+                   BM_ELEM_TAG, cuts, smoothness, fractal, true);
-+      BM_mesh_elem_hflag_disable_all(bm, BM_EDGE, BM_ELEM_TAG, false);
++      if (!select(BM_EDGE, BM_EDGE)) {
++        return fail(BA_ERR_INVALID_ARG);
++      }
++      if (act(BM_EDGE)) {
++        BM_mesh_normals_update(bm);
++        BMO_op_callf(bm, 0,
++                     "subdivide_edges edges=%he cuts=%i smooth=%f fractal=%f use_grid_fill=%b",
++                     BM_ELEM_TAG, cuts, smoothness, fractal, true);
++      }
++      clear_tags();
++      if (bmo_failed(bm, at, err)) {
++        return fail(BA_ERR_INVALID_STATE);
++      }
 +      ops_applied++;
 +    }
-+    else if (op_name == "triangulate") {
-+      BM_mesh_elem_hflag_enable_all(bm, BM_FACE, BM_ELEM_TAG, false);
-+      BMO_op_callf(bm, 0, "triangulate faces=%hf", BM_ELEM_TAG);
-+      BM_mesh_elem_hflag_disable_all(bm, BM_FACE, BM_ELEM_TAG, false);
-+      ops_applied++;
-+    }
-+    else if (op_name == "recalc_normals") {
-+      BM_mesh_elem_hflag_enable_all(bm, BM_FACE, BM_ELEM_TAG, false);
-+      BMO_op_callf(bm, 0, "recalc_face_normals faces=%hf", BM_ELEM_TAG);
-+      BM_mesh_elem_hflag_disable_all(bm, BM_FACE, BM_ELEM_TAG, false);
++    else if (op_name == "triangulate" || op_name == "recalc_normals") {
++      if (!select(BM_FACE, BM_FACE)) {
++        return fail(BA_ERR_INVALID_ARG);
++      }
++      if (act(BM_FACE)) {
++        if (op_name == "triangulate") {
++          BM_mesh_normals_update(bm);
++        }
++        BMO_op_callf(bm, 0,
++                     op_name == "triangulate" ? "triangulate faces=%hf" :
++                                                "recalc_face_normals faces=%hf",
++                     BM_ELEM_TAG);
++      }
++      clear_tags();
++      if (bmo_failed(bm, at, err)) {
++        return fail(BA_ERR_INVALID_STATE);
++      }
 +      ops_applied++;
 +    }
 +    else if (op_name == "merge_by_distance") {
 +      float dist = static_cast<float>(d->lookup_double("distance").value_or(0.001));
-+      BM_mesh_elem_hflag_enable_all(bm, BM_VERT, BM_ELEM_TAG, false);
-+      BMO_op_callf(bm, 0, "remove_doubles verts=%hv dist=%f", BM_ELEM_TAG, dist);
-+      BM_mesh_elem_hflag_disable_all(bm, BM_VERT, BM_ELEM_TAG, false);
++      if (!select(BM_VERT, BM_VERT)) {
++        return fail(BA_ERR_INVALID_ARG);
++      }
++      /* Both vertices of a pair must be named: remove_doubles finds pairs among its input. */
++      if (act(BM_VERT)) {
++        BMO_op_callf(bm, 0, "remove_doubles verts=%hv dist=%f", BM_ELEM_TAG, dist);
++      }
++      clear_tags();
++      if (bmo_failed(bm, at, err)) {
++        return fail(BA_ERR_INVALID_STATE);
++      }
 +      ops_applied++;
 +    }
 +    else if (op_name == "smooth") {
 +      float factor = static_cast<float>(d->lookup_double("factor").value_or(0.5));
 +      int iters = static_cast<int>(d->lookup_int("iterations").value_or(1));
-+      if (!tag_vertex_selection(bm, d)) {
-+        BM_mesh_free(bm);
-+        set_error("Invalid smooth selection: expected 'all' or one in-range index list");
-+        return BA_ERR_INVALID_ARG;
++      if (!select(BM_VERT, BM_VERT)) {
++        return fail(BA_ERR_INVALID_ARG);
 +      }
-+      for (int it = 0; it < std::max(1, iters); ++it) {
-+        BMO_op_callf(bm, 0, "smooth_vert verts=%hv factor=%f use_axis_x=%b use_axis_y=%b use_axis_z=%b",
-+                     BM_ELEM_TAG, factor, true, true, true);
++      if (act(BM_VERT)) {
++        for (int it = 0; it < std::max(1, iters); ++it) {
++          BMO_op_callf(bm, 0,
++                       "smooth_vert verts=%hv factor=%f use_axis_x=%b use_axis_y=%b use_axis_z=%b",
++                       BM_ELEM_TAG, factor, true, true, true);
++        }
 +      }
-+      BM_mesh_elem_hflag_disable_all(bm, BM_VERT, BM_ELEM_TAG, false);
++      clear_tags();
++      if (bmo_failed(bm, at, err)) {
++        return fail(BA_ERR_INVALID_STATE);
++      }
 +      ops_applied++;
 +    }
 +    else if (op_name == "bevel") {
 +      float offset = static_cast<float>(d->lookup_double("offset").value_or(0.05));
 +      int segs = static_cast<int>(d->lookup_int("segments").value_or(2));
 +      std::string affect_str = std::string(d->lookup_str("affect").value_or("EDGES"));
-+      int affect = (affect_str == "VERTICES") ? BEVEL_AFFECT_VERTICES : BEVEL_AFFECT_EDGES;
-+      BM_mesh_elem_hflag_enable_all(bm, BM_VERT | BM_EDGE, BM_ELEM_TAG, false);
-+      BMO_op_callf(bm, 0,
-+                   "bevel geom=%hve offset=%f segments=%i affect=%i profile=%f clamp_overlap=%b",
-+                   BM_ELEM_TAG, offset, segs, affect, 0.5f, true);
-+      BM_mesh_elem_hflag_disable_all(bm, BM_VERT | BM_EDGE, BM_ELEM_TAG, false);
++      const bool verts = affect_str == "VERTICES";
++      int affect = verts ? BEVEL_AFFECT_VERTICES : BEVEL_AFFECT_EDGES;
++      /* affect decides what bevel takes: edges, or vertices (bmo_bevel.cc:52-62 marks a given
++       * edge's ends for a vertex bevel too, so edges and faces map down to vertices). */
++      if (!select(verts ? BM_VERT : BM_EDGE,
++                  verts ? BM_VERT : BM_EDGE,
++                  verts ? nullptr : "; affect: 'VERTICES' bevels vertices"))
++      {
++        return fail(BA_ERR_INVALID_ARG);
++      }
++      if (act(BM_VERT | BM_EDGE)) {
++        BM_mesh_normals_update(bm);
++        BMO_op_callf(bm, 0,
++                     "bevel geom=%hve offset=%f segments=%i affect=%i profile=%f clamp_overlap=%b",
++                     BM_ELEM_TAG, offset, segs, affect, 0.5f, true);
++      }
++      clear_tags();
++      if (bmo_failed(bm, at, err)) {
++        return fail(BA_ERR_INVALID_STATE);
++      }
 +      ops_applied++;
 +    }
 +    else if (op_name == "extrude") {
 +      float offset[3] = {0.0f, 0.0f, 1.0f};
 +      vec3_from_json(d, "offset", offset);
-+      BM_mesh_elem_hflag_enable_all(bm, BM_FACE, BM_ELEM_TAG, false);
-+      BMOperator bmop;
-+      BMO_op_initf(bm, &bmop, 0, "extrude_face_region geom=%hf", BM_ELEM_TAG);
-+      BMO_op_exec(bm, &bmop);
-+      BMO_op_callf(bm, 0, "translate vec=%v verts=%S", offset, &bmop, "geom.out");
-+      BMO_op_finish(bm, &bmop);
-+      BM_mesh_elem_hflag_disable_all(bm, BM_FACE, BM_ELEM_TAG, false);
++      /* Faces (and 'all', and indices) extrude as a region with their edges, as the editor's
++       * extrude does (editmesh_extrude.cc:226-235) so that the region's old faces go
++       * (bmo_extrude.cc:342-372); edges extrude into strips, vertices into wires. */
++      if (!select(all_kinds, BM_FACE)) {
++        return fail(BA_ERR_INVALID_ARG);
++      }
++      if (act(BM_EDGE | BM_FACE)) {
++        BM_mesh_normals_update(bm);
++        BMOperator bmop;
++        if (kind == BM_VERT) {
++          BMO_op_initf(bm, &bmop, 0, "extrude_vert_indiv verts=%hv", BM_ELEM_TAG);
++        }
++        else if (kind == BM_EDGE) {
++          BMO_op_initf(bm, &bmop, 0, "extrude_edge_only edges=%he", BM_ELEM_TAG);
++        }
++        else {
++          BMO_op_initf(bm, &bmop, 0, "extrude_face_region geom=%hef", BM_ELEM_TAG);
++        }
++        BMO_op_exec(bm, &bmop);
++        BMO_op_callf(bm, 0, "translate vec=%v verts=%S", offset, &bmop,
++                     kind == BM_VERT ? "verts.out" : "geom.out");
++        BMO_op_finish(bm, &bmop);
++      }
++      clear_tags();
++      if (bmo_failed(bm, at, err)) {
++        return fail(BA_ERR_INVALID_STATE);
++      }
 +      ops_applied++;
 +    }
 +    else if (op_name == "inset") {
-+      float thickness = static_cast<float>(d->lookup_double("thickness").value_or(0.1));
++      float thickness = static_cast<float>(d->lookup_double("thickness").value_or(0.05));
 +      float depth = static_cast<float>(d->lookup_double("depth").value_or(0.0));
-+      BM_mesh_elem_hflag_enable_all(bm, BM_FACE, BM_ELEM_TAG, false);
-+      BMO_op_callf(bm, 0, "inset_individual faces=%hf thickness=%f depth=%f",
-+                   BM_ELEM_TAG, thickness, depth);
-+      BM_mesh_elem_hflag_disable_all(bm, BM_FACE, BM_ELEM_TAG, false);
++      const bool individual = d->lookup_bool("individual").value_or(false);
++      const bool even = d->lookup_bool("use_even_offset").value_or(true);
++      if (!select(BM_FACE, BM_FACE)) {
++        return fail(BA_ERR_INVALID_ARG);
++      }
++      if (act(BM_FACE)) {
++        /* As the editor's inset (editmesh_inset.cc:244-285): one region with a border ring
++         * around it, or each face on its own; attributes interpolated. */
++        BM_mesh_normals_update(bm);
++        if (individual) {
++          BMO_op_callf(bm, 0,
++                       "inset_individual faces=%hf use_even_offset=%b use_interpolate=%b "
++                       "thickness=%f depth=%f",
++                       BM_ELEM_TAG, even, true, thickness, depth);
++        }
++        else {
++          BMO_op_callf(bm, 0,
++                       "inset_region faces=%hf use_boundary=%b use_even_offset=%b "
++                       "use_interpolate=%b thickness=%f depth=%f",
++                       BM_ELEM_TAG, true, even, true, thickness, depth);
++        }
++      }
++      clear_tags();
++      if (bmo_failed(bm, at, err)) {
++        return fail(BA_ERR_INVALID_STATE);
++      }
 +      ops_applied++;
 +    }
 +    else if (op_name == "transform") {
@@ -18180,6 +18422,9 @@ index 00000000..7b2c7a49
 +          sc[0] = sc[1] = sc[2] = static_cast<float>(*s);
 +        }
 +      }
++      if (!select(BM_VERT, BM_VERT)) {
++        return fail(BA_ERR_INVALID_ARG);
++      }
 +      float rot_rad[3] = {
 +          rot_deg[0] * static_cast<float>(M_PI / 180.0),
 +          rot_deg[1] * static_cast<float>(M_PI / 180.0),
@@ -18190,8 +18435,11 @@ index 00000000..7b2c7a49
 +      BMIter iter;
 +      BMVert *v;
 +      BM_ITER_MESH (v, &iter, bm, BM_VERTS_OF_MESH) {
-+        mul_m4_v3(mat, v->co);
++        if (all || BM_elem_flag_test(v, BM_ELEM_TAG)) {
++          mul_m4_v3(mat, v->co);
++        }
 +      }
++      clear_tags();
 +      ops_applied++;
 +    }
 +    else if (op_name == "scale_verts") {
@@ -18201,13 +18449,19 @@ index 00000000..7b2c7a49
 +        if (auto s = d->lookup_double("scale")) sc[0] = sc[1] = sc[2] = static_cast<float>(*s);
 +      }
 +      vec3_from_json(d, "center", center);
++      if (!select(BM_VERT, BM_VERT)) {
++        return fail(BA_ERR_INVALID_ARG);
++      }
 +      BMIter iter;
 +      BMVert *v;
 +      BM_ITER_MESH (v, &iter, bm, BM_VERTS_OF_MESH) {
-+        for (int i = 0; i < 3; ++i) {
-+          v->co[i] = center[i] + (v->co[i] - center[i]) * sc[i];
++        if (all || BM_elem_flag_test(v, BM_ELEM_TAG)) {
++          for (int i = 0; i < 3; ++i) {
++            v->co[i] = center[i] + (v->co[i] - center[i]) * sc[i];
++          }
 +        }
 +      }
++      clear_tags();
 +      ops_applied++;
 +    }
 +    else if (op_name == "noise_displace") {
@@ -18215,11 +18469,17 @@ index 00000000..7b2c7a49
 +      float scale = static_cast<float>(d->lookup_double("scale").value_or(2.0));
 +      int seed = static_cast<int>(d->lookup_int("seed").value_or(0));
 +      bool along_normal = d->lookup_bool("along_normal").value_or(true);
++      if (!select(BM_VERT, BM_VERT)) {
++        return fail(BA_ERR_INVALID_ARG);
++      }
 +      BM_mesh_normals_update(bm);
 +      float seed_off = static_cast<float>(seed) * 17.31f;
 +      BMIter iter;
 +      BMVert *v;
 +      BM_ITER_MESH (v, &iter, bm, BM_VERTS_OF_MESH) {
++        if (!all && !BM_elem_flag_test(v, BM_ELEM_TAG)) {
++          continue;
++        }
 +        float p[3] = {v->co[0] * scale + seed_off, v->co[1] * scale + seed_off, v->co[2] * scale + seed_off};
 +        float n = BLI_noise_generic_noise(1.0f, p[0], p[1], p[2], false, 0) * 2.0f - 1.0f;
 +        if (along_normal) {
@@ -18234,6 +18494,7 @@ index 00000000..7b2c7a49
 +          v->co[2] += nz * strength;
 +        }
 +      }
++      clear_tags();
 +      ops_applied++;
 +    }
 +    else if (op_name == "gaussian_deform") {
@@ -18244,16 +18505,14 @@ index 00000000..7b2c7a49
 +      float radius = static_cast<float>(d->lookup_double("radius").value_or(0.5));
 +      float delta_scalar = static_cast<float>(d->lookup_double("delta").value_or(0.0));
 +      if (radius <= 1e-6f) radius = 0.5f;
-+      BM_mesh_normals_update(bm);
-+      if (!tag_vertex_selection(bm, d)) {
-+        BM_mesh_free(bm);
-+        set_error("Invalid gaussian_deform selection: expected 'all' or one in-range index list");
-+        return BA_ERR_INVALID_ARG;
++      if (!select(BM_VERT, BM_VERT)) {
++        return fail(BA_ERR_INVALID_ARG);
 +      }
++      BM_mesh_normals_update(bm);
 +      BMIter iter;
 +      BMVert *v;
 +      BM_ITER_MESH (v, &iter, bm, BM_VERTS_OF_MESH) {
-+        if (!BM_elem_flag_test(v, BM_ELEM_TAG)) {
++        if (!all && !BM_elem_flag_test(v, BM_ELEM_TAG)) {
 +          continue;
 +        }
 +        float dist = len_v3v3(v->co, center);
@@ -18265,17 +18524,29 @@ index 00000000..7b2c7a49
 +          madd_v3_v3fl(v->co, v->no, delta_scalar * w);
 +        }
 +      }
-+      BM_mesh_elem_hflag_disable_all(bm, BM_VERT, BM_ELEM_TAG, false);
++      clear_tags();
 +      ops_applied++;
 +    }
 +    else if (op_name == "set_smooth_shading") {
-+      final_smooth = d->lookup_bool("smooth").value_or(true);
++      /* The faces' own flags, now, so later steps inherit them as the editor's shading
++       * (editmesh_tools.cc:3002) does; written back as sharp_face. */
++      const bool smooth = d->lookup_bool("smooth").value_or(true);
++      if (!select(BM_FACE, BM_FACE)) {
++        return fail(BA_ERR_INVALID_ARG);
++      }
++      BMIter iter;
++      BMFace *f;
++      BM_ITER_MESH (f, &iter, bm, BM_FACES_OF_MESH) {
++        if (all || BM_elem_flag_test(f, BM_ELEM_TAG)) {
++          BM_elem_flag_set(f, BM_ELEM_SMOOTH, smooth);
++        }
++      }
++      clear_tags();
 +      ops_applied++;
 +    }
 +    else {
-+      BM_mesh_free(bm);
-+      set_error("Unknown bmesh op: " + op_name);
-+      return BA_ERR_INVALID_ARG;
++      err = "Unknown bmesh op: " + op_name;
++      return fail(BA_ERR_INVALID_ARG);
 +    }
 +  }
 +
@@ -18284,11 +18555,7 @@ index 00000000..7b2c7a49
 +  BM_mesh_bm_to_me(bmain, bm, me, &to_params);
 +  BM_mesh_free(bm);
 +
-+  if (final_smooth.has_value()) {
-+    set_mesh_smooth_impl(ob, *final_smooth);
-+  }
-+  DEG_id_tag_update(&me->id, ID_RECALC_GEOMETRY | ID_RECALC_SYNC_TO_EVAL);
-+  DEG_id_tag_update(&ob->id, ID_RECALC_GEOMETRY | ID_RECALC_SYNC_TO_EVAL);
++  DEG_id_tag_update(&me->id, ID_RECALC_GEOMETRY | ID_RECALC_SYNC_TO_EVAL);  DEG_id_tag_update(&ob->id, ID_RECALC_GEOMETRY | ID_RECALC_SYNC_TO_EVAL);
 +  ba_mark_scene_mutated(false);
 +
 +  if (out_json) {
