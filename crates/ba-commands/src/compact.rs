@@ -109,7 +109,7 @@ pub(crate) fn bound_overview(obj: &mut Map<String, Value>) {
                 && let Some(by_type) = item["names"].as_object()
             {
                 for list in by_type.values().filter_map(Value::as_array) {
-                    names_omitted -= list.len() as u64;
+                    names_omitted = names_omitted.saturating_sub(list.len() as u64);
                 }
             }
             kept.push(item);
@@ -423,6 +423,17 @@ fn same(a: &Value, b: &Value) -> bool {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn a_partial_collection_count_cannot_wrap_the_omission_count() {
+        let mut overview = json!({"collections":[{"objects":1,"names":{"MESH":["a","b"]}}]});
+        bound_overview(overview.as_object_mut().unwrap());
+        assert!(overview.get("names_omitted").is_none());
+        assert_eq!(
+            overview["collections"][0]["names"]["MESH"],
+            json!(["a", "b"])
+        );
+    }
 
     #[test]
     fn drops_unset_values_and_defaults_only() {

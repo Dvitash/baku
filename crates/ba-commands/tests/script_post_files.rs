@@ -5,6 +5,7 @@
 use ba_commands::{HandlerRegistry, SessionState};
 use ba_protocol::{BaConfig, CommandError, ErrorCode, GpuMode};
 use ba_spec::{SpecRegistry, validate_params};
+use base64::Engine as _;
 use blender_sys::{BlenderEngine, shared_engine};
 use serde_json::{Value, json};
 use std::fs;
@@ -169,9 +170,37 @@ fn edit_save_preview_and_append_then_reopen_the_copy() {
             json!({"code":"return (await ba.render.frame({path:'//trial.jpg'})).preview.path;",
                    "post":{"save":"//take.blend","preview":{"path":"//image"}}}),
         );
-        assert_eq!(extensionless["previews"].as_array().unwrap().len(), 1);
-        assert_ne!(extensionless["previews"][0], extensionless["result"]);
+        let trial = extensionless["result"].as_str().unwrap();
+        let paths = extensionless["previews"].as_array().unwrap();
+        assert_eq!(paths.len(), 2);
+        assert_eq!(paths[0], trial);
+        assert!(std::path::Path::new(trial).is_file());
+        assert_ne!(paths[1], trial);
         assert_eq!(extensionless["post"]["preview"]["trials_omitted"], 1);
+        let warnings = extensionless["warnings"].as_array().unwrap();
+        assert_eq!(
+            warnings
+                .iter()
+                .filter(|w| w.as_str().unwrap().contains(trial))
+                .count(),
+            1
+        );
+        let mcp = ba_mcp::result::tool_result(s.specs.get("script.run").unwrap(), &extensionless);
+        assert_eq!(
+            mcp["structuredContent"]["previews"],
+            extensionless["previews"]
+        );
+        assert_eq!(
+            mcp["content"].as_array().unwrap().len(),
+            2,
+            "text and final view only"
+        );
+        assert_eq!(
+            base64::engine::general_purpose::STANDARD
+                .decode(mcp["content"][1]["data"].as_str().unwrap())
+                .unwrap(),
+            fs::read(paths[1].as_str().unwrap()).unwrap()
+        );
         assert!(
             extensionless["post"].get("error").is_none(),
             "{extensionless}"
@@ -303,10 +332,12 @@ fn an_invalid_destination_or_log_rejects_the_edit_before_it_runs() {
             fs::write(&target, "{}\n").unwrap();
             symlink(&target, dir.join("link.jsonl")).unwrap();
             fs::hard_link(&target, dir.join("alias.jsonl")).unwrap();
-            symlink(&dir, dir.join("inside")).unwrap();
+            let outside = s.state.scratch_dir.join("elsewhere");
+            fs::create_dir(&outside).unwrap();
+            symlink(&outside, dir.join("escape")).unwrap();
             symlink("missing", dir.join("link.blend")).unwrap();
             symlink("missing", dir.join("link.png")).unwrap();
-            for name in ["link.jsonl", "alias.jsonl", "inside/new.jsonl"] {
+            for name in ["link.jsonl", "alias.jsonl", "escape/new.jsonl"] {
                 check(
                     &mut s,
                     json!({"save":copy,"log":{"path":dir.join(name),"entry":{}}}),
@@ -317,10 +348,201 @@ fn an_invalid_destination_or_log_rejects_the_edit_before_it_runs() {
                 &mut s,
                 json!({"save":copy,"preview":{"path":dir.join("link.png")}}),
             );
-            check(&mut s, json!({"save":dir.join("inside/nested.blend")}));
+            check(&mut s, json!({"save":dir.join("escape/nested.blend")}));
+            check(
+                &mut s,
+                json!({"save":copy,"log":{"path":"escape/child/rows.jsonl","entry":{}}}),
+            );
+            assert_eq!(fs::read_dir(outside).unwrap().count(), 0);
             assert_eq!(fs::read_to_string(target).unwrap(), "{}\n");
             assert!(!dir.join("missing").exists());
         }
+    });
+}
+
+#[cfg(unix)]
+#[test]
+fn posted_outputs_follow_real_parent_directories_but_not_alias_leaves() {
+    use std::os::unix::fs::symlink;
+    shared_engine(|engine| {
+        let mut s = Session::new(engine);
+        // Like macOS /tmp -> /private/tmp, including a not-yet-created child.
+        let alias = s.state.scratch_dir.join("alias");
+        symlink(&s.dir, &alias).unwrap();
+        s.ok("session.save", json!({"path":alias.join("scene.blend")}));
+        fs::create_dir(s.dir.join("records")).unwrap();
+        symlink("records", s.dir.join("inside")).unwrap();
+        for i in 1..=2 {
+            let save = if i == 1 {
+                alias.join("new/one.blend")
+            } else {
+                "//new/two.blend".into()
+            };
+            let run = s.ok(
+                "script.run",
+                json!({
+                    "root":alias,"code":"C.scene.frame_start=params.i;","params":{"i":i},
+                    "post":{"save":save,"log":{"path":"inside/takes.jsonl","entry":{"id":i}}}
+                }),
+            );
+            assert!(run["post"]["error"].is_null(), "{run}");
+            assert!(std::path::Path::new(run["post"]["save"]["path"].as_str().unwrap()).is_file());
+        }
+        let rows = fs::read_to_string(s.dir.join("records/takes.jsonl")).unwrap();
+        assert_eq!(rows.lines().count(), 2);
+        for (row, name) in rows.lines().zip(["one", "two"]) {
+            let path = serde_json::from_str::<Value>(row).unwrap()["blend"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+            assert_eq!(
+                fs::canonicalize(path).unwrap(),
+                s.dir.join(format!("new/{name}.blend"))
+            );
+        }
+        symlink("records/takes.jsonl", alias.join("leaf")).unwrap();
+        let bad = s
+            .call(
+                "script.run",
+                json!({
+                    "root":alias,"code":"fs.write('ran','yes');",
+                    "post":{"log":{"path":alias.join("leaf"),"entry":{}}}
+                }),
+            )
+            .unwrap_err();
+        assert_eq!(bad.code, ErrorCode::ValidationError);
+        assert!(!s.dir.join("ran").exists());
+        assert_eq!(
+            fs::read_to_string(s.dir.join("records/takes.jsonl")).unwrap(),
+            rows
+        );
+    });
+}
+
+#[test]
+fn trial_paths_survive_the_files_cap_and_a_spilled_post_receipt() {
+    shared_engine(|engine| {
+        let mut s = Session::new(engine);
+        let dir = s.dir.clone();
+        let run = s.ok(
+            "script.run",
+            json!({
+                "code":"
+                C.scene.render.engine='CYCLES'; C.scene.cycles.samples=1;
+                const cam=D.objects.new('Cam',D.cameras.new('Cam'));
+                C.scene.collection.objects.link(cam); C.scene.camera=cam;
+                for (let i=0; i<21; i++)
+                    await ba.render.frame({path:params.dir+'/t'+i+'.png'});
+                return 'x'.repeat(32760);",
+                "params":{"dir":dir},
+                "post":{"save":dir.join("take.blend"),"preview":{}}
+            }),
+        );
+        assert!(run["post"]["result_file"].is_string());
+        let previews = run["previews"].as_array().expect("paths");
+        assert_eq!(previews.len(), 22);
+        assert_eq!(run["post"]["preview"]["trials_omitted"], 21);
+        let warnings = run["warnings"].as_array().unwrap();
+        let omitted: Vec<_> = warnings
+            .iter()
+            .filter_map(Value::as_str)
+            .filter(|s| s.contains("not attached"))
+            .collect();
+        assert_eq!(omitted.len(), 1);
+        for path in &previews[..21] {
+            let path = path.as_str().unwrap();
+            assert!(std::path::Path::new(path).is_file() && omitted[0].contains(path));
+        }
+        assert!(!omitted[0].contains(previews[21].as_str().unwrap()));
+        let waited = ba_mcp::result::tool_result(
+            s.specs.get("job.wait").unwrap(),
+            &json!({"state":"succeeded","result":run}),
+        );
+        assert_eq!(waited["content"].as_array().unwrap().len(), 2);
+        assert_eq!(
+            waited["structuredContent"]["result"]["previews"],
+            run["previews"]
+        );
+    });
+}
+
+#[test]
+fn fresh_takes_keep_one_review_slot_and_leave_trial_previews_alone() {
+    shared_engine(|engine| {
+        let mut s = Session::new(engine);
+        let dir = s.dir.clone();
+        s.ok(
+            "script.run",
+            json!({"code":"
+            C.scene.render.engine='CYCLES'; C.scene.cycles.samples=1;
+            const cam=D.objects.new('Cam',D.cameras.new('Cam'));
+            C.scene.collection.objects.link(cam); C.scene.camera=cam;"}),
+        );
+        let trial = s.ok("render.frame", json!({"path":dir.join("keep.png")}));
+        let keep = std::path::Path::new(trial["preview"]["path"].as_str().unwrap());
+        for i in 0..4 {
+            let take = dir.join(format!("take{i}.blend"));
+            let run = s.ok(
+                "script.run",
+                json!({
+                    "code":"return 1;","post":{"save":take,"preview":{}}
+                }),
+            );
+            assert!(run["post"]["error"].is_null(), "{run}");
+            assert!(take.with_extension("png").is_file());
+            let latest = run["previews"][0].as_str().unwrap();
+            assert!(std::path::Path::new(latest).is_file());
+            assert!(keep.is_file());
+        }
+        let previews = fs::read_dir(&s.state.scratch_dir)
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().starts_with("preview-"))
+            .count();
+        assert_eq!(previews, 2, "the standalone trial and the latest take");
+        for i in 0..4 {
+            assert!(dir.join(format!("take{i}.png")).is_file());
+        }
+    });
+}
+
+#[test]
+fn a_copy_that_autopacks_an_external_image_is_a_live_change() {
+    shared_engine(|engine| {
+        let mut s = Session::new(engine);
+        let tex = s.dir.join("texture.png");
+        image::RgbImage::from_pixel(4, 4, image::Rgb([8, 9, 10]))
+            .save(&tex)
+            .unwrap();
+        s.ok(
+            "script.run",
+            json!({
+                "code":"const im=D.images.load(params.tex); im.use_fake_user=true;",
+                "params":{"tex":tex}
+            }),
+        );
+        // Exact writes preserve the author without running normal save-time packing.
+        let source = s.dir.join("unpacked.blend");
+        s.engine.file_save_exact(&source).unwrap();
+        s.ok("session.open", json!({"path":source}));
+        // Enable the save option outside the command under test; no prior dirty bit.
+        s.engine.rna_set_bool("data.use_autopack", true).unwrap();
+        let packed =
+            json!({"code":"return [D.use_autopack,!!D.images.get('texture.png').packed_file];"});
+        assert_eq!(
+            s.ok("script.run", packed.clone())["result"],
+            json!([true, false])
+        );
+        assert!(!s.state.dirty);
+        s.ok(
+            "session.save",
+            json!({"path":s.dir.join("packed.blend"),"copy":true}),
+        );
+        assert_eq!(s.ok("script.run", packed)["result"], json!([true, true]));
+        assert!(
+            s.state.dirty,
+            "the open file does not contain the newly packed texture"
+        );
     });
 }
 
@@ -393,6 +615,16 @@ fn failed_program_rolls_back_but_failed_preview_keeps_the_saved_edit() {
         );
         assert_eq!(run["result"], 1, "{run}");
         assert_eq!(run["post"]["error"]["failed"], "preview", "{run}");
+        assert_eq!(
+            run["post"]["error"]["details"]["completed"],
+            json!(["save"])
+        );
+        assert!(
+            run["post"]["error"]["fix_hint"]
+                .as_str()
+                .unwrap()
+                .contains("new name")
+        );
         assert_eq!(run["post"]["save"]["path"], json!(blend), "{run}");
         assert_eq!(run["files"], json!([blend]));
         assert!(run["post"].get("log").is_none() && s.state.snapshots.is_empty());

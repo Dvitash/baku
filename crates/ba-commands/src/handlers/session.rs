@@ -340,9 +340,9 @@ fn handle_save(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Value, Co
         .engine
         .file_save(Path::new(path), copy, compress)
         .map_err(map_shim_err)?;
-    if !copy {
-        ctx.state.dirty = false;
-    }
+    // Save Copy doesn't update the open file. Autopack can change what
+    // lives in memory even when no edit preceded the save.
+    ctx.state.dirty = copy && (ctx.state.dirty || crate::mirror::may_autopack(ctx.engine));
     let mut result = json!({"path": path, "bytes": bytes});
     if let Some(problems) = crate::handlers::scene::problems(reopen_loss_issues(ctx), None) {
         result["problems"] = problems;

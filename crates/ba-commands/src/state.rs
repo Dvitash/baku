@@ -36,6 +36,10 @@ pub struct SessionState {
     pub session_id: String,
     pub started_at: Instant,
     pub scratch_dir: PathBuf,
+    /// Staged post renders share a single review slot despite their fresh
+    /// output names. Ordinary renders keep their own per-output slots.
+    #[cfg(feature = "script")]
+    pub(crate) post_preview: Option<PathBuf>,
     /// This process's ownership of `scratch_dir`; None when the dir could not be made (the commands
     /// that write there report it).
     scratch_owner: Option<OwnedDir>,
@@ -89,6 +93,8 @@ impl SessionState {
             session_id,
             started_at: Instant::now(),
             scratch_dir,
+            #[cfg(feature = "script")]
+            post_preview: None,
             scratch_owner,
             producer_generation: std::hash::BuildHasher::hash_one(
                 &std::hash::RandomState::new(),

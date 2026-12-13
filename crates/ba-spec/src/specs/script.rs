@@ -14,7 +14,7 @@ pub fn specs() -> Vec<CommandSpec> {
     vec![CommandSpec {
         name: "script.run".into(),
         category: "script".into(),
-        summary: "Run JavaScript with bpy (D, C), await ba commands, fs.read, fs.write, fs.list, fs.exists and fs.stat. Edit, save and preview in one call.".into(),
+        summary: "Run JavaScript with bpy (D, C), await ba commands, and use fs.read, fs.write, fs.list, fs.exists and fs.stat. Edit, save and preview in one call.".into(),
         description: "Globals: ba, bulk, bpy, D, C, globalThis, fs, params and console.\nIn GPU-enabled sessions use await ba.render.frame or ba.render.sequence. Raw render.render and render.opengl are refused (INVALID_STATE). Isolated bakes require internal, non-tiled image textures.\nD and C are bpy.data and bpy.context, with RNA properties, collections, ops and ID properties as in bpy.\nCollection members win over item names: use .get(name) for clashing or computed names. RNA functions take positional args or one trailing {name: value}.\nbulk (also ba.bulk) takes typed arrays without JSON: bulk.mesh_upload, bulk.vertex_groups and bulk.vertex_group_weights, each described by ba describe bulk.<name>.\nfs works under root (read and write) and the module paths (read only), by a relative path or an absolute one inside the base: read and write are UTF-8 text, the others work for any file, a .blend included.\nPython is not available inside a script: the VM has no Python runtime. bpy.ops runs Blender's own operators, those Blender writes in Python included, and refuses any that can run code or Python files, enable add-ons or extensions, change preferences or auto-run, or start programs, as well as Python operators that are not Blender's own.\nThe program comes one way: code with the source, or path with its file, which the daemon reads (path is how MCP or the socket runs a file, and it needs no shell, so a program with quotes or $' stays intact).\npost is validated before execution. It runs after a successful commit. The summary describes the program alone.\nConfined VM (psychoscript) in the daemon; ba calls make no socket round trip. INVALID_STATE on a ba-daemon built with --no-default-features.".into(),
         side_effects: "Whatever the called commands, the post steps and direct bpy writes change.".into(),
         cost_hint: "The called commands and post steps plus small per-call VM overhead.".into(),
@@ -115,7 +115,7 @@ pub fn specs() -> Vec<CommandSpec> {
                         "save": {
                             "type": "string",
                             "minLength": 1,
-                            "description": "New .blend path for session.save with copy:true. // is beside the open file. New outputs require hard links; no symlinks or overwrite."
+                            "description": "New .blend path for session.save with copy:true. // is beside the open file. New outputs require hard links; parent folders may be symlinked; no linked files or overwrite."
                         },
                         "preview": {
                             "type": "object",
@@ -130,7 +130,7 @@ pub fn specs() -> Vec<CommandSpec> {
                         },
                         "log": {
                             "type": "object",
-                            "description": "Append one JSONL object only after all steps succeed. Existing records must be complete, newline-terminated objects. The whole log must fit config.script_max_source_bytes.",
+                            "description": "Append one persistent JSONL object under root only after all steps succeed; this file is outside script rollback. Existing records must be complete, newline-terminated objects. The whole log must fit config.script_max_source_bytes.",
                             "properties": {
                                 "path": {"type": "string", "minLength": 1, "description": "Literal fs path under root (required); no symlinks."},
                                 "entry": {"type": "object", "additionalProperties": true, "description": "Caller data. Absolute output paths are added as blend and png when requested; omit those keys."}
@@ -168,9 +168,9 @@ pub fn specs() -> Vec<CommandSpec> {
                 "result_file": {"type": "string", "description": "The JSON file in the session's scratch dir holding a result past 32 KiB."},
                 "result_bytes": {"type": "integer", "description": "result_file's size."},
                 "truncated": {"type": "boolean", "description": "Whether max_output_bytes cut the logs."},
-                "warnings": {"type": "array", "items": {"type": "string"}, "description": "Distinct command warnings, prefixed with the command; at most 20."},
+                "warnings": {"type": "array", "items": {"type": "string"}, "description": "Up to 20 command warnings, plus one naming any trial previews omitted from attachment."},
                 "files": {"type": "array", "items": {"type": "string"}, "description": "Image, video and .blend paths (at most 20 from the program's commands), plus fs.write files and posted saves and renders."},
-                "previews": {"type": "array", "items": {"type": "string"}, "description": "Model previews in call order. A successful post.save + preview shows its final view instead of earlier trials (trials_omitted), unless detail:true. MCP attaches them within its reply budget. attach:none creates no preview."},
+                "previews": {"type": "array", "items": {"type": "string"}, "description": "All preview paths in call order. On post.save + preview, MCP attaches only the final view unless detail:true; trials_omitted counts earlier paths. Download trials before rendering to the same path again. The next posted view replaces the previous scratch preview; saved images persist. attach:none makes no preview."},
                 "post": {
                     "type": "object",
                     "description": "Completed steps under their keys. On error, failed names the step that stopped the rest. The program's result, scene and completed files stand.",
@@ -294,7 +294,7 @@ pub fn specs() -> Vec<CommandSpec> {
                 note: "Edit, then read back, preview and checkpoint in the same call (result.post)".into(),
             },
             CommandExample {
-                params: json!({"code":"D.objects.get('Hero').location=[1,0,0];", "root":"//", "post":{"save":"//take01.blend","preview":{"reference":"//target.png"},"log":{"path":"rounds.jsonl","entry":{"round":1,"rationale":"Shift right"}}}}),
+                params: json!({"code":"D.objects.get('Hero').location=[1,0,0];", "root":"//", "post":{"save":"//take01.blend","preview":{"reference":"//target.png"},"log":{"path":"takes.jsonl","entry":{"round":1,"rationale":"Shift right"}}}}),
                 note: "With a file open, save a new copy, render take01.png and append one record on success.".into(),
             },
         ],

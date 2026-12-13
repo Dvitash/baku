@@ -178,7 +178,7 @@ pub fn handle_run(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Value,
                 key,
                 &mut args,
                 blend.as_deref(),
-                post,
+                params,
                 &ctx.state.scratch_dir,
             )
             .map_err(at_step)?;
@@ -230,6 +230,7 @@ pub fn handle_run(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Value,
     };
     let mut receipt = json!({});
     let mut completed = Vec::new();
+    let mut trials_omitted = 0;
     let mut last = "post";
     let before_step = || {
         if jobs::is_cancelled() {
@@ -252,9 +253,13 @@ pub fn handle_run(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Value,
         let queued = meter.total();
         let result = before_step().and_then(|()| {
             let mut run = || {
-                gpu::with_admission_wait(Arc::clone(&meter), || {
+                let value = gpu::with_admission_wait(Arc::clone(&meter), || {
                     handlers.run(&request, ctx.engine, ctx.state, ctx.config, ctx.registry)
-                })
+                })?;
+                if key == "preview" && new_outputs {
+                    post_files::keep_review(ctx.state, &value);
+                }
+                Ok(value)
             };
             match output {
                 Some(output) => output.publish(|_| run()),
@@ -264,16 +269,12 @@ pub fn handle_run(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Value,
         match result {
             Ok(mut value) => {
                 completed.push(key);
-                // A fresh review supersedes the program's trial pictures.
-                // Keep all on explicit detail or if the review itself failed.
-                if key == "preview"
-                    && compact_take
-                    && value["preview"]["path"].is_string()
-                    && let Some(trials) = out.get_mut("previews").and_then(Value::as_array_mut)
-                    && !trials.is_empty()
-                {
-                    value["trials_omitted"] = json!(trials.len());
-                    trials.clear();
+                // Select one attachment, but keep all paths in call order.
+                if key == "preview" && compact_take && value["preview"]["path"].is_string() {
+                    trials_omitted = omit_trial_attachments(&mut out);
+                    if trials_omitted > 0 {
+                        value["trials_omitted"] = json!(trials_omitted);
+                    }
                 }
                 if matches!(key, "save" | "preview") {
                     for (list, path) in [
@@ -418,8 +419,46 @@ pub fn handle_run(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Value,
             }
         }
     }
+    // Attachment selection must survive a receipt spill or a later log error.
+    if trials_omitted != 0 && receipt["preview"].is_null() {
+        receipt["preview"]["trials_omitted"] = json!(trials_omitted);
+    }
+    if completed.contains(&"save") && receipt.get("error").is_some() {
+        let error = &mut receipt["error"];
+        if error["details"].is_object() || error["details"].is_null() {
+            error["details"]["completed"] = json!(completed);
+        }
+        let hint = error["fix_hint"].as_str().unwrap_or_default();
+        let next = "The copy is saved. Retry only missing steps; use a new name for another save.";
+        error["fix_hint"] = json!(format!("{hint} {next}").trim_start());
+    }
     out["post"] = receipt;
     Ok(out)
+}
+
+/// Preserve the full list for CLI, MCP and job.wait, even past the cap on `files`.
+#[cfg(feature = "script")]
+fn omit_trial_attachments(out: &mut Value) -> usize {
+    use serde_json::json;
+
+    let Some(trials) = out["previews"].as_array().filter(|a| !a.is_empty()) else {
+        return 0;
+    };
+    let count = trials.len();
+    let names = trials
+        .iter()
+        .filter_map(Value::as_str)
+        .collect::<Vec<_>>()
+        .join(", ");
+    let warning = format!(
+        "Trial previews not attached ({count}): {names}. Read the files or use detail:true to include trials."
+    );
+    if let Some(warnings) = out["warnings"].as_array_mut() {
+        warnings.push(json!(warning));
+    } else {
+        out["warnings"] = json!([warning]);
+    }
+    count
 }
 
 /// A take already reports its files, image and guide. Keep actual changes

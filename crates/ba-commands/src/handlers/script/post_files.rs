@@ -3,7 +3,10 @@
 //! second copy of the scene, no overwrite even if a name was taken during the edit.
 
 use crate::CommandContext;
-use crate::handlers::{jobs, script_fs::Roots};
+use crate::handlers::{
+    jobs,
+    script_fs::{Roots, resolved_prefix},
+};
 use ba_protocol::{CommandError, ErrorCode};
 use serde_json::{Value, json};
 use std::fs::{self, File, Metadata, OpenOptions};
@@ -18,8 +21,34 @@ fn io_error(path: &Path, error: impl std::fmt::Display) -> CommandError {
     invalid(format!("{}: {error}", path.display()))
 }
 
-/// Check the actual directory entries, including dangling links. Missing directories
-/// are fine; as with fs.write and session.save they are made only after commit.
+/// Pin existing *directories*, including aliases such as /tmp on macOS. Never
+/// canonicalise the file itself: a link there, even a dangling one, must fail.
+/// The normal session.save destinations outside the script root stay available;
+/// an output addressed inside the root must not follow a redirect out of it.
+fn destination(path: &Path, root: Option<&str>) -> Result<PathBuf, CommandError> {
+    let path = crate::normalize_path(path);
+    let leaf = path
+        .file_name()
+        .ok_or_else(|| invalid("expected a file name"))?;
+    let pinned = resolved_prefix(path.parent().expect("file name")).join(leaf);
+    if let Some(root) = root {
+        let real = Roots::root_param(root).map_err(invalid)?;
+        if (path_key(&path).starts_with(path_key(Path::new(root)))
+            || path_key(&path).starts_with(path_key(&real)))
+            && !path_key(&pinned).starts_with(path_key(&real))
+        {
+            return Err(io_error(
+                &path,
+                "post path resolves outside the script root",
+            ));
+        }
+    }
+    Ok(pinned)
+}
+
+/// Recheck the pinned path at publication too. No link may replace a
+/// checked directory during the edit. Missing directories are made only
+/// after commit, as with fs.write and session.save.
 fn check(path: &Path) -> Result<Option<Metadata>, CommandError> {
     let mut found = None;
     for part in path.ancestors() {
@@ -64,13 +93,13 @@ fn separate(path: &Path, other: &Path) -> Result<(), CommandError> {
 /// The snapshot handler owns .blend names here; the VM and renderer also write
 /// their own scratch files. In particular a result spill must not replace the log.
 fn check_scratch(path: &Path, scratch: &Path) -> Result<(), CommandError> {
-    if let Ok(rel) = path_key(path).strip_prefix(path_key(scratch)) {
+    if let Ok(rel) = path_key(path).strip_prefix(path_key(&resolved_prefix(scratch))) {
         let name = rel.iter().next().unwrap_or_default().to_string_lossy();
         if name.starts_with("script-")
             || name.starts_with("preview-")
             || matches!(
                 name.as_ref(),
-                ".render.blend" | ".render-pixels" | ".baked-pixels"
+                ".render-pixels" | ".baked-pixels" | "shader-cache"
             )
             || name.ends_with(".blend")
         {
@@ -100,13 +129,36 @@ pub(super) struct Output {
     stage: PathBuf,
 }
 
+/// The render handler normally keeps one model preview per output. Our
+/// staging names are single-use, so give them one slot in the author even
+/// across renderer restarts. Never retire a trial or the saved full image.
+pub(super) fn keep_review(state: &mut crate::SessionState, value: &Value) {
+    let Some(path) = value["preview"]["path"].as_str().map(Path::new) else {
+        return;
+    };
+    if path.parent() != Some(&state.scratch_dir)
+        || !path
+            .file_name()
+            .is_some_and(|s| s.to_string_lossy().starts_with("preview-"))
+    {
+        return;
+    }
+    if let Some(old) = state.post_preview.replace(path.to_owned())
+        && old != path
+        && let Err(error) = fs::remove_file(&old)
+        && error.kind() != io::ErrorKind::NotFound
+    {
+        eprintln!("[baku] remove {}: {error}", old.display());
+    }
+}
+
 impl Output {
     /// Registry expansion has run; admit the normal command with its private output name.
     pub fn prepare(
         key: &str,
         args: &mut Value,
         save: Option<&Path>,
-        post: &Value,
+        params: &Value,
         scratch: &Path,
     ) -> Result<Self, CommandError> {
         let preview = key == "preview";
@@ -120,11 +172,7 @@ impl Output {
                 .filter(|s| !s.trim().is_empty() && !s.ends_with(['/', '\\']))
                 .ok_or_else(|| invalid("expected a file path"))?;
             let absolute = std::path::absolute(raw).map_err(|e| io_error(Path::new(raw), e))?;
-            let normalized = crate::normalize_path(&absolute);
-            if normalized != absolute {
-                check(&absolute)?;
-            }
-            normalized
+            destination(&absolute, params["root"].as_str())?
         };
         if preview {
             if let Some(reference) = args["reference"].as_str() {
@@ -178,7 +226,7 @@ impl Output {
         if !preview && !ext.eq_ignore_ascii_case("blend") {
             return Err(invalid("expected a new .blend path"));
         }
-        if preview && post.get("log").is_some() && !ext.eq_ignore_ascii_case("png") {
+        if preview && params["post"].get("log").is_some() && !ext.eq_ignore_ascii_case("png") {
             return Err(invalid("a logged preview needs a .png path"));
         }
         check_scratch(&path, scratch)?;
@@ -195,10 +243,8 @@ impl Output {
         fresh(&self.path)?;
         let io = |err| io_error(&self.path, err);
         fs::create_dir_all(self.path.parent().expect("output file")).map_err(io)?;
-        // Blender writes a sibling and renames it onto the destination.
-        // Renaming over an empty reservation can force synchronous writeback
-        // of the entire scene. Give it a fresh random name in the same
-        // directory (relative assets); the link below owns no-clobber.
+        // Give Blender a fresh sibling, not an existing file to overwrite.
+        // The link below publishes without clobbering a competing writer.
         fresh(&self.stage)?;
         let result = write(&self.stage).and_then(|mut value| {
             if jobs::is_cancelled() {
@@ -249,17 +295,19 @@ impl Log {
         let raw = log["path"]
             .as_str()
             .ok_or_else(|| invalid("expected a log path"))?;
-        // resolve canonicalises absolute paths. Refuse links in that spelling, too.
+        // resolve can canonicalise the final component of absolute paths.
+        // Validate the supplied leaf as well as the root-confined result.
         let literal = Path::new(root).join(raw);
         let roots = Roots {
             root: Some(Roots::root_param(root).map_err(invalid)?),
             modules: vec![],
             max_bytes,
         };
-        let path = roots.resolve("log", raw, true).map_err(invalid)?;
+        let resolved = roots.resolve("log", raw, true).map_err(invalid)?;
+        let path = destination(&resolved, Some(root))?;
         check_scratch(&path, &ctx.state.scratch_dir)?;
-        if literal != path {
-            check(&literal)?;
+        if literal != resolved && path_key(&destination(&literal, Some(root))?) != path_key(&path) {
+            return Err(io_error(&literal, "log must not be a symlink"));
         }
         if raw.trim().is_empty() || raw.ends_with(['/', '\\']) {
             return Err(invalid("expected a log file path"));

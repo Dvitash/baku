@@ -168,8 +168,8 @@ impl HandlerRegistry {
         // script.run marks the session dirty itself when the program writes (prepare before the
         // first change, rna::end for the binding's writes, bulk.mesh_upload and bulk.vertex_groups):
         // a program that only reads leaves the flag as it found it.
-        // session.save owns its dirty flag too: clear on Save As, preserve
-        // on Save Copy. The separate renderer guard below decides whether to keep the base.
+        // session.save owns its dirty flag too, including Save Copy with autopack.
+        // The separate renderer guard below decides whether to keep the base.
         let script = cmd == "script.run";
         if spec.writes_scene(&clean_params) && !script && cmd != "session.save" {
             state.dirty = true;

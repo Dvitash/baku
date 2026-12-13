@@ -15,10 +15,18 @@ use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use serde_json::{Value, json};
 
-/// The previews a result lists, in order and each once.
+/// Previews selected for attachment, in order and each once. A compact
+/// posted review keeps the trial paths and its warning in the text.
 pub fn preview_paths(result: &Value) -> Vec<String> {
     let mut paths: Vec<String> = Vec::new();
-    let listed = result["previews"].as_array().into_iter().flatten();
+    let skip = result["post"]["preview"]["trials_omitted"]
+        .as_u64()
+        .unwrap_or_default();
+    let listed = result["previews"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .skip(skip as usize);
     for path in std::iter::once(&result["preview"]["path"])
         .chain(listed)
         .filter_map(Value::as_str)
