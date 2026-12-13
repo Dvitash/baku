@@ -180,6 +180,19 @@ persistent caching. If a bucket or trim lock fails, `session.info` reports
 can reuse that cache until the session closes. If even the scratch
 cache is unavailable, editing continues with disk caching disabled.
 
+### Sharing idle render capacity
+
+Standard builds include [render workers](crates/ba-farm/README.md). To opt
+in, run `ba worker join` on the render machine, then
+`ba --session film worker host <worker-id>` at home. Paste the short-lived
+ticket into the worker's hidden prompt. A grant shares the **whole scene**
+with that machine. `ba status` shows available lanes, and
+`ba worker revoke <worker-id>` removes access.
+
+Matching Linux workers with verified containment can pull independent Cycles
+sequence frames and missing contact-sheet tiles. The home session keeps the
+job and final files. Unconfigured installations start no farm services.
+
 ### Idle checkpoints
 
 At idle timeout a GPU-enabled session parks an eligible scene and exits.

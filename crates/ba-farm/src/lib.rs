@@ -1,0 +1,40 @@
+//! Paired render brokers. This crate has no Blender linkage.
+
+// Feature-only dependencies: transport libraries use both facades.
+use {log as _, tracing as _};
+
+pub mod broker;
+pub mod endpoint;
+pub mod home;
+pub mod invite;
+pub mod journal;
+pub mod leases;
+mod link;
+pub mod manifest;
+pub mod png;
+pub mod sandbox;
+pub mod scheduler;
+pub mod store;
+mod transfer;
+pub use transfer::{MAX_IMAGE, MAX_SCENE};
+pub mod trust;
+pub mod wire;
+pub mod worker;
+
+pub use ba_protocol::farm::{Device, Product, Recipe, Unit};
+pub use iroh;
+use sha2::{Digest, Sha256};
+pub use tokio_util::sync::CancellationToken;
+
+pub type Id = [u8; 16];
+pub type Hash = [u8; 32];
+
+pub fn random<const N: usize>() -> [u8; N] {
+    let mut bytes = [0; N];
+    getrandom::fill(&mut bytes).expect("OS entropy");
+    bytes
+}
+
+pub fn sha256(data: &[u8]) -> Hash {
+    Sha256::digest(data).into()
+}

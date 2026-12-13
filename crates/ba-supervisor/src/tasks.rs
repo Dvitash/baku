@@ -419,7 +419,39 @@ impl State {
 
 /// `status`: open tasks, latest artifacts (STALE marked), what each live session runs, and the
 /// GPU slots and queue of `config`'s prefix. Sessions are read as `ba daemon list` reads them.
+/// With the farm role enabled, the broker's last snapshot is merged in (full public IDs, as a
+/// local caller may see them).
 pub fn status(runtime_root: &Path, config: &ba_protocol::BaConfig) -> Result<Value, CommandError> {
+    #[cfg(feature = "farm")]
+    {
+        status_with(runtime_root, config, true)
+    }
+    #[cfg(not(feature = "farm"))]
+    {
+        status_core(runtime_root, config)
+    }
+}
+
+/// [`status`] with `full_farm_ids` choosing full public worker IDs (local CLI) or unique prefixes
+/// (MCP). Only built with feature `farm`; the snapshot is read only when config `farm` is on, so a
+/// disabled role does no farm I/O and never starts a broker.
+#[cfg(feature = "farm")]
+pub fn status_with(
+    runtime_root: &Path,
+    config: &ba_protocol::BaConfig,
+    full_farm_ids: bool,
+) -> Result<Value, CommandError> {
+    let mut out = status_core(runtime_root, config)?;
+    if config.farm
+        && let Some(farm) = crate::farm::snapshot(runtime_root, full_farm_ids)
+        && let Some(object) = out.as_object_mut()
+    {
+        object.insert("farm".into(), farm);
+    }
+    Ok(out)
+}
+
+fn status_core(runtime_root: &Path, config: &ba_protocol::BaConfig) -> Result<Value, CommandError> {
     let mut out = Store::new(runtime_root).status()?;
     let manager = crate::SessionManager::try_new(Some(runtime_root.to_path_buf()), config.clone())
         .map_err(|e| CommandError::new(ErrorCode::InternalError, e.to_string()))?;
@@ -1591,5 +1623,48 @@ mod tests {
         assert_eq!(out["cancelled"], true, "{out}");
         assert_eq!(out["timed_out"], false, "{out}");
         assert_eq!(checks, 3, "it returned at the check that saw the cancel");
+    }
+}
+
+#[cfg(all(test, feature = "farm"))]
+mod farm_status_tests {
+    use super::*;
+    use std::path::PathBuf;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    fn temp(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "baku-farm-status-{tag}-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn status_carries_the_farm_snapshot_only_when_the_role_is_enabled() {
+        let root = temp("home");
+        crate::farm::publish(
+            &root,
+            &json!({"role": "home", "workers": [{"id": "home", "state": "ready"}]}),
+        )
+        .unwrap();
+        let mut config = ba_protocol::BaConfig::default();
+        assert!(
+            status(&root, &config).unwrap().get("farm").is_none(),
+            "a disabled farm role must not read the snapshot"
+        );
+        config.farm = true;
+        let enabled = status(&root, &config).unwrap();
+        assert_eq!(enabled["farm"]["role"], "home", "{enabled}");
+        assert!(enabled["farm"]["age_ms"].as_u64().is_some(), "{enabled}");
+        assert_eq!(enabled["farm"]["stale"], false, "{enabled}");
+        let prefixed = status_with(&root, &config, false).unwrap();
+        assert_eq!(prefixed["farm"]["workers"][0]["id"], "home", "{prefixed}");
+        let _ = std::fs::remove_dir_all(root);
     }
 }

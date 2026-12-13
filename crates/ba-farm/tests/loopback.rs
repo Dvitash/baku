@@ -1,0 +1,512 @@
+//! Real iroh endpoints, signed tickets, QUIC streams, FsStore and a durable
+//! home journal. The only stand-in is the bounded, deterministic CPU pixel lane.
+use anyhow::{Context, Result, ensure};
+use ba_farm::{
+    CancellationToken, Device, Id, Product, Recipe, Unit,
+    broker::{Cohort, Event, Home, RunHandle},
+    endpoint::Network,
+    home::Server,
+    invite::Invite,
+    trust::{Role, Trust},
+    wire::Reason,
+    worker::{Renderer, Worker},
+};
+use ba_protocol::farm::RunSpec;
+use std::{
+    collections::BTreeSet,
+    path::Path,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst},
+    },
+    time::Duration,
+};
+use tempfile::TempDir;
+use tokio::{
+    task::JoinHandle,
+    time::{sleep, timeout},
+};
+
+const LAN: Network = Network {
+    relay: false,
+    mdns: false,
+    loopback: true,
+};
+const CPU: Cohort = Cohort {
+    abi: [4; 32],
+    profile: [6; 32],
+    device: Device::Cpu,
+};
+const GENERATION: Id = [9; 16];
+const WAIT: Duration = Duration::from_secs(20);
+
+fn spec() -> RunSpec {
+    RunSpec {
+        session: "film".into(),
+        job: Some("job-1-3".into()),
+        recipe: Recipe {
+            device: Device::Cpu,
+            product: Product::Sequence,
+            width: 16,
+            height: 16,
+            percentage: 100,
+            samples: 8,
+        },
+        frames: (-3..45).step_by(2).collect(),
+        chunk_size: 2,
+    }
+}
+
+fn scene() -> Vec<u8> {
+    // Independently verified leaves, including a short tail.
+    let mut data = vec![57; 98_321];
+    data[32_768] = 43;
+    data[65_536] = 31;
+    data[0..7].copy_from_slice(b"BLENDER");
+    data
+}
+
+fn pixels(n: u32) -> Vec<u8> {
+    let mut bytes = Vec::new();
+    {
+        let mut e = png::Encoder::new(&mut bytes, 16, 16);
+        e.set_color(png::ColorType::Rgba);
+        e.set_depth(png::BitDepth::Eight);
+        e.write_header()
+            .unwrap()
+            .write_image_data(&[n as u8, 31, 37, 255].repeat(256))
+            .unwrap();
+    }
+    bytes
+}
+
+#[derive(Default)]
+struct Lane {
+    calls: AtomicUsize,
+    active: AtomicUsize,
+    stopped: AtomicUsize,
+    busy: AtomicBool,
+    hold: AtomicBool,
+    corrupt: AtomicBool,
+}
+
+struct Cpu(Arc<Lane>);
+impl Renderer for Cpu {
+    fn busy(&self) -> bool {
+        self.0.busy.load(SeqCst)
+    }
+
+    async fn render(
+        &self,
+        scene: Arc<[u8]>,
+        recipe: Recipe,
+        unit: Unit,
+        stop: CancellationToken,
+    ) -> Result<Vec<u8>, Reason> {
+        assert!(scene.starts_with(b"BLENDER"));
+        assert_eq!(recipe, spec().recipe);
+        self.0.calls.fetch_add(1, SeqCst);
+        self.0.active.fetch_add(1, SeqCst);
+        let delay = if self.0.hold.load(SeqCst) {
+            WAIT
+        } else {
+            Duration::from_millis(8)
+        };
+        let result = tokio::select! {
+            _=stop.cancelled()=>{
+                self.0.stopped.fetch_add(1,SeqCst);
+                Err(Reason::Cancelled)
+            }
+            _=sleep(delay)=>{
+                let mut bytes=pixels(unit.ordinal);
+                if self.0.corrupt.load(SeqCst) {bytes.truncate(19);}
+                Ok(bytes)
+            }
+        };
+        self.0.active.fetch_sub(1, SeqCst);
+        result
+    }
+}
+
+struct Rig {
+    home: Home,
+    server: Server,
+    dir: TempDir,
+}
+struct Client {
+    worker: Arc<Worker<Cpu>>,
+    lane: Arc<Lane>,
+    task: JoinHandle<Result<()>>,
+}
+
+impl Client {
+    async fn stop(self) -> Result<()> {
+        self.task.abort();
+        let _ = self.task.await;
+        self.worker.shutdown().await
+    }
+}
+
+fn trust(dir: &Path, name: &str, role: Role) -> Result<Trust> {
+    Trust::open(&dir.join(name), role)
+}
+
+async fn wait(f: impl Fn() -> bool) -> Result<()> {
+    timeout(WAIT, async {
+        while !f() {
+            sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .context("timed out waiting for farm transition")
+}
+
+impl Rig {
+    async fn new() -> Result<Self> {
+        let dir = tempfile::tempdir()?;
+        let home = Home::new(
+            trust(dir.path(), "home", Role::Home)?,
+            dir.path().join("jobs"),
+            vec![CPU],
+        )?;
+        let server = home.listen(LAN).await?;
+        Ok(Self { home, server, dir })
+    }
+
+    async fn prepare(
+        &self,
+        name: &str,
+        cohort: Cohort,
+    ) -> Result<(Arc<Worker<Cpu>>, Arc<Lane>, Invite)> {
+        let lane = Arc::new(Lane::default());
+        let worker = Arc::new(
+            Worker::bind(
+                trust(self.dir.path(), name, Role::Worker)?,
+                LAN,
+                self.dir.path().join(format!("{name}-cas")),
+                cohort,
+                Cpu(lane.clone()),
+            )
+            .await?,
+        );
+        let ticket = self
+            .home
+            .host(worker.id(), GENERATION, self.server.address()?)?
+            .context("invite")?;
+        Ok((worker, lane, ticket))
+    }
+
+    async fn pair(&self, name: &str) -> Result<Client> {
+        let (worker, lane, invite) = self.prepare(name, CPU).await?;
+        let session = worker.connect(Some(&invite.encode())).await?;
+        let peer = worker.clone();
+        let task = tokio::spawn(async move { peer.serve(session).await });
+        wait(|| {
+            self.home.snapshot()["workers"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|p| p["id"] == worker.id().to_string() && p["state"] == "idle")
+        })
+        .await?;
+        Ok(Client { worker, lane, task })
+    }
+
+    fn run(&self) -> Result<RunHandle> {
+        self.home
+            .start(spec(), GENERATION, scene())?
+            .context("no eligible peers")
+    }
+}
+
+async fn finish(mut run: RunHandle) -> Result<()> {
+    let spec = spec();
+    let mut verified = BTreeSet::new();
+    timeout(WAIT, async {
+        loop {
+            match run.next().await? {
+                Event::Render { attempt, unit } => {
+                    sleep(Duration::from_millis(14)).await;
+                    run.rendered(attempt, unit, pixels(unit.ordinal), 14)
+                        .await?;
+                }
+                Event::Verified {
+                    unit, png, done, ..
+                } => {
+                    ensure!(verified.insert(unit.ordinal), "double commit");
+                    assert_eq!(done as usize, verified.len());
+                    assert_eq!(unit.frame, spec.frames[unit.ordinal as usize]);
+                    let mut reader = png::Decoder::new(std::io::Cursor::new(png)).read_info()?;
+                    let mut image = vec![0; reader.output_buffer_size().unwrap()];
+                    reader.next_frame(&mut image)?;
+                    assert_eq!(image[0], unit.ordinal as u8);
+                }
+                Event::Complete => break,
+            }
+        }
+        ensure!(verified.len() == spec.frames.len(), "lost units");
+        Ok(())
+    })
+    .await?
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn two_workers_and_home_share_a_stepped_sequence_and_warm_cas() -> Result<()> {
+    let rig = Rig::new().await?;
+    let a = rig.pair("a").await?;
+    let b = rig.pair("b").await?;
+    for warm in [false, true] {
+        finish(rig.run()?).await?;
+        let status = rig.home.snapshot();
+        let job = &status["jobs"][0];
+        assert!(job["home_frames"].as_u64().unwrap() > 0, "{status}");
+        assert_eq!(job["lanes"].as_array().unwrap().len(), 2, "{status}");
+        assert_eq!(job["verified"], 24, "{status}");
+        assert_eq!(job["retries"], 0, "{status}");
+        if warm {
+            assert_eq!(
+                job["cache_hit_bytes"],
+                (scene().len() * 2) as u64,
+                "{status}"
+            );
+            assert!(
+                job["input_bytes_sent"].as_u64().unwrap() < 65536,
+                "{status}"
+            );
+        }
+        wait(|| {
+            rig.home.snapshot()["workers"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|p| p["state"] == "idle")
+        })
+        .await?;
+    }
+    a.stop().await?;
+    b.stop().await?;
+    rig.server.shutdown().await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn disconnect_mid_lease_only_reissues_unfinished_frames() -> Result<()> {
+    let rig = Rig::new().await?;
+    let a = rig.pair("a").await?;
+    let b = rig.pair("b").await?;
+    a.lane.hold.store(true, SeqCst);
+    let run = rig.run()?;
+    wait(|| a.lane.active.load(SeqCst) > 0).await?;
+    a.stop().await?;
+    finish(run).await?;
+    assert!(rig.home.snapshot()["jobs"][0]["retries"].as_u64().unwrap() >= 1);
+    b.stop().await?;
+    rig.server.shutdown().await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn cancel_stops_both_workers_and_fences_publication() -> Result<()> {
+    let rig = Rig::new().await?;
+    let a = rig.pair("a").await?;
+    let b = rig.pair("b").await?;
+    a.lane.hold.store(true, SeqCst);
+    b.lane.hold.store(true, SeqCst);
+    let mut run = rig.run()?;
+    wait(|| a.lane.active.load(SeqCst) > 0 && b.lane.active.load(SeqCst) > 0).await?;
+    run.cancel();
+    assert!(run.next().await.is_err());
+    wait(|| a.lane.stopped.load(SeqCst) == 1 && b.lane.stopped.load(SeqCst) == 1).await?;
+    assert_eq!(rig.home.snapshot()["jobs"][0]["verified"], 0);
+    drop(run);
+    a.stop().await?;
+    b.stop().await?;
+    rig.server.shutdown().await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn local_priority_interrupts_a_lease_and_returns_credit_only_when_idle() -> Result<()> {
+    let rig = Rig::new().await?;
+    let a = rig.pair("a").await?;
+    a.lane.hold.store(true, SeqCst);
+    let run = rig.run()?;
+    wait(|| a.lane.active.load(SeqCst) > 0).await?;
+    a.lane.busy.store(true, SeqCst);
+    wait(|| rig.home.snapshot()["workers"][1]["reason"] == "local_priority").await?;
+    assert_eq!(a.lane.stopped.load(SeqCst), 1);
+    finish(run).await?;
+    assert_eq!(a.lane.calls.load(SeqCst), 1);
+    a.lane.busy.store(false, SeqCst);
+    wait(|| rig.home.ready(GENERATION, Device::Cpu)).await?;
+    a.stop().await?;
+    rig.server.shutdown().await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn binding_replay_revocation_and_generation_fences_precede_scene_access() -> Result<()> {
+    let rig = Rig::new().await?;
+    let (worker, lane, ticket) = rig.prepare("a", CPU).await?;
+    let (wrong, _, wrong_ticket) = rig.prepare("b", CPU).await?;
+    assert!(wrong.connect(Some(&ticket.encode())).await.is_err());
+    assert!(rig.home.revoke(&hex::encode(wrong_ticket.id))?);
+    assert!(wrong.connect(Some(&wrong_ticket.encode())).await.is_err());
+    let text = ticket.encode();
+    let session = worker.connect(Some(&text)).await?;
+    let w = worker.clone();
+    let task = tokio::spawn(async move { w.serve(session).await });
+    wait(|| rig.home.ready(GENERATION, Device::Cpu)).await?;
+    assert!(worker.connect(Some(&text)).await.is_err());
+    assert!(rig.home.start(spec(), [8; 16], scene())?.is_none());
+    assert!(rig.home.revoke(&worker.id().to_string())?);
+    assert!(rig.home.start(spec(), GENERATION, scene())?.is_none());
+    assert!(worker.connect(None).await.is_err());
+    assert_eq!(lane.calls.load(SeqCst), 0);
+    assert_eq!(worker.snapshot()["workers"][0]["input_bytes_sent"], 0);
+    task.abort();
+    worker.shutdown().await?;
+    wrong.shutdown().await?;
+    rig.server.shutdown().await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn incompatible_build_receives_no_offer() -> Result<()> {
+    let rig = Rig::new().await?;
+    let (worker, lane, ticket) = rig
+        .prepare(
+            "stale",
+            Cohort {
+                abi: [2; 32],
+                ..CPU
+            },
+        )
+        .await?;
+    let session = worker.connect(Some(&ticket.encode())).await?;
+    assert!(timeout(WAIT, worker.serve(session)).await?.is_err());
+    assert_eq!(rig.home.snapshot()["reason"], "abi_mismatch");
+    assert!(!rig.home.ready(GENERATION, Device::Cpu));
+    assert_eq!(lane.calls.load(SeqCst), 0);
+    assert_eq!(worker.snapshot()["workers"][0]["input_bytes_sent"], 0);
+    worker.shutdown().await?;
+    rig.server.shutdown().await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn corrupt_but_correctly_hashed_png_never_wins() -> Result<()> {
+    let rig = Rig::new().await?;
+    let a = rig.pair("a").await?;
+    a.lane.corrupt.store(true, SeqCst);
+    finish(rig.run()?).await?;
+    let snapshot = rig.home.snapshot();
+    assert_eq!(snapshot["jobs"][0]["home_frames"], 24, "{snapshot}");
+    assert_eq!(snapshot["jobs"][0]["retries"], 1, "{snapshot}");
+    a.stop().await?;
+    rig.server.shutdown().await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_stolen_ticket_cannot_authorize_a_different_tls_identity() -> Result<()> {
+    use ba_farm::{
+        endpoint::ALPN,
+        iroh::SecretKey,
+        wire::{Message, Reader, Writer},
+    };
+    let rig = Rig::new().await?;
+    let (intended, _, invite) = rig.prepare("intended", CPU).await?;
+    // Bypass the well-behaved worker's local binder: present the actual secret
+    // to the home over an unrelated, fully authenticated QUIC connection.
+    let stranger = LAN.bind(SecretKey::generate()).await?;
+    assert!(
+        timeout(
+            WAIT,
+            stranger.connect(rig.server.address()?, b"baku/render/2")
+        )
+        .await?
+        .is_err()
+    );
+    let conn = stranger.connect(rig.server.address()?, ALPN).await?;
+    let received = timeout(WAIT, async {
+        let (mut tx, mut rx) = conn.open_bi().await?;
+        Writer::new()
+            .send(
+                &mut tx,
+                &Message::Pair {
+                    invite_id: invite.id,
+                    token: invite.token,
+                },
+            )
+            .await?;
+        Reader::new().recv(&mut rx).await
+    })
+    .await?;
+    assert!(received.is_err());
+    assert!(timeout(WAIT, conn.accept_uni()).await?.is_err());
+    assert!(!rig.home.ready(GENERATION, Device::Cpu));
+    stranger.close().await;
+    // The wrong ID cannot burn the legitimate worker's ticket either.
+    let text = invite.encode();
+    let (a, b) = tokio::join!(intended.connect(Some(&text)), intended.connect(Some(&text)));
+    assert_ne!(a.is_ok(), b.is_ok(), "one redemption must win");
+    drop((a, b));
+    intended.shutdown().await?;
+    rig.server.shutdown().await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn revoke_kills_an_active_attempt_and_fences_the_old_epoch() -> Result<()> {
+    let rig = Rig::new().await?;
+    let a = rig.pair("a").await?;
+    a.lane.hold.store(true, SeqCst);
+    let run = rig.run()?;
+    wait(|| a.lane.active.load(SeqCst) == 1).await?;
+    assert!(rig.home.revoke(&a.worker.id().to_string())?);
+    wait(|| a.lane.stopped.load(SeqCst) == 1)
+        .await
+        .context("revoke did not stop compute")?;
+    wait(|| a.task.is_finished())
+        .await
+        .context("revoked worker did not close")?;
+    assert!(
+        a.worker.home().is_none(),
+        "revoked connection retained a grant"
+    );
+    assert!(a.worker.connect(None).await.is_err());
+    finish(run).await?;
+    let snapshot = rig.home.snapshot();
+    assert_eq!(snapshot["jobs"][0]["home_frames"], 24);
+    assert_eq!(snapshot["jobs"][0]["retries"], 1);
+    a.stop().await?;
+    rig.server.shutdown().await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn resume_reopens_the_store_but_never_reuses_an_attempt() -> Result<()> {
+    let rig = Rig::new().await?;
+    let a = rig.pair("persistent").await?;
+    finish(rig.run()?).await?;
+    let id = a.worker.id();
+    a.stop().await?;
+    wait(|| !rig.home.ready(GENERATION, Device::Cpu)).await?;
+    let dir = rig.dir.path();
+    let w = Arc::new(
+        Worker::bind(
+            trust(dir, "persistent", Role::Worker)?,
+            LAN,
+            dir.join("persistent-cas"),
+            CPU,
+            Cpu(Default::default()),
+        )
+        .await?,
+    );
+    assert_eq!(w.id(), id);
+    let session = w.connect(None).await?;
+    let peer = w.clone();
+    let server = tokio::spawn(async move { peer.serve(session).await });
+    wait(|| rig.home.ready(GENERATION, Device::Cpu)).await?;
+    finish(rig.run()?).await?;
+    assert_eq!(
+        rig.home.snapshot()["jobs"][0]["cache_hit_bytes"],
+        scene().len() as u64
+    );
+    server.abort();
+    let _ = server.await;
+    w.shutdown().await?;
+    rig.server.shutdown().await
+}

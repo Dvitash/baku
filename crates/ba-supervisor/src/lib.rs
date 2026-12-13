@@ -21,6 +21,8 @@ pub mod cpu;
 pub mod driver;
 pub mod durable;
 pub mod error;
+#[cfg(feature = "farm")]
+pub mod farm;
 pub mod gpu_slot;
 pub mod liveness;
 pub mod logical;

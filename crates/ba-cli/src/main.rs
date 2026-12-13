@@ -14,6 +14,9 @@ mod output;
 mod registry_cmds;
 mod session;
 mod tasks_cmd;
+// The render-farm pairing verbs: CLI-side plumbing only, no farm code in this binary.
+#[cfg(feature = "farm")]
+mod worker;
 
 use ba_cli::args::{self, Globals, Invocation, McpArgs};
 use ba_cli::{error, params};
@@ -28,7 +31,28 @@ fn main() {
 
 fn run() -> i32 {
     let argv: Vec<String> = std::env::args().skip(1).collect();
-    let parsed = match args::parse(&argv) {
+    // A bare version probe needs only the compiled-in release string.
+    if matches!(argv.as_slice(), [arg] if matches!(arg.as_str(), "-V" | "--version" | "version")) {
+        return version();
+    }
+    dispatch(&argv)
+}
+
+fn version() -> i32 {
+    out::print_text(concat!(
+        "ba ",
+        env!("BA_BUILD_VERSION"),
+        " (",
+        env!("BA_BUILD_COMMIT"),
+        " ",
+        env!("BA_BUILD_DATE"),
+        ")\n"
+    ));
+    0
+}
+
+fn dispatch(argv: &[String]) -> i32 {
+    let parsed = match args::parse(argv) {
         Ok(parsed) => parsed,
         Err(error) => {
             out::print_error(&error, false);
@@ -53,15 +77,7 @@ fn run() -> i32 {
             out::print_text(text);
             0
         }
-        Invocation::Version => {
-            out::print_text(&format!(
-                "ba {} ({} {})\n",
-                env!("BA_BUILD_VERSION"),
-                env!("BA_BUILD_COMMIT"),
-                env!("BA_BUILD_DATE")
-            ));
-            0
-        }
+        Invocation::Version => version(),
         Invocation::Guide => {
             out::print_text(&ba_spec::guide::guide());
             0
@@ -72,13 +88,20 @@ fn run() -> i32 {
         Invocation::Daemon(list) => run_daemon(&globals, &list),
         Invocation::SessionList(list) => run_session_list(&globals, &list),
         Invocation::Extension(list) => extension_cmd::run(&globals, &list),
+        #[cfg(feature = "farm")]
+        Invocation::Worker(list) => worker::run(&globals, &list),
         Invocation::Mcp(args) => run_mcp(&globals, args),
         Invocation::Run { cmd, args } if cmd == "edit" => edit::run(&globals, &args),
-        // The task system's words exist only while config `tasks` is on; read for them alone.
+        // The task system's words exist only while config `tasks` is on (plus the farm view of
+        // `status` when config `farm` is); the config is read for them alone.
         Invocation::Run { cmd, args } if tasks_cmd::is_tasks_word(&cmd) => {
-            match tasks_cmd::enabled() {
-                Ok(true) => tasks_cmd::run(&globals, &cmd, &args),
-                Ok(false) => run_command(&globals, &cmd, &args),
+            match tasks_cmd::config() {
+                Ok(config) if config.tasks => tasks_cmd::run(&globals, &cmd, &args, &config),
+                #[cfg(feature = "farm")]
+                Ok(config) if config.farm && cmd == "status" && args.is_empty() => {
+                    tasks_cmd::run(&globals, &cmd, &args, &config)
+                }
+                Ok(_) => run_command(&globals, &cmd, &args),
                 Err(error) => {
                     out::print_error(&error, globals.pretty);
                     error.exit

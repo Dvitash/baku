@@ -1,0 +1,881 @@
+//! Production farm integration of render.sequence and render.contact_sheet (PLAN §§6–8).
+//!
+//! The handlers keep planning, frame order, output names, statistics, MP4 encoding and sheet
+//! composition. Only the pixels of individually renderable Cycles frames are distributed, and
+//! every lane renders one *indivisible* unit through [`render_farm_unit`] — the same primitive
+//! the sandboxed child calls — so the home lane and a worker produce the same bytes for one unit.
+//!
+//! Nothing here runs unless `config.farm` is on *and* a client is installed on this thread; the
+//! feature being compiled in costs nothing else. A run that the farm declines, or a scene that
+//! cannot be sealed exactly, stays on the ordinary local path with an actionable warning.
+
+use super::super::{gpu, jobs};
+use super::{
+    PNG_COMPRESSION, RgbaImage, SceneFormatGuard, TempDir, cancelled_render, chunk_ranges,
+    find_anim_file, frame_png_path, invalid, io_err, render_anim_raw_cb, render_tiles_cb, rna_bool,
+    rna_i32, rna_str, round2, set_use_file_extension, unique_path, write_bytes,
+};
+use crate::CommandContext;
+use crate::render_plan;
+use ba_protocol::farm::{Device, Outcome, Product, Recipe, RenderLane, RunSpec, Unit};
+use ba_protocol::{CommandError, ErrorCode};
+use blender_sys::BlenderEngine;
+use serde_json::{Value, json};
+use std::ffi::c_void;
+use std::path::{Path, PathBuf};
+use std::time::Instant;
+
+/// Smallest unit (in pixels) worth distributing: below it, staging and transfer cost more than
+/// the render.
+const MIN_FARM_UNIT_PIXELS: u64 = 16_384;
+/// Upper bound on one returned image, as the worker side allows.
+const MAX_RETURNED_BYTES: usize = 256 * 1024 * 1024;
+/// Native name of a sequence frame: render.sequence's `frame_####`.
+const FRAME_STEM: &str = "frame_";
+/// Upper bound on the units one sheet lease asks for (the scheduler caps leases too).
+const TILE_CHUNK: u32 = 10;
+
+// --------------------------------------------------------------------------- //
+// The unit primitive (shared by the home lane and the child)
+// --------------------------------------------------------------------------- //
+
+/// The Cycles backend the next render runs on, as the result reports it: the compute device the
+/// session resolved when the scene asks for the GPU and a device is switched on, else the CPU.
+fn effective_device(eng: &BlenderEngine) -> Option<Device> {
+    if !super::cycles_uses_gpu(eng) {
+        return Some(Device::Cpu);
+    }
+    Device::from_backend(&super::cycles_device_state(eng).compute_type)
+}
+
+/// Frame callback of a farm unit: keeps the native frame timing and Blender's break check wired
+/// to cancellation, and publishes no progress. Aggregate progress comes from verified commits.
+///
+/// SAFETY: installed by `ba_render_anim`/`ba_render_frames` on the render thread; `user_data`
+/// is null. It calls only thread-local state and the job scope.
+unsafe extern "C" fn on_farm_frame(
+    _frame: i32,
+    _frames_done: i32,
+    _total_frames: i32,
+    _progress: f32,
+    _user_data: *mut c_void,
+) {
+    super::FRAME_MARKS.with(|marks| marks.borrow_mut().push(Instant::now()));
+    if jobs::is_cancelled() {
+        jobs::render_cancel_if_ready();
+        jobs::stage("cancelling");
+    }
+}
+
+/// Render settings whose output is not one plain image at the recipe's size, or more than one
+/// file per frame: they stay on the ordinary local path, where Blender writes them as it does.
+fn unsupported_scene(eng: &BlenderEngine) -> Option<&'static str> {
+    if rna_bool(eng, "scene.render.use_multiview") == Some(true) {
+        return Some("multiview");
+    }
+    if rna_bool(eng, "scene.render.use_border") == Some(true) {
+        return Some("border");
+    }
+    None
+}
+
+/// Render one indivisible farm unit and return its PNG bytes.
+///
+/// A [`Product::Sequence`] frame is written by Blender's own native writer through
+/// `ba_render_anim` into the fresh, private `dir` (never a user path) and read back as the exact
+/// PNG the local sequence path would write, so `frame_####` names, colour modes, frame-dependent
+/// settings and negative frames need no re-encoding. A [`Product::Tile`] renders through the
+/// pixel path and is encoded as a lossless RGBA PNG.
+///
+/// This is the primitive the daemon's render child calls: no session state, no user output path,
+/// no camera override and no format written to the scene beyond the shim's own guard.
+pub fn render_farm_unit(
+    eng: &BlenderEngine,
+    recipe: Recipe,
+    unit: Unit,
+    dir: &Path,
+) -> Result<Vec<u8>, CommandError> {
+    let Some(dims) = recipe.dimensions() else {
+        return Err(invalid(
+            "The farm recipe is not renderable",
+            "Width, height, percentage and samples must all be inside Blender's range.",
+        ));
+    };
+    let engine = rna_str(eng, "scene.render.engine").unwrap_or_default();
+    if engine != "CYCLES" {
+        return Err(CommandError::new(
+            ErrorCode::InvalidState,
+            format!(
+                "A farm unit renders Cycles frames, but this scene's engine is {}",
+                if engine.is_empty() {
+                    "unknown"
+                } else {
+                    engine.as_str()
+                }
+            ),
+        )
+        .with_hint("Farm rendering handles Cycles only; render other engines locally."));
+    }
+    if jobs::is_cancelled() {
+        return Err(cancelled_render());
+    }
+    std::fs::create_dir_all(dir).map_err(|e| {
+        io_err(
+            format!(
+                "Could not create the farm scratch directory {}: {}",
+                dir.display(),
+                e
+            ),
+            "Check free space and permissions in the session scratch directory.",
+        )
+    })?;
+    let rendered = match recipe.product {
+        Product::Sequence => render_sequence_unit(eng, recipe, unit.frame, dir),
+        Product::Tile => render_tile_unit(eng, recipe, dims, unit.frame),
+    };
+    // One slot per unit: give it back before the next unit queues, never across transfer.
+    gpu::release_slot();
+    let png = rendered?;
+    let Some(used) = effective_device(eng) else {
+        return Err(CommandError::new(
+            ErrorCode::InvalidState,
+            "The farm rendered on a Cycles backend ba does not recognise",
+        )
+        .with_hint("Render with device CPU or a supported Cycles GPU backend."));
+    };
+    if recipe.device == Device::Cpu {
+        // A CPU recipe may run in a session that has a GPU resolved; it must not have opened it.
+        if super::cycles_uses_gpu(eng) {
+            return Err(CommandError::new(
+                ErrorCode::InvalidState,
+                "The farm unit's recipe is CPU, but this render used the GPU: one job never \
+                 mixes Cycles backends",
+            )
+            .with_hint(
+                "Render with device CPU, or with the device the farm matched the scene to.",
+            ));
+        }
+    } else if used != recipe.device {
+        return Err(CommandError::new(
+            ErrorCode::InvalidState,
+            format!(
+                "The farm unit rendered on {}, but its recipe is {}: one job never mixes Cycles \
+                 backends",
+                used.backend(),
+                recipe.device.backend()
+            ),
+        )
+        .with_hint("Render with device CPU, or with the device the farm matched the scene to."));
+    }
+    Ok(png)
+}
+
+/// One sequence frame through Blender's native writer into `dir`.
+///
+/// The recipe's width and height are pre-scale and go with its percentage, exactly as the local
+/// chunked path passes them; [`Recipe::dimensions`] is only the resulting pixel size.
+fn render_sequence_unit(
+    eng: &BlenderEngine,
+    recipe: Recipe,
+    frame: i32,
+    dir: &Path,
+) -> Result<Vec<u8>, CommandError> {
+    let guard = SceneFormatGuard::capture(eng);
+    let written = (|| -> Result<PathBuf, CommandError> {
+        set_use_file_extension(eng, true)?;
+        let pattern = dir.join(format!("{FRAME_STEM}####"));
+        render_anim_raw_cb(
+            eng,
+            None,
+            frame,
+            frame,
+            1,
+            recipe.width as i32,
+            recipe.height as i32,
+            recipe.percentage as i32,
+            recipe.samples as i32,
+            -1,
+            PNG_COMPRESSION,
+            &pattern,
+            on_farm_frame,
+        )?;
+        let expected = frame_png_path(dir, frame);
+        if expected.is_file() {
+            return Ok(expected);
+        }
+        find_anim_file(dir, FRAME_STEM, frame).ok_or_else(|| {
+            CommandError::new(
+                ErrorCode::BlenderError,
+                format!("The farm render wrote no frame file for frame {frame}"),
+            )
+            .with_hint("Blender reported success but wrote no PNG; retry the unit.")
+        })
+    })();
+    let path = written?;
+    drop(guard);
+    std::fs::read(&path).map_err(|e| {
+        io_err(
+            format!(
+                "Could not read the rendered frame {}: {}",
+                path.display(),
+                e
+            ),
+            "Check free space in the session scratch directory.",
+        )
+    })
+}
+
+/// One contact-sheet tile through the pixel path, encoded as a lossless RGBA PNG.
+fn render_tile_unit(
+    eng: &BlenderEngine,
+    recipe: Recipe,
+    [width, height]: [u32; 2],
+    frame: i32,
+) -> Result<Vec<u8>, CommandError> {
+    if recipe.percentage != 100 || [recipe.width, recipe.height] != [width, height] {
+        return Err(CommandError::new(
+            ErrorCode::InvalidState,
+            "A farm tile recipe must render at 100% of its pixel size",
+        )
+        .with_hint("This is a farm protocol mismatch; the unit stayed uncommitted."));
+    }
+    let (mut images, _) = render_tiles_cb(
+        eng,
+        None,
+        std::slice::from_ref(&frame),
+        recipe.width as i32,
+        recipe.height as i32,
+        recipe.samples as i32,
+        -1,
+        on_farm_frame,
+    )?;
+    let Some(image) = images.pop() else {
+        return Err(CommandError::new(
+            ErrorCode::BlenderError,
+            format!("The farm render returned no tile for frame {frame}"),
+        )
+        .with_hint("Check the Blender console for render errors and retry the unit."));
+    };
+    if (image.width, image.height) != (width, height) {
+        return Err(CommandError::new(
+            ErrorCode::BlenderError,
+            format!(
+                "The rendered tile is {}x{}, expected {}x{}",
+                image.width, image.height, width, height
+            ),
+        )
+        .with_hint("Keep the tile size fixed for every unit of one sheet."));
+    }
+    ba_imaging::encode_png_rgba8(
+        image.width,
+        image.height,
+        &image.data,
+        ba_imaging::PngChannels::Rgba,
+    )
+    .map_err(|e| {
+        CommandError::new(
+            ErrorCode::InternalError,
+            format!("Could not encode the farm tile PNG: {e}"),
+        )
+    })
+}
+
+// --------------------------------------------------------------------------- //
+// The home lane: this actor renders local slices of the same run
+// --------------------------------------------------------------------------- //
+
+/// This thread as a render lane. `render` produces one indivisible unit through
+/// [`render_farm_unit`]; `verified` accepts a unit's checked PNG (local or remote). A unit is
+/// staged by ordinal in a fresh private directory, so no pre-existing file can satisfy it.
+pub(crate) struct FarmLane<'a> {
+    eng: &'a BlenderEngine,
+    recipe: Recipe,
+    dims: [u32; 2],
+    frames: Vec<i32>,
+    dir: PathBuf,
+    elapsed_ms: Vec<u64>,
+    staged: Vec<bool>,
+    /// Whether this actor's lane rendered at least one unit here (the home GPU is only "warm"
+    /// if it did).
+    rendered_here: bool,
+}
+
+impl<'a> FarmLane<'a> {
+    fn new(
+        eng: &'a BlenderEngine,
+        recipe: Recipe,
+        frames: Vec<i32>,
+        dir: PathBuf,
+    ) -> Result<Self, CommandError> {
+        let Some(dims) = recipe.dimensions() else {
+            return Err(invalid(
+                "The farm recipe is not renderable",
+                "Width, height, percentage and samples must all be inside Blender's range.",
+            ));
+        };
+        std::fs::create_dir_all(&dir).map_err(|e| {
+            io_err(
+                format!(
+                    "Could not create the farm staging directory {}: {}",
+                    dir.display(),
+                    e
+                ),
+                "Check free space in the session scratch directory.",
+            )
+        })?;
+        let count = frames.len();
+        Ok(Self {
+            eng,
+            recipe,
+            dims,
+            frames,
+            dir,
+            elapsed_ms: vec![0; count],
+            staged: vec![false; count],
+            rendered_here: false,
+        })
+    }
+
+    /// The ordinal this run holds for `unit`, refusing anything it does not expect.
+    fn index(&self, unit: &Unit) -> Result<usize, CommandError> {
+        let ordinal = unit.ordinal as usize;
+        if unit.recipe_index != 0
+            || ordinal >= self.frames.len()
+            || self.frames[ordinal] != unit.frame
+        {
+            return Err(CommandError::new(
+                ErrorCode::InternalError,
+                format!(
+                    "The farm asked for unit {} (frame {}, recipe {}), which this run does not \
+                     hold",
+                    unit.ordinal, unit.frame, unit.recipe_index
+                ),
+            )
+            .with_hint("This is a farm protocol mismatch; the unit stayed uncommitted."));
+        }
+        Ok(ordinal)
+    }
+
+    /// Check `png` and stage it as the unit's image. Only checked bytes are staged.
+    fn stage(&mut self, ordinal: usize, png: &[u8]) -> Result<(), CommandError> {
+        if png.len() > MAX_RETURNED_BYTES {
+            return Err(CommandError::new(
+                ErrorCode::ValidationError,
+                format!(
+                    "A farm result is {} bytes, above the {} byte cap",
+                    png.len(),
+                    MAX_RETURNED_BYTES
+                ),
+            )
+            .with_hint("Lower the resolution or render the frames locally."));
+        }
+        render_plan::checked_png(png, self.dims).map_err(|e| {
+            CommandError::new(
+                ErrorCode::ValidationError,
+                format!(
+                    "A farm result for frame {} is not a valid image: {e}",
+                    self.frames[ordinal]
+                ),
+            )
+            .with_hint("The unit was not committed; the farm retries it or fails the run.")
+        })?;
+        write_bytes(&self.dir.join(format!("{ordinal:010}.png")), png)?;
+        self.staged[ordinal] = true;
+        Ok(())
+    }
+
+    fn read(&self, ordinal: usize) -> Result<Vec<u8>, CommandError> {
+        let path = self.dir.join(format!("{ordinal:010}.png"));
+        std::fs::read(&path).map_err(|e| {
+            io_err(
+                format!(
+                    "Could not read the staged farm frame {}: {}",
+                    path.display(),
+                    e
+                ),
+                "Check free space in the session scratch directory.",
+            )
+        })
+    }
+
+    fn elapsed(&self) -> &[u64] {
+        &self.elapsed_ms
+    }
+
+    /// Every unit of the run was staged and checked; nothing else may be published.
+    fn verify_all(&self) -> Result<(), CommandError> {
+        let missing: Vec<i32> = self
+            .frames
+            .iter()
+            .enumerate()
+            .filter(|(ordinal, _)| !self.staged[*ordinal])
+            .map(|(_, frame)| *frame)
+            .collect();
+        if missing.is_empty() {
+            return Ok(());
+        }
+        Err(CommandError::new(
+            ErrorCode::BlenderError,
+            format!(
+                "The farm run finished with {} uncommitted frame(s)",
+                missing.len()
+            ),
+        )
+        .with_hint("Only verified frames are published; retry the render.")
+        .with_details(json!({"missing": missing})))
+    }
+}
+
+impl RenderLane for FarmLane<'_> {
+    /// Render one unit here. The unit's scratch directory is freshly created under the run's
+    /// private staging directory, so a stale file can never count as this unit's output.
+    fn render(&mut self, unit: Unit) -> Result<Vec<u8>, CommandError> {
+        let ordinal = self.index(&unit)?;
+        if jobs::is_cancelled() {
+            return Err(cancelled_render());
+        }
+        let dir = unique_path(&self.dir, &format!("unit-{ordinal:010}"));
+        std::fs::create_dir(&dir).map_err(|e| {
+            io_err(
+                format!(
+                    "Could not create the farm unit directory {}: {}",
+                    dir.display(),
+                    e
+                ),
+                "Check free space in the session scratch directory.",
+            )
+        })?;
+        let started = Instant::now();
+        let rendered = render_farm_unit(self.eng, self.recipe, unit, &dir);
+        let _ = std::fs::remove_dir_all(&dir);
+        let png = rendered?;
+        self.rendered_here = true;
+        self.elapsed_ms[ordinal] = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+        Ok(png)
+    }
+
+    /// A committed unit's checked PNG: stage exactly the bytes that were verified.
+    fn verified(&mut self, unit: Unit, png: &[u8], elapsed_ms: u64) -> Result<(), CommandError> {
+        let ordinal = self.index(&unit)?;
+        if self.staged[ordinal] {
+            return Err(CommandError::new(
+                ErrorCode::InvalidState,
+                "Duplicate farm receipt",
+            ));
+        }
+        self.stage(ordinal, png)?;
+        if elapsed_ms > 0 {
+            self.elapsed_ms[ordinal] = elapsed_ms;
+        }
+        Ok(())
+    }
+}
+
+/// A render class the farm leaves on the ordinary local path, reported to the client and to
+/// the caller with an actionable warning.
+fn stay_local(session: &str, reason: &'static str, warnings: &mut Vec<String>) {
+    render_plan::local_only(session, reason);
+    warnings.push(render_plan::skip_warning(reason));
+}
+
+// --------------------------------------------------------------------------- //
+// render.sequence
+// --------------------------------------------------------------------------- //
+
+/// What a completed sequence farm run produced, in requested frame order.
+pub(crate) struct SequenceFarm {
+    stage: TempDir,
+    audio: Option<PathBuf>,
+    elapsed_ms: Vec<u64>,
+    rendered_here: bool,
+}
+
+impl SequenceFarm {
+    pub(crate) fn directory(&self) -> &Path {
+        self.stage.path()
+    }
+
+    pub(crate) fn audio(&self) -> Option<&Path> {
+        self.audio.as_deref()
+    }
+
+    pub(crate) fn publish(
+        &self,
+        frames: &[i32],
+        dir: &Path,
+        video: Option<&str>,
+    ) -> Result<(), CommandError> {
+        let mut files: Vec<_> = frames
+            .iter()
+            .map(|&frame| {
+                (
+                    frame_png_path(self.directory(), frame),
+                    frame_png_path(dir, frame),
+                )
+            })
+            .collect();
+        if let Some(video) = video {
+            files.push((self.directory().join("video.mp4"), PathBuf::from(video)));
+        }
+        ba_supervisor::farm::publication::publish(
+            &ba_protocol::platform::runtime_dir(),
+            &files,
+            jobs::is_cancelled,
+        )
+        .map_err(|e| {
+            if jobs::is_cancelled() {
+                cancelled_render()
+            } else {
+                io_err(
+                    format!("Could not publish the farm render: {e}"),
+                    "Check output permissions and free space, then retry.",
+                )
+            }
+        })
+    }
+
+    /// Whether this actor's lane rendered at least one frame (it is not "warm" otherwise).
+    pub(crate) fn rendered_here(&self) -> bool {
+        self.rendered_here
+    }
+}
+
+/// Try the farm for `render.sequence`'s frames. `None` means the ordinary local path runs;
+/// `Some` owns a private generation of verified frames, ready for home finishing.
+pub(crate) fn run_sequence(
+    ctx: &mut CommandContext<'_>,
+    frames: &[i32],
+    chunk_size: usize,
+    [width, height, percentage, samples]: [i32; 4],
+    audio: Option<&Path>,
+    warnings: &mut Vec<String>,
+) -> Result<Option<SequenceFarm>, CommandError> {
+    if !ctx.config.farm {
+        return Ok(None);
+    }
+    let eng = ctx.engine;
+    let session = ctx.state.session_id.clone();
+    if !render_plan::available(&session) {
+        return Ok(None);
+    }
+    // One frame is one unit: dispatch, transfer and staging cannot beat rendering it here.
+    if frames.len() < 2 {
+        stay_local(&session, "single_frame", warnings);
+        return Ok(None);
+    }
+    let engine = rna_str(eng, "scene.render.engine").unwrap_or_default();
+    if engine != "CYCLES" {
+        stay_local(&session, "not_cycles", warnings);
+        return Ok(None);
+    }
+    if let Some(reason) = unsupported_scene(eng) {
+        stay_local(&session, reason, warnings);
+        return Ok(None);
+    }
+    let width = if width != 0 {
+        width
+    } else {
+        rna_i32(eng, "scene.render.resolution_x").unwrap_or(1920)
+    };
+    let height = if height != 0 {
+        height
+    } else {
+        rna_i32(eng, "scene.render.resolution_y").unwrap_or(1080)
+    };
+    let percentage = if percentage != 0 {
+        percentage
+    } else {
+        rna_i32(eng, "scene.render.resolution_percentage").unwrap_or(100)
+    };
+    let samples = if samples != 0 {
+        samples
+    } else {
+        rna_i32(eng, "scene.cycles.samples").unwrap_or(0)
+    };
+    let Some(device) = effective_device(eng) else {
+        stay_local(&session, "unknown_device", warnings);
+        return Ok(None);
+    };
+    let Some(recipe) = render_plan::recipe(
+        Product::Sequence,
+        device,
+        width,
+        height,
+        percentage,
+        samples,
+    ) else {
+        stay_local(&session, "settings", warnings);
+        return Ok(None);
+    };
+    let Some([w, h]) = recipe.dimensions() else {
+        return Ok(None);
+    };
+    if u64::from(w) * u64::from(h) < MIN_FARM_UNIT_PIXELS {
+        stay_local(&session, "small", warnings);
+        return Ok(None);
+    }
+    let scene = match seal(eng, &ctx.state.scratch_dir) {
+        Ok(bytes) => bytes,
+        Err(reason) => {
+            render_plan::local_only(&session, reason);
+            warnings.push(render_plan::export_warning(reason));
+            return Ok(None);
+        }
+    };
+    let stage = TempDir(unique_path(&ctx.state.scratch_dir, "ba-farm-seq"));
+    let mut lane = FarmLane::new(eng, recipe, frames.to_vec(), stage.path().to_path_buf())?;
+    // Mux audio is local-only. Freeze it before any lease is dispatched.
+    let audio = audio
+        .map(|source| {
+            let file = stage.path().join("soundtrack");
+            std::fs::copy(source, &file).map_err(|e| {
+                io_err(
+                    format!("Cannot freeze the soundtrack: {e}"),
+                    "Check the audio file and scratch space.",
+                )
+            })?;
+            Ok::<_, CommandError>(file)
+        })
+        .transpose()?;
+    let spec = RunSpec {
+        session: session.clone(),
+        job: jobs::current_job_id(),
+        recipe,
+        frames: frames.to_vec(),
+        chunk_size: u32::try_from(chunk_size).unwrap_or(u32::MAX),
+    };
+    let outcome = render_plan::run(&spec, &scene, &mut lane)?;
+    match outcome {
+        Outcome::Local(reason) => {
+            render_plan::local_only(&session, reason);
+            warnings.push(render_plan::local_warning(reason));
+            return Ok(None);
+        }
+        Outcome::Complete => {}
+    }
+    lane.verify_all()?;
+    if jobs::is_cancelled() {
+        return Err(cancelled_render());
+    }
+    for (ordinal, frame) in frames.iter().enumerate() {
+        std::fs::rename(
+            stage.path().join(format!("{ordinal:010}.png")),
+            frame_png_path(stage.path(), *frame),
+        )
+        .map_err(|e| {
+            io_err(
+                format!("Cannot stage frame {frame}: {e}"),
+                "Check free scratch space.",
+            )
+        })?;
+    }
+    Ok(Some(SequenceFarm {
+        stage,
+        audio,
+        elapsed_ms: lane.elapsed().to_vec(),
+        rendered_here: lane.rendered_here,
+    }))
+}
+
+/// Per-chunk report and frame intervals of a completed farm run, shaped like `render_chunks`'s
+/// so the result keeps its columns and timing fields.
+pub(crate) fn sequence_chunks(
+    frames: &[i32],
+    chunk_size: usize,
+    run: &SequenceFarm,
+) -> (Vec<Value>, Vec<Vec<f64>>) {
+    let mut chunks = Vec::new();
+    let mut intervals = Vec::new();
+    let mut offset = 0usize;
+    for (chunk, (chunk_start, chunk_end)) in frames
+        .chunks(chunk_size.max(1))
+        .zip(chunk_ranges(frames, chunk_size))
+    {
+        let times: Vec<f64> = run
+            .elapsed_ms
+            .iter()
+            .skip(offset)
+            .take(chunk.len())
+            .map(|ms| *ms as f64)
+            .collect();
+        let total: f64 = times.iter().sum();
+        chunks.push(json!({
+            "frame_start": chunk_start,
+            "frame_end": chunk_end,
+            "frame_count": chunk.len() as i32,
+            "elapsed_ms": round2(total),
+            "first_frame_ms": times.first().map(|ms| round2(*ms)),
+        }));
+        intervals.push(times);
+        offset += chunk.len();
+    }
+    (chunks, intervals)
+}
+
+// --------------------------------------------------------------------------- //
+// render.contact_sheet
+// --------------------------------------------------------------------------- //
+
+/// A completed sheet farm run: one decoded tile per entry of the requested missing frames.
+pub(crate) struct SheetFarm {
+    images: Vec<RgbaImage>,
+    elapsed_ms: Vec<f64>,
+    rendered_here: bool,
+}
+
+impl SheetFarm {
+    /// The tiles in requested order, their elapsed ms, and whether this actor rendered any.
+    pub(crate) fn into_parts(self) -> (Vec<RgbaImage>, Vec<f64>, bool) {
+        (self.images, self.elapsed_ms, self.rendered_here)
+    }
+}
+
+/// Try the farm for a sheet's missing tiles, in grid order. `None` means the ordinary local
+/// path renders them; `Some` holds one decoded tile per entry of `frames` plus its elapsed ms.
+///
+/// Only a full-quality (`preset scene`) Cycles sheet with no per-cell camera override is
+/// distributed: preview presets and per-camera cells stay local, and so does a warm-up render.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn run_sheet(
+    ctx: &mut CommandContext<'_>,
+    mode: &str,
+    engine: Option<&str>,
+    cameras: &[String],
+    warmup: bool,
+    frames: &[i32],
+    (tile_width, tile_height): (u32, u32),
+    samples: i32,
+    warnings: &mut Vec<String>,
+) -> Result<Option<SheetFarm>, CommandError> {
+    if !ctx.config.farm {
+        return Ok(None);
+    }
+    let eng = ctx.engine;
+    let session = ctx.state.session_id.clone();
+    if frames.is_empty() {
+        // Every tile came from the cache: nothing renders, locally or otherwise.
+        return Ok(None);
+    }
+    if !render_plan::available(&session) {
+        return Ok(None);
+    }
+    let unsupported = if mode != "scene" {
+        Some("preview")
+    } else if warmup {
+        Some("warmup")
+    } else if !cameras.is_empty() {
+        Some("cameras")
+    } else {
+        None
+    };
+    if let Some(reason) = unsupported {
+        stay_local(&session, reason, warnings);
+        return Ok(None);
+    }
+    let effective = engine
+        .map(str::to_string)
+        .or_else(|| rna_str(eng, "scene.render.engine"))
+        .unwrap_or_default();
+    if effective != "CYCLES" {
+        stay_local(&session, "not_cycles", warnings);
+        return Ok(None);
+    }
+    if let Some(reason) = unsupported_scene(eng) {
+        stay_local(&session, reason, warnings);
+        return Ok(None);
+    }
+    let samples = if samples != 0 {
+        samples
+    } else {
+        rna_i32(eng, "scene.cycles.samples").unwrap_or(0)
+    };
+    let Some(device) = effective_device(eng) else {
+        stay_local(&session, "unknown_device", warnings);
+        return Ok(None);
+    };
+    let Some(recipe) = render_plan::recipe(
+        Product::Tile,
+        device,
+        tile_width as i32,
+        tile_height as i32,
+        100,
+        samples,
+    ) else {
+        stay_local(&session, "settings", warnings);
+        return Ok(None);
+    };
+    let Some([w, h]) = recipe.dimensions() else {
+        return Ok(None);
+    };
+    if u64::from(w) * u64::from(h) < MIN_FARM_UNIT_PIXELS {
+        stay_local(&session, "small", warnings);
+        return Ok(None);
+    }
+    let scene = match seal(eng, &ctx.state.scratch_dir) {
+        Ok(bytes) => bytes,
+        Err(reason) => {
+            render_plan::local_only(&session, reason);
+            warnings.push(render_plan::export_warning(reason));
+            return Ok(None);
+        }
+    };
+    let stage = TempDir(unique_path(&ctx.state.scratch_dir, "ba-farm-sheet"));
+    let mut lane = FarmLane::new(eng, recipe, frames.to_vec(), stage.path().to_path_buf())?;
+    let spec = RunSpec {
+        session: session.clone(),
+        job: jobs::current_job_id(),
+        recipe,
+        frames: frames.to_vec(),
+        chunk_size: TILE_CHUNK,
+    };
+    let outcome = render_plan::run(&spec, &scene, &mut lane)?;
+    match outcome {
+        Outcome::Local(reason) => {
+            render_plan::local_only(&session, reason);
+            warnings.push(render_plan::local_warning(reason));
+            return Ok(None);
+        }
+        Outcome::Complete => {}
+    }
+    lane.verify_all()?;
+    if jobs::is_cancelled() {
+        return Err(cancelled_render());
+    }
+    let mut images = Vec::with_capacity(frames.len());
+    for (ordinal, frame) in frames.iter().enumerate() {
+        let png = lane.read(ordinal)?;
+        let (width, height, data) = ba_imaging::decode_rgba8(&png).map_err(|e| {
+            CommandError::new(
+                ErrorCode::BlenderError,
+                format!("Could not decode the farm tile for frame {frame}: {e}"),
+            )
+            .with_hint("The unit was verified before staging; retry the sheet.")
+        })?;
+        if (width, height) != (w, h) {
+            return Err(CommandError::new(
+                ErrorCode::BlenderError,
+                format!("The farm tile for frame {frame} is {width}x{height}, expected {w}x{h}"),
+            )
+            .with_hint("Keep the tile size fixed for every unit of one sheet."));
+        }
+        images.push(RgbaImage {
+            width,
+            height,
+            data,
+        });
+    }
+    Ok(Some(SheetFarm {
+        images,
+        elapsed_ms: lane.elapsed().iter().map(|ms| *ms as f64).collect(),
+        rendered_here: lane.rendered_here,
+    }))
+}
+
+// --------------------------------------------------------------------------- //
+// Publishing
+// --------------------------------------------------------------------------- //
+
+/// Seal the scene for a worker; the one place this crate names the exporter.
+fn seal(eng: &BlenderEngine, scratch: &Path) -> Result<Vec<u8>, &'static str> {
+    crate::render_export::seal(eng, scratch)
+}

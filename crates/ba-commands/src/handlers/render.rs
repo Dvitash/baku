@@ -38,6 +38,14 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
+// Farm integration (render.sequence and render.contact_sheet): the unit primitive and the lane
+// that renders this actor's slices. Only compiled with the feature; it does nothing unless the
+// session turns `config.farm` on and a client is installed.
+#[cfg(feature = "farm")]
+mod farm;
+#[cfg(feature = "farm")]
+pub use farm::render_farm_unit;
+
 // --------------------------------------------------------------------------- //
 // Constants
 // --------------------------------------------------------------------------- //
@@ -1071,6 +1079,10 @@ fn cpath(path: &Path) -> Result<CString, CommandError> {
     })
 }
 
+/// Frame callback of one render call: the shim's default one publishes job progress and
+/// re-arms cancellation, a farm unit's keeps timing and cancellation only.
+type FrameCb = unsafe extern "C" fn(i32, i32, i32, f32, *mut c_void);
+
 fn last_shim_error(code: i32) -> ShimError {
     let ptr = unsafe { blender_sys::ba_last_error() };
     let message = if ptr.is_null() {
@@ -1956,6 +1968,30 @@ fn render_tiles(
     samples: i32,
     simplify_subdiv: i32,
 ) -> Result<(Vec<RgbaImage>, Vec<f64>), CommandError> {
+    render_tiles_cb(
+        eng,
+        engine,
+        frames,
+        width,
+        height,
+        samples,
+        simplify_subdiv,
+        on_timed_frame,
+    )
+}
+
+/// [`render_tiles`] with the frame callback chosen by the caller.
+#[allow(clippy::too_many_arguments)]
+fn render_tiles_cb(
+    eng: &BlenderEngine,
+    engine: Option<&str>,
+    frames: &[i32],
+    width: i32,
+    height: i32,
+    samples: i32,
+    simplify_subdiv: i32,
+    frame_cb: FrameCb,
+) -> Result<(Vec<RgbaImage>, Vec<f64>), CommandError> {
     ensure_render_device(eng, engine)?;
     let total = frames.len() as i32;
     let mut images: Vec<RgbaImage> = Vec::with_capacity(frames.len());
@@ -1977,7 +2013,7 @@ fn render_tiles(
             let done = images.len() as i32;
             // SAFETY: the progress callback takes no user data here.
             unsafe {
-                on_timed_frame(
+                frame_cb(
                     frame,
                     done,
                     total,
@@ -2830,6 +2866,27 @@ pub fn handle_contact_sheet(
         )
     })?;
 
+    // Farm: dispatch only the tiles the cache misses, in grid order, one indivisible frame each.
+    // A preview preset, a warm-up render or a per-cell camera override stays local; the
+    // composition, labels and cells.json never leave this actor.
+    let mut warnings: Vec<String> = Vec::new();
+    #[cfg(feature = "farm")]
+    let farm_render = if ctx.config.farm {
+        farm::run_sheet(
+            ctx,
+            mode,
+            engine.as_deref(),
+            &cameras,
+            warmup,
+            &render_frames,
+            (tile_width, tile_height),
+            samples,
+            &mut warnings,
+        )?
+    } else {
+        None
+    };
+
     // Each tile renders through the pixel path render.frame uses: the result as the scene's
     // writer would save it, without writing a file, so the scene's output format (and the colour
     // space writing it re-derives) is never touched.
@@ -2840,8 +2897,25 @@ pub fn handle_contact_sheet(
     let mut warmup_render_ms: Option<f64> = None;
     // One image per render_frames entry, in order.
     let mut rendered: Vec<RgbaImage> = Vec::with_capacity(render_frames.len());
+    // Only a lane that rendered here leaves this process's GPU warm for the next render.
+    #[cfg(feature = "farm")]
+    let mut farm_active = false;
+    #[cfg(feature = "farm")]
+    let mut farm_rendered_here = true;
 
     let render_result: Result<(), CommandError> = (|| {
+        #[cfg(feature = "farm")]
+        if let Some(farm) = farm_render {
+            let (images, times, local) = farm.into_parts();
+            farm_active = true;
+            farm_rendered_here = local;
+            rendered = images;
+            per_frame_times = times;
+            anim_total_ms = per_frame_times.iter().sum();
+            anim_frames = rendered.len() as i32;
+            rendered_count = rendered.len();
+            return Ok(());
+        }
         if render_frames.is_empty() {
             return Ok(());
         }
@@ -2973,9 +3047,15 @@ pub fn handle_contact_sheet(
     let engine_name = engine
         .clone()
         .unwrap_or_else(|| rna_str(eng, "scene.render.engine").unwrap_or_default());
-    let first_render_in_session = note_engine_render(&engine_name) && !warmup;
+    #[cfg(feature = "farm")]
+    let home_rendered = !farm_active || farm_rendered_here;
+    #[cfg(not(feature = "farm"))]
+    let home_rendered = true;
+    let first_render_in_session = home_rendered && note_engine_render(&engine_name) && !warmup;
     let (_, cpu_warning) = render_device_report(eng, &engine_name);
-    note_gpu_backend(eng);
+    if home_rendered {
+        note_gpu_backend(eng);
+    }
     let render_mode = match plan.mode {
         TilePlanMode::Anim => "anim",
         TilePlanMode::PerFrame => "anim_per_frame",
@@ -3020,7 +3100,10 @@ pub fn handle_contact_sheet(
         "preview": preview,
     });
     if let Some(warning) = cpu_warning {
-        result["warnings"] = json!([warning]);
+        warnings.push(warning);
+    }
+    if !warnings.is_empty() {
+        result["warnings"] = json!(warnings);
     }
     if let (Some(plan), Some(sr)) = (&shot_plan, &shot_render) {
         result["shots"] = shot_report(plan, sr);
@@ -4041,7 +4124,21 @@ fn shot_tile_keys(
         return Err(why.clone());
     }
     let device = eng.cycles_get_device().unwrap_or_default();
-    let files = crate::shots::external_files_stamp(eng);
+    // Farm-eligible tiles have a closed dependency set. Never bless a
+    // metadata-only external-file hit before the exporter can refuse it.
+    #[cfg(feature = "farm")]
+    let farm_cache = ctx.config.farm
+        && opts.mode == "scene"
+        && crate::render_plan::available(&ctx.state.session_id);
+    #[cfg(not(feature = "farm"))]
+    let farm_cache = false;
+    let files = if farm_cache {
+        #[cfg(feature = "farm")]
+        crate::render_export::eligible(eng).map_err(str::to_owned)?;
+        crate::shots::tile_key(&("baku/render/1", render_device_report(eng, "CYCLES").0))
+    } else {
+        crate::shots::external_files_stamp(eng)
+    };
     let keys = plan
         .tiles
         .iter()
@@ -4764,6 +4861,12 @@ fn dispatch(
     local: crate::HandlerFn,
 ) -> Result<Value, CommandError> {
     use crate::render_executor::{self, Operation};
+    #[cfg(feature = "farm")]
+    let _demand = if ctx.config.farm {
+        ba_supervisor::farm::foreground().ok()
+    } else {
+        None
+    };
     if render_executor::enabled() && !(matches!(op, Operation::Sheet) && !p["images"].is_null()) {
         let preview = p["preset"].as_str().is_some_and(|v| v != "scene");
         let cycles = !preview

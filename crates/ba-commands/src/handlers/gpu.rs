@@ -67,6 +67,12 @@ pub fn info_known() -> bool {
 /// it (ba-daemon sets it at start; in-process library use leaves it unset).
 static SESSION: OnceLock<String> = OnceLock::new();
 
+/// The author's session, including when this process holds a GPU replica.
+#[cfg(feature = "farm")]
+pub fn owner_session() -> Option<&'static str> {
+    SESSION.get().map(String::as_str)
+}
+
 /// This daemon's life lock, named beside the session in the slot it holds.
 static LIFE_LOCK: OnceLock<std::path::PathBuf> = OnceLock::new();
 

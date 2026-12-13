@@ -869,6 +869,10 @@ impl McpServer {
                     &|| self.cancel.cancelled(),
                 )
             }
+            // MCP clients see unique prefixes of public farm worker IDs, never full ones.
+            #[cfg(feature = "farm")]
+            _ => ba_supervisor::tasks::status_with(root, config, false),
+            #[cfg(not(feature = "farm"))]
             _ => ba_supervisor::tasks::status(root, config),
         };
         match outcome {

@@ -751,6 +751,15 @@ fn resolve(raw: &str, base: &Path) -> Option<PathBuf> {
     Some(normalize(path))
 }
 
+/// The farm's export check resolves a dependency name exactly as a render
+/// would (a leading `//` against the owning file's folder, lexically
+/// normalized) but never stats, opens or copies the result. The caller then
+/// decides whether the path is inside an authorized root.
+#[cfg(feature = "farm")]
+pub(crate) fn resolve_export_path(raw: &str, base: &Path) -> Option<PathBuf> {
+    resolve(raw, base)
+}
+
 /// Lexically remove `.` and `..` so one file has one path across scans (a save
 /// may rewrite a path as relative through its parent).
 fn normalize(path: PathBuf) -> PathBuf {

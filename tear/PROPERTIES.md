@@ -93,6 +93,18 @@ an error on Windows instead of an empty list, so GPU-leak properties run on Linu
 - **P-IMG-3** Stats: values in their documented ranges, exact for solid images, `is_blank` agrees
   with its documented rule.
 
+### P-FARM render farm (`ba-farm::wire`, `manifest`, `scheduler`)
+- **P-FARM-1** Control frames and bulk headers round-trip through the real Writer/Reader and
+  header codec with the assigned epoch and sequence; truncated, badly versioned, unknown-tag or
+  repeated-sequence frames are rejected. A Manifest encodes canonically, its chunks are
+  equal-sized except the last, and any single-byte change (in place, inserted or removed) or
+  damaged descriptor is refused.
+- **P-FARM-2** Under any interleaving of pulls, commits, renewals, expiries, releases and cancel,
+  verified work is never reissued, leases stay contiguous and bounded, and the counters partition
+  the run; only a fully verified run completes.
+- **P-FARM-3** A lease grant is usable only by its owner peer, connection epoch, attempt and
+  ordinals before its deadline; renewal extends only a still-live matching grant.
+
 ### P-CFG config (`ba-protocol::config`)
 - **P-CFG-1** `save_to` then `load_file` round-trips every config.
 - **P-CFG-2** Env override > file > default for every key in `ENV_OVERRIDES`; an invalid env value

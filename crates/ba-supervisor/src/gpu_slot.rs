@@ -295,7 +295,12 @@ fn write_number(file: &File, mib: u64) {
 
 /// Reserve `mib` for the request holding `ticket` (under the admit lock).
 fn reserve(dir: &Path, ticket: &Ticket, mib: u64) -> io::Result<Reservation> {
-    let stem = ticket.name.trim_end_matches(TICKET_SUFFIX);
+    reserve_stem(dir, ticket.name.trim_end_matches(TICKET_SUFFIX), mib)
+}
+
+/// Reserve `mib` in the named reservation file (under the admit lock). A farm child reserves
+/// under its own name because it holds no queue ticket.
+fn reserve_stem(dir: &Path, stem: &str, mib: u64) -> io::Result<Reservation> {
     let path = dir.join(format!("{stem}{RESERVE_SUFFIX}"));
     let file = open_lock_file(&path)?;
     if !try_lock(&file)? {
@@ -458,12 +463,18 @@ fn lock_slot(path: &Path) -> io::Result<Option<File>> {
 /// Write who holds the slot into its lock file; a read-only lock file (another user's) keeps
 /// no record.
 fn write_holder(file: &File, session: Option<&str>, lock: Option<&Path>) {
+    write_holder_for(file, session, lock, std::process::id());
+}
+
+/// [`write_holder`] recording `pid` as the holder: a farm child runs in its own process, and
+/// the slot must name the process that actually owns the GPU.
+fn write_holder_for(file: &File, session: Option<&str>, lock: Option<&Path>, pid: u32) {
     let since = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_secs());
     let mut record = serde_json::json!({
         "session": session,
-        "pid": std::process::id(),
+        "pid": pid,
         "since": since,
     });
     if let Some(lock) = lock {
@@ -663,6 +674,11 @@ fn next_seq(dir: &Path) -> io::Result<u64> {
     Ok(seq)
 }
 
+/// The ticket rank of an admission priority: lower sorts first (higher priority).
+fn priority_rank(priority: i32) -> i32 {
+    PRIORITY_MAX - priority.clamp(PRIORITY_MIN, PRIORITY_MAX)
+}
+
 /// File a ticket: created and locked under the queue's admit lock, which every scan holds, so no
 /// scan ever sees the ticket of a live waiter unlocked (it would take it for a dead one's and
 /// remove it under its creator).
@@ -670,7 +686,7 @@ fn enqueue(request: &SlotRequest) -> io::Result<Ticket> {
     let dir = queue_dir(&request.prefix);
     std::fs::create_dir_all(&dir)?;
     let seq = next_seq(&dir)?;
-    let rank = PRIORITY_MAX - request.priority.clamp(PRIORITY_MIN, PRIORITY_MAX);
+    let rank = priority_rank(request.priority);
     let name = format!("{rank:03}-{seq:020}{TICKET_SUFFIX}");
     let path = dir.join(&name);
     let admit = lock_blocking(&dir.join(ADMIT_LOCK))?;
@@ -1867,3 +1883,11 @@ mod tests {
         assert_eq!(std::fs::read_dir(idle_dir(&prefix)).unwrap().count(), 0);
     }
 }
+
+#[cfg(feature = "farm")]
+mod farm;
+#[cfg(feature = "farm")]
+pub use farm::{
+    FARM_PRIORITY, FARM_SESSION_PREFIX, FarmSlot, farm_busy, farm_pressure, farm_priority,
+    farm_try_acquire,
+};

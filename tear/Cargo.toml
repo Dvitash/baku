@@ -38,6 +38,9 @@ hound = "3.5"
 crc32fast = "1"
 ba-ext = { path = "../crates/ba-ext" }
 ba-commands = { path = "../crates/ba-commands" }
+# The PBT suite drives the broker's real codecs/scheduler. farm is a default feature of
+# ba-cli/ba-daemon, so the host and this test build the same transport.
+ba-farm = { path = "../crates/ba-farm" }
 ba-daemon = { path = "../crates/ba-daemon" }
 ba-mcp = { path = "../crates/ba-mcp" }
 psychoscript-std = { version = "=0.7.0", default-features = false, features = ["modules"] }

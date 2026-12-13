@@ -774,6 +774,18 @@ impl SessionManager {
     ) -> Result<()> {
         let parked_gpu = crate::parking::worker_gpu(&self.runtime_root, session_id)
             .map_err(SupervisorError::Internal)?;
+        // A wake rehydrates the same document, so its farm generation (and the grants scoped to
+        // it) is kept. Every other spawn is a new session under this name: the next grant mints
+        // a fresh generation, and no grant to the old one survives the reuse.
+        #[cfg(feature = "farm")]
+        if self.config.farm && parked_gpu.is_none() {
+            crate::farm::starting(&self.runtime_root, session_id).map_err(|error| {
+                SupervisorError::io(
+                    format!("reset the farm session generation of '{session_id}'"),
+                    error,
+                )
+            })?;
+        }
         let program = self.resolve_daemon_program()?;
         if let Some(parent) = socket_path.parent() {
             ensure_private_dir(parent).map_err(|e| {
@@ -1343,6 +1355,14 @@ impl SessionManager {
             match &record {
                 Some(record) => self.cleanup_files(record, false),
                 None => self.remove_scratch_dirs(session_id),
+            }
+            // An explicitly stopped session is gone unless a park kept it: its name may be
+            // reused, so its grants must not carry over.
+            #[cfg(feature = "farm")]
+            if self.config.farm
+                && !crate::parking::is_parked(&self.runtime_root, session_id).unwrap_or(false)
+            {
+                let _ = crate::farm::rotate(&self.runtime_root, session_id);
             }
         }
         Ok(StopOutcome {

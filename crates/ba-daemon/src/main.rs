@@ -42,7 +42,19 @@ fn usage() {
 }
 
 fn main() {
-    if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--render-worker")) {
+    let first = std::env::args_os().nth(1);
+    #[cfg(feature = "farm")]
+    if matches!(
+        first.as_deref().and_then(std::ffi::OsStr::to_str),
+        Some("--farm-home" | "--farm-worker" | "--farm-admin" | "--render-child" | "--farm-verify")
+    ) {
+        if let Err(error) = ba_daemon::farm::entry() {
+            eprintln!("ba-daemon: {error}");
+            std::process::exit(1);
+        }
+        return;
+    }
+    if first.as_deref() == Some(std::ffi::OsStr::new("--render-worker")) {
         if let Err(e) = ba_daemon::renderer::serve() {
             eprintln!("render worker: {e}");
             std::process::exit(1);

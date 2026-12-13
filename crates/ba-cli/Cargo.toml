@@ -4,6 +4,14 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[features]
+default = ["farm"]
+farm = ["ba-protocol/farm", "ba-supervisor/farm", "ba-mcp/farm", "dep:rpassword"]
+
+[dependencies.rpassword]
+version = "7"
+optional = true
+
 [[bin]]
 name = "ba"
 path = "src/main.rs"

@@ -140,6 +140,10 @@ pub fn load_config_from(path: PathBuf) -> (BaConfig, ConfigStatus) {
                 unknown_keys = map
                     .keys()
                     .filter(|key| {
+                        #[cfg(feature = "farm")]
+                        if key.as_str() == "farm" {
+                            return false;
+                        }
                         !KEYS.contains(&key.as_str()) && !HOST_KEYS.contains(&key.as_str())
                     })
                     .cloned()
@@ -776,20 +780,35 @@ fn handle_get(ctx: &mut CommandContext<'_>, _params: &Value) -> Result<Value, Co
     Ok(get_result(ctx.config))
 }
 
+// The host-only activation bit travels between the editor and its trusted
+// local replica. It isn't a session setting or part of the command schemas.
+fn public_config(config: &BaConfig) -> Value {
+    let value = json!(config);
+    #[cfg(feature = "farm")]
+    if config.farm {
+        let mut value = value;
+        if let Some(map) = value.as_object_mut() {
+            map.remove("farm");
+        }
+        return value;
+    }
+    value
+}
+
 /// config.get's result for the session's in-memory config. The daemon also calls it
 /// off the actor (control plane), so it must not touch Blender.
 pub fn get_result(config: &BaConfig) -> Value {
     let (_, status) = load_config();
     json!({
-        "config": config,
+        "config": public_config(config),
         "defaults": BaConfig::default(),
-        "effective": config,
+        "effective": public_config(config),
         "path": status.path,
         "exists": status.exists,
         "parse_error": status.parse_error,
         "unknown_keys": status.unknown_keys,
         "env_overrides": status.env_overrides,
-        "file_config": status.file_config.as_ref().map(|c| json!(c)).unwrap_or(Value::Null),
+        "file_config": status.file_config.as_ref().map(public_config).unwrap_or(Value::Null),
         "keys": KEYS,
         "host_keys": HOST_KEYS,
         "hint": "Change values with config.set; idle_shutdown_secs = 0 disables idle shutdown.",
@@ -865,7 +884,7 @@ fn handle_set(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Value, Com
     let (persisted, path, bytes, persist_error) = persist_outcome(ctx.config, persist, &set, &[]);
     live_set(&updates, persisted, ctx.config);
     Ok(json!({
-        "config": ctx.config,
+        "config": public_config(ctx.config),
         "updated": updates.keys().collect::<Vec<_>>(),
         "persisted": persisted,
         "path": path,

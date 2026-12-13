@@ -25,6 +25,9 @@ pub enum Scene {
 
 #[derive(Serialize, Deserialize)]
 pub struct Task {
+    #[cfg(feature = "farm")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub farm_job: Option<String>,
     pub op: Operation,
     pub params: Value,
     pub scene: Scene,
@@ -191,6 +194,12 @@ fn dispatch_timed(
         let scratch = ctx.state.scratch_dir.clone();
         let frames = crate::handlers::render::frame_range(ctx.engine, op, params);
         let task = |scene| Task {
+            #[cfg(feature = "farm")]
+            farm_job: if ctx.config.farm {
+                crate::handlers::jobs::current_job_id()
+            } else {
+                None
+            },
             op,
             params: params.clone(),
             scene,

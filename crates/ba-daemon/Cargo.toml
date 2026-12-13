@@ -9,6 +9,11 @@ name = "ba-daemon"
 path = "src/main.rs"
 
 [dependencies]
+ba-farm = { path = "../ba-farm", optional = true }
+anyhow = { version = "1", optional = true }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "process"], optional = true }
+tempfile = { version = "3", optional = true }
+sha2 = { version = "0.10", optional = true }
 blender-sys = { path = "../blender-sys" }
 ba-protocol = { path = "../ba-protocol" }
 ba-spec = { path = "../ba-spec" }
@@ -19,7 +24,11 @@ serde = { workspace = true }
 serde_json = { workspace = true }
 
 [features]
-default = ["script"]
+farm = [
+    "dep:ba-farm", "dep:anyhow", "dep:tokio", "dep:tempfile", "dep:sha2",
+    "ba-protocol/farm", "ba-supervisor/farm", "ba-commands/farm",
+]
+default = ["script", "farm"]
 # script.run's JavaScript VM (psychoscript); --no-default-features leaves it out.
 script = ["ba-commands/script"]
 

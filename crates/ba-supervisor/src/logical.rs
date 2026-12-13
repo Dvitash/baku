@@ -354,6 +354,10 @@ fn gc_pending(root: &Path, now: u64) -> Result<(), String> {
             // Materialization could have claimed it before we took the lock.
             if read_json(&path)?.is_some_and(|v| expires_at(&v) <= now) {
                 crate::receipt::close_locked(root, id)?;
+                // An expired reset is never materialized: the name is free to be used by
+                // another session, so no farm grant may survive it.
+                #[cfg(feature = "farm")]
+                crate::farm::rotate(root, id).map_err(|e| e.to_string())?;
                 clear(root, id)?;
             }
         }

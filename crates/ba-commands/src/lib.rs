@@ -11,8 +11,12 @@ pub mod handlers;
 pub mod mirror;
 pub mod render_bake;
 pub mod render_executor;
+#[cfg(feature = "farm")]
+pub mod render_export;
 pub mod render_flush;
 pub mod render_inputs;
+#[cfg(feature = "farm")]
+pub mod render_plan;
 pub mod shots;
 pub mod state;
 
