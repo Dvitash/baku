@@ -47,11 +47,13 @@ fn selection() -> Value {
                     "faces": {"type": "array", "items": {"type": "integer", "minimum": 0}, "description": "Polygon/face indices."},
                     "indices": {"type": "array", "items": {"type": "integer", "minimum": 0}, "description": "Index list interpreted against the operation's primary element kind."}
                 },
+                "minProperties": 1,
+                "maxProperties": 1,
                 "additionalProperties": false
             }
         ],
         "default": "all",
-        "description": "Elements to affect, indexed in the bmesh order at this step; a list of another kind is adapted (faces -> their vertices)."
+        "description": "Elements to affect, indexed in the bmesh order at this step; faces map to their edges and vertices, edges to their vertices, never upward."
     })
 }
 
@@ -242,7 +244,7 @@ pub fn op_schema(name: &str) -> Option<Value> {
 /// The ops list: each entry names its op; its parameters are listed per op in the description.
 fn ops_schema() -> Value {
     let mut doc = String::from(
-        "Operations applied in order, each {op, ...that op's parameters} on the geometry the earlier ones made. Every op takes selection: 'all' (default) or {verts | edges | faces | indices: [int]}, indexed in the bmesh order at that step; a list of another kind is adapted (faces -> their vertices). Parameters per op:",
+        "Operations applied in order, each {op, ...that op's parameters} on the geometry the earlier ones made. Every op takes selection: 'all' (default) or one of {verts | edges | faces | indices: [int]}, indexed in the bmesh order at that step. Ops take faces (triangulate, recalc_normals, inset, set_smooth_shading), edges (subdivide, bevel; vertices with affect VERTICES) or vertices (the rest), which indices name; faces map to their edges and vertices, edges to their vertices, never upward. extrude takes faces as a region, edges as strips, vertices as wires. Parameters per op:",
     );
     for op in op_table() {
         let name = op["properties"]["op"]["const"].as_str().unwrap_or_default();
