@@ -782,7 +782,7 @@ pub fn session_tool_definition() -> Value {
     json!({
         "name": SESSION_TOOL,
         "title": "ba session use",
-        "description": "Show this connection's session, or switch subsequent calls to name. Switch back for job_wait.",
+        "description": "Show the current session or switch to name (started on first use). Switch back for job_wait.",
         "inputSchema": {
             "type": "object",
             "properties": {"name": {"type": "string"}}

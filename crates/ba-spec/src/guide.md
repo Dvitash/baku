@@ -10,8 +10,9 @@ Model
   A round is one script.run. Put the edit in code and the repeatable tail in post:
   {root:"//",code:"D.objects.get('Hero').location=[1,0,0]",
    post:{save:"//take01.blend",preview:{reference:"//target.png"},
-         log:{path:"takes.jsonl",entry:{round:1,rationale:"Shift right"}}}}
+         log:{path:"takes.jsonl",entry:{round:1,rationale:"shift right"}}}}
   // is the open .blend's directory. save writes a fresh copy without switching files.
+  Use a new name each round (take02.blend); existing output paths are refused.
   preview uses render.frame; with save, it defaults to a sibling PNG at scene settings and
   attaches the current view up to 512 px. Use attach:"full" for render | reference | difference.
   Optional log appends a JSON object with the output paths under root after all steps succeed.
@@ -201,27 +202,30 @@ return out;
   Config keys: {config_keys}
 
 MCP primer
-  Baku: one live scene per session. Open once; never reset or reopen to inspect.
-  Start with scene_inspect {} for cameras, lights, samples and names. Narrow with type_filter/name_prefix, limit.
-  Use scene_object_inspect for one. Inside script_run use await ba.scene.inspect({detail:false}).
-  MCP: typed JSON, names use underscores. Code Mode: await tools.baku.<tool>(args).
-  Results: structuredContent, text and images. Errors: isError, code then JSON; Code Mode throws the text.
-  ba_describe {"command":"render.frame","full":true} for schemas/examples, {"errors":true} for codes,
-  {"topic":"bpy to JS"} for recipes. RNA/operators: schema_search, schema_describe.
-  script_run: JavaScript, D=bpy.data, C=bpy.context. Pass code or an existing file path.
+  Baku: one live scene/session. Open once; never reset or reopen to inspect.
+  Start: scene_inspect {} (type_filter, name_prefix, limit); scene_object_inspect for one.
+  In script_run: await ba.scene.inspect({}) (compact: {detail:false}).
+  MCP: typed JSON, underscored names. Code Mode: await tools.baku.<tool>(args).
+  Results: structuredContent, text, images. isError: code then JSON; Code Mode throws the text.
+  ba_describe {"command":"render.frame","full":true} for schemas/examples, {"errors":true} for codes.
+  Topics: {"topic":"Actions, slots, keys"}, 'bpy to JS', 'Blender 5.3 itself'. RNA: schema_search, schema_describe.
+  script_run: JavaScript (D=bpy.data, C=bpy.context), code or existing path.
   One round = one script_run: edit, await ba.session.save, await ba.render.frame;
-  post supplies both calls after commit: write only the edit, no separate render_frame. // = open .blend's directory:
+  post runs both after commit, no separate render_frame. // = .blend directory:
   {root:"//",code:"D.objects.get('Hero').location=[1,0,0]",post:{save:"//take01.blend",preview:{reference:"//target.png"},log:{path:"takes.jsonl",entry:{round:1,rationale:"shift right"}}}}
-  Fresh copy + sibling PNG at scene settings, current view attached. Optional log adds absolute blend and png on success.
-  Check post.error: edit and completed steps stand. A JS throw rolls back edits by default, not files.
-  Compare via post.preview.reference.guide (inline: result.reference.guide). Check stats.mean_luma,
-  stats.clipped_pct and detail8 [render,target]: excess fine detail? Check samples vs texture.
-  For trials use await ba.render.frame({reference:params.target,attach:"none"}); attach:"full" shows the diff.
-  Match coarse pose with camera_fit points. Refine a close view BEFORE other edits:
-  await ba.camera.fit({reference:target, render:lastPng, apply:true}); rms_px measures fit, verify visually.
-  Reuse helpers: root=dir, module_paths=[dir], fs.write('h.js',src) once, then import {f} from './h.js'.
-  Apply details.fix. Retry only if retryable. Submit background:true outside scripts; job_wait in its session.
-  Without GPU use Cycles CPU. Save before session_shutdown. Close only yours.
+  post.save: new name each round (take02…); existing paths are refused. Copy + sibling PNG at scene settings,
+  current view attached. Optional log adds absolute blend and png on success.
+  On post.error edits and files stand. Throws roll back edits by default, not files.
+  Compare post.preview.reference.guide (inline: result.reference.guide), stats.mean_luma,
+  stats.clipped_pct and detail8 [render,target]. Check samples vs texture.
+  Trials: await ba.render.frame({reference:params.target,attach:"none"}); attach:"full" shows the diff.
+  Use render_contact_sheet for grids, render_sequence for animation.
+  Pose: camera_fit points. Refine a close view before edits:
+  await ba.camera.fit({reference:target, render:lastPng, apply:true}); verify the render, not just rms_px.
+  Reuse: root=dir, module_paths=[dir], fs.write('h.js',src) once, then import {f} from './h.js'.
+  Errors: {code,fix_hint,retryable,details}. Check details.rolled_back; apply details.fix. Retry only if retryable.
+  background:true is refused inside script_run; submit outside, job_wait with job_id.
+  A job holds its session; work in another. No GPU? Cycles CPU. Save before session_shutdown. Close only yours.
   JS: v*2 throws; use v.mul(2), v.add(u), m.matmul(v). Vector([1,2,3]); Array.from(D.objects).
   Matrix, Euler, Quaternion and Color are functions, no new; m.row(i), m.col(i) are methods.
   f(k=v) becomes f({k:v}); temp_override is an operator's second argument. coll.get(name) for keys

@@ -127,19 +127,24 @@ With a file open, put the edit in `script_run` and its outputs in `post`:
   "post": {
     "save": "//take01.blend",
     "preview": {"reference": "//target.png"},
-    "log": {"path": "takes.jsonl", "entry": {"reason": "Move right"}}
+    "log": {"path": "takes.jsonl", "entry": {"round": 1, "rationale": "shift right"}}
   }
 }
 ```
 
 `//` means beside the open file. After commit, this writes a fresh copy,
 renders `take01.png`, and appends the absolute paths to the optional log.
-Use new outputs on a filesystem with hard links. On `post.error` earlier
-steps stand; check the receipt before retrying.
+Use a new name each round on a filesystem with hard links. Parent folders
+can be symlinks; outputs must be new and the log must stay under `root`.
+On `post.error` earlier steps stand; retry only the missing work.
 
 Inspect the new view and `post.preview.reference.guide`. The saved frame
 stays full size. Set `preview.attach` to `full` for the comparison image,
-or use `attach: "none"` on intermediate `ba.render.frame` calls.
+or use `attach: "none"` on intermediate `ba.render.frame` calls. The
+reference must be a different file from the output. Trial paths stay in
+`previews`; a warning names any trials skipped in favor of the final view.
+`detail: true` requests all views within the reply limit. The next posted
+review replaces the previous scratch preview, not its saved image.
 
 ### Reusing compiled shaders
 
@@ -156,14 +161,20 @@ mkdir -p -m 700 "$cache"
 # --tmpfs /tmp --bind "$cache" /tmp/shaders --setenv BAKU_CACHE_DIR /tmp/shaders
 ```
 
-This reuses Linux shader caches, OptiX and CUDA, and Cycles kernel
-archives, including eligible Metal pipelines on macOS 15.4+. Drivers and
-Cycles key their own entries. Let them manage their databases in place.
-`BAKU_SHADER_CACHE_SIZE=0` uses disposable session scratch for managed
-caches. An unusable bucket or trim lock also falls back to scratch and
-logs the reason. Windows-native Blender caches under `%LOCALAPPDATA%`
-follow platform policy. For paired benchmarks start each arm with a
-separate empty cache and count first use.
+This root overrides inherited `XDG_CACHE_HOME`, `OPTIX_CACHE_PATH`,
+`CUDA_CACHE_PATH`, `__GL_SHADER_DISK_CACHE_PATH` and `MESA_SHADER_CACHE_DIR`
+inside Baku. Keep driver databases on local storage. Use separate roots
+for different Blender builds to avoid evicting each other's kernels.
+Cycles also uses the root for eligible Metal archives on macOS 15.4+. Native Windows Blender
+caches under `%LOCALAPPDATA%` follow platform policy.
+
+`BAKU_SHADER_CACHE_SIZE` budgets half for the graphics driver, one eighth
+each for OptiX and CUDA, and the rest for Blender SPIR-V. Baku trims only
+its SPIR-V share. Drivers manage their own databases; explicit kernel
+limits and independent archives can change total usage. Zero disables
+persistent caching. If a bucket or trim lock fails, `session.info` reports
+`gpu.cache_fallback` with the reason and scratch root. Renderer restarts
+can reuse that cache until the session closes.
 
 ### Idle checkpoints
 
