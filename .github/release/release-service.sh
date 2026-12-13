@@ -6,8 +6,9 @@
 #   release-service.sh publish <dist> <notes-url>
 #
 # Targets: one per platform's archive, install (install.sh, so
-# `curl -fsSL https://anoma.ly/release/baku/cli/stable/install | sh` works), and SHA256SUMS with its
-# signatures, which install.sh reads.
+# `curl -fsSL https://anoma.ly/release/baku/cli/stable/install | sh` works), install-ps1
+# (install.ps1: `irm https://anoma.ly/release/baku/cli/stable/install-ps1 | iex`), and SHA256SUMS
+# with its signatures, which both read.
 #
 # Environment: RELEASE (https://anoma.ly/release), RELEASE_VERSION, RELEASE_CHANNEL, PLATFORMS.
 . "$(dirname "$0")/lib.sh"
@@ -29,6 +30,7 @@ targets() {
   local platform
   for platform in $PLATFORMS; do echo "$platform=$(archive "$platform")"; done
   echo "install=install.sh"
+  echo "install-ps1=install.ps1"
   echo "sha256sums=SHA256SUMS"
   [ ! -f "$1/SHA256SUMS.sig" ] || echo "sha256sums-sig=SHA256SUMS.sig"
   [ ! -f "$1/SHA256SUMS.sshsig" ] || echo "sha256sums-sshsig=SHA256SUMS.sshsig"
