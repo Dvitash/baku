@@ -94,7 +94,7 @@ pub fn specs() -> Vec<CommandSpec> {
                 "root": {
                     "title": "Directory fs reads and writes text files in",
                     "type": "string",
-                    "description": "Absolute path of an existing directory fs reads and writes text files under; module paths are readable too."
+                    "description": "Absolute path of an existing directory fs reads and writes text files under (a hard-linked file in place, not atomically); module paths are readable too."
                 },
                 "atomic": {
                     "type": "boolean",

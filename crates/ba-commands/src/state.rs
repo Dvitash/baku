@@ -169,7 +169,7 @@ impl SessionState {
         remove_new: bool,
         refuse: bool,
     ) -> Result<crate::file_rollback::Plan, ba_protocol::CommandError> {
-        if !self.files.touched_since(point) {
+        if !self.files.touched_since(point) && !self.files.has_stuck() {
             return Ok(Default::default());
         }
         let store = self.file_store();

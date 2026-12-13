@@ -571,3 +571,103 @@ fn hard_linked_textures_come_back_under_every_name() {
         assert_eq!(out["files"]["restored"], json!([other]), "{out}");
     });
 }
+
+/// An in-place restore that fails after truncating the file (a full disk or an I/O error part way,
+/// injected) keeps the original: its staged sibling holds every byte and is reported, nothing is
+/// forgotten when the run ends, and the next restore puts the original back under every name.
+#[cfg(unix)]
+#[test]
+fn a_failed_in_place_restore_keeps_the_original_and_a_retry_restores_it() {
+    use std::os::unix::fs::MetadataExt;
+    shared_engine(|eng| {
+        let mut s = Session::new(eng, "test-file-rollback-in-place-fails");
+        let d = dir("in-place-fails");
+        let (tex, other) = (d.join("tex.png"), d.join("other.png"));
+        let before = red_texture(&mut s, &tex);
+        std::fs::hard_link(&tex, &other).unwrap();
+        let inode = std::fs::metadata(&tex).unwrap().ino();
+        s.run(&format!("{MAKE} make('Blue', [0, 0, 1, 1]);"), json!({}));
+        ba_commands::file_rollback::fail_next_in_place_copy();
+        let err = s.fail(
+            "await ba.image.save({image: 'Blue', path: params.path}); throw Error('boom');",
+            json!({"path": tex}),
+            None,
+        );
+        assert!(err.message.contains("boom"), "{err:?}");
+        let files = err.details.clone().unwrap_or_default()["files"].clone();
+        let row = &files["not_restored"][0];
+        assert_eq!(row["path"], json!(tex), "{files}");
+        let kept = PathBuf::from(row["kept"].as_str().expect("the kept copy's path"));
+        assert_eq!(
+            std::fs::read(&kept).unwrap(),
+            before,
+            "the kept copy holds every byte"
+        );
+        assert_ne!(std::fs::read(&tex).unwrap(), before);
+        // The next restore (a failed run that wrote nothing) tries it again.
+        let err = s.fail(
+            "C.scene.frame_current = 2; throw Error('again');",
+            json!({}),
+            None,
+        );
+        let files = &err.details.clone().unwrap_or_default()["files"];
+        assert_eq!(files["restored"], json!([tex]), "{files}");
+        for name in [&tex, &other] {
+            assert_eq!(std::fs::read(name).unwrap(), before, "{name:?}");
+            assert_eq!(std::fs::metadata(name).unwrap().ino(), inode, "{name:?}");
+        }
+        assert!(
+            !kept.exists(),
+            "the staged copy goes once the restore succeeded"
+        );
+    });
+}
+
+/// An in-place restore stages the bytes beside the file before it touches it: when that cannot be
+/// done (the folder takes no new file, as a full disk would refuse it), the file is left as it is,
+/// its kept copy is reported, and a later restore puts the original back.
+#[cfg(unix)]
+#[test]
+fn a_restore_that_cannot_stage_leaves_the_file_untouched() {
+    use std::os::unix::fs::PermissionsExt;
+    shared_engine(|eng| {
+        let mut s = Session::new(eng, "test-file-rollback-stage-fails");
+        let d = dir("stage-fails");
+        std::fs::create_dir_all(d.join("locked")).unwrap();
+        let (tex, other) = (d.join("locked/tex.png"), d.join("other.png"));
+        let before = red_texture(&mut s, &tex);
+        std::fs::hard_link(&tex, &other).unwrap();
+        s.run(&format!("{MAKE} make('Blue', [0, 0, 1, 1]);"), json!({}));
+        let set_mode = |mode| {
+            std::fs::set_permissions(d.join("locked"), std::fs::Permissions::from_mode(mode))
+                .unwrap()
+        };
+        set_mode(0o555);
+        let err = s.fail(
+            "await ba.image.save({image: 'Blue', path: params.path}); throw Error('boom');",
+            json!({"path": tex}),
+            None,
+        );
+        assert!(err.message.contains("boom"), "{err:?}");
+        let written = std::fs::read(&other).unwrap();
+        assert_ne!(written, before);
+        assert_eq!(
+            std::fs::read(&tex).unwrap(),
+            written,
+            "the file was not touched"
+        );
+        let files = err.details.clone().unwrap_or_default()["files"].clone();
+        let kept = PathBuf::from(files["not_restored"][0]["kept"].as_str().expect("kept"));
+        assert_eq!(std::fs::read(&kept).unwrap(), before);
+        set_mode(0o755);
+        let err = s.fail(
+            "C.scene.frame_current = 2; throw Error('again');",
+            json!({}),
+            None,
+        );
+        let files = &err.details.clone().unwrap_or_default()["files"];
+        assert_eq!(files["restored"], json!([tex]), "{files}");
+        assert_eq!(std::fs::read(&tex).unwrap(), before);
+        assert_eq!(std::fs::read(&other).unwrap(), before);
+    });
+}

@@ -24,9 +24,16 @@
 //! case-insensitive Linux mount (vfat, exFAT, cifs, casefold ext4 or tmpfs, where realpath keeps the
 //! spelling it was given), join the entry already journaled for the file. A file with more than one
 //! name is written in place (Blender's image writers do; fs.write and a restore do so then), so
-//! every name sees each write and the restored bytes. Windows exposes neither inodes nor link
-//! counts to stable Rust: there a file is one entry by its canonical path, and a restore replaces
-//! the name it journaled.
+//! every name sees each write and the restored bytes. Windows gives the same identity through
+//! GetFileInformationByHandle (volume serial, file index, number of links).
+//!
+//! An in-place restore is staged: the kept bytes are first copied (and flushed) to a sibling of the
+//! file, so running out of space or a read error fails before the file is touched; only then are
+//! they copied into the file, and the sibling goes once that succeeded. A restore that fails is
+//! never forgotten: it keeps its copy of the bytes (the sibling when the in-place copy failed part
+//! way, which an interrupted process also leaves beside the file; else the stored blob), is not taken
+//! for a write of Baku's, is reported with that copy's path, and is tried again by every later
+//! restore while the file still holds what the failure left, until it succeeds or the session ends.
 //!
 //! Each kept state is stored once by its BLAKE3 hash in `scratch_dir/file-preimages`, copied with
 //! std::fs::copy (a clone where the filesystem has one: clonefile on APFS, copy_file_range on
@@ -110,8 +117,8 @@ pub struct Restored {
     pub kept_new: Vec<PathBuf>,
     /// Changed outside this session since Baku wrote it: left as it is.
     pub changed_outside: Vec<PathBuf>,
-    /// Paths it could not restore, and why.
-    pub not_restored: Vec<(PathBuf, String)>,
+    /// Paths it could not restore, why, and where a complete copy of their bytes is.
+    pub not_restored: Vec<(PathBuf, String, Option<PathBuf>)>,
 }
 
 impl Restored {
@@ -155,7 +162,13 @@ impl Restored {
                 json!(
                     self.not_restored
                         .iter()
-                        .map(|(p, why)| json!({"path": p.to_string_lossy(), "reason": why}))
+                        .map(|(p, why, kept)| {
+                            let mut row = json!({"path": p.to_string_lossy(), "reason": why});
+                            if let Some(kept) = kept {
+                                row["kept"] = json!(kept.to_string_lossy());
+                            }
+                            row
+                        })
                         .collect::<Vec<_>>()
                 ),
             );
@@ -164,12 +177,25 @@ impl Restored {
     }
 }
 
-/// One path a restore will write back: what it must hold, and what it holds now (Baku's).
+/// One path a restore will write back: what it must hold, and what it holds now (Baku's, or
+/// what an earlier failed restore left when this retries it).
 #[derive(Debug)]
 struct Step {
     path: PathBuf,
     before: Before,
     now: Stamp,
+    retry: bool,
+}
+
+/// A restore that failed: what the path was to hold, what the failure left there (when it could be
+/// read), and the sibling holding every byte when an in-place copy failed part way. Kept with its
+/// blob, and retried, until a restore succeeds or the session ends.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct Stuck {
+    path: PathBuf,
+    before: Before,
+    left: Option<Stamp>,
+    sibling: Option<PathBuf>,
 }
 
 /// A restore decided and ready ([`FileJournal::plan`]): the steps, and what is already reported.
@@ -183,12 +209,15 @@ pub struct Plan {
 
 /// The session's journal of tracked writes and the store of the states they replaced.
 #[derive(Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
 pub struct FileJournal {
     next_seq: u64,
     events: Vec<Event>,
     /// What Baku last wrote at each journaled path.
     written: BTreeMap<PathBuf, Stamp>,
     unkept: Vec<Unkept>,
+    /// Restores that failed (see the module doc).
+    stuck: Vec<Stuck>,
     /// Bytes of the stored blobs.
     stored_bytes: u64,
 }
@@ -304,7 +333,7 @@ pub fn file_key(path: &Path) -> Result<PathBuf, String> {
     Ok(key)
 }
 
-/// The file's device, inode and number of names, where the platform gives them (Unix).
+/// The file's device, inode and number of names (on Windows: volume serial, file index, links).
 fn identity(path: &Path) -> Option<(u64, u64, u64)> {
     #[cfg(unix)]
     {
@@ -313,7 +342,36 @@ fn identity(path: &Path) -> Option<(u64, u64, u64)> {
         meta.is_file()
             .then(|| (meta.dev(), meta.ino(), meta.nlink()))
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::Storage::FileSystem::{
+            BY_HANDLE_FILE_INFORMATION, FILE_FLAG_OPEN_REPARSE_POINT, GetFileInformationByHandle,
+        };
+        let meta = std::fs::symlink_metadata(path).ok()?;
+        if !meta.is_file() {
+            return None;
+        }
+        // No access asked: the file's metadata only, whatever its permissions.
+        let file = std::fs::OpenOptions::new()
+            .access_mode(0)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(path)
+            .ok()?;
+        // SAFETY: an all-zero BY_HANDLE_FILE_INFORMATION is valid (plain integers).
+        let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
+        // SAFETY: the handle is open for the call; info is a valid out-pointer.
+        if unsafe { GetFileInformationByHandle(file.as_raw_handle() as _, &mut info) } == 0 {
+            return None;
+        }
+        Some((
+            u64::from(info.dwVolumeSerialNumber),
+            (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow),
+            u64::from(info.nNumberOfLinks),
+        ))
+    }
+    #[cfg(not(any(unix, windows)))]
     {
         let _ = path;
         None
@@ -326,14 +384,54 @@ pub fn hard_linked(path: &Path) -> bool {
     identity(path).is_some_and(|(_, _, names)| names > 1)
 }
 
+thread_local! {
+    static FAIL_IN_PLACE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// For tests: the next in-place copy fails after it truncated the file, as a full disk or an I/O
+/// error part way would.
+#[doc(hidden)]
+pub fn fail_next_in_place_copy() {
+    FAIL_IN_PLACE.set(true);
+}
+
 /// Overwrite the file at `path` in place with what `from` reads (truncate, copy, flush to disk).
-pub fn write_in_place(path: &Path, from: &mut impl Read) -> std::io::Result<()> {
+fn write_in_place(path: &Path, from: &mut impl Read) -> std::io::Result<()> {
     let mut file = std::fs::OpenOptions::new()
         .write(true)
         .truncate(true)
         .open(path)?;
+    if FAIL_IN_PLACE.replace(false) {
+        return Err(std::io::Error::other(
+            "the in-place copy failed part way (injected)",
+        ));
+    }
     std::io::copy(from, &mut file)?;
     file.sync_all()
+}
+
+/// Copy `from` into the file at `path` in place, staged: a complete sibling copy first (flushed),
+/// so running out of space or a read error fails before the file is touched; then the in-place
+/// copy; the sibling goes once that succeeded. Err (message, sibling): the sibling is Some when
+/// the in-place copy failed after staging, holding every byte while the file may be partial.
+pub fn copy_in_place(path: &Path, from: &mut impl Read) -> Result<(), (String, Option<PathBuf>)> {
+    let staged = temp_beside(path, "stage");
+    let stage = (|| {
+        let mut file = std::fs::File::create(&staged)?;
+        std::io::copy(from, &mut file)?;
+        file.sync_all()
+    })();
+    if let Err(e) = stage {
+        let _ = std::fs::remove_file(&staged);
+        return Err((io("stage beside", path, e), None));
+    }
+    match std::fs::File::open(&staged).and_then(|mut file| write_in_place(path, &mut file)) {
+        Ok(()) => {
+            let _ = std::fs::remove_file(&staged);
+            Ok(())
+        }
+        Err(e) => Err((io("restore", path, e), Some(staged))),
+    }
 }
 
 /// The directories `create_dir_all(dir)` would make, outermost first.
@@ -522,6 +620,25 @@ impl FileJournal {
         cap: u64,
     ) -> Result<Plan, CommandError> {
         let mut plan = Plan::default();
+        let mut seen = BTreeSet::new();
+        // Restores that failed before, while the file still holds what the failure left.
+        for stuck in self.stuck.clone() {
+            let now = stamp(&stuck.path);
+            let unchanged = match (&now, &stuck.left) {
+                (Ok(now), Some(left)) => now.same(left),
+                _ => false,
+            };
+            if let (true, Ok(now)) = (unchanged, now) {
+                seen.insert(stuck.path.clone());
+                self.before_write(store, &stuck.path, latest_point, refuse, cap)?;
+                plan.steps.push(Step {
+                    path: stuck.path,
+                    before: stuck.before,
+                    now,
+                    retry: true,
+                });
+            }
+        }
         let mut entries: Vec<(u64, PathBuf, Result<Before, String>)> = self
             .events
             .iter()
@@ -535,7 +652,6 @@ impl FileJournal {
             )
             .collect();
         entries.sort_by_key(|(seq, _, _)| *seq);
-        let mut seen = BTreeSet::new();
         for (_, path, before) in entries {
             // Each path once, by its first entry at or after the point.
             if !seen.insert(path.clone()) {
@@ -544,9 +660,11 @@ impl FileJournal {
             let before = match before {
                 Ok(before) => before,
                 Err(reason) => {
-                    plan.report
-                        .not_restored
-                        .push((path, format!("its previous bytes were not kept: {reason}")));
+                    plan.report.not_restored.push((
+                        path,
+                        format!("its previous bytes were not kept: {reason}"),
+                        None,
+                    ));
                     continue;
                 }
             };
@@ -579,7 +697,12 @@ impl FileJournal {
                 continue;
             }
             self.before_write(store, &path, latest_point, refuse, cap)?;
-            plan.steps.push(Step { path, before, now });
+            plan.steps.push(Step {
+                path,
+                before,
+                now,
+                retry: false,
+            });
         }
         Ok(plan)
     }
@@ -591,12 +714,19 @@ impl FileJournal {
             mut dirs,
             mut report,
         } = plan;
-        for Step { path, before, now } in steps {
+        for Step {
+            path,
+            before,
+            now,
+            retry,
+        } in steps
+        {
             // Still Baku's, just before it is replaced or removed.
             if !stamp(&path).is_ok_and(|again| again.same(&now)) {
                 report.changed_outside.push(path);
                 continue;
             }
+            let mut sibling = None;
             let result = match &before {
                 Before::Absent { .. } => {
                     std::fs::remove_file(&path).map_err(|e| io("remove", &path, e))
@@ -605,8 +735,13 @@ impl FileJournal {
                 // rename would give them to this name only.
                 Before::Blob { hash, .. } if hard_linked(&path) => {
                     std::fs::File::open(store.join(hash))
-                        .and_then(|mut kept| write_in_place(&path, &mut kept))
-                        .map_err(|e| io("restore", &path, e))
+                        .map_err(|e| io("open kept copy of", &path, e))
+                        .and_then(|mut kept| {
+                            copy_in_place(&path, &mut kept).map_err(|(e, staged)| {
+                                sibling = staged;
+                                e
+                            })
+                        })
                 }
                 Before::Blob { hash, .. } => {
                     let tmp = temp_beside(&path, "restore");
@@ -621,11 +756,40 @@ impl FileJournal {
                     put.map_err(|e| io("restore", &path, e))
                 }
             };
-            self.after_write(&path);
-            match (result, before) {
-                (Ok(()), Before::Absent { .. }) => report.removed.push(path),
-                (Ok(()), Before::Blob { .. }) => report.restored.push(path),
-                (Err(e), _) => report.not_restored.push((path, e)),
+            match result {
+                Ok(()) => {
+                    self.after_write(&path);
+                    if retry && let Some(at) = self.stuck.iter().position(|s| s.path == path) {
+                        let done = self.stuck.remove(at);
+                        if let Some(sibling) = done.sibling {
+                            let _ = std::fs::remove_file(sibling);
+                        }
+                    }
+                    match before {
+                        Before::Absent { .. } => report.removed.push(path),
+                        Before::Blob { .. } => report.restored.push(path),
+                    }
+                }
+                // Not Baku's write and never forgotten: kept, reported with its copy, retried.
+                Err(e) => {
+                    let kept = sibling.clone().or_else(|| match &before {
+                        Before::Blob { hash, .. } => Some(store.join(hash)),
+                        Before::Absent { .. } => None,
+                    });
+                    report.not_restored.push((path.clone(), e, kept));
+                    let earlier = self.stuck.iter().position(|s| s.path == path);
+                    let sibling =
+                        sibling.or_else(|| earlier.and_then(|at| self.stuck[at].sibling.clone()));
+                    if let Some(at) = earlier {
+                        self.stuck.remove(at);
+                    }
+                    self.stuck.push(Stuck {
+                        left: stamp(&path).ok(),
+                        path,
+                        before,
+                        sibling,
+                    });
+                }
             }
         }
         // The folders the writes made, deepest first, once their files are gone; only empty ones,
@@ -641,7 +805,8 @@ impl FileJournal {
     /// Drop what no restore point at or before `oldest_point` can need: every entry before it,
     /// and the blobs no entry still names; with no restore point, everything and the store.
     pub fn forget_before(&mut self, store: &Path, oldest_point: Option<u64>) {
-        let Some(point) = oldest_point else {
+        let Some(point) = oldest_point.or_else(|| (!self.stuck.is_empty()).then_some(u64::MAX))
+        else {
             if !self.events.is_empty() || !self.unkept.is_empty() || self.stored_bytes > 0 {
                 let _ = std::fs::remove_dir_all(store);
             }
@@ -665,10 +830,13 @@ impl FileJournal {
             .chain(self.unkept.iter().map(|u| &u.path))
             .collect();
         self.written.retain(|path, _| paths.contains(path));
+        // A failed restore's blob stays whatever the restore points: it may be the only copy.
         let named: BTreeSet<&str> = self
             .events
             .iter()
-            .filter_map(|e| match &e.before {
+            .map(|e| &e.before)
+            .chain(self.stuck.iter().map(|s| &s.before))
+            .filter_map(|before| match before {
                 Before::Blob { hash, .. } => Some(hash.as_str()),
                 Before::Absent { .. } => None,
             })
@@ -696,15 +864,22 @@ impl FileJournal {
     pub fn blobs(&self) -> BTreeSet<String> {
         self.events
             .iter()
-            .filter_map(|e| match &e.before {
+            .map(|e| &e.before)
+            .chain(self.stuck.iter().map(|s| &s.before))
+            .filter_map(|before| match before {
                 Before::Blob { hash, .. } => Some(hash.clone()),
                 Before::Absent { .. } => None,
             })
             .collect()
     }
 
+    /// Restores that failed and wait for a retry.
+    pub fn has_stuck(&self) -> bool {
+        !self.stuck.is_empty()
+    }
+
     pub fn is_empty(&self) -> bool {
-        self.events.is_empty() && self.unkept.is_empty()
+        self.events.is_empty() && self.unkept.is_empty() && self.stuck.is_empty()
     }
 }
 

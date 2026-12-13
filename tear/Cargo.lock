@@ -54,6 +54,7 @@ dependencies = [
  "psychoscript-std",
  "serde",
  "serde_json",
+ "windows-sys",
 ]
 
 [[package]]

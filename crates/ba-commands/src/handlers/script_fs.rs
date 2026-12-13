@@ -5,7 +5,8 @@
 //! under the base at all: a device name and an NTFS alternate data stream. Text only (UTF-8),
 //! each file at most config.script_max_source_bytes; writes go to a temporary file renamed over
 //! the target, through a symbolic link to its target, and in place into a file with more than one
-//! name (hard links), so every name sees the text.
+//! name (hard links), so every name sees the text: that write is staged beside the file but not
+//! atomic, the final copy into it can be interrupted.
 //!
 //! Names are names: [`Roots::list`], [`Roots::exists`] and [`Roots::stat`] see every file, a
 //! .blend included; only reading and writing are text, and the read error says so and names
@@ -196,10 +197,17 @@ impl Roots {
         // A directory created through a symlink would have escaped: check again.
         confined("write", path, root, &full, true).map_err(invalid)?;
         // A file with more than one name (hard links) is written in place, so every name sees the
-        // text; a rename over this name would leave the others as they were.
+        // text; a rename over this name would leave the others as they were. Not atomic: the text
+        // is staged beside it first, so only the final copy into the file can be interrupted.
         if crate::file_rollback::hard_linked(&full) {
-            crate::file_rollback::write_in_place(&full, &mut text.as_bytes())
-                .map_err(|e| io_error("write", path, e))?;
+            crate::file_rollback::copy_in_place(&full, &mut text.as_bytes()).map_err(
+                |(e, staged)| {
+                    if let Some(staged) = staged {
+                        let _ = std::fs::remove_file(staged);
+                    }
+                    invalid(format!("fs.write '{path}': {e}"))
+                },
+            )?;
             return Ok(full);
         }
         static SEQ: AtomicU64 = AtomicU64::new(0);
