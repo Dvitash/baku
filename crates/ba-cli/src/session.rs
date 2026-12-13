@@ -463,7 +463,7 @@ fn logical_error(error: String) -> CliError {
         return CliError::new(code.as_str(), message.to_string());
     }
     CliError::internal(format!("session registry: {error}"))
-        .with_hint("Check that the runtime root (BAKU_RUNTIME_DIR or ~/.baku) is writable.")
+        .with_hint(ba_protocol::platform::RUNTIME_DIR_HINT)
 }
 
 fn client_error(error: ClientError) -> CliError {

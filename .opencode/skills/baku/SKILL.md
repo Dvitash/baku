@@ -51,6 +51,7 @@ return {result, result_file, truncated, warnings, problems};
 ## Sessions
 
 - On the CLI use `ba --session <name>`; legacy MCP selects at launch (`--session`, then `BAKU_SESSION`, then `default`) and switches with `ba_session_use`. A name is one live scene in one runtime root (`~/.baku`, `BAKU_RUNTIME_DIR` or `--runtime-dir`), and `session_list` sees only that root. Names are addresses, not credentials: use a unique prefix in a shared root and close only sessions you created.
+- In a sandbox, where `~/.baku` is read-only or so deep a session's socket path is too long, run with `BAKU_RUNTIME_DIR=/tmp/baku` (any short folder you can write).
 - Check `session.info` → `gpu.enabled`, `gpu.reason` and, after initialization, `gpu.renderer` (it may be software). On Linux `gpu: auto` needs a device it can open. If Vulkan fails to start, the session falls back to CPU (Cycles only; EEVEE and Workbench need a working GPU backend).
 - Pass absolute paths: `//` is relative to the open .blend and `~` is home; an MCP server starts in its working directory.
 - A session runs one command at a time. Do parallel work in a second session with another name.

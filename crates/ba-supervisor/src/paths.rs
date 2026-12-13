@@ -163,25 +163,23 @@ pub fn socket_path_for(root: &Path, session_id: &str) -> PathBuf {
 }
 
 /// Refuse a socket path the platform's transport cannot bind, with the length, the limit and the
-/// runtime folder to shorten. `SessionManager::socket_path` calls this before every start.
+/// runtime folder to shorten (the hint names the way out). `SessionManager::socket_path` calls
+/// this before every start.
 pub fn check_socket_path(path: &Path, runtime_root: &Path) -> Result<()> {
     #[cfg(windows)]
     {
         // Winsock copies the path into sun_path as UTF-8; a lossy string is not what it binds.
         if path.to_str().is_none() {
-            return Err(SupervisorError::InvalidArgument(format!(
-                "the socket path {} is not valid UTF-8, which Windows AF_UNIX requires; set BAKU_RUNTIME_DIR to a UTF-8 folder",
+            return Err(SupervisorError::RuntimeDir(format!(
+                "the socket path {} is not valid UTF-8, which Windows AF_UNIX requires",
                 path.display()
             )));
         }
     }
-    let bytes = path_bytes_len(path);
-    if bytes > MAX_SOCKET_PATH_BYTES {
-        return Err(SupervisorError::InvalidArgument(format!(
-            "the socket path {} is {bytes} bytes, over the {MAX_SOCKET_PATH_BYTES}-byte local socket path limit: the runtime folder {} is too long; set BAKU_RUNTIME_DIR to a shorter folder",
-            path.display(),
-            runtime_root.display()
-        )));
+    if path_bytes_len(path) > MAX_SOCKET_PATH_BYTES {
+        return Err(SupervisorError::RuntimeDir(
+            ba_protocol::platform::socket_path_too_long(path, MAX_SOCKET_PATH_BYTES, runtime_root),
+        ));
     }
     Ok(())
 }
@@ -314,7 +312,12 @@ mod tests {
             error.contains(&MAX_SOCKET_PATH_BYTES.to_string()),
             "{error}"
         );
-        assert!(error.contains("BAKU_RUNTIME_DIR"), "{error}");
+        let error = check_socket_path(&path, &root).unwrap_err();
+        assert_eq!(
+            error.hint(),
+            ba_protocol::platform::RUNTIME_DIR_HINT,
+            "{error}"
+        );
     }
 
     #[test]
