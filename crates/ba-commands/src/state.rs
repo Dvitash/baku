@@ -150,7 +150,7 @@ impl SessionState {
             Err(_) => return Ok(None),
         };
         let store = self.file_store();
-        self.files.before_write(&store, &key, point, refuse, cap)?;
+        let key = self.files.before_write(&store, &key, point, refuse, cap)?;
         Ok(Some(key))
     }
 

@@ -481,6 +481,9 @@ impl ba_commands::render_executor::RenderExecutor for Stub {
         ))
     }
     fn tick(&mut self) {}
+    fn identity(&self) -> Option<Value> {
+        None
+    }
 }
 
 /// Clears the stub even when an assertion fails: every test shares one engine thread.
@@ -512,5 +515,59 @@ fn the_next_render_after_a_rollback_reads_the_restored_texture() {
         );
         assert_eq!(std::fs::read(&tex).unwrap(), before);
         s.ok("render.frame", json!({"engine": "BLENDER_EEVEE"}));
+    });
+}
+
+/// A texture with a second name (a hard link). Blender writes an image file in place, so
+/// image.save through one name changes both; a failed run and a snapshot restore put the original
+/// back into the same file, so both names hold it and still share it. fs.write keeps the link too.
+#[cfg(unix)]
+#[test]
+fn hard_linked_textures_come_back_under_every_name() {
+    use std::os::unix::fs::MetadataExt;
+    shared_engine(|eng| {
+        let mut s = Session::new(eng, "test-file-rollback-hard-links");
+        let d = dir("hard-links");
+        let (tex, other) = (d.join("tex.png"), d.join("other.png"));
+        let before = red_texture(&mut s, &tex);
+        std::fs::hard_link(&tex, &other).unwrap();
+        let inode = std::fs::metadata(&tex).unwrap().ino();
+        s.run(&format!("{MAKE} make('Blue', [0, 0, 1, 1]);"), json!({}));
+        let both = |label: &str| {
+            for name in [&tex, &other] {
+                assert_eq!(std::fs::read(name).unwrap(), before, "{label}: {name:?}");
+                assert_eq!(
+                    std::fs::metadata(name).unwrap().ino(),
+                    inode,
+                    "{label}: {name:?}"
+                );
+            }
+        };
+        for code in [
+            "await ba.image.save({image: 'Blue', path: params.path}); throw Error('boom');",
+            "await ba.image.save({image: 'Blue', path: params.path}); fs.write('other.png', 'text'); throw Error('boom');",
+        ] {
+            let err = s.fail(code, json!({"path": tex}), Some(&d));
+            assert!(err.message.contains("boom"), "{code}: {err:?}");
+            both(code);
+            let files = &err.details.clone().unwrap_or_default()["files"];
+            assert_eq!(files["restored"], json!([tex]), "{code}: {files}");
+            assert!(files.get("changed_outside").is_none(), "{code}: {files}");
+        }
+        // fs.write writes a hard-linked file in place: both names see the text.
+        s.ok(
+            "script.run",
+            json!({"code": "fs.write('other.png', 'text');", "root": d}),
+        );
+        assert_eq!(std::fs::read(&tex).unwrap(), b"text");
+        assert_eq!(std::fs::metadata(&other).unwrap().ino(), inode);
+        std::fs::write(&tex, &before).unwrap();
+        // snapshot.restore puts the original back into the same file.
+        s.ok("snapshot.save", json!({"name": "before"}));
+        s.ok("image.save", json!({"image": "Blue", "path": other}));
+        assert_ne!(std::fs::read(&tex).unwrap(), before);
+        let out = s.ok("snapshot.restore", json!({"name": "before"}));
+        both("snapshot.restore");
+        assert_eq!(out["files"]["restored"], json!([other]), "{out}");
     });
 }

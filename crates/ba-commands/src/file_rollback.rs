@@ -19,7 +19,14 @@
 //! write through it changes; the link itself is never written, replaced or removed), then the
 //! canonical path of that file or of its nearest existing folder, so every spelling of one file
 //! (a `..`, a symlinked folder, /tmp and /private/tmp, Windows' \\?\ form, another letter case
-//! where the filesystem ignores case) is one entry.
+//! where the filesystem ignores case) is one entry. On Unix an existing file is also one entry by
+//! its device and inode: a hard link, and another spelling of one directory entry on a
+//! case-insensitive Linux mount (vfat, exFAT, cifs, casefold ext4 or tmpfs, where realpath keeps the
+//! spelling it was given), join the entry already journaled for the file. A file with more than one
+//! name is written in place (Blender's image writers do; fs.write and a restore do so then), so
+//! every name sees each write and the restored bytes. Windows exposes neither inodes nor link
+//! counts to stable Rust: there a file is one entry by its canonical path, and a restore replaces
+//! the name it journaled.
 //!
 //! Each kept state is stored once by its BLAKE3 hash in `scratch_dir/file-preimages`, copied with
 //! std::fs::copy (a clone where the filesystem has one: clonefile on APFS, copy_file_range on
@@ -297,6 +304,38 @@ pub fn file_key(path: &Path) -> Result<PathBuf, String> {
     Ok(key)
 }
 
+/// The file's device, inode and number of names, where the platform gives them (Unix).
+fn identity(path: &Path) -> Option<(u64, u64, u64)> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let meta = std::fs::symlink_metadata(path).ok()?;
+        meta.is_file()
+            .then(|| (meta.dev(), meta.ino(), meta.nlink()))
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+        None
+    }
+}
+
+/// Whether the file has more than one name (hard links): Baku writes it in place then, so every
+/// name sees the write (a rename over one name would leave the others as they were).
+pub fn hard_linked(path: &Path) -> bool {
+    identity(path).is_some_and(|(_, _, names)| names > 1)
+}
+
+/// Overwrite the file at `path` in place with what `from` reads (truncate, copy, flush to disk).
+pub fn write_in_place(path: &Path, from: &mut impl Read) -> std::io::Result<()> {
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .truncate(true)
+        .open(path)?;
+    std::io::copy(from, &mut file)?;
+    file.sync_all()
+}
+
 /// The directories `create_dir_all(dir)` would make, outermost first.
 fn missing_dirs(dir: Option<&Path>) -> Vec<PathBuf> {
     let mut missing = Vec::new();
@@ -335,10 +374,32 @@ impl FileJournal {
         self.next_seq > point
     }
 
+    /// The path journaled since `point` for the file at `key`, when that file is already journaled
+    /// under another name: one device and inode is one file (a hard link, which every write
+    /// changes in place, or another spelling of the same directory entry).
+    fn journaled_as(&self, key: &Path, point: u64) -> Option<PathBuf> {
+        let (dev, ino, _) = identity(key)?;
+        self.events
+            .iter()
+            .filter(|e| e.seq >= point)
+            .map(|e| &e.path)
+            .chain(
+                self.unkept
+                    .iter()
+                    .filter(|u| u.seq >= point)
+                    .map(|u| &u.path),
+            )
+            .find(|path| {
+                path.as_path() != key
+                    && identity(path).is_some_and(|(d, i, _)| d == dev && i == ino)
+            })
+            .cloned()
+    }
+
     /// Before Baku writes the file keyed `key`: keep what it holds when the latest restore point
-    /// needs it. `refuse`: a state that cannot be kept refuses the write (Err) before anything is
-    /// touched (an atomic run needs it); otherwise the write goes ahead and a restore reports the
-    /// path.
+    /// needs it. Returns the file's journal key: `key`, or the name it is already journaled under.
+    /// `refuse`: a state that cannot be kept refuses the write (Err) before anything is touched (an
+    /// atomic run needs it); otherwise the write goes ahead and a restore reports the path.
     pub fn before_write(
         &mut self,
         store: &Path,
@@ -346,11 +407,14 @@ impl FileJournal {
         point: u64,
         refuse: bool,
         cap: u64,
-    ) -> Result<(), CommandError> {
+    ) -> Result<PathBuf, CommandError> {
         let covered = self.events.iter().any(|e| e.seq >= point && e.path == key)
             || self.unkept.iter().any(|u| u.seq >= point && u.path == key);
         if covered {
-            return Ok(());
+            return Ok(key.to_path_buf());
+        }
+        if let Some(journaled) = self.journaled_as(key, point) {
+            return Ok(journaled);
         }
         let seq = self.next_seq;
         match self.keep(store, key, cap) {
@@ -382,7 +446,7 @@ impl FileJournal {
             }),
         }
         self.next_seq += 1;
-        Ok(())
+        Ok(key.to_path_buf())
     }
 
     /// After a tracked write (or a failed attempt): what is there now is Baku's.
@@ -536,6 +600,13 @@ impl FileJournal {
             let result = match &before {
                 Before::Absent { .. } => {
                     std::fs::remove_file(&path).map_err(|e| io("remove", &path, e))
+                }
+                // A file with other names gets the bytes back in place, so every name sees them; a
+                // rename would give them to this name only.
+                Before::Blob { hash, .. } if hard_linked(&path) => {
+                    std::fs::File::open(store.join(hash))
+                        .and_then(|mut kept| write_in_place(&path, &mut kept))
+                        .map_err(|e| io("restore", &path, e))
                 }
                 Before::Blob { hash, .. } => {
                     let tmp = temp_beside(&path, "restore");

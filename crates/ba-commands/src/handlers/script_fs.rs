@@ -4,7 +4,8 @@
 //! too) leading out are refused, as for imports, and so are the Windows forms that are no file
 //! under the base at all: a device name and an NTFS alternate data stream. Text only (UTF-8),
 //! each file at most config.script_max_source_bytes; writes go to a temporary file renamed over
-//! the target.
+//! the target, through a symbolic link to its target, and in place into a file with more than one
+//! name (hard links), so every name sees the text.
 //!
 //! Names are names: [`Roots::list`], [`Roots::exists`] and [`Roots::stat`] see every file, a
 //! .blend included; only reading and writing are text, and the read error says so and names
@@ -194,6 +195,13 @@ impl Roots {
         std::fs::create_dir_all(dir).map_err(|e| io_error("write", path, e))?;
         // A directory created through a symlink would have escaped: check again.
         confined("write", path, root, &full, true).map_err(invalid)?;
+        // A file with more than one name (hard links) is written in place, so every name sees the
+        // text; a rename over this name would leave the others as they were.
+        if crate::file_rollback::hard_linked(&full) {
+            crate::file_rollback::write_in_place(&full, &mut text.as_bytes())
+                .map_err(|e| io_error("write", path, e))?;
+            return Ok(full);
+        }
         static SEQ: AtomicU64 = AtomicU64::new(0);
         let name = full.file_name().and_then(|n| n.to_str()).unwrap_or("file");
         let tmp = dir.join(format!(
