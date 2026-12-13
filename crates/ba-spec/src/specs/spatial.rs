@@ -290,6 +290,7 @@ pub fn specs() -> Vec<CommandSpec> {
                     "exact": {"type": "boolean", "default": false, "description": "Measure evaluated mesh vertices instead of bounding boxes; objects without a mesh use their bounds, and distance mode re-measures from each candidate position."},
                     "apply": {"title": "Write the fit to the camera; otherwise only report it", "type": "boolean", "default": false, "description": "Write the fitted value to the camera instead of reporting only."},
                     "points": {
+                        "title": "2D-3D pairs: pose needs 4+, pose_lens 6+ not on one plane",
                         "type": "array",
                         "description": "Instead of objects: 2D-3D correspondences to solve the camera from. Each is a world point ({world: [x, y, z]}, or {object} for its origin, {object, vertex} for a vertex of its mesh data before modifiers) and the pixel it shows at.",
                         "items": {
@@ -304,7 +305,7 @@ pub fn specs() -> Vec<CommandSpec> {
                             "additionalProperties": false
                         }
                     },
-                    "reference": {"type": "string", "description": "Instead of objects: an image file (PNG or JPEG) the camera should reproduce; needs render."},
+                    "reference": {"title": "Target image to match; needs render", "type": "string", "description": "Instead of objects: an image file (PNG or JPEG) the camera should reproduce; needs render."},
                     "render": {"type": "string", "description": "With reference: an image file rendered from the current camera at this frame."},
                     "solve": {"type": "string", "enum": ["pose", "pose_lens", "lens"], "default": "pose", "description": "With points or reference: what is solved; the rest keeps its current value."}
                 },

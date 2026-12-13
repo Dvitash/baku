@@ -14,7 +14,7 @@ pub fn specs() -> Vec<CommandSpec> {
     vec![CommandSpec {
         name: "script.run".into(),
         category: "script".into(),
-        summary: "Run JavaScript with bpy (D, C), await ba commands and access files via fs. Optional post: inspect, preview and checkpoint the edit in one call.".into(),
+        summary: "Run JavaScript with bpy (D, C), await ba commands and use files via fs.read, fs.write, fs.list, fs.exists and fs.stat. Optional post: inspect, preview and checkpoint the edit in one call.".into(),
         description: "Globals: ba, bulk, bpy, D, C, globalThis, fs, params and console.\nIn GPU-enabled sessions use await ba.render.frame or ba.render.sequence. Raw render.render and render.opengl are refused (INVALID_STATE). Isolated bakes require internal, non-tiled image textures.\nD and C are bpy.data and bpy.context, with RNA properties, collections, ops and ID properties as in bpy.\nCollection members win over item names: use .get(name) for clashing or computed names. RNA functions take positional args or one trailing {name: value}.\nbulk (also ba.bulk) takes typed arrays without JSON: bulk.mesh_upload, bulk.vertex_groups and bulk.vertex_group_weights, each described by ba describe bulk.<name>.\nfs works under root (read and write) and the module paths (read only), by a relative path or an absolute one inside the base: read and write are UTF-8 text, the others work for any file, a .blend included.\nPython is not available inside a script: the VM has no Python runtime. bpy.ops runs Blender's own operators, those Blender writes in Python included, and refuses any that can run code or Python files, enable add-ons or extensions, change preferences or auto-run, or start programs, as well as Python operators that are not Blender's own.\nThe program comes one way: code with the source, or path with its file, which the daemon reads (path is how MCP or the socket runs a file, and it needs no shell, so a program with quotes or $' stays intact).\npost is validated before execution. It runs after a successful commit. The summary describes the program alone.\nConfined VM (psychoscript) in the daemon; ba calls make no socket round trip. INVALID_STATE on a ba-daemon built with --no-default-features.".into(),
         side_effects: "Whatever the called commands, the post steps and direct bpy writes change.".into(),
         cost_hint: "The called commands and post steps plus small per-call VM overhead.".into(),
@@ -81,6 +81,7 @@ pub fn specs() -> Vec<CommandSpec> {
                     "description": "Cap on the bytes of logs kept; the rest is cut and truncated is set."
                 },
                 "module_paths": {
+                    "title": "Dirs import './h.js' resolves in; [root] reuses helpers fs.write saved",
                     "type": "array",
                     "items": {"type": "string"},
                     "description": "Read-only directories module files are imported from, statically (import { f } from './mod.js') and dynamically (const { f } = await import('./mod.js')). Defaults to config.script_module_paths. \"bpy\", \"mathutils\" and \"bpy_extras.object_utils\" are builtin modules, imported from anywhere."
