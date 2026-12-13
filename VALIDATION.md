@@ -161,14 +161,11 @@ configuration without farm in the dependency comparison keeps `script` on
 as it was on dev. The corresponding normal Linux dependency set contains
 136 unique names/versions, identical to dev.
 
-## Remaining platform gates
+## Subsequent validation
 
-This is Linux loopback evidence. A real second host, private relay, NAT path
-changes, macOS Keychain and Windows DPAPI runtime checks still need native
-trials. Only the Linux launcher has a verified render boundary. Until signed
-App Sandbox/Metal and AppContainer/driver isolation and parity pass on their
-native hosts the corresponding render lanes refuse work. A mixed Linux ↔
-Mac/Windows render is not certified. No two-GPU speedup is inferred from a
-single physical machine. External asset bundles, heterogeneous devices,
-cross-platform parity and automatic live-actor reattachment after broker
-death are outside this slice.
+This document records the initial Linux milestone. See
+[CROSS-OS-VALIDATION.md](CROSS-OS-VALIDATION.md) for the v0.6.1 rebase,
+native platform checks and live OptiX/Metal runs. Direct-LAN measurements
+do not establish private-relay performance, NAT path-change recovery or
+speedup on arbitrary workloads. External asset bundles and automatic
+live-actor reattachment after broker death remain outside this slice.

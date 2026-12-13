@@ -450,6 +450,8 @@ fn config_gen() -> Gen<BaConfig> {
             script_module_paths,
             file_rollback_max_bytes,
             tasks,
+            // This generator models session settings, never worker activation.
+            farm: false,
         },
     )
 }

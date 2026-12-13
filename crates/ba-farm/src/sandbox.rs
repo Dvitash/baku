@@ -6,8 +6,7 @@
 //! containment, [`available`] reports no lane and the worker must refuse
 //! leases instead of rendering.
 //!
-//! The child always sees the same closed layout and never a name chosen by a
-//! peer:
+//! No peer chooses any path. The Linux namespace layout is:
 //!
 //! * `/app/bin/ba-daemon` - read-only runtime executable, invoked as
 //!   `--render-child`,
@@ -22,7 +21,9 @@
 //! Everything else is absent: the host home directory, service sockets,
 //! `/run`, `/sys`, external routes, unapproved devices and inherited file
 //! descriptors. The environment is cleared to a fixed allowlist, the process
-//! group is disposable, and the child dies with the broker.
+//! group is disposable, and the child dies with the broker. On macOS and
+//! Windows the kernel confines one native job directory instead of mounting
+//! it into a namespace. These launchers provide the paths to the bootstrap.
 //!
 //! A returned frame is read back through an anchored, no-follow handle with a
 //! fixed name and a size cap; nothing the child writes can redirect that
@@ -30,6 +31,7 @@
 
 use std::io::Read;
 use std::path::Path;
+#[cfg(unix)]
 use std::process::Command;
 
 use anyhow::{Context, Result, bail};
@@ -39,9 +41,9 @@ use crate::Device;
 #[cfg(target_os = "linux")]
 mod linux;
 #[cfg(target_os = "macos")]
-mod macos;
+pub mod macos;
 #[cfg(target_os = "windows")]
-mod windows;
+pub mod windows;
 
 #[cfg(target_os = "linux")]
 use linux as platform;
@@ -79,6 +81,7 @@ pub const CPU_TIME_LIMIT_SECS: u64 = 3_600;
 /// `exe` is the installed daemon, `lib` the runtime root described in the
 /// module docs, `scene` one verified scene copy and `output` a fresh, empty
 /// directory that receives `frame.png`.
+#[cfg(unix)]
 pub fn command(
     exe: &Path,
     lib: &Path,
@@ -181,7 +184,7 @@ fn open_frame(output: &Path) -> Result<(std::fs::File, u64)> {
         libc::openat(
             dir_fd.as_raw_fd(),
             name.as_ptr(),
-            libc::O_RDONLY | libc::O_CLOEXEC | libc::O_NOFOLLOW,
+            libc::O_RDONLY | libc::O_CLOEXEC | libc::O_NOFOLLOW | libc::O_NONBLOCK,
         )
     };
     if fd < 0 {
@@ -202,22 +205,7 @@ fn open_frame(output: &Path) -> Result<(std::fs::File, u64)> {
 }
 
 #[cfg(windows)]
-fn open_frame(output: &Path) -> Result<(std::fs::File, u64)> {
-    use std::os::windows::fs::OpenOptionsExt;
-
-    const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
-    let path = output.join(FRAME_FILE);
-    let file = std::fs::OpenOptions::new()
-        .read(true)
-        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
-        .open(&path)
-        .with_context(|| format!("opening {}", path.display()))?;
-    let meta = file.metadata().context("inspecting frame handle")?;
-    if !meta.file_type().is_file() || meta.file_type().is_symlink() {
-        bail!("{FRAME_FILE} is not a plain regular file");
-    }
-    Ok((file, meta.len()))
-}
+use windows::open_frame;
 
 #[cfg(test)]
 mod tests {

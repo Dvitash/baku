@@ -125,15 +125,12 @@ impl Network {
     }
 }
 
-pub(crate) fn path(conn: &Connection) -> (&'static str, u64) {
+/// Sample the selected path once: its transport and both displayed RTT
+/// units must describe the same path even during a relay handoff.
+pub(crate) fn path(conn: &Connection) -> (&'static str, Option<Duration>) {
     conn.paths()
         .iter()
         .find(|p| p.is_selected())
-        .map(|p| {
-            (
-                if p.is_ip() { "direct" } else { "relay" },
-                p.rtt().as_millis() as u64,
-            )
-        })
-        .unwrap_or(("unknown", 0))
+        .map(|p| (if p.is_ip() { "direct" } else { "relay" }, Some(p.rtt())))
+        .unwrap_or(("unknown", None))
 }

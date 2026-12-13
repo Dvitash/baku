@@ -45,10 +45,34 @@ const MAX_PEERS: usize = 32;
 const HISTORY: usize = 8;
 
 pub(crate) struct Bundle {
-    pub scene: Vec<u8>,
+    pub scene: Arc<Vec<u8>>,
     pub manifest: Manifest,
     pub descriptor: Vec<u8>,
     pub digest: Hash,
+}
+
+impl Bundle {
+    pub fn for_device(self: &Arc<Self>, device: Device) -> Result<Arc<Self>> {
+        if device == self.manifest.recipe.device {
+            return Ok(self.clone());
+        }
+        let mut manifest = self.manifest.clone();
+        manifest.recipe.device = device;
+        let descriptor = manifest.encode()?;
+        Ok(Arc::new(Self {
+            scene: self.scene.clone(),
+            manifest,
+            digest: sha256(&descriptor),
+            descriptor,
+        }))
+    }
+}
+
+struct Probe {
+    slot: u32,
+    device: Device,
+    scheduler: Scheduler,
+    metrics: Option<png::Metrics>,
 }
 
 pub(crate) struct Run {
@@ -65,11 +89,73 @@ pub(crate) struct Run {
     pub relay: Arc<std::sync::atomic::AtomicU64>,
     journal: Journal,
     receipts: VecDeque<(u32, u64)>,
-    local_count: u32,
+    pub local_count: u32,
+    probes: BTreeMap<Owner, Probe>,
+    mixed: Option<Device>,
+    trace: VecDeque<Value>,
+    pub started: Instant,
+    pub local_frame: Option<i32>,
     contributors: BTreeMap<Hash, u32>,
 }
 
 impl Run {
+    /// Each new negotiated profile first computes the *same* reference
+    /// ordinal as home. Its receipt is durable but in a disjoint journal
+    /// namespace. It never advances public progress or replaces home pixels.
+    pub(crate) fn pull(
+        &mut self,
+        owner: Owner,
+        device: Device,
+        calibrate: bool,
+        lanes: usize,
+        now: Instant,
+    ) -> Result<Option<Lease>> {
+        if self.declined.contains(&owner.peer) || self.scheduler.pending() == 0 {
+            return Ok(None);
+        }
+        if calibrate {
+            if !self.probes.contains_key(&owner) {
+                ensure!(
+                    self.probes.len() < MAX_PEERS,
+                    "too many calibration attempts"
+                );
+                let slot = u32::MAX - self.probes.len() as u32;
+                self.probes.insert(
+                    owner,
+                    Probe {
+                        slot,
+                        device,
+                        scheduler: Scheduler::new(&self.spec.frames[..1], 1)?,
+                        metrics: None,
+                    },
+                );
+            }
+            let probe = self.probes.get_mut(&owner).context("missing calibration")?;
+            match probe.metrics {
+                None => return Ok(probe.scheduler.pull(owner, 1, now)),
+                Some(m) if !m.acceptable() => return Ok(None),
+                Some(_) => {}
+            }
+        }
+        Ok(self.scheduler.pull(owner, lanes, now))
+    }
+
+    pub(crate) fn probing(&self, owner: Owner) -> bool {
+        self.probes.get(&owner).is_some_and(|p| p.metrics.is_none())
+    }
+    pub(crate) fn authority(&self, owner: Owner) -> &Scheduler {
+        match self.probes.get(&owner) {
+            Some(p) if p.metrics.is_none() => &p.scheduler,
+            _ => &self.scheduler,
+        }
+    }
+    pub(crate) fn authority_mut(&mut self, owner: Owner) -> &mut Scheduler {
+        match self.probes.get_mut(&owner) {
+            Some(p) if p.metrics.is_none() => &mut p.scheduler,
+            _ => &mut self.scheduler,
+        }
+    }
+
     fn unit(&self, ordinal: u32) -> Unit {
         Unit {
             ordinal,
@@ -79,6 +165,9 @@ impl Run {
     }
 
     fn summary(&self) -> Value {
+        let probes:Vec<_>=self.probes.values().filter_map(|p| p.metrics.map(|m|json!({
+            "device":p.device.backend(),"frame":self.spec.frames[0],"mae_milli":m.mae_milli,"max":m.max,"accepted":m.acceptable()
+        }))).collect();
         let lanes: Vec<_> = self
             .contributors
             .iter()
@@ -97,6 +186,8 @@ impl Run {
             "output_bytes":self.output, "eta_s":self.scheduler.eta_s(),
             "relay_bytes":self.relay.load(std::sync::atomic::Ordering::Relaxed),
             "home_frames":self.local_count,"lanes":lanes,
+            "cycles":self.spec.recipe.device.backend(), "calibration":probes,
+            "provenance":self.trace,
         })
     }
 }
@@ -130,6 +221,7 @@ pub(crate) struct Shared {
     state: Mutex<State>,
     dir: PathBuf,
     pub cohorts: Vec<Cohort>,
+    mixed: bool,
     pub changed: Notify,
     pub handshakes: Semaphore,
     pub check: Box<CheckGrant>,
@@ -157,11 +249,38 @@ impl Home {
             }),
             dir,
             cohorts,
+            mixed: false,
             changed: Notify::new(),
             handshakes: Semaphore::new(MAX_PEERS),
             check: Box::new(|_, _| true),
             decode: Box::new(png::canonical),
         })))
+    }
+
+    /// Heterogeneous preview rendering is an explicit local policy. It
+    /// never admits a CPU/GPU conversion or a different release ABI.
+    pub fn with_mixed_profiles(mut self, enabled: bool) -> Self {
+        Arc::get_mut(&mut self.0)
+            .expect("configure before sharing")
+            .mixed = enabled;
+        self
+    }
+
+    pub(crate) fn matches(&self, peer: Cohort, requested: Device) -> bool {
+        self.0.cohorts.iter().any(|home| {
+            home.device == requested
+                && (*home == peer
+                    || (self.0.mixed
+                        && peer.valid()
+                        && home.abi == peer.abi
+                        && matches!(
+                            (home.device, peer.device),
+                            (Device::Optix, Device::Metal)
+                                | (Device::Metal, Device::Optix)
+                                | (Device::Cpu, Device::Cpu)
+                                | (Device::Metal, Device::Metal)
+                        )))
+        })
     }
 
     /// Install the supervisor's generation lookup before registering the endpoint.
@@ -262,13 +381,23 @@ impl Home {
 
     pub fn snapshot(&self) -> Value {
         let s = self.lock();
-        let mut workers =
-            vec![json!({"id":"home","state":if s.runs.is_empty(){"idle"}else{"rendering"}})];
+        let frames: Vec<_> = s.runs.values().filter_map(|r| r.local_frame).collect();
+        let backend = s
+            .runs
+            .values()
+            .next()
+            .map(|r| r.spec.recipe.device)
+            .or_else(|| self.0.cohorts.last().map(|c| c.device));
+        let mut workers = vec![
+            json!({"id":"home","state":if frames.is_empty(){"idle"}else{"rendering"},
+            "leased":frames,"cycles":backend.map(Device::backend)}),
+        ];
         for (id, p) in &s.peers {
-            let (path, rtt_ms) = crate::endpoint::path(&p.conn);
+            let (path, rtt) = crate::endpoint::path(&p.conn);
             workers.push(json!({
                 "id":id.to_string(), "state":p.state, "cycles":p.cohort.device.backend(),
-                "path":path,"rtt_ms":rtt_ms, "reason":p.reason, "leased":p.leased,
+                "path":path,"rtt_ms":rtt.map(|d|d.as_millis()),"rtt_us":rtt.map(|d|d.as_micros()),
+                "reason":p.reason, "leased":p.leased,
                 "cache_hit_bytes":p.hits, "input_bytes_sent":p.input
             }));
         }
@@ -283,6 +412,15 @@ impl Home {
             .map(Run::summary)
             .chain(s.history.iter().cloned())
             .take(MAX_RUNS)
+            .enumerate()
+            .map(|(index, mut job)| {
+                if index != 0
+                    && let Some(row) = job.as_object_mut()
+                {
+                    row.remove("provenance");
+                }
+                job
+            })
             .collect();
         json!({"role":"home","epoch":s.trust.epoch(),"workers":workers,"jobs":jobs,"reason":s.reason})
     }
@@ -293,8 +431,9 @@ impl Home {
         !run.cancel.is_cancelled()
             && s.peers.get(&id).is_some_and(|p| {
                 p.owner == owner
-                    && p.cohort.device == run.spec.recipe.device
-                    && self.0.cohorts.contains(&p.cohort)
+                    && self.matches(p.cohort, run.spec.recipe.device)
+                    && (self.0.cohorts.contains(&p.cohort)
+                        || run.spec.recipe.product == crate::Product::Sequence)
                     && p.conn.close_reason().is_none()
             })
             && s.trust.allowed(id, run.generation)
@@ -302,11 +441,15 @@ impl Home {
     }
 
     pub fn ready(&self, generation: Id, device: Device) -> bool {
+        self.can_offer(generation, device, true)
+    }
+
+    fn can_offer(&self, generation: Id, device: Device, sequence: bool) -> bool {
         let s = self.lock();
         s.peers.iter().any(|(id, p)| {
             p.state == "idle"
-                && p.cohort.device == device
-                && self.0.cohorts.contains(&p.cohort)
+                && (sequence || self.0.cohorts.contains(&p.cohort))
+                && self.matches(p.cohort, device)
                 && s.trust.allowed(*id, generation)
                 && p.conn.close_reason().is_none()
         })
@@ -330,7 +473,12 @@ impl Home {
                 && (1..=MAX_SCENE).contains(&scene.len()),
             "invalid run"
         );
-        if !(self.0.check)(&spec.session, generation) || !self.ready(generation, spec.recipe.device)
+        if !(self.0.check)(&spec.session, generation)
+            || !self.can_offer(
+                generation,
+                spec.recipe.device,
+                spec.recipe.product == crate::Product::Sequence,
+            )
         {
             return Ok(None);
         }
@@ -359,7 +507,7 @@ impl Home {
                 journal,
                 receipts: VecDeque::new(),
                 bundle: Arc::new(Bundle {
-                    scene,
+                    scene: Arc::new(scene),
                     manifest,
                     descriptor,
                     digest,
@@ -372,6 +520,11 @@ impl Home {
                 contributors: BTreeMap::new(),
                 relay: Default::default(),
                 local_count: 0,
+                probes: Default::default(),
+                mixed: None,
+                trace: Default::default(),
+                started: Instant::now(),
+                local_frame: None,
             },
         );
         s.order.push_back(id);
@@ -413,35 +566,51 @@ impl Home {
         );
         let this = self.clone();
         tokio::task::spawn_blocking(move || {
-            let dimensions = {
+            let received = Instant::now();
+            let (dimensions, reference) = {
                 let s = this.lock();
                 let r = s.runs.get(&run).context("run closed")?;
                 ensure!(
-                    r.scheduler
+                    r.authority(owner)
                         .current(owner, attempt, unit.ordinal, Instant::now())
                         && unit == r.unit(unit.ordinal),
                     "stale result"
                 );
-                r.spec
-                    .recipe
-                    .dimensions()
-                    .context("invalid image dimensions")?
+                let reference = if r.probing(owner) {
+                    Some(r.journal.read(0)?)
+                } else {
+                    None
+                };
+                (
+                    r.spec
+                        .recipe
+                        .dimensions()
+                        .context("invalid image dimensions")?,
+                    reference,
+                )
             };
             let digest = sha256(&bytes);
             let image = (this.0.decode)(&bytes, dimensions)?;
             let stored = sha256(&image);
+            let metrics = reference
+                .map(|reference| png::compare(&reference, &image, dimensions))
+                .transpose()?;
             let mut s = this.lock();
             let r = s.runs.get(&run).context("run closed")?;
-            if owner != LOCAL {
+            let device = if owner != LOCAL {
                 let id = EndpointId::from_bytes(&owner.peer)?;
                 ensure!(this.allowed(&s, id, owner, r), "grant closed");
-            }
+                s.peers[&id].cohort.device
+            } else {
+                r.spec.recipe.device
+            };
             let r = s.runs.get_mut(&run).context("run closed")?;
             let now = Instant::now();
             ensure!(
                 !r.cancel.is_cancelled()
                     && (this.0.check)(&r.spec.session, r.generation)
-                    && r.scheduler.current(owner, attempt, unit.ordinal, now),
+                    && r.authority(owner)
+                        .current(owner, attempt, unit.ordinal, now),
                 "stale receipt"
             );
             r.journal.commit(
@@ -449,17 +618,49 @@ impl Home {
                     peer: owner.peer,
                     epoch: owner.epoch,
                     attempt,
-                    ordinal: unit.ordinal,
+                    ordinal: if metrics.is_some() {
+                        r.probes[&owner].slot
+                    } else {
+                        unit.ordinal
+                    },
                     frame: unit.frame,
                     sha256: stored,
                 },
                 &image,
             )?;
-            if r.scheduler
-                .commit(owner, attempt, unit.ordinal, digest, elapsed_ms, now)?
-            {
+            let committed = r.authority_mut(owner).commit(
+                owner,
+                attempt,
+                unit.ordinal,
+                digest,
+                elapsed_ms,
+                now,
+            )?;
+            if let Some(metrics) = metrics {
+                let probe = r.probes.get_mut(&owner).context("unknown calibration")?;
+                probe.metrics = Some(metrics);
+                if !metrics.acceptable() {
+                    r.declined.insert(owner.peer);
+                }
+            } else if committed {
+                // A later same-backend contributor must not mask an earlier
+                // cross-backend contribution in the public device report.
+                if r.probes.contains_key(&owner)
+                    && (r.mixed.is_none() || device != r.spec.recipe.device)
+                {
+                    r.mixed = Some(device);
+                }
+                let end_ms = received.duration_since(r.started).as_millis() as u64;
+                r.trace
+                    .push_back(json!({"frame":unit.frame,"cycles":device.backend(),
+                    "sha256":hex::encode(stored),"elapsed_ms":elapsed_ms,
+                    "received_ms":end_ms}));
+                if r.trace.len() > 48 {
+                    r.trace.pop_front();
+                }
                 r.receipts.push_back((unit.ordinal, elapsed_ms));
                 if owner == LOCAL {
+                    r.local_frame = None;
                     r.local_count += 1;
                 } else {
                     *r.contributors.entry(owner.peer).or_default() += 1;
@@ -503,6 +704,24 @@ pub struct RunHandle {
 }
 
 impl RunHandle {
+    /// Measured by the local actor around its native call. Advisory only:
+    /// wall-clock adjustments must never influence a lease or a commit.
+    pub fn local_interval(&self, unit: Unit, started: u64, ended: u64) {
+        if let Some(r) = self.home.lock().runs.get_mut(&self.id)
+            && let Some(row) = r.trace.iter_mut().rev().find(|row| {
+                row["frame"] == unit.frame
+                    && row["cycles"] == r.spec.recipe.device.backend()
+                    && row["started_us"].is_null()
+            })
+        {
+            row["started_us"] = started.into();
+            row["ended_us"] = ended.into();
+        }
+    }
+
+    pub fn mixed(&self) -> Option<Device> {
+        self.home.lock().runs.get(&self.id).and_then(|r| r.mixed)
+    }
     pub fn id(&self) -> Id {
         self.id
     }
@@ -572,6 +791,7 @@ impl RunHandle {
                         r.scheduler.current(LOCAL, attempt, unit.ordinal, now),
                         "expired local attempt"
                     );
+                    r.local_frame = Some(unit.frame);
                     return Ok(Event::Render { attempt, unit });
                 }
             }

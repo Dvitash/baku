@@ -484,6 +484,7 @@ fn stay_local(session: &str, reason: &'static str, warnings: &mut Vec<String>) {
 
 /// What a completed sequence farm run produced, in requested frame order.
 pub(crate) struct SequenceFarm {
+    pub mixed: bool,
     stage: TempDir,
     audio: Option<PathBuf>,
     elapsed_ms: Vec<u64>,
@@ -644,15 +645,27 @@ pub(crate) fn run_sequence(
         frames: frames.to_vec(),
         chunk_size: u32::try_from(chunk_size).unwrap_or(u32::MAX),
     };
-    let outcome = render_plan::run(&spec, &scene, &mut lane)?;
-    match outcome {
+    let mixed = match render_plan::run(&spec, &scene, &mut lane)? {
         Outcome::Local(reason) => {
             render_plan::local_only(&session, reason);
             warnings.push(render_plan::local_warning(reason));
             return Ok(None);
         }
-        Outcome::Complete => {}
-    }
+        Outcome::Complete => false,
+        Outcome::Mixed(other) if device == other => {
+            warnings.push(format!(
+                "Mixed Cycles preview: different {} profiles passed a common frame comparison. Pixels can vary across machines.",
+                device.backend()
+            ));
+            false
+        }
+        Outcome::Mixed(other) => {
+            warnings.push(format!(
+                "Mixed Cycles preview: {} and {} passed a common frame comparison. Pixels can vary across devices.",
+                device.backend(),other.backend()));
+            true
+        }
+    };
     lane.verify_all()?;
     if jobs::is_cancelled() {
         return Err(cancelled_render());
@@ -670,6 +683,7 @@ pub(crate) fn run_sequence(
         })?;
     }
     Ok(Some(SequenceFarm {
+        mixed,
         stage,
         audio,
         elapsed_ms: lane.elapsed().to_vec(),
@@ -836,6 +850,12 @@ pub(crate) fn run_sheet(
             return Ok(None);
         }
         Outcome::Complete => {}
+        Outcome::Mixed(_) => {
+            return Err(CommandError::new(
+                ErrorCode::InvalidState,
+                "Unapproved mixed sheet",
+            ));
+        }
     }
     lane.verify_all()?;
     if jobs::is_cancelled() {

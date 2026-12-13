@@ -99,6 +99,8 @@ pub enum Outcome {
     /// No lease was issued. It is safe to run the ordinary local implementation.
     Local(&'static str),
     Complete,
+    /// A separately calibrated profile contributed pixels, possibly on the same backend.
+    Mixed(Device),
 }
 
 pub trait FarmClient {

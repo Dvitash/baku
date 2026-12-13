@@ -38,14 +38,26 @@ broker preserves trust. The last revoke disables the role.
 
 ## What can run
 
-The first cohort requires the same executable, Blender library, shim patch,
+The default cohort requires the same executable, Blender library, shim patch,
 platform, colour profile and Cycles device class. CPU profiling includes the
 model and instruction flags on Linux. Linux worker processes require a working
 `/usr/bin/bwrap`, user namespaces and seccomp. The NVIDIA profile permits only
 a single card, its control node and unified-memory node; a contained Cycles
 reference render must actually pass. No device substitution occurs on retry.
-The macOS and Windows render launchers currently report `no_sandbox`. Pairing
-support does not certify Metal, App Sandbox, AppContainer or mixed-OS pixels.
+On Apple silicon, Seatbelt limits the process to the read-only install, system
+libraries, a sealed input and the current job's private output. Metal uses
+only the GPU and system compiler services in the policy. The renderer warms
+against a factory scene, opens a single sealed job and exits before another.
+The account-wide Metal binary archive cache is disabled, so first use and
+rearming can take several minutes. An unavailable boundary or failed
+reference render gives `no_sandbox`, never a desktop-user fallback.
+
+On Windows the certified lane is **Cycles CPU**. The broker creates a
+per-job AppContainer with no network capabilities, a restricted token and
+a kill-on-close Job Object. A private runtime copy and the sealed scene
+are read-only to the child; the writable scratch tree is separate. Jobs
+therefore need local disk space for a copy of the runtime. A Windows
+GPU request does not silently switch to the CPU lane.
 
 The supported input is a self-contained, uncompressed exact copy (up to
 512 MiB). The exporter checks live RNA, packed state, the native BPath walk
@@ -83,6 +95,24 @@ budget including results. Enable it on both sides for relay fallback. `mdns`
 opts in to local-IP discovery, never trust. `device` can pin a local profile;
 when absent the broker considers the normal GPU policy and supported devices.
 `loopback:true` is an isolated test mode, incompatible with relay and mDNS.
+
+### Cross-platform Cycles previews
+
+On **both** endpoints add `"mixed": true` to `farm-policy.json` before
+starting the role. For example, select `{"mixed":true,"device":"OPTIX"}`
+on Linux and `{"mixed":true,"device":"METAL"}` on an Apple silicon worker.
+Use the same Baku build revision, Blender patch and OCIO configuration.
+Wait for `idle` on home and use the ordinary `render.sequence` command.
+
+Each candidate computes the first actual frame too. Home compares the
+decoded RGBA or RGB samples before trusting the profile for this job
+(mean absolute error at most 2 and max 32 on the 0–255 scale). The
+extra check never counts as a second accepted frame. Drift keeps the
+candidate out of the sequence. `device: "MIXED"` and a warning mean
+both GPU backends contributed. A CPU request stays CPU even with this
+policy; matching CPU builds can also compare across platforms. Stills
+and sheet cells retain the default matching rules. See the
+[live Linux/M4 validation](../../CROSS-OS-VALIDATION.md) for results.
 
 `workers.json` holds public identities, grants, revocations and invite digests.
 Private key storage uses a separate owner-only file on Linux, Keychain on macOS,

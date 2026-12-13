@@ -57,12 +57,14 @@ enum Reply {
         elapsed_ms: u64,
         done: u32,
     },
-    Complete,
+    Complete(Option<ba_farm::Device>),
 }
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Pixels {
+    started_us: u64,
+    ended_us: u64,
     attempt: Id,
     unit: Unit,
     bytes: u64,
@@ -254,6 +256,7 @@ fn drive(
                         Ok((p, data)) => {
                             ensure!(p.attempt == attempt && p.unit == unit, "wrong local unit");
                             rt.block_on(run.rendered(attempt, unit, data, p.elapsed_ms))?;
+                            run.local_interval(unit, p.started_us, p.ended_us);
                             break;
                         }
                         Err(mpsc::RecvTimeoutError::Timeout)
@@ -282,7 +285,7 @@ fn drive(
                 )?;
                 s.write_all(&png)?;
             }
-            Event::Complete => return write(s, &Reply::Complete),
+            Event::Complete => return write(s, &Reply::Complete(run.mixed())),
         }
     }
 }
@@ -386,8 +389,11 @@ impl FarmClient for Client {
                     Reply::Local if delivered == 0 => return Ok(Outcome::Local("local_only")),
                     Reply::Render { attempt, unit } => {
                         let start = Instant::now();
+                        let started_us = super::timestamp_us();
                         let data = lane.render(unit)?;
                         let frame = Pixels {
+                            started_us,
+                            ended_us: super::timestamp_us(),
                             attempt,
                             unit,
                             bytes: data.len() as u64,
@@ -414,7 +420,9 @@ impl FarmClient for Client {
                             );
                         }
                     }
-                    Reply::Complete if delivered == total as u32 => return Ok(Outcome::Complete),
+                    Reply::Complete(other) if delivered == total as u32 => {
+                        return Ok(other.map_or(Outcome::Complete, Outcome::Mixed));
+                    }
                     _ => return Err(failed("invalid local receipt")),
                 }
             }

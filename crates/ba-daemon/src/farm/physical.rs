@@ -56,7 +56,8 @@ fn serialized_cpu_sequence() -> Result<()> {
 #[ignore = "requires one team GPU token; serializes all GPU-holding children"]
 fn serialized_optix_sequence() -> Result<()> {
     ensure!(
-        std::env::var("BAKU_GPU").as_deref() == Ok("1"),
+        std::env::var("BAKU_GPU").as_deref() == Ok("1")
+            || std::env::var("GATE4_TOKENS").as_deref() == Ok("2"),
         "reserve GPU before this test"
     );
     sequence(Device::Optix)
@@ -65,9 +66,16 @@ fn serialized_optix_sequence() -> Result<()> {
 fn sequence(device: Device) -> Result<()> {
     let root = tempfile::tempdir()?;
     let path = root.path();
+    let test = std::env::current_exe()?;
     let exe = std::env::var_os("BAKU_DAEMON_BIN")
-        .context("set BAKU_DAEMON_BIN to this build")?
-        .into();
+        .map(std::path::PathBuf::from)
+        .or_else(|| {
+            test.ancestors()
+                .find(|p| p.ends_with("release") || p.ends_with("debug"))
+                .map(|p| p.join("ba-daemon"))
+        })
+        .filter(|p| p.is_file())
+        .context("build the matching ba-daemon first")?;
     ensure!(
         ba_farm::sandbox::available(device),
         "no verified containment"
@@ -126,7 +134,7 @@ fn sequence(device: Device) -> Result<()> {
         ready: Default::default(),
         demand: ba_supervisor::farm::demand_file(path)?,
     })));
-    let cohort = cohort(device)?;
+    let cohort = cohort(device, false)?;
     let recipe = Recipe {
         device,
         product: Product::Sequence,

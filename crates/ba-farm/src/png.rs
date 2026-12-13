@@ -20,6 +20,10 @@ const MAX_METADATA_BYTES: usize = 1024 * 1024;
 const MAX_CHUNKS: usize = 4096;
 const MAX_IDAT_OVERHEAD: u64 = 1024 * 1024;
 const DECODE_SLACK: usize = 8 * 1024 * 1024;
+/// 2.0/255 in normalized terms, expressed per sample in thousandths.
+const MAE_MILLI_LIMIT: u32 = 2_000;
+/// 32/255 in normalized terms, expressed per sample.
+const MAX_SAMPLE_LIMIT: u8 = 32;
 const SIGNATURE: [u8; 8] = [0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -99,6 +103,60 @@ pub fn canonical(data: &[u8], dimensions: [u32; 2]) -> Result<Vec<u8>> {
     let bytes = out.into_inner();
     scan(&bytes, dimensions).context("canonical PNG failed its own validation")?;
     Ok(bytes)
+}
+
+/// Sample error between two canonical images of the same shape.
+///
+/// `mae_milli` is the mean absolute per-sample error in thousandths of one
+/// 8-bit sample, rounded up so a non-zero error never reads as perfect.
+/// `max` is the largest absolute per-sample error. When both images are RGBA
+/// every statistic includes the alpha samples.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Metrics {
+    pub mae_milli: u32,
+    pub max: u8,
+}
+
+impl Metrics {
+    /// Conservative preview parity gate: normalized mean error at most 2/255
+    /// and normalized worst sample at most 32/255.
+    pub fn acceptable(self) -> bool {
+        // Rounding up does not change the comparison: ceil(x) <= 2000 exactly
+        // when x <= 2000.
+        self.mae_milli <= MAE_MILLI_LIMIT && self.max <= MAX_SAMPLE_LIMIT
+    }
+}
+
+/// Compare two canonical PNGs at the given dimensions. Both are decoded with
+/// the same strict profile and memory bound as `validate`; RGB and RGBA are
+/// not interchangeable, and alpha differences count when both carry alpha.
+pub fn compare(reference: &[u8], candidate: &[u8], dimensions: [u32; 2]) -> Result<Metrics> {
+    let reference = decode(reference, dimensions).context("decoding the reference PNG")?;
+    let candidate = decode(candidate, dimensions).context("decoding the candidate PNG")?;
+    ensure!(
+        reference.width == candidate.width && reference.height == candidate.height,
+        "reference and candidate dimensions differ"
+    );
+    ensure!(
+        reference.color == candidate.color,
+        "reference and candidate channel layouts differ; alpha is not interchangeable"
+    );
+    ensure!(
+        !reference.pixels.is_empty() && reference.pixels.len() == candidate.pixels.len(),
+        "reference and candidate sample counts differ"
+    );
+
+    let mut total = 0u64;
+    let mut max = 0u8;
+    for (&left, &right) in reference.pixels.iter().zip(&candidate.pixels) {
+        let difference = left.abs_diff(right);
+        total += u64::from(difference);
+        max = max.max(difference);
+    }
+    let samples = reference.pixels.len() as u64;
+    let mae_milli = u32::try_from((total * 1000).div_ceil(samples))
+        .context("mean sample error does not fit in u32")?;
+    Ok(Metrics { mae_milli, max })
 }
 
 fn decode(data: &[u8], dimensions: [u32; 2]) -> Result<Decoded> {
@@ -676,5 +734,124 @@ mod tests {
         body.resize(MAX_METADATA_BYTES + 1, b'a');
         let bomb = insert_after_ihdr(&data, b"tEXt", &body);
         assert!(validate(&bomb, [2, 2]).is_err());
+    }
+
+    #[test]
+    fn identical_images_have_no_error() {
+        for color in [Color::Rgb, Color::Rgba] {
+            let pixels = pixel_bytes(5, 4, color);
+            let reference = encode(5, 4, color, &pixels, false);
+            let candidate = encode(5, 4, color, &pixels, true);
+            let metrics = compare(&reference, &candidate, [5, 4]).unwrap();
+            assert_eq!(
+                metrics,
+                Metrics {
+                    mae_milli: 0,
+                    max: 0
+                }
+            );
+            assert!(metrics.acceptable());
+        }
+    }
+
+    #[test]
+    fn mean_error_is_ceil_in_thousandths() {
+        let reference = [10, 20, 30, 40, 50, 60, 70, 80];
+        let candidate = [11, 20, 30, 40, 50, 60, 70, 83];
+        let reference = encode(2, 1, Color::Rgba, &reference, false);
+        let candidate = encode(2, 1, Color::Rgba, &candidate, false);
+        assert_eq!(
+            compare(&reference, &candidate, [2, 1]).unwrap(),
+            Metrics {
+                mae_milli: 500,
+                max: 3
+            }
+        );
+
+        let reference = encode(1, 1, Color::Rgb, &[0, 0, 0], false);
+        let candidate = encode(1, 1, Color::Rgb, &[1, 0, 0], false);
+        assert_eq!(
+            compare(&reference, &candidate, [1, 1]).unwrap(),
+            Metrics {
+                mae_milli: 334,
+                max: 1
+            }
+        );
+    }
+
+    #[test]
+    fn alpha_samples_are_counted() {
+        let reference = encode(1, 1, Color::Rgba, &[10, 20, 30, 0], false);
+        let candidate = encode(1, 1, Color::Rgba, &[10, 20, 30, 100], false);
+        let metrics = compare(&reference, &candidate, [1, 1]).unwrap();
+        assert_eq!(metrics.mae_milli, 25_000);
+        assert_eq!(metrics.max, 100);
+        assert!(!metrics.acceptable());
+    }
+
+    #[test]
+    fn channel_layout_and_dimensions_must_match() {
+        let rgb = encode(2, 2, Color::Rgb, &[0; 12], false);
+        let rgba = encode(2, 2, Color::Rgba, &[0; 16], false);
+        assert!(compare(&rgb, &rgba, [2, 2]).is_err());
+        assert!(compare(&rgba, &rgb, [2, 2]).is_err());
+
+        let small = encode(2, 2, Color::Rgba, &[0; 16], false);
+        let wide = encode(3, 2, Color::Rgba, &[0; 24], false);
+        assert!(compare(&small, &wide, [2, 2]).is_err());
+        assert!(compare(&small, &small, [3, 2]).is_err());
+    }
+
+    #[test]
+    fn preview_bounds_are_inclusive_and_conservative() {
+        let reference = encode(2, 2, Color::Rgba, &[0; 16], false);
+        let at_mae_limit = encode(2, 2, Color::Rgba, &[2; 16], false);
+        let over_mae_limit = encode(2, 2, Color::Rgba, &[3; 16], false);
+        assert_eq!(
+            compare(&reference, &at_mae_limit, [2, 2]).unwrap(),
+            Metrics {
+                mae_milli: 2_000,
+                max: 2
+            }
+        );
+        assert!(
+            compare(&reference, &at_mae_limit, [2, 2])
+                .unwrap()
+                .acceptable()
+        );
+        assert!(
+            !compare(&reference, &over_mae_limit, [2, 2])
+                .unwrap()
+                .acceptable()
+        );
+
+        let reference = encode(8, 1, Color::Rgba, &[0; 32], false);
+        let mut at_max_limit = [0u8; 32];
+        at_max_limit[7] = 32;
+        let mut over_max_limit = at_max_limit;
+        over_max_limit[7] = 33;
+        let at_max_limit = encode(8, 1, Color::Rgba, &at_max_limit, false);
+        let over_max_limit = encode(8, 1, Color::Rgba, &over_max_limit, false);
+        assert_eq!(
+            compare(&reference, &at_max_limit, [8, 1]).unwrap(),
+            Metrics {
+                mae_milli: 1_000,
+                max: 32
+            }
+        );
+        assert!(
+            compare(&reference, &at_max_limit, [8, 1])
+                .unwrap()
+                .acceptable()
+        );
+        let over = compare(&reference, &over_max_limit, [8, 1]).unwrap();
+        assert_eq!(over.max, 33);
+        assert!(!over.acceptable());
+    }
+
+    #[test]
+    fn malformed_input_is_an_error() {
+        let data = encode(2, 2, Color::Rgba, &[0; 16], false);
+        assert!(compare(&data[..data.len() - 5], &data, [2, 2]).is_err());
     }
 }

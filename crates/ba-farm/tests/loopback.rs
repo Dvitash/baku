@@ -282,6 +282,13 @@ async fn two_workers_and_home_share_a_stepped_sequence_and_warm_cas() -> Result<
                 .all(|p| p["state"] == "idle")
         })
         .await?;
+        for peer in [&a, &b] {
+            let status = peer.worker.snapshot();
+            let lane = &status["workers"][0];
+            assert_eq!(lane["path"], "direct");
+            assert_eq!(lane["rtt_us"].as_u64().unwrap() / 1000, lane["rtt_ms"]);
+            assert_eq!(lane["leased"], serde_json::json!([]));
+        }
     }
     a.stop().await?;
     b.stop().await?;
@@ -509,4 +516,150 @@ async fn resume_reopens_the_store_but_never_reuses_an_attempt() -> Result<()> {
     let _ = server.await;
     w.shutdown().await?;
     rig.server.shutdown().await
+}
+
+/// Replay a heterogeneous preview without touching a GPU. The physical
+/// certification uses the same code with installed Cycles render children.
+struct Candidate {
+    drift: bool,
+    calls: AtomicUsize,
+}
+
+struct Metal(Arc<Candidate>);
+impl Renderer for Metal {
+    fn busy(&self) -> bool {
+        false
+    }
+    async fn render(
+        &self,
+        _: Arc<[u8]>,
+        recipe: Recipe,
+        unit: Unit,
+        _: CancellationToken,
+    ) -> Result<Vec<u8>, Reason> {
+        assert_eq!(recipe.device, Device::Metal);
+        self.0.calls.fetch_add(1, SeqCst);
+        sleep(Duration::from_millis(8)).await;
+        Ok(pixels(if self.0.drift { 240 } else { unit.ordinal }))
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn mixed_gpu_needs_a_matching_abi_and_an_accepted_real_frame() -> Result<()> {
+    for drift in [false, true] {
+        let dir = tempfile::tempdir()?;
+        let home = Home::new(
+            trust(dir.path(), "host", Role::Home)?,
+            dir.path().join("journal"),
+            vec![Cohort {
+                device: Device::Optix,
+                ..CPU
+            }],
+        )?
+        .with_mixed_profiles(true);
+        let server = home.listen(LAN).await?;
+        let candidate = Arc::new(Candidate {
+            drift,
+            calls: AtomicUsize::new(0),
+        });
+        let worker = Arc::new(
+            Worker::bind(
+                trust(dir.path(), "worker", Role::Worker)?,
+                LAN,
+                dir.path().join("cache"),
+                Cohort {
+                    device: Device::Metal,
+                    profile: [7; 32],
+                    ..CPU
+                },
+                Metal(candidate.clone()),
+            )
+            .await?,
+        );
+        let invite = home
+            .host(worker.id(), GENERATION, server.address()?)?
+            .unwrap();
+        let session = worker.connect(Some(&invite.encode())).await?;
+        let w = worker.clone();
+        let task = tokio::spawn(async move { w.serve(session).await });
+        wait(|| home.ready(GENERATION, Device::Optix)).await?;
+        assert!(!home.ready(GENERATION, Device::Cpu));
+        let mut run = spec();
+        run.recipe.device = Device::Optix;
+        finish(home.start(run, GENERATION, scene())?.unwrap()).await?;
+        let status = home.snapshot();
+        let job = &status["jobs"][0];
+        assert_eq!(job["calibration"][0]["accepted"], !drift, "{job}");
+        assert_eq!(job["verified"], 24, "probe counted as public frame");
+        assert_eq!(job["provenance"].as_array().unwrap().len(), 24);
+        if drift {
+            assert_eq!(candidate.calls.load(SeqCst), 1);
+            assert_eq!(job["home_frames"], 24);
+        } else {
+            assert!(candidate.calls.load(SeqCst) > 1);
+            assert!(job["home_frames"].as_u64().unwrap() < 24);
+            assert!(
+                job["provenance"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|f| f["cycles"] == "METAL")
+            );
+        }
+        task.abort();
+        let _ = task.await;
+        worker.shutdown().await?;
+        server.shutdown().await?;
+    }
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn cross_platform_cpu_profiles_are_opt_in_and_never_change_compute_class() -> Result<()> {
+    for mixed in [false, true] {
+        let dir = tempfile::tempdir()?;
+        let home = Home::new(
+            trust(dir.path(), "host", Role::Home)?,
+            dir.path().join("journal"),
+            vec![CPU],
+        )?
+        .with_mixed_profiles(mixed);
+        let server = home.listen(LAN).await?;
+        let worker = Arc::new(
+            Worker::bind(
+                trust(dir.path(), "worker", Role::Worker)?,
+                LAN,
+                dir.path().join("cache"),
+                Cohort {
+                    profile: [19; 32],
+                    ..CPU
+                },
+                Cpu(Default::default()),
+            )
+            .await?,
+        );
+        let ticket = home
+            .host(worker.id(), GENERATION, server.address()?)?
+            .unwrap();
+        let session = worker.connect(Some(&ticket.encode())).await?;
+        let w = worker.clone();
+        let task = tokio::spawn(async move { w.serve(session).await });
+        if mixed {
+            wait(|| home.ready(GENERATION, Device::Cpu)).await?;
+            assert!(!home.ready(GENERATION, Device::Optix));
+            finish(home.start(spec(), GENERATION, scene())?.unwrap()).await?;
+            let snapshot = home.snapshot();
+            assert_eq!(snapshot["jobs"][0]["calibration"][0]["accepted"], true);
+            assert!(snapshot["jobs"][0]["home_frames"].as_u64().unwrap() < 24);
+        } else {
+            wait(|| home.snapshot()["reason"] == "abi_mismatch").await?;
+            assert!(!home.ready(GENERATION, Device::Cpu));
+            assert_eq!(worker.snapshot()["workers"][0]["input_bytes_sent"], 0);
+        }
+        task.abort();
+        let _ = task.await;
+        worker.shutdown().await?;
+        server.shutdown().await?;
+    }
+    Ok(())
 }

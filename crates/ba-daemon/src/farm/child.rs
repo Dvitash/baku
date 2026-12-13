@@ -1,18 +1,15 @@
-//! Restricted render-child bootstrap for one sealed farm unit.
+//! Restricted render-child bootstrap for a single sealed scene.
 //!
-//! This file is the only code a contained child runs: it reads one typed
-//! [`Task`] frame from the inherited pipe, proves that the process is already
-//! inside the broker's bubblewrap boundary, opens the fixed sealed scene, and
+//! Each child verifies the OS boundary, reads a typed task from the
+//! inherited pipe, opens the fixed sealed scene, and
 //! calls the farm render primitive directly. It never dispatches a Baku
 //! command, builds a request, reads a path/settings/parameter from the wire, or
-//! starts another process. The parent owns admission, transfer and cancellation
-//! (a process-group kill reaches every thread here).
+//! starts another process. The parent owns admission, transfer and cancellation.
 //!
-//! The child writes exactly one fixed output, `/out/frame.png`. Blender scratch
-//! is confined to a private directory created on the private `/jobs` tmpfs and removed when
-//! the child ends. Any failed proof, malformed task, unsupported scene, wrong
-//! backend or oversized frame is an error: the child leaves no committed frame
-//! behind and exits non-zero.
+//! Every unit writes the same fixed output basename in a private job
+//! directory. Only Metal retains its factory probe process for more units
+//! of one offer. Any failed proof, malformed task, unsupported scene, wrong
+//! backend or oversized frame is an error; the parent discards the scratch.
 
 use anyhow::{Context, Result, anyhow, bail};
 use ba_commands::blend_digest;
@@ -35,6 +32,9 @@ pub(super) struct Task {
     /// Only the local launcher constructs the fixed factory-scene probe.
     #[serde(default)]
     pub probe: bool,
+    #[cfg(target_os = "macos")]
+    #[serde(default)]
+    pub retain: bool,
 }
 
 impl Task {
@@ -54,6 +54,8 @@ impl Task {
                 recipe_index: 0,
             },
             probe: true,
+            #[cfg(target_os = "macos")]
+            retain: device == Device::Metal,
         }
     }
 }
@@ -61,8 +63,10 @@ impl Task {
 /// Largest task frame accepted from the typed pipe (2 KiB).
 const TASK_BYTES: usize = 2 * 1024;
 /// The sealed scene is always opened from here, never from a wire value.
+#[cfg(target_os = "linux")]
 const INPUT: &str = "/in/scene.blend";
 /// The only output directory the child may write.
+#[cfg(target_os = "linux")]
 const OUTPUT_DIR: &str = "/out";
 /// The only committed output file.
 #[cfg(target_os = "linux")]
@@ -77,18 +81,23 @@ const MAX_ORDINAL: u32 = (MAX_FRAME as u32) * 2;
 /// A recipe table index is bounded to a small u16-sized table in v1.
 const MAX_RECIPE_INDEX: u32 = 0;
 
-/// Read one task and render it. The process is disposable: success means the
-/// frame was committed at [`OUTPUT`]; every other outcome is an error.
+/// Read the initial task and render it. A retained Metal probe can then
+/// acknowledge more units of its one sealed offer.
 pub(super) fn serve() -> Result<()> {
     // Containment is proved before Blender, its plugins, drivers or any file
     // from the bundle can run. The child never relaxes this if a proof fails.
+    #[cfg(target_os = "linux")]
     platform::prove()?;
+    let prepared = platform::prepare_outputs()?;
 
     let mut stdin = std::io::stdin().lock();
     let task: Task = ba_protocol::read_frame_with_limit(&mut stdin, TASK_BYTES)
         .context("render child could not read its task frame")?
         .ok_or_else(|| anyhow!("render child received no task"))?;
     let dimensions = validate_task(&task)?;
+    drop(stdin);
+    #[cfg(target_os = "macos")]
+    let control = metal::start()?;
     if task.recipe.device == Device::Cpu {
         #[cfg(target_os = "linux")]
         {
@@ -110,10 +119,9 @@ pub(super) fn serve() -> Result<()> {
         }
         None
     } else {
-        Some(input_digest()?)
+        Some(input_digest(prepared.input())?)
     };
 
-    let prepared = platform::prepare_outputs()?;
     let gpu = !matches!(task.recipe.device, Device::Cpu);
     let engine = BlenderEngine::init_default(gpu).context("cannot initialise Blender")?;
 
@@ -123,11 +131,11 @@ pub(super) fn serve() -> Result<()> {
 
     if let Some(digest) = expected_digest {
         engine
-            .file_open_copy(INPUT)
+            .file_open_copy(prepared.input())
             .context("cannot open the sealed scene")?;
         eligible(&engine)
             .map_err(|why| anyhow!("scene is not eligible for remote rendering: {why}"))?;
-        verify_reload(&engine, digest)?;
+        verify_reload(&engine, prepared.input(), digest)?;
     } else {
         // The bundled factory document has a camera and geometry. No peer
         // data is opened on this branch and both RNA keys are fixed.
@@ -136,15 +144,129 @@ pub(super) fn serve() -> Result<()> {
     }
     ensure_backend(&engine, task.recipe)?;
 
+    #[cfg(target_os = "macos")]
+    let started = super::timestamp_us();
     let frame = render_farm_unit(&engine, task.recipe, task.unit, prepared.scratch())
         .map_err(|e| anyhow!("farm render failed: {e}"))?;
     if gpu && !matches!(blender_sys::cycles_kernels_state(), "none" | "ready") {
         bail!("Cycles kernels not ready");
     }
-    drop(engine);
-
     validate_frame(&frame, dimensions)?;
-    platform::write_frame(&frame)
+    prepared.write_frame(&frame)?;
+    #[cfg(target_os = "macos")]
+    if task.retain {
+        return control.finish(&engine, &prepared, &task, started);
+    }
+    Ok(())
+}
+
+/// The only long-lived lane is a Metal child, since compiling a cold
+/// Metal library can take minutes. It can transition once from the bundled
+/// reference scene to a single sealed job. No second open, recipe change,
+/// new path or arbitrary daemon invocation is possible on this channel.
+#[cfg(target_os = "macos")]
+mod metal {
+    use super::*;
+    use anyhow::ensure;
+    use std::{
+        fs::{self, File},
+        os::fd::{AsRawFd, FromRawFd},
+        sync::mpsc::{self, Receiver},
+    };
+
+    pub(super) struct Control {
+        replies: File,
+        tasks: Receiver<Task>,
+    }
+
+    pub(super) fn start() -> Result<Control> {
+        let sink = fs::OpenOptions::new().write(true).open("/dev/null")?;
+        // SAFETY: stdout is the inherited result pipe. Keep a private copy
+        // and redirect Blender diagnostics before it is initialized.
+        let replies = unsafe {
+            let fd = libc::dup(libc::STDOUT_FILENO);
+            ensure!(fd >= 0, "missing reply pipe");
+            let file = File::from_raw_fd(fd);
+            ensure!(
+                libc::dup2(sink.as_raw_fd(), libc::STDOUT_FILENO) >= 0,
+                "cannot redirect renderer"
+            );
+            file
+        };
+        let (tx, tasks) = mpsc::sync_channel(1);
+        std::thread::Builder::new()
+            .name("farm-parent".into())
+            .spawn(move || {
+                let mut reader = std::io::stdin().lock();
+                while let Ok(Some(task)) =
+                    ba_protocol::read_frame_with_limit(&mut reader, TASK_BYTES)
+                {
+                    if tx.try_send(task).is_err() {
+                        break;
+                    }
+                }
+                // SAFETY: EOF fences this disposable lane even inside Blender.
+                // No other processes can be created under the Seatbelt policy.
+                unsafe { libc::_exit(125) }
+            })?;
+        Ok(Control { replies, tasks })
+    }
+
+    impl Control {
+        pub(super) fn finish(
+            mut self,
+            engine: &BlenderEngine,
+            prepared: &platform::Prepared,
+            first: &Task,
+            started: u64,
+        ) -> Result<()> {
+            ensure!(
+                first.probe && first.recipe.device == Device::Metal,
+                "expected trusted warmup"
+            );
+            self.reply(first.unit, started)?;
+            let mut sealed = None;
+            loop {
+                let task = self.tasks.recv().context("launcher closed")?;
+                let dimensions = validate_task(&task)?;
+                ensure!(
+                    !task.probe && task.retain && task.recipe.device == Device::Metal,
+                    "invalid retained task"
+                );
+                if let Some(recipe) = sealed {
+                    ensure!(recipe == task.recipe, "the recipe changed");
+                } else {
+                    let digest = input_digest(prepared.input())?;
+                    engine.file_open_copy(prepared.input())?;
+                    require_autorun_disabled()?;
+                    eligible(engine).map_err(anyhow::Error::msg)?;
+                    verify_reload(engine, prepared.input(), digest)?;
+                    ensure_backend(engine, task.recipe)?;
+                    sealed = Some(task.recipe);
+                }
+                fs::remove_dir_all(prepared.scratch())?;
+                fs::create_dir(prepared.scratch())?;
+                let started = super::super::timestamp_us();
+                let png = render_farm_unit(engine, task.recipe, task.unit, prepared.scratch())
+                    .map_err(|e| anyhow!(e.message))?;
+                validate_frame(&png, dimensions)?;
+                prepared.write_frame(&png)?;
+                self.reply(task.unit, started)?;
+            }
+        }
+        fn reply(&mut self, unit: Unit, started_us: u64) -> Result<()> {
+            ba_protocol::write_frame_with_limit(
+                &mut self.replies,
+                &super::super::metal::Done {
+                    unit,
+                    started_us,
+                    ended_us: super::super::timestamp_us(),
+                },
+                TASK_BYTES,
+            )?;
+            Ok(())
+        }
+    }
 }
 
 fn validate_task(task: &Task) -> Result<[u32; 2]> {
@@ -175,17 +297,17 @@ fn validate_task(task: &Task) -> Result<[u32; 2]> {
     Ok(dimensions)
 }
 
-fn input_digest() -> Result<u64> {
-    let bytes = std::fs::read(INPUT)?;
+fn input_digest(input: &std::path::Path) -> Result<u64> {
+    let bytes = std::fs::read(input)?;
     Ok(blend_digest::digest_blend(&bytes, &[])
         .map_err(anyhow::Error::msg)?
         .global)
 }
 
-fn verify_reload(engine: &BlenderEngine, expected: u64) -> Result<()> {
+fn verify_reload(engine: &BlenderEngine, input: &std::path::Path, expected: u64) -> Result<()> {
     let saved = engine
-        .file_save_exact_bytes(INPUT)
-        .with_context(|| format!("cannot re-save the reopened scene as {INPUT}"))?;
+        .file_save_exact_bytes(input)
+        .context("cannot re-save the reopened scene")?;
     let digest = blend_digest::digest_blend(&saved, &[]).map_err(|why| {
         anyhow!("cannot digest the reopened scene although the sealed input was readable: {why}")
     })?;
@@ -313,6 +435,12 @@ mod platform {
     }
 
     impl Prepared {
+        pub(super) fn input(&self) -> &Path {
+            Path::new(INPUT)
+        }
+        pub(super) fn write_frame(&self, frame: &[u8]) -> Result<()> {
+            write_frame(frame)
+        }
         pub(super) fn scratch(&self) -> &Path {
             &self.scratch
         }
@@ -707,31 +835,56 @@ mod platform {
     }
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(any(target_os = "macos", windows))]
 mod platform {
-    use super::OUTPUT_DIR;
-    use anyhow::{Result, bail};
-    use std::path::Path;
+    use anyhow::{Result, ensure};
+    use std::{
+        fs,
+        io::Write,
+        path::{Path, PathBuf},
+    };
 
-    /// No containment proof exists for this platform, so the child refuses to
-    /// start. Linux bubblewrap is the only certified render-child boundary.
-    pub(super) struct Prepared;
-
-    impl Prepared {
-        pub(super) fn scratch(&self) -> &Path {
-            Path::new(OUTPUT_DIR)
-        }
-    }
-
-    pub(super) fn prove() -> Result<()> {
-        bail!("render child requires the Linux bubblewrap containment profile")
+    pub(super) struct Prepared {
+        pub input: PathBuf,
+        output: PathBuf,
+        scratch: PathBuf,
     }
 
     pub(super) fn prepare_outputs() -> Result<Prepared> {
-        bail!("render child requires the Linux bubblewrap containment profile")
+        #[cfg(target_os = "macos")]
+        let (input, output) = ba_farm::sandbox::macos::child_paths()?;
+        #[cfg(windows)]
+        let (input, output) = ba_farm::sandbox::windows::child_paths()?;
+        let meta = fs::symlink_metadata(&input)?;
+        ensure!(
+            meta.is_file() && (1..=ba_farm::MAX_SCENE as u64).contains(&meta.len()),
+            "invalid input"
+        );
+        let scratch = output.join("pixels");
+        fs::create_dir(&scratch)?;
+        Ok(Prepared {
+            input,
+            output,
+            scratch,
+        })
     }
 
-    pub(super) fn write_frame(_frame: &[u8]) -> Result<()> {
-        bail!("render child requires the Linux bubblewrap containment profile")
+    impl Prepared {
+        pub fn scratch(&self) -> &Path {
+            &self.scratch
+        }
+        pub fn input(&self) -> &Path {
+            &self.input
+        }
+        pub fn write_frame(&self, frame: &[u8]) -> Result<()> {
+            let output = self.output.join(ba_farm::sandbox::FRAME_FILE);
+            let mut file = fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(output)?;
+            file.write_all(frame)?;
+            file.sync_all()?;
+            Ok(())
+        }
     }
 }

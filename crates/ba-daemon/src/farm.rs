@@ -5,6 +5,8 @@ mod admin;
 mod child;
 mod ipc;
 mod launcher;
+#[cfg(target_os = "macos")]
+mod metal;
 #[cfg(all(test, target_os = "linux", feature = "script"))]
 mod physical;
 
@@ -38,6 +40,13 @@ use tokio::{
     time::{Instant, interval, sleep_until},
 };
 
+fn timestamp_us() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_micros() as u64
+}
+
 pub(crate) fn install(root: &Path, session: &str) {
     ba_commands::render_plan::install(Some(Box::new(ipc::Client {
         root: root.to_path_buf(),
@@ -50,6 +59,7 @@ pub(crate) fn install(root: &Path, session: &str) {
 struct Policy {
     relay: bool,
     mdns: bool,
+    mixed: bool,
     loopback: bool,
     device: Option<String>,
 }
@@ -89,6 +99,10 @@ impl Policy {
                 .is_ok_and(|mut entries| entries.nth(1).is_none())
         {
             return Ok(Device::Optix);
+        }
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        if can_gpu && matches!(cfg.cycles_device.as_str(), "AUTO" | "METAL") {
+            return Ok(Device::Metal);
         }
         Ok(Device::Cpu)
     }
@@ -171,14 +185,15 @@ struct Broker {
 impl Broker {
     async fn home(mut self, trust: Trust, cap: Hash) -> Result<()> {
         let root = self.root.clone();
-        let mut cohorts = vec![launcher::cohort(Device::Cpu)?];
+        let mut cohorts = vec![launcher::cohort(Device::Cpu, self.policy.mixed)?];
         let device = self.policy.device()?;
         if device != Device::Cpu {
-            cohorts.push(launcher::cohort(device)?);
+            cohorts.push(launcher::cohort(device, self.policy.mixed)?);
         }
         let journal = self.state.join("runs");
         fs::create_dir_all(&journal)?;
         let home=Home::new(trust,journal,cohorts)?
+            .with_mixed_profiles(self.policy.mixed)
             .with_generation_check(move |name,generation|
                 matches!(farm::generation(&root,name),Ok(Some(g)) if g==generation))
             .with_decoder(launcher::decode);
@@ -263,6 +278,8 @@ impl Broker {
             }
         }
         let launcher = launcher::Launcher {
+            #[cfg(target_os = "macos")]
+            pool: Default::default(),
             exe: std::env::current_exe()?,
             ready: Default::default(),
             demand: farm::demand_file(&self.root)?,
@@ -272,12 +289,14 @@ impl Broker {
             running: Default::default(),
             contained,
         };
+        #[cfg(target_os = "macos")]
+        let intervals = launcher.pool.history.clone();
         let worker = Arc::new(
             Worker::bind(
                 trust,
                 self.policy.network(),
                 self.state.join("cache"),
-                launcher::cohort(device)?,
+                launcher::cohort(device, self.policy.mixed)?,
                 launcher,
             )
             .await?,
@@ -361,6 +380,18 @@ impl Broker {
                 }
             }
             let mut snapshot = worker.snapshot();
+            #[cfg(target_os = "macos")]
+            {
+                snapshot["workers"][0]["timings"] = intervals
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .map(|r| {
+                        serde_json::json!({"frame":r.unit.frame,"ordinal":r.unit.ordinal,
+                        "started_us":r.started_us,"ended_us":r.ended_us})
+                    })
+                    .collect();
+            }
             if !contained {
                 snapshot["workers"][0]["reason"] = "no_sandbox".into();
                 snapshot["workers"][0]["state"] = "unavailable".into();

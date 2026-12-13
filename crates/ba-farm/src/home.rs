@@ -102,6 +102,8 @@ impl ProtocolHandler for Handler {
 }
 
 struct Offer {
+    mixed: bool,
+    source: Hash,
     relay: Arc<std::sync::atomic::AtomicU64>,
     scope: Scope,
     bundle: Arc<Bundle>,
@@ -181,7 +183,13 @@ impl Home {
         {
             let mut s = self.lock();
             ensure!(s.trust.admitted(peer), "revoked");
-            if !cohort.valid() || !self.0.cohorts.contains(&cohort) {
+            if !cohort.valid()
+                || !self
+                    .0
+                    .cohorts
+                    .iter()
+                    .any(|ours| self.matches(cohort, ours.device))
+            {
                 s.reason = Some("abi_mismatch");
             } else {
                 if let Some(old) = s.peers.remove(&peer) {
@@ -248,13 +256,16 @@ impl Home {
                 continue;
             }
             let rate = if relay { 4 << 20 } else { 64 << 20 };
-            let first = r.scheduler.lane_estimate_s(owner, 1, missing, rate) + (rtt as f64 * 0.003);
+            let first = r.scheduler.lane_estimate_s(owner, 1, missing, rate)
+                + 3.0 * rtt.unwrap_or_default().as_secs_f64();
             let local = (r.scheduler.pending() + r.scheduler.in_flight()) as f64
                 * r.scheduler.frame_seconds(Some(Owner::HOME));
             if first > local {
                 continue;
             }
             let offer = Offer {
+                mixed: !self.0.cohorts.contains(&cohort),
+                source: r.bundle.digest,
                 relay: r.relay.clone(),
                 scope: Scope {
                     run: r.id,
@@ -262,7 +273,7 @@ impl Home {
                     attempt: None,
                     ordinal: None,
                 },
-                bundle: r.bundle.clone(),
+                bundle: r.bundle.for_device(cohort.device)?,
                 cancel: r.cancel.clone(),
                 owner,
                 peer,
@@ -314,6 +325,15 @@ impl Home {
                     offer: offer.scope.offer,
                 })
                 .await?;
+                if let Some(p) = self
+                    .lock()
+                    .peers
+                    .get_mut(&peer)
+                    .filter(|p| p.owner == owner)
+                {
+                    p.state = "warming";
+                    p.leased.clear();
+                }
                 ready = None;
                 continue;
             }
@@ -361,7 +381,10 @@ impl Home {
     fn authorize(&self, s: &State, o: &Offer) -> Result<()> {
         let r = s.runs.get(&o.scope.run).context("run closed")?;
         ensure!(
-            self.allowed(s, o.peer, o.owner, r) && r.bundle.digest == o.bundle.digest,
+            self.allowed(s, o.peer, o.owner, r)
+                && r.bundle.digest == o.source
+                && r.bundle.manifest.sha256 == o.bundle.manifest.sha256
+                && s.peers[&o.peer].cohort.device == o.bundle.manifest.recipe.device,
             "unauthorized"
         );
         Ok(())
@@ -392,6 +415,27 @@ impl Home {
         .await??
         {
             return Ok(());
+        }
+        if o.mixed {
+            // The home always renders ordinal zero. Keep its immutable
+            // receipt as the reference for the candidate profile's first unit.
+            loop {
+                let changed = self.0.changed.notified();
+                {
+                    let state = self.lock();
+                    let Some(r) = state.runs.get(&run) else {
+                        return Ok(());
+                    };
+                    self.authorize(&state, o)?;
+                    if r.local_count > 0 {
+                        break;
+                    }
+                }
+                tokio::select! {
+                    _ = changed => (),
+                    _ = link.conn.closed() => bail!("peer disconnected before calibration"),
+                }
+            }
         }
         loop {
             let Some(lease) = self.take(o)? else {
@@ -445,11 +489,18 @@ impl Home {
         self.authorize(&s, o)?;
         let lanes = s.peers.len() + 1;
         let r = s.runs.get_mut(&o.scope.run).context("run closed")?;
-        let lease = r.scheduler.pull(o.owner, lanes, Instant::now());
+        let lease = r.pull(
+            o.owner,
+            o.bundle.manifest.recipe.device,
+            o.mixed,
+            lanes,
+            Instant::now(),
+        )?;
+        let probing = r.probing(o.owner);
         if let Some(l) = &lease {
             let p = s.peers.get_mut(&o.peer).context("peer gone")?;
             p.leased = l.units.iter().map(|u| u.frame).collect();
-            p.state = "rendering";
+            p.state = if probing { "calibrating" } else { "rendering" };
         }
         Ok(lease)
     }
@@ -457,7 +508,7 @@ impl Home {
     fn release(&self, o: &Offer, reason: Reason) {
         let mut s = self.lock();
         if let Some(r) = s.runs.get_mut(&o.scope.run) {
-            r.scheduler.release(o.owner);
+            r.authority_mut(o.owner).release(o.owner);
             if !matches!(reason, Reason::LocalPriority) {
                 r.declined.insert(o.owner.peer);
             }
@@ -560,7 +611,7 @@ impl Home {
                         let mut s=self.lock();
                         self.authorize(&s,o)?;
                         let r=s.runs.get_mut(&o.scope.run).context("closed")?;
-                        ensure!(r.scheduler.renew(o.owner,attempt,Instant::now()),"stale lease");
+                        ensure!(r.authority_mut(o.owner).renew(o.owner,attempt,Instant::now()),"stale lease");
                     }
                     link.send(Message::Renew{attempt,ttl_ms:LEASE_MS}).await?;
                 }
@@ -608,7 +659,7 @@ impl Home {
             self.authorize(&s, o)?;
             ensure!(
                 s.runs[&run]
-                    .scheduler
+                    .authority(o.owner)
                     .current(o.owner, attempt, ordinal, Instant::now()),
                 "stale result"
             );
@@ -643,8 +694,8 @@ impl Home {
                 let r = s.runs.get_mut(&run).context("closed")?;
                 let now = Instant::now();
                 ensure!(
-                    r.scheduler.current(o.owner, attempt, ordinal, now)
-                        && r.scheduler.renew(o.owner, attempt, now),
+                    r.authority(o.owner).current(o.owner, attempt, ordinal, now)
+                        && r.authority_mut(o.owner).renew(o.owner, attempt, now),
                     "expired transfer"
                 );
             }

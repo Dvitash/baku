@@ -189,9 +189,12 @@ ticket into the worker's hidden prompt. A grant shares the **whole scene**
 with that machine. `ba status` shows available lanes, and
 `ba worker revoke <worker-id>` removes access.
 
-Matching Linux workers with verified containment can pull independent Cycles
-sequence frames and missing contact-sheet tiles. The home session keeps the
-job and final files. Unconfigured installations start no farm services.
+Workers with verified containment pull independent Cycles sequence frames
+and missing contact-sheet tiles. For OptiX and Metal together, enable
+`mixed` previews on both machines. Home compares a shared frame before
+assigning work to a different GPU profile and keeps the job and final files.
+See the [Linux–Mac validation](CROSS-OS-VALIDATION.md). Unconfigured
+installations start no farm services.
 
 ### Idle checkpoints
 

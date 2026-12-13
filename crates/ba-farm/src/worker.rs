@@ -27,6 +27,9 @@ use tokio::time::{sleep_until, timeout};
 /// Implemented by the local trusted launcher. It must kill and reap the
 /// disposable child on cancellation, including when its future is dropped.
 pub trait Renderer: Send + Sync + 'static {
+    fn retire(&self) -> impl Future<Output = ()> + Send {
+        std::future::ready(())
+    }
     /// A capability is not a credit until the installed backend renders a
     /// local reference under the exact same containment and admission.
     fn warmup(&self) -> impl Future<Output = Result<(), Reason>> + Send {
@@ -110,14 +113,15 @@ impl<R: Renderer> Worker<R> {
     pub fn snapshot(&self) -> Value {
         let trust = self.trust.lock().unwrap();
         let s = self.status.lock().unwrap();
-        let (path, rtt_ms) = s
+        let (path, rtt) = s
             .conn
             .as_ref()
             .map(crate::endpoint::path)
-            .unwrap_or(("unknown", 0));
+            .unwrap_or(("unknown", None));
         json!({"role":"worker","epoch":trust.epoch(),"workers":[{
             "id":self.id().to_string(),"cycles":self.cohort.device.backend(),
-            "state":s.state,"reason":s.reason,"leased":s.leased,"path":path,"rtt_ms":rtt_ms,
+            "state":s.state,"reason":s.reason,"leased":s.leased,"path":path,
+            "rtt_ms":rtt.map(|d|d.as_millis()),"rtt_us":rtt.map(|d|d.as_micros()),
             "cache_hit_bytes":s.hits,"input_bytes_sent":s.input
         }],"jobs":[]})
     }
@@ -221,6 +225,7 @@ impl<R: Renderer> Worker<R> {
 
     pub async fn serve(&self, mut session: Session) -> Result<()> {
         let result = self.pull(&mut session.0).await;
+        self.renderer.retire().await;
         // Only the pinned, authenticated home can send this application
         // close. Transport failure alone must never erase persistent trust.
         if matches!(session.0.conn.close_reason(),
@@ -257,8 +262,17 @@ impl<R: Renderer> Worker<R> {
         let mut pressure = tokio::time::interval(Duration::from_millis(250));
         loop {
             let mut busy = self.renderer.busy();
+            if busy && warmed {
+                self.renderer.retire().await;
+                warmed = false;
+            }
             if !busy && !warmed {
-                self.status.lock().unwrap().state = "warming";
+                {
+                    let mut status = self.status.lock().unwrap();
+                    status.state = "warming";
+                    status.reason = None;
+                    status.leased.clear();
+                }
                 let probe = tokio::select! {
                     _=link.conn.closed()=>bail!("connection lost during warmup"),
                     probe=self.renderer.warmup()=>probe,
@@ -267,7 +281,11 @@ impl<R: Renderer> Worker<R> {
                     Ok(()) => warmed = true,
                     Err(Reason::LocalPriority) => busy = true,
                     Err(_) => {
-                        self.status.lock().unwrap().reason = Some("no_sandbox");
+                        {
+                            let mut status = self.status.lock().unwrap();
+                            status.state = "unavailable";
+                            status.reason = Some("no_sandbox");
+                        }
                         link.send(Message::Error {
                             reason: Reason::NoSandbox,
                         })
@@ -365,6 +383,8 @@ impl<R: Renderer> Worker<R> {
                     for chunk in &work.pins {
                         self.cache.unpin(chunk).await?;
                     }
+                    self.renderer.retire().await;
+                    warmed = false;
                     result?;
                     self.cache.maintain().await?;
                 } else {
