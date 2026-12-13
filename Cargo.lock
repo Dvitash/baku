@@ -126,6 +126,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "ba-edit-fast"
+version = "0.4.30"
+dependencies = [
+ "anyhow",
+ "ba-edit",
+ "ba-frames",
+ "ba-imaging",
+ "hound",
+ "image",
+ "serde_json",
+ "tempfile",
+]
+
+[[package]]
 name = "ba-frames"
 version = "0.4.30"
 dependencies = [

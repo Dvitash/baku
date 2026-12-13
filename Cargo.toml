@@ -7,6 +7,7 @@ members = [
     "crates/ba-imaging",
     "crates/ba-frames",
     "crates/ba-edit",
+    "crates/ba-bench/fast/edit",
     "crates/ba-supervisor",
     "crates/ba-commands",
     "crates/ba-daemon",
