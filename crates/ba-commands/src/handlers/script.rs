@@ -797,6 +797,10 @@ export default Object.freeze({ data: __D, context: __C, ops: __ops, path: __path
         /// The run's last call that replaced the file (session.open, session.reset,
         /// snapshot.restore) and what it loaded: a rollback undoes it.
         replaced: Option<Value>,
+        /// The bpy.app members an atomic run wrote, each with its value (JSON) before the run's
+        /// first write to it: process state the pre-run file does not hold, which a rollback
+        /// writes back.
+        app_before: Vec<(String, String)>,
     }
 
     thread_local! {
@@ -1063,6 +1067,13 @@ export default Object.freeze({ data: __D, context: __C, ops: __ops, path: __path
                                 run.saved.join(", ")
                             ));
                         }
+                    }
+                }
+                // bpy.app writes are process state the pre-run file does not hold, written by a
+                // run that may not have touched the scene at all.
+                if run.atomic {
+                    for (name, before) in run.app_before.drain(..) {
+                        let _ = app::set(&name, &before);
                     }
                 }
                 // Kept changes (atomic: false, or a rollback that failed): say what they were.
@@ -3585,6 +3596,17 @@ export default Object.freeze({ data: __D, context: __C, ops: __ops, path: __path
     /// cannot restore, so it also pins this worker: eligibility must not park it afterwards.
     fn rna_app_set<'a>(cx: &mut HostCtx<'a>, args: Args<'a>) -> Result<Val<'a>, Val<'a>> {
         let (name, value) = (text_arg(cx, &args, 0)?, text_arg(cx, &args, 1)?);
+        with_run(|_, run| {
+            if run.atomic && !run.app_before.iter().any(|(n, _)| *n == name) {
+                let before = app::values_json()
+                    .ok()
+                    .and_then(|json| serde_json::from_str::<Value>(&json).ok())
+                    .and_then(|values| values.get(&name).map(Value::to_string));
+                if let Some(before) = before {
+                    run.app_before.push((name.clone(), before));
+                }
+            }
+        });
         app::set(&name, &value).map_err(|e| cx.error(&e.message))?;
         crate::eligibility::note_app_write();
         Ok(Val::undefined())

@@ -3798,10 +3798,10 @@ index 75b66379..ca06813b 100644
  
 diff --git a/source/creator/ba_shim.cc b/source/creator/ba_shim.cc
 new file mode 100644
-index 00000000..3f7445a3
+index 00000000..d7949385
 --- /dev/null
 +++ b/source/creator/ba_shim.cc
-@@ -0,0 +1,3252 @@
+@@ -0,0 +1,3257 @@
 +/* SPDX-FileCopyrightText: 2026 Baku contributors
 + * SPDX-License-Identifier: GPL-3.0-or-later
 + */
@@ -5705,8 +5705,13 @@ index 00000000..3f7445a3
 +    if (G.fileflags & G_FILE_AUTOPACK) {
 +      BKE_packedfile_pack_all(bmain, &reports, false);
 +    }
-+    ED_editors_flush_edits(bmain);
 +  }
++  /* An exact copy holds what the session holds too: an object in Edit Mode keeps its edits in its
++   * edit data (an edit mesh, edit curve or text), a dyntopo or multires sculpt in its sculpt
++   * session, until they are flushed into the object's data, as Blender's save does
++   * (ED_editors_flush_edits, ed_util.cc:273-335). The objects stay in their modes; reopening the
++   * copy puts them back in them. Only objects in those modes do any work. */
++  ED_editors_flush_edits(bmain);
 +  /* Blender skips zero-user local IDs on write, as a session save does. Snapshots and rollback copies
 +   * (exact) must restore exactly the live scene (the digest lists them): count them as used
 +   * while writing; user counts are recomputed on read, so they come back with zero users instead
