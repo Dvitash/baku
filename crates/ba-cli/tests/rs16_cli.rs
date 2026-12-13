@@ -1421,7 +1421,7 @@ fn runtime_processes(runtime: &Path) -> Vec<u32> {
 
 /// SIGKILL every process executing from the runtime dir with kill(2), whatever state it is in
 /// (a half-exited process included: nothing else ends it), and wait until each is gone (it is
-/// reaped by whoever it was reparented to); returns their pids.
+/// left for whoever it was reparented to to reap); returns their pids.
 #[cfg(unix)]
 fn kill_runtime_processes(runtime: &Path) -> Vec<u32> {
     let pids = runtime_processes(runtime);
@@ -1430,7 +1430,7 @@ fn kill_runtime_processes(runtime: &Path) -> Vec<u32> {
     }
     for pid in &pids {
         let deadline = Instant::now() + Duration::from_secs(10);
-        while Path::new(&format!("/proc/{pid}")).exists() && Instant::now() < deadline {
+        while !ba_test_support::process_gone(*pid) && Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(20));
         }
     }
@@ -1850,11 +1850,19 @@ fn a_half_exited_stub_dies_with_its_guard() {
     assert_eq!(holder(runtime.path(), &session), Some(pid));
     assert_eq!(runtime_processes(runtime.path()), vec![pid]);
     drop(daemons);
+    // The guard SIGKILLed it: nothing holds the lock or runs from the runtime dir, and every
+    // thread has exited. Reaping is its reaper's (PID 1's, asynchronous in a PID namespace);
+    // the deadline only detects a stub that never ends.
+    assert_eq!(holder(runtime.path(), &session), None);
     assert_eq!(runtime_processes(runtime.path()), Vec::<u32>::new());
-    assert!(
-        !Path::new(&format!("/proc/{pid}")).exists(),
-        "stub {pid} not reaped"
-    );
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while !ba_test_support::process_gone(pid) {
+        assert!(
+            Instant::now() < deadline,
+            "stub {pid} still runs after its guard"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
 }
 
 #[cfg(unix)]
