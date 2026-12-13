@@ -1388,7 +1388,12 @@ pub fn compare_with_reference(
     };
     let source = read_reference(reference)?;
     let (fitted, fit) = fit_reference(&source, width, height);
-    let comparison = compare(&render, &fitted, REFERENCE_GRID);
+    let mut comparison = compare(&render, &fitted, REFERENCE_GRID);
+    // The interpolation filter attenuates local contrast. Never turn
+    // that loss of resolution into an instruction to change the scene.
+    if fit.scale > 1.0 {
+        comparison.guide.contrast_x = None;
+    }
     let g = &comparison.guide;
     // Grain can coexist with a coherent lighting error. Check for twice
     // the detail energy even when it isn't the dominant residual.

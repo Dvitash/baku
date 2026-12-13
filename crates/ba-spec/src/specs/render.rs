@@ -168,7 +168,7 @@ fn reference_result() -> Value {
         "type": "object",
         "description": "Measured cues, not causes. Corrections point from render to fitted reference. Weak or negligible corrections are omitted.",
         "properties": {
-            "geometry": {"type": "string", "enum": ["aligned", "offset", "ambiguous", "flat"], "description": "Aligned or offset only for a spatially supported similarity. Ambiguous: insufficient agreement. Flat: missing edges."},
+            "geometry": {"type": "string", "enum": ["aligned", "offset", "ambiguous", "flat"], "description": "Aligned or offset only for a similarity supported by textured cells across the frame. Ambiguous: insufficient texture or agreement. Flat: missing edges."},
             "inliers": {"type": "integer", "minimum": 0, "maximum": 16, "description": "Strong block matches consistent with the global transform, out of 16."},
             "target_luma": {"type": "number", "minimum": 0, "maximum": 1, "description": "Mean fitted reference luma for comparison with stats.mean_luma."},
             "edge_overlap": {"type": "number", "minimum": 0, "maximum": 1, "description": "Fraction of edges within 1 px of the other image's, averaged both ways before alignment; absent if either lacks edges."},
@@ -182,7 +182,7 @@ fn reference_result() -> Value {
                     "cw_deg": {"type": "number", "description": "Rotate render content clockwise by this many degrees."},
                     "ev_approx": {"type": "number", "description": "Approximate stops, positive to brighten. Median 2.2 log2(reference/render display luma), not a calibrated scene exposure."},
                     "cast_rgb8": {"type": "array", "items": {"type": "integer"}, "minItems": 3, "maxItems": 3, "description": "Signed RGB8 to add after matching brightness; median over cells."},
-                    "contrast_x": {"type": "number", "description": "Multiply contrast: median ratio of brightness-normalized luma spreads on 4x4 pixel averages."}
+                    "contrast_x": {"type": "number", "description": "Multiply contrast: median ratio of brightness-normalized luma spreads on 4x4 pixel averages. Omitted for an upscaled reference."}
                 },
                 "additionalProperties": false
             },
@@ -316,7 +316,7 @@ pub fn specs() -> Vec<CommandSpec> {
                         "title": "Target image. reference.guide gives camera.fit, colour, lighting and local error cues; global and regions measure alignment",
                         "type": "string",
                         "minLength": 1,
-                        "description": "PNG or JPEG path. Largest centred crop with the render's aspect ratio, scaled to the render's size (reference.crop, reference.scale, reference.aspect_differs). With attach=full the difference panel is render minus reference luma: red brighter, blue darker, black equal; the reference's edges white, the render's green."
+                        "description": "PNG or JPEG path, distinct from the output file. Largest centred crop with the render's aspect ratio, scaled to the render's size (reference.crop, reference.scale, reference.aspect_differs). With attach=full the difference panel is render minus reference luma: red brighter, blue darker, black equal; the reference's edges white, the render's green."
                     }
                 },
                 "additionalProperties": false

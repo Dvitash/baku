@@ -48,6 +48,7 @@ pub struct Guide {
 
 fn geometry(
     matches: &[BlockMatch],
+    cells: &[Cell],
     t: Similarity,
     w: u32,
     h: u32,
@@ -60,8 +61,10 @@ fn geometry(
     let tolerance = (0.005 * width.hypot(height)).max(1.5);
     let (mut strong, mut inliers) = (0, 0);
     let (mut lo, mut hi) = ([width, height], [0.0_f64; 2]);
-    for m in matches {
-        if m.response < 0.55 {
+    for (m, cell) in matches.iter().zip(cells) {
+        // Windowed correlation also matches a shifted linear ramp almost
+        // perfectly. Only count patches with structure beyond a slope.
+        if m.response < 0.55 || !cell.textured {
             continue;
         }
         strong += 1;
@@ -79,6 +82,7 @@ fn geometry(
     // Require a majority of responsive cells, at least a quarter of the grid, and
     // support spread over both axes. One local match is not a camera measurement.
     if w.min(h) < 16
+        || cells.len() != matches.len()
         || inliers < matches.len().div_ceil(4).max(4)
         || 2 * inliers <= strong
         || hi[0] - lo[0] < width * 0.2
@@ -110,6 +114,8 @@ struct Cell {
     rgb_sum: [[f64; 3]; 2],
     luma: [f64; 2],
     spread: [f64; 2],
+    textured: bool,
+    strong_pixels: u32,
     absolute: f64,
     coarse: f64,
 }
@@ -149,6 +155,11 @@ fn cell(render: &RgbImage, reference: &RgbImage, [x, y, right, bottom]: [u32; 4]
         pixels: f64::from(right - x) * f64::from(bottom - y),
         ..Cell::default()
     };
+    // Detrend the 4x4 block means using their best-fitting plane. On
+    // this rectangular grid the centred x and y columns are orthogonal,
+    // including when the last row/column has partial blocks.
+    let mut slope = [[0.0; 2]; 2];
+    let mut norm = [0.0; 2];
     for by in (y..bottom).step_by(4) {
         for bx in (x..right).step_by(4) {
             let (end_x, end_y) = ((bx + 4).min(right), (by + 4).min(bottom));
@@ -167,15 +178,28 @@ fn cell(render: &RgbImage, reference: &RgbImage, [x, y, right, bottom]: [u32; 4]
                 }
             }
             c.absolute += f64::from(absolute);
-            for (a, b) in sums[0].into_iter().zip(sums[1]) {
-                c.coarse += f64::from(a.abs_diff(b));
+            let coarse: u32 = sums[0]
+                .into_iter()
+                .zip(sums[1])
+                .map(|(a, b)| a.abs_diff(b))
+                .sum();
+            c.coarse += f64::from(coarse);
+            if f64::from(coarse) >= 3.0 * 32.0 * n {
+                c.strong_pixels += (end_x - bx) * (end_y - by);
             }
+            let dx = f64::from(bx - x) - f64::from(right - end_x);
+            let dy = f64::from(by - y) - f64::from(bottom - end_y);
+            norm[0] += n * dx * dx;
+            norm[1] += n * dy * dy;
             for (i, sum) in sums.iter().enumerate() {
                 let rgb = sum.map(f64::from);
                 for (v, s) in c.rgb_sum[i].iter_mut().zip(rgb) {
                     *v += s;
                 }
-                c.spread[i] += luma(rgb).powi(2) / n;
+                let light = luma(rgb);
+                c.spread[i] += light.powi(2) / n;
+                slope[i][0] += dx * light;
+                slope[i][1] += dy * light;
             }
         }
     }
@@ -183,6 +207,12 @@ fn cell(render: &RgbImage, reference: &RgbImage, [x, y, right, bottom]: [u32; 4]
         c.luma[i] = luma(c.rgb_sum[i]) / c.pixels;
         c.spread[i] = (c.spread[i] / c.pixels - c.luma[i].powi(2)).max(0.0).sqrt();
     }
+    // More than one display level RMS after removing the ramp, in
+    // both views. Keep the original spread for measuring contrast.
+    c.textured = slope.iter().zip(c.spread).all(|(s, spread)| {
+        let plane = s[0].powi(2) / norm[0].max(1.0) + s[1].powi(2) / norm[1].max(1.0);
+        spread.powi(2) - plane / c.pixels > 1.0
+    });
     c
 }
 
@@ -237,13 +267,13 @@ pub(super) fn measure(
     edge_overlap: Option<f64>,
 ) -> (Guide, [[f64; 3]; 2]) {
     let (w, h) = render.dimensions();
-    let (geometry, inliers) = geometry(matches, transform, w, h, edge_overlap);
     let cells: Vec<_> = matches
         .iter()
         .map(|m| cell_rect(m.cell, w, h, grid))
         .filter(|[x, y, right, bottom]| x < right && y < bottom)
         .map(|rect| cell(render, reference, rect))
         .collect();
+    let (geometry, inliers) = geometry(matches, &cells, transform, w, h, edge_overlap);
     // Also supply the original comparison means, saving a separate RGB pass.
     let pixels = (f64::from(w) * f64::from(h)).max(1.0);
     let rgb_mean = std::array::from_fn(|i| {
@@ -258,7 +288,13 @@ pub(super) fn measure(
     let hotspot = cells
         .iter()
         .max_by(|a, b| strength(a).total_cmp(&strength(b)))
-        .filter(|c| strength(c) > (2.0 * coarse).max(3.0) && w.min(h) >= 16)
+        // A few strongly mismatched blocks can be a small missing object
+        // even when the whole cell averages below three display levels.
+        .filter(|c| {
+            w.min(h) >= 16
+                && strength(c) > 2.0 * coarse
+                && (strength(c) > 3.0 || c.strong_pixels >= 64)
+        })
         .map(|c| Hotspot {
             crop_px: c.crop,
             mae8: c.absolute / (3.0 * c.pixels),

@@ -2095,6 +2095,73 @@ fn preview_of_file(
 // render.frame
 // --------------------------------------------------------------------------- //
 
+struct FrameFiles {
+    frame: i32,
+    format: String,
+    out: PathBuf,
+    reference: Option<PathBuf>,
+}
+
+/// Resolve the actual name, including directory and extension defaults.
+/// Check before leasing a renderer and again at the point of use. A file
+/// identity check handles symlinks, hard links and case-insensitive paths.
+fn frame_files(
+    ctx: &CommandContext<'_>,
+    params: &Value,
+    preview: bool,
+) -> Result<FrameFiles, CommandError> {
+    let frame = get_i32(params, "frame")?.unwrap_or_else(|| current_frame(ctx.engine));
+    let format = match get_str(params, "file_format")? {
+        Some(format) => format.to_owned(),
+        None if preview => "PNG".into(),
+        None => rna_str(ctx.engine, "scene.render.image_settings.file_format")
+            .unwrap_or_else(|| "PNG".into()),
+    };
+    if !ALLOWED_FORMATS.contains(&format.as_str()) {
+        return Err(invalid(
+            format!("Unsupported file_format '{}'", format),
+            format!("Pass file_format, one of: {}.", ALLOWED_FORMATS.join(", ")),
+        ));
+    }
+    let out = resolve_output(
+        get_out_param(params)?,
+        "frame",
+        frame,
+        &format,
+        &ctx.state.scratch_dir,
+    );
+    ensure_parent(&out)?;
+    let reference = get_str(params, "reference")?.map(abs_path);
+    if let Some(path) = &reference {
+        let missing = |error: String| {
+            CommandError::new(ErrorCode::NotFound, format!("reference: {error}"))
+                .with_hint("Pass the path of a PNG or JPEG image to compare the render with.")
+        };
+        if path == &out
+            || (out
+                .try_exists()
+                .map_err(|e| io_err(e.to_string(), "Check the output path."))?
+                && ba_supervisor::liveness::locked_at(
+                    &std::fs::File::open(path)
+                        .map_err(|e| missing(format!("{}: {e}", path.display())))?,
+                    &out,
+                ))
+        {
+            return Err(invalid(
+                "The render output would overwrite its reference image.",
+                "Choose a different output path.",
+            ));
+        }
+        ba_imaging::image_dimensions(path).map_err(missing)?;
+    }
+    Ok(FrameFiles {
+        frame,
+        format,
+        out,
+        reference,
+    })
+}
+
 /// Render one frame at scene or per-call settings, or as a small fast preview (preset). PNG
 /// outputs are re-encoded from raw pixels so the preview and stats need no extra render; other
 /// formats are written by Blender directly.
@@ -2102,7 +2169,6 @@ pub fn handle_frame(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Valu
     let started = Instant::now();
     let eng = ctx.engine;
 
-    let frame = get_i32(params, "frame")?.unwrap_or_else(|| current_frame(eng));
     let preset = get_str(params, "preset")?.unwrap_or("scene");
     let simplify_override = get_i32(params, "simplify_subdiv")?;
     if let Some(simplify) = simplify_override {
@@ -2161,42 +2227,12 @@ pub fn handle_frame(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Valu
         get_i32(params, "percentage")?.unwrap_or(if override_size { 100 } else { scene_pct });
     check_range("percentage", percentage, 1, PERCENTAGE_MAX)?;
 
-    let format = get_str(params, "file_format")?
-        .map(str::to_string)
-        .or_else(|| match preview {
-            Some(_) => None,
-            None => rna_str(eng, "scene.render.image_settings.file_format"),
-        })
-        .unwrap_or_else(|| "PNG".to_string());
-    if !ALLOWED_FORMATS.contains(&format.as_str()) {
-        return Err(invalid(
-            format!("Unsupported file_format '{}'", format),
-            format!("Pass file_format, one of: {}.", ALLOWED_FORMATS.join(", ")),
-        ));
-    }
-
-    let out = resolve_output(
-        get_out_param(params)?,
-        "frame",
+    let FrameFiles {
         frame,
-        &format,
-        &ctx.state.scratch_dir,
-    );
-    ensure_parent(&out)?;
-    // Read before rendering, so a bad reference costs no render.
-    let reference = get_str(params, "reference")?
-        .map(|raw| {
-            let path = abs_path(raw);
-            ba_imaging::image_dimensions(&path)
-                .map(|_| path)
-                .map_err(|e| {
-                    CommandError::new(ErrorCode::NotFound, format!("reference: {e}")).with_hint(
-                        "Pass the path of a PNG or JPEG image to compare the render with.",
-                    )
-                })
-        })
-        .transpose()?;
-
+        format,
+        out,
+        reference,
+    } = frame_files(ctx, params, preview.is_some())?;
     ensure_cycles_default_device(ctx, engine)?;
     let engine_source = if preview.is_some() {
         format!("preset {preset}")
@@ -4367,6 +4403,9 @@ fn dispatch(
                 && p["preset"].is_null()
                 && sheet_preview(ctx.engine, p)?)
         {
+            if matches!(op, Operation::Frame) && p["reference"].is_string() {
+                frame_files(ctx, p, preview)?;
+            }
             return render_executor::dispatch(ctx, op, p);
         }
     }

@@ -69,6 +69,21 @@ impl<'a> Session<'a> {
         self.ok("render.frame", json!({"engine": "BLENDER_EEVEE"}))
     }
 
+    /// No write in the program: the posted copy itself must fence the live replica.
+    fn check_post_fence(&mut self, dir: &Path, log: &RefCell<Log>) {
+        assert!(self.state.mirror.active());
+        let take = dir.join("posted.blend");
+        let receipt = self.ok(
+            "script.run",
+            json!({"code":"return 1;", "post":{"save":take}}),
+        );
+        assert_eq!(receipt["post"]["save"]["path"], json!(take), "{receipt}");
+        assert!(take.is_file());
+        assert!(!self.state.mirror.active(), "{receipt}");
+        self.render();
+        assert_eq!(log.borrow().kinds().last(), Some(&"exact"));
+    }
+
     fn dir(&self, name: &str) -> PathBuf {
         let dir = self.state.scratch_dir.join(name);
         std::fs::create_dir_all(&dir).expect("scratch dir");
@@ -288,6 +303,29 @@ fn a_nested_render_after_a_copy_save_and_the_next_script_both_patch() {
     });
 }
 
+#[test]
+fn a_reference_alias_is_refused_before_reserving_the_renderer() {
+    shared_engine(|eng| {
+        let mut s = Session::new(eng, "save-mirror-ref");
+        let dir = s.dir("reference");
+        let target = dir.join("ref.png");
+        image::RgbImage::new(16, 16).save(&target).unwrap();
+        let (log, _lane) = install(&s, "ref-lane");
+        let result = s.call(
+            "render.frame",
+            json!({
+                "engine":"BLENDER_EEVEE","file_format":"PNG",
+                "path":dir.join("ref"),"reference":target
+            }),
+        );
+        assert!(log.borrow().reserved.is_none(), "must not wake a renderer");
+        assert_eq!(
+            result.unwrap_err().code,
+            ba_protocol::ErrorCode::ValidationError
+        );
+    });
+}
+
 /// A posted copy is published under a different name from its staging file.
 /// Neither that publication nor appending the log changes the scene base.
 #[test]
@@ -401,6 +439,7 @@ fn saves_that_can_change_render_inputs_still_force_an_exact_sync() {
                 "exact", "patch", "patch", "exact", "exact", "exact", "exact"
             ]
         );
+        s.check_post_fence(&b, &log);
         assert_replica_is_author(&mut s, &log);
     });
 }
@@ -450,6 +489,7 @@ fn a_copy_save_in_edit_mode_fences_and_the_copy_holds_the_edit() {
         );
         s.render();
         assert_eq!(log.borrow().kinds(), ["exact", "patch", "exact", "exact"]);
+        s.check_post_fence(&dir, &log);
 
         let last = match log.borrow().seen.last() {
             Some(Seen::Exact { copy, .. }) => copy.clone(),
@@ -614,6 +654,7 @@ fn a_copy_save_with_an_armature_fences() {
             log.borrow().kinds(),
             ["exact", "patch", "exact", "patch", "exact"]
         );
+        s.check_post_fence(&dir, &log);
         assert_replica_is_author(&mut s, &log);
     });
 }

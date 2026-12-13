@@ -171,6 +171,59 @@ fn texture() -> RgbImage {
 }
 
 #[test]
+fn a_shifted_smooth_gradient_is_not_a_color_cast() {
+    // A translated ramp still correlates almost perfectly with an unshifted
+    // window. There are no landmarks from which to infer either pose or tint.
+    let ramp = |dx: u32| {
+        RgbImage::from_fn(256, 256, |x, y| {
+            Rgb([((x + dx) / 2) as u8, (y / 2) as u8, 64])
+        })
+    };
+    let g = compare(&ramp(0), &ramp(20), 4).guide;
+    assert_eq!(g.geometry, Geometry::Ambiguous, "{g:?}");
+    assert!(g.ev_approx.is_none() && g.cast_rgb8.is_none() && g.contrast_x.is_none());
+}
+
+#[test]
+fn fitting_a_small_target_does_not_prescribe_a_contrast_change() {
+    use ba_imaging::align::compare_with_reference;
+    use image::imageops::{FilterType, resize};
+
+    let render = RgbImage::from_fn(256, 256, |x, y| {
+        let tile = (x / 6 * 13 + y / 6 * 23 + x * y / 64) % 63;
+        Rgb([64 + 2 * tile as u8; 3])
+    });
+    let path = std::env::temp_dir().join(format!("ba-contrast-{}.png", std::process::id()));
+    resize(&render, 64, 64, FilterType::Triangle)
+        .save(&path)
+        .unwrap();
+    let rgba = image::DynamicImage::ImageRgb8(render).into_rgba8();
+    let result = compare_with_reference(256, 256, &rgba, false, &path, false).unwrap();
+    std::fs::remove_file(path).unwrap();
+    assert_eq!(result.fit.scale, 4.0);
+    let g = result.comparison.guide;
+    assert!(g.contrast_x.is_none(), "{g:?}");
+}
+
+#[test]
+fn a_small_missing_object_is_not_averaged_away() {
+    let a = RgbImage::from_pixel(512, 512, Rgb([24; 3]));
+    let mut b = a.clone();
+    for y in 126..140 {
+        for x in 216..230 {
+            b.put_pixel(x, y, Rgb([230, 120, 48]));
+        }
+    }
+    let g = compare(&a, &b, 4).guide;
+    let [x, y, w, h] = g.hotspot.as_ref().expect("missing object").crop_px;
+    assert!(
+        (x..x + w).contains(&223) && (y..y + h).contains(&133),
+        "{g:?}"
+    );
+    assert_ne!(g.residual, Residual::Small);
+}
+
+#[test]
 fn photometric_hints_point_from_render_to_reference_and_reduce_error() {
     let render = texture();
     for (gain, contrast, cast) in [(1.1, 1.15, [10, -2, -10]), (0.85, 0.8, [-10, 2, 10])] {

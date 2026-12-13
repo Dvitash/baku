@@ -41,6 +41,52 @@ fn render_frame_compares_the_render_with_a_reference() {
     shared_engine(compares_with_a_reference);
 }
 
+#[test]
+fn render_never_overwrites_its_reference_even_through_an_alias() {
+    shared_engine(|eng| {
+        let mut state = SessionState::new("teartest-ref-alias");
+        let dir = state.scratch_dir.join("shot");
+        std::fs::create_dir(&dir).unwrap();
+        let reference = dir.join("target.png");
+        image::RgbImage::from_pixel(8, 8, image::Rgb([10, 20, 30]))
+            .save(&reference)
+            .unwrap();
+        let original = std::fs::read(&reference).unwrap();
+        let handlers = HandlerRegistry::new();
+        let specs = SpecRegistry::load_all();
+        let mut cfg = BaConfig {
+            gpu: ba_protocol::GpuMode::Off,
+            ..BaConfig::default()
+        };
+        let mut call =
+            |cmd: &str, p: Value| handlers.dispatch(cmd, &p, eng, &mut state, &mut cfg, &specs);
+        call("session.reset", json!({"width":32,"height":32})).unwrap();
+        call("session.save", json!({"path":dir.join("open.blend")})).unwrap();
+        // This must fail even before looking for a camera or starting the renderer.
+        let mut reject = |path: &std::path::Path| {
+            let error = call(
+                "render.frame",
+                json!({"path":path, "reference":"//target.png","engine":"CYCLES"}),
+            )
+            .unwrap_err();
+            assert_eq!(error.code, ErrorCode::ValidationError, "{error:?}");
+            assert!(error.message.contains("reference"), "{error:?}");
+            assert_eq!(std::fs::read(&reference).unwrap(), original);
+        };
+        reject(&reference);
+        reject(std::path::Path::new("//target"));
+        let hard = dir.join("hard.png");
+        std::fs::hard_link(&reference, &hard).unwrap();
+        reject(&hard);
+        #[cfg(unix)]
+        {
+            let link = dir.join("alias.png");
+            std::os::unix::fs::symlink(&reference, &link).unwrap();
+            reject(&link);
+        }
+    });
+}
+
 fn compares_with_a_reference(eng: &BlenderEngine) {
     let handlers = HandlerRegistry::new();
     let specs = SpecRegistry::load_all();
