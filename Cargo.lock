@@ -55,12 +55,14 @@ dependencies = [
 name = "ba-commands"
 version = "0.4.30"
 dependencies = [
+ "ba-commands",
  "ba-imaging",
  "ba-mcp",
  "ba-protocol",
  "ba-spec",
  "ba-supervisor",
  "base64",
+ "blake3",
  "blender-sys",
  "getrandom",
  "image",

@@ -1004,6 +1004,8 @@ export default Object.freeze({ data: __D, context: __C, ops: __ops, path: __path
         /// The run's last call that replaced the file (session.open, session.reset,
         /// snapshot.restore) and what it loaded: a rollback undoes it.
         replaced: Option<Value>,
+        /// The atomic run's restore point for the files it writes (crate::file_rollback).
+        file_point: Option<u64>,
         /// The bpy.app members an atomic run wrote, each with its value (JSON) before the run's
         /// first write to it: process state the pre-run file does not hold, which a rollback
         /// writes back.
@@ -1274,6 +1276,18 @@ export default Object.freeze({ data: __D, context: __C, ops: __ops, path: __path
         });
         let result = match result {
             Err(mut error) => {
+                // The files the run wrote, before the scene: the reopened scene reads them as
+                // they were.
+                let files = match run.file_point {
+                    // Files made by the run go; a state that cannot be kept for a later snapshot is
+                    // reported, never a reason to leave the run's writes in place.
+                    Some(point) if run.atomic => ctx
+                        .state
+                        .plan_files(point, ctx.config.file_rollback_max_bytes, true, false)
+                        .map(|plan| ctx.state.apply_files(plan))
+                        .unwrap_or_default(),
+                    _ => Default::default(),
+                };
                 let mut rolled = false;
                 if run.atomic && (run.prerun.is_some() || run.location.is_some()) {
                     // The staged value was never published; there is no file to reopen.
@@ -1336,6 +1350,14 @@ export default Object.freeze({ data: __D, context: __C, ops: __ops, path: __path
                         let _ = app::set(&name, &before);
                     }
                 }
+                if !files.is_empty() {
+                    // Images showing a restored file show it again, scene rolled back or not, and
+                    // the next render takes the restored file as the input it reads.
+                    let changed = files.changed_paths();
+                    crate::file_rollback::reload_images(&changed);
+                    crate::file_rollback::rebase_inputs(&mut ctx.state.inputs, &changed);
+                    error.details.get_or_insert_with(|| json!({}))["files"] = files.to_json();
+                }
                 // Kept changes (atomic: false, or a rollback that failed): say what they were.
                 if !rolled && run.touched {
                     let changed = describe_changes(ctx, run);
@@ -1348,6 +1370,8 @@ export default Object.freeze({ data: __D, context: __C, ops: __ops, path: __path
         if let Some(path) = &run.prerun {
             let _ = std::fs::remove_file(path);
         }
+        ctx.state.file_run = None;
+        ctx.state.forget_files();
         result
     }
 
@@ -1602,16 +1626,22 @@ export default Object.freeze({ data: __D, context: __C, ops: __ops, path: __path
             spent: AtomicBool::new(false),
         });
         rna::begin().map_err(crate::handlers::scene::shim_err)?;
+        let atomic = params
+            .get("atomic")
+            .and_then(Value::as_bool)
+            .unwrap_or(true);
+        // An atomic run is a restore point for the files it writes; a run that writes none does
+        // nothing more than note the journal's position.
+        let file_point = atomic.then(|| ctx.state.files.next_seq());
+        ctx.state.file_run = file_point;
         // The program runs on this thread, Blender's, so every RNA access is a direct call; its
         // host functions reach ctx through ACTIVE while it runs.
         let mut active = Active {
             ctx: (ctx as *mut CommandContext<'_>).cast(),
             stats: Stats::default(),
             run: RunState {
-                atomic: params
-                    .get("atomic")
-                    .and_then(Value::as_bool)
-                    .unwrap_or(true),
+                atomic,
+                file_point,
                 ..RunState::default()
             },
             program_line: shape.program_line,
@@ -3058,9 +3088,38 @@ export default Object.freeze({ data: __D, context: __C, ops: __ops, path: __path
                     ),
                 ));
             };
-            let full = write_roots
-                .write(&path, &body)
-                .map_err(|e| report("write", e))?;
+            // A file write is tracked for rollback: its previous state is kept first when a
+            // restore point needs it, and a state an atomic run cannot keep refuses the write.
+            let mut refused = false;
+            let mut tracked = None;
+            let result = write_roots.write(&path, &body, &mut |full| match with_session(|ctx, _| {
+                let cap = ctx.config.file_rollback_max_bytes;
+                ctx.state.before_file_write(full, cap)
+            }) {
+                Some(Err(error)) => {
+                    refused = true;
+                    Err(error)
+                }
+                Some(Ok(Some(key))) => {
+                    tracked = Some(key);
+                    Ok(())
+                }
+                _ => Ok(()),
+            });
+            if let Some(full) = &tracked {
+                with_session(|ctx, _| ctx.state.after_file_write(full));
+            }
+            let full = match result {
+                Ok(full) => full,
+                // The refusal's own hint says what to do.
+                Err(error) if refused => {
+                    with_session(|_, stats| {
+                        stats.last_error = Some((error.message.clone(), error.clone()));
+                    });
+                    return Err(error_value("fs.write", &error));
+                }
+                Err(error) => return Err(report("write", error)),
+            };
             let full = full.to_string_lossy().into_owned();
             let mut list = written.lock().unwrap_or_else(|e| e.into_inner());
             if !list.contains(&full) {

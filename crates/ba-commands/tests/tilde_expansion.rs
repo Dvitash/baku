@@ -45,6 +45,11 @@ const NON_PATH: &[(&str, &str, &str)] = &[
         "an RNA struct/operator id, not a filesystem path",
     ),
     ("script.run", "code", "JavaScript source text, not a file"),
+    (
+        "config.set",
+        "file_rollback_max_bytes",
+        "a byte count (an integer), not a path",
+    ),
 ];
 
 /// Words that make a parameter name a path parameter.

@@ -6,6 +6,7 @@ pub mod checkpoint;
 pub mod compact;
 pub mod eligibility;
 pub mod eval;
+pub mod file_rollback;
 pub mod handlers;
 pub mod mirror;
 pub mod render_bake;
