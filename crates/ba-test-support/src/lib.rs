@@ -47,6 +47,32 @@ pub fn gpu_devices_open(pid: u32) -> io::Result<Vec<String>> {
     }
 }
 
+/// Whether every thread of `pid` has exited (each task's state is Z or X: a leader that exited
+/// while another thread runs is Z too) and its parent, the one to reap it, is not this process.
+#[cfg(target_os = "linux")]
+fn exited_for_another_reaper(pid: u32) -> bool {
+    // pid (comm) state ppid ...: comm may hold spaces, so read after its closing paren.
+    fn state_and_ppid(stat: &str) -> Option<(&str, u32)> {
+        let mut fields = stat.get(stat.rfind(')')? + 2..)?.split_whitespace();
+        Some((fields.next()?, fields.next()?.parse().ok()?))
+    }
+    let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) else {
+        return true;
+    };
+    let Some((_, ppid)) = state_and_ppid(&stat) else {
+        return false;
+    };
+    let Ok(tasks) = std::fs::read_dir(format!("/proc/{pid}/task")) else {
+        return true;
+    };
+    let exited = tasks.flatten().all(|task| {
+        std::fs::read_to_string(task.path().join("stat")).map_or(true, |stat| {
+            state_and_ppid(&stat).is_some_and(|(state, _)| matches!(state, "Z" | "X"))
+        })
+    });
+    exited && ppid != std::process::id()
+}
+
 #[cfg(target_os = "macos")]
 mod iokit {
     use std::ffi::{CStr, c_char, c_void};
@@ -198,11 +224,25 @@ mod iokit {
 }
 
 /// Check process exit independently of any session record, which can disappear before exit.
+///
+/// On Linux a process that has exited but whose reaper is someone else (an orphan waiting for
+/// PID 1, as in a sandbox's PID namespace, where that reaping is asynchronous) is gone: only its
+/// reaper can remove it. A zombie child of this process is not, since this process has to reap it.
 pub fn process_gone(pid: u32) -> bool {
     #[cfg(unix)]
     {
         // SAFETY: signal zero checks existence without sending a signal.
-        unsafe { libc::kill(pid as libc::pid_t, 0) != 0 }
+        if unsafe { libc::kill(pid as libc::pid_t, 0) } != 0 {
+            return true;
+        }
+        #[cfg(target_os = "linux")]
+        {
+            exited_for_another_reaper(pid)
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            false
+        }
     }
     #[cfg(windows)]
     {
@@ -221,5 +261,28 @@ pub fn process_gone(pid: u32) -> bool {
             CloseHandle(handle);
             exited
         }
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use super::process_gone;
+    use std::time::{Duration, Instant};
+
+    /// An exited child this process has not waited for is still there: reaping it is ours. Once
+    /// reaped it is gone.
+    #[test]
+    fn an_unreaped_child_is_not_gone_until_it_is_reaped() {
+        let mut child = std::process::Command::new("true").spawn().unwrap();
+        let pid = child.id();
+        let stat = || std::fs::read_to_string(format!("/proc/{pid}/stat")).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !stat().contains(") Z ") {
+            assert!(Instant::now() < deadline, "child {pid} never exited");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(!process_gone(pid));
+        child.wait().unwrap();
+        assert!(process_gone(pid));
     }
 }
