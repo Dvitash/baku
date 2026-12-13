@@ -13,9 +13,10 @@ use ba_protocol::BaConfig;
 use ba_spec::SpecRegistry;
 use blender_sys::BlenderEngine;
 use serde_json::json;
+use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 /// One emissive plane in front of a camera, black world: any render of it is bright.
 const SCENE: &str = r#"
@@ -42,9 +43,27 @@ cam.location = [0, 0, 10];
 sc.camera = cam;
 "#;
 
-/// With every GPU slot held, device CPU renders at once (no slot, no admission wait) where the
-/// same call without it queues for them (until its caller gives up), and both devices are
-/// restored afterwards.
+/// Every file in the slot queue of `prefix` with its contents. Each request that queues for
+/// admission bumps the queue's `seq` counter (its ticket is removed once admitted or gone), so an
+/// unchanged snapshot means no request queued in between.
+fn queue_files(prefix: &Path) -> Vec<(String, Vec<u8>)> {
+    let Ok(entries) = std::fs::read_dir(ba_supervisor::gpu_slot::queue_dir(prefix)) else {
+        return Vec::new();
+    };
+    let mut files: Vec<_> = entries
+        .flatten()
+        .map(|entry| {
+            let contents = std::fs::read(entry.path()).unwrap_or_default();
+            (entry.file_name().to_string_lossy().into_owned(), contents)
+        })
+        .collect();
+    files.sort();
+    files
+}
+
+/// With every GPU slot held, device CPU renders without admission (no slot, no ticket in the
+/// queue, done while both slots stay held) where the same call without it queues for them (until
+/// its caller gives up), and both devices are restored afterwards.
 #[test]
 #[ignore = "needs GPU"]
 fn a_cpu_render_in_a_gpu_session_needs_no_admission() {
@@ -95,14 +114,21 @@ fn a_cpu_render_in_a_gpu_session_needs_no_admission() {
         .unwrap()
         .expect("slot 2");
 
-    let started = Instant::now();
+    let queue = queue_files(&prefix);
     let cpu = ok!("render.frame", json!({"path": out, "device": "CPU"}));
-    let took = started.elapsed();
     assert_eq!(cpu["device"], "CPU", "{cpu}");
     assert!(cpu.get("gpu_slot").is_none(), "no slot taken: {cpu}");
+    assert_eq!(
+        queue_files(&prefix),
+        queue,
+        "a CPU render files no admission ticket"
+    );
+    // It finished while both slots were still ours, so it waited for neither.
     assert!(
-        took < Duration::from_millis(800),
-        "a CPU render must not wait for admission: {took:?}"
+        ba_supervisor::gpu_slot::try_acquire(&prefix, 2)
+            .unwrap()
+            .is_none(),
+        "both slots stayed held"
     );
     assert_eq!(cpu["stats"]["is_blank"], false, "{cpu}");
 
@@ -120,6 +146,8 @@ fn a_cpu_render_in_a_gpu_session_needs_no_admission() {
     disconnect.join().unwrap();
     assert_eq!(busy.code, ba_protocol::ErrorCode::JobCancelled, "{busy:?}");
     assert!(busy.details.unwrap()["gpu_wait_ms"].as_u64().unwrap() >= 400);
+    // The snapshot sees a request that queued.
+    assert_ne!(queue_files(&prefix), queue, "the GPU render queued");
 
     // The override is per call: the session's device and the scene's own are back.
     assert_eq!(
