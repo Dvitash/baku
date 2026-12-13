@@ -177,8 +177,8 @@ pub struct BaConfig {
     pub idle_shutdown_secs: u64,
     /// Daemon log filter (error, warn, info, debug, trace).
     pub log_level: String,
-    /// Startup budget in bytes. NVIDIA GL/Vulkan gets half; Baku trims Blender's SPIR-V
-    /// entries, not driver-managed kernel databases. Zero uses disposable scratch.
+    /// Startup budget in bytes: half GL/Vulkan, one eighth each OptiX and CUDA,
+    /// the rest Blender SPIR-V. Zero bypasses persistent caching.
     pub shader_cache_size: u64,
     /// Machine-wide GPU slots: at most this many processes using the same slot prefix render on
     /// the GPU at once; the others queue (0 = no admission).

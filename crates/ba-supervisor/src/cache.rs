@@ -5,8 +5,9 @@
 //! The driver owns `optix/` and `cuda/`; Cycles' own kernel archives (including eligible Metal
 //! pipelines) use `cycles/kernels/` under XDG_CACHE_HOME on Linux and macOS.
 //!
-//! NVIDIA's GL/Vulkan cache gets half the budget. [`ShaderCache::trim`] counts everything but
-//! evicts only Blender SPIR-V entries; driver databases and kernel archives manage themselves.
+//! Reserve half the budget for the graphics driver and an eighth each for OptiX and CUDA.
+//! [`ShaderCache::trim`] manages Blender SPIR-V separately: a driver database Baku cannot
+//! evict must not flush the reusable shaders every time a session starts.
 
 use crate::error::{Result, SupervisorError};
 use crate::paths::ensure_private_dir;
@@ -17,8 +18,9 @@ use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
 /// Buckets of the root, by path below it.
-const KNOWN_BUCKETS: [&str; 6] = [
+const KNOWN_BUCKETS: [&str; 7] = [
     "nvidia",
+    "mesa",
     "blender/vk-spirv-cache",
     "blender/vk-pipeline-cache",
     "optix",
@@ -60,7 +62,7 @@ pub struct CacheBucket {
 /// What one [`ShaderCache::trim`] did.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct TrimReport {
-    /// Bytes under the root before trimming.
+    /// Bytes of managed SPIR-V entries before trimming. See `stats` for the whole root.
     pub bytes_before: u64,
     /// SPIR-V entries removed, and their bytes.
     pub removed_entries: u64,
@@ -87,9 +89,28 @@ impl ShaderCache {
         Self { root }
     }
 
-    /// The share of `budget` NVIDIA's driver may use (__GL_SHADER_DISK_CACHE_SIZE): half.
+    /// Set these at exec as well as before Blender loads: launchers can supply
+    /// conflicting paths, and an author may need to switch to session scratch.
+    pub fn driver_paths(root: &Path) -> [(&'static str, PathBuf); 4] {
+        [
+            ("OPTIX_CACHE_PATH", root.join("optix")),
+            ("CUDA_CACHE_PATH", root.join("cuda")),
+            ("__GL_SHADER_DISK_CACHE_PATH", root.join("nvidia")),
+            ("MESA_SHADER_CACHE_DIR", root.join("mesa")),
+        ]
+    }
+
+    /// The graphics driver (NVIDIA GL/Vulkan or Mesa) gets half.
     pub fn driver_budget(budget: u64) -> u64 {
         budget / 2
+    }
+
+    pub fn kernel_budget(budget: u64) -> u64 {
+        budget / 8
+    }
+
+    pub fn spirv_budget(budget: u64) -> u64 {
+        budget - Self::driver_budget(budget) - 2 * Self::kernel_budget(budget)
     }
 
     /// Create the cache root with 0700 so shader blobs are private to the user.
@@ -118,10 +139,17 @@ impl ShaderCache {
                 Err(e) => return Err(SupervisorError::io(format!("inspect {}", dir.display()), e)),
             }
         }
+        // Some drivers expect the supplied directory to exist. Check
+        // redirects above before creating anything in any of the buckets.
+        for (_, dir) in Self::driver_paths(&self.root) {
+            ensure_private_dir(&dir).map_err(|e| {
+                SupervisorError::io(format!("prepare shader cache {}", dir.display()), e)
+            })?;
+        }
         Ok(())
     }
 
-    /// Drop Blender's least recently used SPIR-V entries until everything under the root fits in
+    /// Drop Blender's least recently used SPIR-V entries until they fit in their own
     /// `budget` bytes. Safe while other daemons use the cache: Blender takes an entry only when
     /// both of its files are there and the binary has the size its sidecar records, so an entry
     /// removed under a reader is a cache miss, compiled and written again.
@@ -136,8 +164,8 @@ impl ShaderCache {
                 ..TrimReport::default()
             });
         };
-        let (mut files, mut bytes) = (0, 0);
-        walk(&self.root, 0, &mut files, &mut bytes);
+        let mut entries = spirv_entries(&self.root.join(SPIRV_DIR));
+        let bytes = entries.iter().map(|entry| entry.bytes).sum();
         let mut report = TrimReport {
             bytes_before: bytes,
             ..TrimReport::default()
@@ -145,7 +173,6 @@ impl ShaderCache {
         if bytes <= budget {
             return Ok(report);
         }
-        let mut entries = spirv_entries(&self.root.join(SPIRV_DIR));
         entries.sort_by_key(|entry| entry.used);
         let mut total = bytes;
         for entry in entries {
@@ -213,6 +240,7 @@ impl ShaderCache {
 /// One SPIR-V cache entry: its files and when it was last used (the newest mtime among them).
 struct SpirvEntry {
     files: Vec<PathBuf>,
+    bytes: u64,
     used: SystemTime,
 }
 
@@ -239,9 +267,11 @@ fn spirv_entries(dir: &Path) -> Vec<SpirvEntry> {
         let used = meta.modified().unwrap_or(SystemTime::UNIX_EPOCH);
         let entry = entries.entry(stem.to_string()).or_insert(SpirvEntry {
             files: Vec::new(),
+            bytes: 0,
             used,
         });
         entry.files.push(item.path());
+        entry.bytes += meta.len();
         entry.used = entry.used.max(used);
     }
     entries.into_values().collect()

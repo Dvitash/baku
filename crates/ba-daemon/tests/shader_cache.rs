@@ -43,11 +43,49 @@ fn start(runtime: &Path, file_root: &Path, override_root: Option<&str>, disabled
     manager.set_init_gpu(false);
     let launcher = DaemonLauncher::new(env!("CARGO_BIN_EXE_ba-daemon"))
         .env("BAKU_CONFIG", file)
+        .env("OPTIX_CACHE_PATH", runtime.join("launcher-optix"))
+        .env("CUDA_CACHE_PATH", runtime.join("launcher-cuda"))
+        .env("__GL_SHADER_DISK_CACHE_PATH", runtime.join("launcher-gl"))
+        .env("MESA_SHADER_CACHE_DIR", runtime.join("launcher-mesa"))
         .env("XDG_CACHE_HOME", runtime.join("unrelated"));
     manager.set_daemon_launcher(launcher);
     let author = Author(manager);
     author.0.start("shot").unwrap();
     author
+}
+
+/// /proc exposes the environment at exec, not later setenv calls in main.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_launcher_cannot_divert_the_author_or_its_driver_caches() {
+    let root = Root(common::root("cache-launcher"));
+    let shared = root.0.join("arm cache");
+    let runtime = root.0.join("rt");
+    let author = start(&runtime, &shared, None, false);
+    let pid = author.0.liveness("shot").unwrap().pid().unwrap();
+    let env = fs::read(format!("/proc/{pid}/environ")).unwrap();
+    for (name, bucket) in [
+        ("OPTIX_CACHE_PATH", "optix"),
+        ("CUDA_CACHE_PATH", "cuda"),
+        ("__GL_SHADER_DISK_CACHE_PATH", "nvidia"),
+        ("MESA_SHADER_CACHE_DIR", "mesa"),
+    ] {
+        let path = shared.join(bucket);
+        let expected = format!("{name}={}", path.display());
+        assert!(
+            env.split(|b| *b == 0).any(|kv| kv == expected.as_bytes()),
+            "{expected}"
+        );
+        assert!(path.is_dir(), "{}", path.display());
+    }
+    let log = fs::read_to_string(runtime.join("logs/shot.log")).unwrap();
+    assert_eq!(
+        log.matches("overriding launcher cache paths").count(),
+        1,
+        "{log}"
+    );
+    let info = author.0.call_simple("shot", "session.info").unwrap();
+    assert!(info["gpu"].get("cache_fallback").is_none());
 }
 
 #[test]
@@ -121,6 +159,18 @@ fn a_broken_bucket_is_bypassed_without_disabling_editing() {
     let pid = author.0.liveness("shot").unwrap().pid().unwrap();
     let scratch = runtime.join("scratch").join(format!("shot-{pid}"));
     assert!(scratch.join("shader-cache/optix").is_dir());
+    let info = author.0.call_simple("shot", "session.info").unwrap();
+    let fallback = &info["gpu"]["cache_fallback"];
+    assert_eq!(
+        fallback["root"],
+        json!(scratch.join("shader-cache")),
+        "{info}"
+    );
+    assert!(
+        fallback["reason"].as_str().unwrap().contains("optix"),
+        "{fallback}"
+    );
+    assert!(scratch.join("shader-cache/nvidia").is_dir());
     drop(author);
     assert!(!scratch.exists());
     assert!(!shared.join("cuda").exists());
@@ -135,6 +185,8 @@ fn zero_budget_never_opens_or_trims_the_shared_cache() {
     let author = start(&runtime, &shared, None, true);
     let cfg = author.0.call_simple("shot", "config.get").unwrap();
     assert_eq!(cfg["config"]["shader_cache_size"], 0);
+    let info = author.0.call_simple("shot", "session.info").unwrap();
+    assert!(info["gpu"].get("cache_fallback").is_none());
     assert!(!shared.exists());
     let pid = author.0.liveness("shot").unwrap().pid().unwrap();
     let scratch = runtime.join("scratch").join(format!("shot-{pid}"));

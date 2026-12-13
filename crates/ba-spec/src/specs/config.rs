@@ -61,7 +61,7 @@ fn config_properties() -> Value {
         "cache_dir": {
             "type": ["string", "null"],
             "minLength": 1,
-            "description": "Private local shader and kernel cache. null: <runtime folder>/shader-cache. To share across runtimes, use the same trusted absolute path, writable in each sandbox. BAKU_CACHE_DIR overrides the file; empty selects the runtime default. Used for Linux shader caches, OptiX and CUDA, and Cycles kernel archives on Linux and macOS (eligible Metal pipelines on macOS 15.4+)."
+            "description": "Private local shader and kernel cache. null: <runtime folder>/shader-cache. To share across runtimes, use the same trusted local path, writable in each sandbox. BAKU_CACHE_DIR overrides the file; empty selects the runtime default. At startup this root overrides inherited XDG_CACHE_HOME, OPTIX_CACHE_PATH, CUDA_CACHE_PATH, __GL_SHADER_DISK_CACHE_PATH and MESA_SHADER_CACHE_DIR. A failed cache falls back to session scratch (session.info gpu.cache_fallback). Keep driver databases off network mounts."
         },
         "default_timeout_ms": {
             "type": "integer",
@@ -85,7 +85,7 @@ fn config_properties() -> Value {
             "minimum": 0,
             "maximum": SHADER_CACHE_SIZE_CEILING,
             "default": DEFAULT_SHADER_CACHE_SIZE,
-            "description": "Shader cache budget in bytes at daemon startup. NVIDIA's GL/Vulkan cache gets half. Startup and shutdown trim least recently used Blender SPIR-V entries; driver databases and kernel archives manage their own sizes, so usage can exceed the budget. 0 bypasses the persistent cache and uses session scratch."
+            "description": "Startup budget in bytes: half for NVIDIA GL/Vulkan or Mesa, one eighth each for OptiX and CUDA, the remainder for Blender SPIR-V (LRU at start and exit). Explicit kernel cache limits and driver opt-outs are honored. Driver granularity, overrides and independently managed kernel archives can affect total disk usage. 0 disables persistent caching; a fallback to session scratch otherwise keeps caching enabled."
         },
         "gpu_slots": {
             "type": "integer",

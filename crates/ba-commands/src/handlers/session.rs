@@ -88,6 +88,13 @@ pub fn set_runtime_fs(fs: Option<String>) {
     let _ = RUNTIME_FS.set(fs);
 }
 
+// The cache belongs to the author, not the last renderer to report GPU state.
+static CACHE_FALLBACK: OnceLock<Value> = OnceLock::new();
+
+pub fn set_cache_fallback(root: &Path, reason: String) {
+    let _ = CACHE_FALLBACK.set(json!({"root":root,"reason":reason}));
+}
+
 /// [`idle_for`] in seconds, rounded like `uptime_s`.
 pub fn idle_seconds() -> f64 {
     (idle_for().as_secs_f64() * 1000.0).round() / 1000.0
@@ -165,6 +172,9 @@ fn handle_info(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Value, Co
         "snapshots": crate::handlers::snapshot::snapshot_rows(ctx.state),
         "build": build_info(),
     });
+    if let Some(cache) = CACHE_FALLBACK.get() {
+        info["gpu"]["cache_fallback"] = cache.clone();
+    }
     if let Some(err) = ctx.state.inputs.inspection_error() {
         info["gpu"]["input_error"] = json!(err);
     }

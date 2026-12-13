@@ -203,29 +203,35 @@ fn main() {
         &ba_protocol::platform::scratch_dir_in(&opts.runtime_root),
         &opts.session_id,
     );
-    // A zero budget must neither reuse nor evict another session's entries. Blender still needs
-    // a cache location: the shim creates it after the daemon owns scratch, which cleans it up.
+    // An unusable mount changes the location, not the user's cache policy.
+    // Renderer restarts can still reuse compiled kernels for this session.
     let mut shader_cache = ba_supervisor::ShaderCache::resolve(&config, &opts.runtime_root);
-    let mut cache_size = config.shader_cache_size;
-    if let Err(error) = trim_shader_cache(&shader_cache, cache_size) {
-        eprintln!(
-            "shader cache {}: {error}; using session scratch",
-            shader_cache.root.display()
-        );
-        cache_size = 0;
-    }
-    if cache_size == 0 {
+    let size = config.shader_cache_size;
+    let failure = trim_shader_cache(&shader_cache, size).err();
+    let persistent = size > 0 && failure.is_none();
+    if !persistent {
         shader_cache.root = session_dir.join("shader-cache");
     }
-    // Let the GL/Vulkan driver derive its usual nvidia/ location from XDG, even if the
-    // launcher uses a different cache. Keep explicit driver opt-outs.
-    // SAFETY: no other threads exist yet.
-    unsafe { std::env::remove_var("__GL_SHADER_DISK_CACHE_PATH") };
+    if let Some(error) = failure {
+        eprintln!(
+            "shader cache: {error}; using session scratch {}",
+            shader_cache.root.display()
+        );
+        ba_commands::handlers::session::set_cache_fallback(&shader_cache.root, error.to_string());
+    } else if ba_supervisor::ShaderCache::driver_paths(&shader_cache.root)
+        .iter()
+        .any(|(key, path)| std::env::var_os(key).is_some_and(|v| v != path.as_os_str()))
+    {
+        // A direct launch. The supervisor already logs overrides it makes before exec.
+        eprintln!(
+            "shader cache: overriding launcher cache paths with {}",
+            shader_cache.root.display()
+        );
+    }
     for (name, value) in ba_daemon::shader_cache_env(
         &shader_cache.root,
-        cache_size,
-        opts.gpu
-            && ba_protocol::platform::gpu_vendor_present(ba_protocol::platform::GpuVendor::Nvidia),
+        size,
+        ba_protocol::platform::gpu_vendor_present(ba_protocol::platform::GpuVendor::Nvidia),
     ) {
         // SAFETY: no other threads exist yet, so nothing reads the environment concurrently.
         unsafe { std::env::set_var(name, value) };
@@ -240,7 +246,7 @@ fn main() {
 
     let served = ba_daemon::serve_with_parking(opts, park_on_idle);
     // What this daemon compiled counts against the bound too.
-    if let Err(error) = trim_shader_cache(&shader_cache, cache_size) {
+    if persistent && let Err(error) = trim_shader_cache(&shader_cache, size) {
         eprintln!("shader cache {}: {error}", shader_cache.root.display());
     }
     if let Err(error) = served {
@@ -270,10 +276,11 @@ fn trim_shader_cache(
     if size == 0 {
         return Ok(());
     }
+    let size = ba_supervisor::ShaderCache::spirv_budget(size);
     let report = cache.trim(size)?;
     if report.removed_entries > 0 {
         eprintln!(
-            "shader cache {}: {} bytes over the bound of {size}: removed {} SPIR-V entries ({} bytes)",
+            "shader cache {}: {} bytes over the SPIR-V share of {size}: removed {} entries ({} bytes)",
             cache.root.display(),
             report.bytes_before.saturating_sub(size),
             report.removed_entries,

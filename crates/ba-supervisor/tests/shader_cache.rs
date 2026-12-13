@@ -116,9 +116,19 @@ fn shared_cache_never_follows_redirected_buckets_or_trim_lock() {
     assert_eq!(exists(&other, "keep"), (true, true));
     fs::remove_file(cache.root.join("blender")).unwrap();
 
-    for bucket in ["optix", "cuda", "cycles/kernels", "blender/vk-spirv-cache"] {
+    for bucket in [
+        "optix",
+        "cuda",
+        "nvidia",
+        "mesa",
+        "cycles/kernels",
+        "blender/vk-spirv-cache",
+    ] {
         let path = cache.root.join(bucket);
         fs::create_dir_all(path.parent().unwrap()).unwrap();
+        if path.is_dir() {
+            fs::remove_dir(&path).unwrap();
+        }
         symlink(&other, &path).unwrap();
         assert!(cache.ensure().is_err(), "{bucket}");
         fs::remove_file(path).unwrap();
@@ -126,6 +136,33 @@ fn shared_cache_never_follows_redirected_buckets_or_trim_lock() {
     symlink(other.join("lock"), cache.root.join(".trim.lock")).unwrap();
     assert!(cache.trim(1).is_err());
     assert!(!other.join("lock").exists());
+}
+
+#[test]
+fn oversized_driver_databases_cannot_keep_evicting_reusable_shaders() {
+    let tmp = TempDir::new("no-churn");
+    let cache = ShaderCache {
+        root: tmp.0.join("cache"),
+    };
+    let now = SystemTime::now();
+    let foreign = [
+        "optix/optix7cache.db",
+        "cuda/cache",
+        "nvidia/GLCache/blob",
+        "cycles/kernels/archive",
+    ];
+    for name in foreign {
+        file(&cache.root.join(name), 12_000, now, 1);
+    }
+    spirv_entry(&cache.root, "live", 1000, now, 2);
+    for _ in 0..2 {
+        assert_eq!(cache.trim(4096).unwrap().removed_entries, 0);
+        assert_eq!(exists(&cache.root, "live"), (true, true));
+    }
+    assert!(cache.stats().unwrap().bytes >= 48_000 + 1016);
+    for name in foreign {
+        assert_eq!(fs::metadata(cache.root.join(name)).unwrap().len(), 12_000);
+    }
 }
 
 #[test]
@@ -143,19 +180,20 @@ fn trim_drops_least_recently_used_spirv_entries_until_the_cache_fits() {
 
     // Within the bound: nothing is removed.
     let report = cache.trim(10_000).unwrap();
-    assert_eq!(report.bytes_before, 5048);
+    assert_eq!(cache.stats().unwrap().bytes, 5048);
+    assert_eq!(report.bytes_before, 3048);
     assert_eq!(report.removed_entries, 0);
     assert_eq!(exists(&cache.root, "old"), (true, true));
 
     // 1100 bytes over: the two least recently used entries go, both files of each.
-    let report = cache.trim(5048 - 1100).unwrap();
+    let report = cache.trim(3048 - 1100).unwrap();
     assert_eq!(report.removed_entries, 2);
     assert_eq!(report.removed_bytes, 2032);
     assert_eq!(exists(&cache.root, "old"), (false, false));
     assert_eq!(exists(&cache.root, "mid"), (false, false));
     assert_eq!(exists(&cache.root, "new"), (true, true));
 
-    // The driver's own cache is counted, never removed: a bound below it empties Blender's.
+    // Zero SPIR-V budget still leaves the driver database untouched.
     let report = cache.trim(0).unwrap();
     assert_eq!(report.removed_entries, 1);
     assert_eq!(exists(&cache.root, "new"), (false, false));

@@ -850,6 +850,27 @@ impl SessionManager {
         for (key, value) in &self.daemon.env {
             command.env(key, value);
         }
+        if self.config.shader_cache_size != 0 {
+            // A launcher's vendor variables otherwise win over XDG_CACHE_HOME.
+            // Pin these before exec; the daemon checks the buckets and may
+            // redirect all four to scratch before loading the driver.
+            let paths = ShaderCache::driver_paths(&self.shader_cache.root);
+            if paths.iter().any(|(key, path)| {
+                command
+                    .get_envs()
+                    .find(|(k, _)| k == key)
+                    .map(|(_, v)| v.map(OsString::from))
+                    .unwrap_or_else(|| std::env::var_os(key))
+                    .is_some_and(|v| v != path.as_os_str())
+            }) {
+                let _ = writeln!(
+                    &log,
+                    "shader cache: overriding launcher cache paths with {}",
+                    self.shader_cache.root.display()
+                );
+            }
+            command.envs(paths);
+        }
         command
             .stdin(Stdio::null())
             .stdout(Stdio::from(log))
