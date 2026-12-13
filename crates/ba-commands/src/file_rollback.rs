@@ -15,21 +15,27 @@
 //! restore point is what the first journaled write after it replaced; a restore is journaled like
 //! any write, so later restore points stay restorable.
 //!
+//! A path is journaled by its key ([`file_key`]): a symbolic link resolved to its target (the file a
+//! write through it changes; the link itself is never written, replaced or removed), then the
+//! canonical path of that file or of its nearest existing folder, so every spelling of one file
+//! (a `..`, a symlinked folder, /tmp and /private/tmp, Windows' \\?\ form, another letter case
+//! where the filesystem ignores case) is one entry.
+//!
 //! Each kept state is stored once by its BLAKE3 hash in `scratch_dir/file-preimages`, copied with
 //! std::fs::copy (a clone where the filesystem has one: clonefile on APFS, copy_file_range on
 //! Linux, which reflinks on Btrfs and XFS; a streamed copy elsewhere, Windows included) and hashed
 //! in a stream: no file is read into memory whole.
 //!
 //! A restore writes back only a file that still holds what Baku last wrote there (same size and
-//! hash): anything else was changed outside this session (by hand, another program, another
-//! session) and is left as it is and reported.
+//! hash, checked again just before each replace or remove): anything else was changed outside this
+//! session (by hand, another program, another session) and is left as it is and reported.
 
 use ba_protocol::{CommandError, ErrorCode};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Read;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 /// The store's directory in the session's scratch dir.
 pub const STORE_DIR: &str = "file-preimages";
@@ -93,6 +99,8 @@ struct Unkept {
 pub struct Restored {
     pub restored: Vec<PathBuf>,
     pub removed: Vec<PathBuf>,
+    /// Made since the restore point and left in place (snapshot.restore keeps new files).
+    pub kept_new: Vec<PathBuf>,
     /// Changed outside this session since Baku wrote it: left as it is.
     pub changed_outside: Vec<PathBuf>,
     /// Paths it could not restore, and why.
@@ -103,6 +111,7 @@ impl Restored {
     pub fn is_empty(&self) -> bool {
         self.restored.is_empty()
             && self.removed.is_empty()
+            && self.kept_new.is_empty()
             && self.changed_outside.is_empty()
             && self.not_restored.is_empty()
     }
@@ -123,14 +132,15 @@ impl Restored {
             )
         };
         let mut out = serde_json::Map::new();
-        if !self.restored.is_empty() {
-            out.insert("restored".into(), list(&self.restored));
-        }
-        if !self.removed.is_empty() {
-            out.insert("removed".into(), list(&self.removed));
-        }
-        if !self.changed_outside.is_empty() {
-            out.insert("changed_outside".into(), list(&self.changed_outside));
+        for (key, paths) in [
+            ("restored", &self.restored),
+            ("removed", &self.removed),
+            ("kept_new", &self.kept_new),
+            ("changed_outside", &self.changed_outside),
+        ] {
+            if !paths.is_empty() {
+                out.insert(key.into(), list(paths));
+            }
         }
         if !self.not_restored.is_empty() {
             out.insert(
@@ -145,6 +155,23 @@ impl Restored {
         }
         Value::Object(out)
     }
+}
+
+/// One path a restore will write back: what it must hold, and what it holds now (Baku's).
+#[derive(Debug)]
+struct Step {
+    path: PathBuf,
+    before: Before,
+    now: Stamp,
+}
+
+/// A restore decided and ready ([`FileJournal::plan`]): the steps, and what is already reported.
+#[derive(Debug, Default)]
+pub struct Plan {
+    steps: Vec<Step>,
+    /// Folders writes since the point made, to remove once their files are gone.
+    dirs: Vec<PathBuf>,
+    report: Restored,
 }
 
 /// The session's journal of tracked writes and the store of the states they replaced.
@@ -178,11 +205,12 @@ fn hash_file(path: &Path) -> Result<String, String> {
     Ok(hasher.finalize().to_hex().to_string())
 }
 
-/// What is at `path` now.
+/// What is at `path` now. A symbolic link where a file was is not Baku's content.
 pub fn stamp(path: &Path) -> Result<Stamp, String> {
-    match std::fs::metadata(path) {
+    match std::fs::symlink_metadata(path) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Stamp::Absent),
         Err(e) => Err(io("stat", path, e)),
+        Ok(meta) if !meta.is_file() => Err(format!("{} is not a regular file", path.display())),
         Ok(meta) => Ok(Stamp::File {
             size: meta.len(),
             mtime_ns: meta
@@ -196,12 +224,85 @@ pub fn stamp(path: &Path) -> Result<Stamp, String> {
     }
 }
 
+/// The file a write through `path` changes: a symbolic link (a chain of them) followed to its
+/// target, which need not exist yet (writing through a dangling link creates it). Writes go there,
+/// so the link itself is never replaced.
+pub fn resolve_link(path: &Path) -> Result<PathBuf, String> {
+    let mut at = std::path::absolute(path).map_err(|e| io("resolve", path, e))?;
+    for _ in 0..40 {
+        match std::fs::symlink_metadata(&at) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                let target = std::fs::read_link(&at).map_err(|e| io("read link", &at, e))?;
+                at = if target.is_absolute() {
+                    target
+                } else {
+                    at.parent().unwrap_or(Path::new("")).join(target)
+                };
+            }
+            _ => return Ok(at),
+        }
+    }
+    Err(format!(
+        "{}: too many levels of symbolic links",
+        path.display()
+    ))
+}
+
+/// Windows' canonical paths carry the verbatim prefix (\\?\C:\, \\?\UNC\): the plain form, so a
+/// key never depends on which way the path was reached.
+fn plain(path: PathBuf) -> PathBuf {
+    #[cfg(windows)]
+    {
+        let text = path.to_string_lossy();
+        if let Some(rest) = text.strip_prefix(r"\\?\UNC\") {
+            return PathBuf::from(format!(r"\\{rest}"));
+        }
+        if let Some(rest) = text.strip_prefix(r"\\?\")
+            && rest.as_bytes().get(1) == Some(&b':')
+        {
+            return PathBuf::from(rest);
+        }
+    }
+    path
+}
+
+/// The journal's key for the file a write to `path` changes: the link resolved ([`resolve_link`]),
+/// then the canonical path of that file, or of its nearest existing folder with the rest of the
+/// path (folders that do not exist yet, `..` taken lexically) after it. Canonical paths name each
+/// existing component as the filesystem stores it (realpath on macOS, GetFinalPathNameByHandle on
+/// Windows), so spellings that differ only in letter case meet on a case-insensitive volume and
+/// stay apart on a case-sensitive one.
+pub fn file_key(path: &Path) -> Result<PathBuf, String> {
+    let target = resolve_link(path)?;
+    if let Ok(canonical) = std::fs::canonicalize(&target) {
+        return Ok(plain(canonical));
+    }
+    // Left to right, as the system resolves it once the write made the missing folders: each
+    // existing prefix canonical (its links followed), a .. from where that leads.
+    let mut key = PathBuf::new();
+    for part in target.components() {
+        match part {
+            Component::ParentDir => {
+                key.pop();
+            }
+            Component::CurDir => {}
+            other => {
+                key.push(other.as_os_str());
+                if let Ok(canonical) = std::fs::canonicalize(&key) {
+                    key = plain(canonical);
+                }
+            }
+        }
+    }
+    Ok(key)
+}
+
 /// The directories `create_dir_all(dir)` would make, outermost first.
 fn missing_dirs(dir: Option<&Path>) -> Vec<PathBuf> {
     let mut missing = Vec::new();
     let mut at = dir;
     while let Some(d) = at {
-        if d.as_os_str().is_empty() || d.exists() {
+        if d.as_os_str().is_empty() || std::fs::symlink_metadata(d).is_ok() {
             break;
         }
         missing.push(d.to_path_buf());
@@ -234,82 +335,81 @@ impl FileJournal {
         self.next_seq > point
     }
 
-    /// Before Baku writes `path`: keep what it holds when the latest restore point needs it.
-    /// Returns whether the write is tracked (then call [`Self::after_write`]). `atomic`: an atomic
-    /// run is a restore point, and a state it cannot keep refuses the write (Err) before anything is
-    /// touched; otherwise the write goes ahead and a restore reports the path.
+    /// Before Baku writes the file keyed `key`: keep what it holds when the latest restore point
+    /// needs it. `refuse`: a state that cannot be kept refuses the write (Err) before anything is
+    /// touched (an atomic run needs it); otherwise the write goes ahead and a restore reports the
+    /// path.
     pub fn before_write(
         &mut self,
         store: &Path,
-        path: &Path,
-        latest_point: Option<u64>,
-        atomic: bool,
+        key: &Path,
+        point: u64,
+        refuse: bool,
         cap: u64,
-    ) -> Result<bool, CommandError> {
-        let Some(point) = latest_point else {
-            return Ok(false);
-        };
-        let covered = self.events.iter().any(|e| e.seq >= point && e.path == path)
-            || self.unkept.iter().any(|u| u.seq >= point && u.path == path);
+    ) -> Result<(), CommandError> {
+        let covered = self.events.iter().any(|e| e.seq >= point && e.path == key)
+            || self.unkept.iter().any(|u| u.seq >= point && u.path == key);
         if covered {
-            return Ok(true);
+            return Ok(());
         }
         let seq = self.next_seq;
-        match self.keep(store, path, cap) {
+        match self.keep(store, key, cap) {
             Ok(before) => {
                 self.events.push(Event {
                     seq,
-                    path: path.to_path_buf(),
+                    path: key.to_path_buf(),
                     before,
                 });
             }
-            Err(reason) if atomic => {
+            Err(reason) if refuse => {
                 return Err(CommandError::new(
                     ErrorCode::InvalidState,
                     format!(
                         "Did not write '{}': the atomic run could not keep its current bytes to put back if the run fails ({reason})",
-                        path.display()
+                        key.display()
                     ),
                 )
                 .with_hint(format!(
                     "Free space in {}, raise config file_rollback_max_bytes, or pass script.run atomic: false to write without that guarantee.",
                     store.display()
                 ))
-                .with_details(json!({"path": path.to_string_lossy(), "reason": reason})));
+                .with_details(json!({"path": key.to_string_lossy(), "reason": reason})));
             }
             Err(reason) => self.unkept.push(Unkept {
                 seq,
-                path: path.to_path_buf(),
+                path: key.to_path_buf(),
                 reason,
             }),
         }
         self.next_seq += 1;
-        Ok(true)
+        Ok(())
     }
 
     /// After a tracked write (or a failed attempt): what is there now is Baku's.
-    pub fn after_write(&mut self, path: &Path) {
-        match stamp(path) {
+    pub fn after_write(&mut self, key: &Path) {
+        match stamp(key) {
             Ok(stamp) => {
-                self.written.insert(path.to_path_buf(), stamp);
+                self.written.insert(key.to_path_buf(), stamp);
             }
             // Unknown content: a restore will not take it for Baku's.
             Err(_) => {
-                self.written.remove(path);
+                self.written.remove(key);
             }
         }
     }
 
     /// The path's current state, stored.
-    fn keep(&mut self, store: &Path, path: &Path, cap: u64) -> Result<Before, String> {
-        let size = match std::fs::metadata(path) {
+    fn keep(&mut self, store: &Path, key: &Path, cap: u64) -> Result<Before, String> {
+        let size = match std::fs::symlink_metadata(key) {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                 return Ok(Before::Absent {
-                    dirs: missing_dirs(path.parent()),
+                    dirs: missing_dirs(key.parent()),
                 });
             }
-            Err(e) => return Err(io("stat", path, e)),
-            Ok(meta) if !meta.is_file() => return Err(format!("{} is not a file", path.display())),
+            Err(e) => return Err(io("stat", key, e)),
+            Ok(meta) if !meta.is_file() => {
+                return Err(format!("{} is not a regular file", key.display()));
+            }
             Ok(meta) => meta.len(),
         };
         if self.stored_bytes.saturating_add(size) > cap {
@@ -320,8 +420,8 @@ impl FileJournal {
         }
         std::fs::create_dir_all(store).map_err(|e| io("create", store, e))?;
         let tmp = temp_beside(&store.join("blob"), "keep");
-        let copied = std::fs::copy(path, &tmp)
-            .map_err(|e| io("copy", path, e))
+        let copied = std::fs::copy(key, &tmp)
+            .map_err(|e| io("copy", key, e))
             .and_then(|_| hash_file(&tmp));
         let hash = match copied {
             Ok(hash) => hash,
@@ -343,19 +443,21 @@ impl FileJournal {
         Ok(Before::Blob { hash, size })
     }
 
-    /// Put every path journaled at or after `point` back as it was at `point`, journaling the
-    /// restore itself against `latest_point` (so later restore points can still be restored).
-    pub fn restore_to(
+    /// Decide how to put every path journaled at or after `point` back as it was then, and keep
+    /// what each holds now against `latest_point` (a restore is a write of Baku's: later restore
+    /// points may need it). Nothing is written yet. `remove_new`: a file made since the point is
+    /// to be removed (a failed atomic run); else it is kept and reported. `refuse`: a state that
+    /// cannot be kept fails the restore here (inside an atomic run).
+    pub fn plan(
         &mut self,
         store: &Path,
         point: u64,
-        latest_point: Option<u64>,
+        latest_point: u64,
+        remove_new: bool,
+        refuse: bool,
         cap: u64,
-    ) -> Restored {
-        let mut report = Restored::default();
-        // Each path once, by its first entry at or after the point.
-        let mut firsts: Vec<(u64, PathBuf, Result<Before, String>)> = Vec::new();
-        let mut seen = BTreeSet::new();
+    ) -> Result<Plan, CommandError> {
+        let mut plan = Plan::default();
         let mut entries: Vec<(u64, PathBuf, Result<Before, String>)> = self
             .events
             .iter()
@@ -369,50 +471,72 @@ impl FileJournal {
             )
             .collect();
         entries.sort_by_key(|(seq, _, _)| *seq);
-        for entry in entries {
-            if seen.insert(entry.1.clone()) {
-                firsts.push(entry);
+        let mut seen = BTreeSet::new();
+        for (_, path, before) in entries {
+            // Each path once, by its first entry at or after the point.
+            if !seen.insert(path.clone()) {
+                continue;
             }
-        }
-        for (_, path, before) in firsts {
             let before = match before {
                 Ok(before) => before,
                 Err(reason) => {
-                    report
+                    plan.report
                         .not_restored
                         .push((path, format!("its previous bytes were not kept: {reason}")));
                     continue;
                 }
             };
-            let now = stamp(&path);
-            let ours =
-                matches!((&now, self.written.get(&path)), (Ok(now), Some(last)) if now.same(last));
-            if !ours {
-                report.changed_outside.push(path);
-                continue;
+            let now = match (stamp(&path), self.written.get(&path)) {
+                (Ok(now), Some(last)) if now.same(last) => now,
+                _ => {
+                    plan.report.changed_outside.push(path);
+                    continue;
+                }
+            };
+            if let Before::Absent { dirs } = &before {
+                if !remove_new {
+                    if now != Stamp::Absent {
+                        plan.report.kept_new.push(path);
+                    }
+                    continue;
+                }
+                plan.dirs.extend(dirs.iter().cloned());
+                if now == Stamp::Absent {
+                    continue;
+                }
             }
-            let wanted = match &before {
-                Before::Absent { .. } => Stamp::Absent,
-                Before::Blob { hash, size } => Stamp::File {
+            if let Before::Blob { hash, size } = &before
+                && now.same(&Stamp::File {
                     size: *size,
                     mtime_ns: 0,
                     hash: hash.clone(),
-                },
-            };
-            if now.as_ref().is_ok_and(|n| n.same(&wanted)) {
+                })
+            {
                 continue;
             }
-            // The restore is a write of Baku's: later restore points may need what is there now.
-            let _ = self.before_write(store, &path, latest_point, false, cap);
+            self.before_write(store, &path, latest_point, refuse, cap)?;
+            plan.steps.push(Step { path, before, now });
+        }
+        Ok(plan)
+    }
+
+    /// Write a [`Plan`] back.
+    pub fn apply(&mut self, store: &Path, plan: Plan) -> Restored {
+        let Plan {
+            steps,
+            mut dirs,
+            mut report,
+        } = plan;
+        for Step { path, before, now } in steps {
+            // Still Baku's, just before it is replaced or removed.
+            if !stamp(&path).is_ok_and(|again| again.same(&now)) {
+                report.changed_outside.push(path);
+                continue;
+            }
             let result = match &before {
-                Before::Absent { dirs } => std::fs::remove_file(&path)
-                    .map_err(|e| io("remove", &path, e))
-                    .map(|()| {
-                        for dir in dirs.iter().rev() {
-                            // Only empty ones: something else may have been put there.
-                            let _ = std::fs::remove_dir(dir);
-                        }
-                    }),
+                Before::Absent { .. } => {
+                    std::fs::remove_file(&path).map_err(|e| io("remove", &path, e))
+                }
                 Before::Blob { hash, .. } => {
                     let tmp = temp_beside(&path, "restore");
                     let put = path
@@ -432,6 +556,13 @@ impl FileJournal {
                 (Ok(()), Before::Blob { .. }) => report.restored.push(path),
                 (Err(e), _) => report.not_restored.push((path, e)),
             }
+        }
+        // The folders the writes made, deepest first, once their files are gone; only empty ones,
+        // since something else may have been put there.
+        dirs.sort_by_key(|d| std::cmp::Reverse(d.components().count()));
+        dirs.dedup();
+        for dir in dirs {
+            let _ = std::fs::remove_dir(dir);
         }
         report
     }
@@ -506,6 +637,21 @@ impl FileJournal {
     }
 }
 
+/// After files were put back: the render inputs among them are as the session now reads them, so
+/// the next render patches or syncs instead of refusing a changed input.
+pub fn rebase_inputs(inputs: &mut crate::render_inputs::Inputs, changed: &[PathBuf]) {
+    if changed.is_empty() {
+        return;
+    }
+    let affected: Vec<PathBuf> = inputs
+        .paths()
+        .filter(|input| changed.iter().any(|c| same_file(c, input)))
+        .map(Path::to_path_buf)
+        .collect();
+    for input in affected {
+        inputs.loaded(&input);
+    }
+}
 /// The same file: both canonical when both exist, else the same absolute path.
 fn same_file(a: &Path, b: &Path) -> bool {
     match (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
@@ -570,26 +716,20 @@ mod tests {
             std::env::temp_dir().join(format!("ba-file-rollback-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&d);
         std::fs::create_dir_all(&d).unwrap();
-        d
+        std::fs::canonicalize(&d).unwrap()
     }
 
-    fn write(j: &mut FileJournal, store: &Path, path: &Path, text: &str, point: Option<u64>) {
-        if j.before_write(store, path, point, true, u64::MAX).unwrap() {
-            std::fs::write(path, text).unwrap();
-            j.after_write(path);
-        } else {
-            std::fs::write(path, text).unwrap();
-        }
+    /// A tracked write against `point`, as the session makes one.
+    fn write(j: &mut FileJournal, store: &Path, path: &Path, text: &str, point: u64) {
+        let key = file_key(path).unwrap();
+        j.before_write(store, &key, point, true, u64::MAX).unwrap();
+        std::fs::write(&key, text).unwrap();
+        j.after_write(&key);
     }
 
-    #[test]
-    fn without_a_restore_point_nothing_is_kept() {
-        let d = dir("none");
-        let store = d.join(STORE_DIR);
-        let file = d.join("a.txt");
-        let mut j = FileJournal::default();
-        write(&mut j, &store, &file, "one", None);
-        assert!(j.is_empty() && !store.exists());
+    fn restore(j: &mut FileJournal, store: &Path, point: u64, latest: u64) -> Restored {
+        let plan = j.plan(store, point, latest, true, false, u64::MAX).unwrap();
+        j.apply(store, plan)
     }
 
     #[test]
@@ -600,22 +740,50 @@ mod tests {
         std::fs::write(&a, "a0").unwrap();
         let mut j = FileJournal::default();
         let s1 = j.next_seq();
-        write(&mut j, &store, &a, "a1", Some(s1));
+        write(&mut j, &store, &a, "a1", s1);
         let s2 = j.next_seq();
-        write(&mut j, &store, &a, "a2", Some(s2));
-        write(&mut j, &store, &a, "a3", Some(s2));
-        j.before_write(&store, &b, Some(s2), true, u64::MAX)
-            .unwrap();
+        write(&mut j, &store, &a, "a2", s2);
+        write(&mut j, &store, &a, "a3", s2);
+        let key = file_key(&b).unwrap();
+        j.before_write(&store, &key, s2, true, u64::MAX).unwrap();
         std::fs::create_dir_all(b.parent().unwrap()).unwrap();
         std::fs::write(&b, "b").unwrap();
-        j.after_write(&b);
-        let back = j.restore_to(&store, s2, Some(s2), u64::MAX);
+        j.after_write(&key);
+        let back = restore(&mut j, &store, s2, s2);
         assert_eq!(std::fs::read_to_string(&a).unwrap(), "a1");
         assert!(!b.exists() && !b.parent().unwrap().exists());
         assert_eq!((back.restored.len(), back.removed.len()), (1, 1));
         // The earlier point is still there, after the later restore.
-        j.restore_to(&store, s1, Some(s2), u64::MAX);
+        restore(&mut j, &store, s1, s2);
         assert_eq!(std::fs::read_to_string(&a).unwrap(), "a0");
+    }
+
+    #[test]
+    fn every_spelling_of_one_file_is_one_key() {
+        let d = dir("keys");
+        std::fs::create_dir_all(d.join("real")).unwrap();
+        std::fs::write(d.join("real/t.png"), "o").unwrap();
+        let key = file_key(&d.join("real/t.png")).unwrap();
+        assert_eq!(file_key(&d.join("real/../real/./t.png")).unwrap(), key);
+        assert_eq!(file_key(&d.join("missing/../real/t.png")).unwrap(), key);
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(d.join("real"), d.join("link")).unwrap();
+            std::os::unix::fs::symlink(d.join("real/t.png"), d.join("alias.png")).unwrap();
+            assert_eq!(file_key(&d.join("link/t.png")).unwrap(), key);
+            assert_eq!(file_key(&d.join("alias.png")).unwrap(), key);
+            // A dangling link: the file a write through it creates.
+            std::os::unix::fs::symlink(d.join("real/new.png"), d.join("dangling.png")).unwrap();
+            assert_eq!(
+                file_key(&d.join("dangling.png")).unwrap(),
+                file_key(&d.join("real/new.png")).unwrap()
+            );
+        }
+        // Not there yet, under folders that are not there yet.
+        assert_eq!(
+            file_key(&d.join("real/../x/y/../z.txt")).unwrap(),
+            d.join("x/z.txt")
+        );
     }
 
     #[test]
@@ -626,28 +794,43 @@ mod tests {
         std::fs::write(&a, "a0").unwrap();
         let mut j = FileJournal::default();
         let s = j.next_seq();
-        write(&mut j, &store, &a, "a1", Some(s));
+        write(&mut j, &store, &a, "a1", s);
         std::fs::write(&a, "edited by hand").unwrap();
-        let back = j.restore_to(&store, s, Some(s), u64::MAX);
+        let back = restore(&mut j, &store, s, s);
         assert_eq!(back.changed_outside, vec![a.clone()]);
         assert_eq!(std::fs::read_to_string(&a).unwrap(), "edited by hand");
     }
 
     #[test]
-    fn over_the_cap_an_atomic_write_is_refused_and_otherwise_reported() {
+    fn new_files_are_kept_when_asked() {
+        let d = dir("kept");
+        let store = d.join(STORE_DIR);
+        let a = d.join("new.txt");
+        let mut j = FileJournal::default();
+        let s = j.next_seq();
+        write(&mut j, &store, &a, "made", s);
+        let plan = j.plan(&store, s, s, false, false, u64::MAX).unwrap();
+        let back = j.apply(&store, plan);
+        assert_eq!(back.kept_new, vec![a.clone()]);
+        assert!(a.is_file());
+    }
+
+    #[test]
+    fn over_the_cap_a_refusing_write_or_restore_touches_nothing() {
         let d = dir("cap");
         let store = d.join(STORE_DIR);
         let a = d.join("a.txt");
         std::fs::write(&a, "0123456789").unwrap();
         let mut j = FileJournal::default();
         let s = j.next_seq();
-        let err = j.before_write(&store, &a, Some(s), true, 4).unwrap_err();
+        let key = file_key(&a).unwrap();
+        let err = j.before_write(&store, &key, s, true, 4).unwrap_err();
         assert!(err.message.contains("file_rollback_max_bytes"), "{err:?}");
         assert!(!store.exists());
-        assert!(j.before_write(&store, &a, Some(s), false, 4).unwrap());
+        j.before_write(&store, &key, s, false, 4).unwrap();
         std::fs::write(&a, "x").unwrap();
-        j.after_write(&a);
-        let back = j.restore_to(&store, s, Some(s), 4);
+        j.after_write(&key);
+        let back = restore(&mut j, &store, s, s);
         assert_eq!(back.not_restored.len(), 1, "{back:?}");
         assert_eq!(std::fs::read_to_string(&a).unwrap(), "x");
     }
@@ -660,7 +843,7 @@ mod tests {
         std::fs::write(&a, "a0").unwrap();
         let mut j = FileJournal::default();
         let s = j.next_seq();
-        write(&mut j, &store, &a, "a1", Some(s));
+        write(&mut j, &store, &a, "a1", s);
         assert_eq!(std::fs::read_dir(&store).unwrap().count(), 1);
         j.forget_before(&store, None);
         assert!(j.is_empty() && !store.exists());

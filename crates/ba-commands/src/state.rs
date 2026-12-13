@@ -125,34 +125,66 @@ impl SessionState {
             .max()
     }
 
-    /// Before Baku writes `path`: keep what it holds when a restore point needs it (see
+    /// Before Baku writes `path`: keep what the file holds when a restore point needs it (see
     /// crate::file_rollback). Err (nothing touched) when the running atomic run needs it and it
-    /// cannot be kept. Ok(true): call [`Self::after_file_write`] once the write is done or failed.
+    /// cannot be kept. Ok(Some(key)): call [`Self::after_file_write`] with the key once the write
+    /// is done or failed. Without a restore point nothing is looked at.
     pub fn before_file_write(
         &mut self,
         path: &Path,
         cap: u64,
-    ) -> Result<bool, ba_protocol::CommandError> {
+    ) -> Result<Option<PathBuf>, ba_protocol::CommandError> {
+        let Some(point) = self.latest_file_point() else {
+            return Ok(None);
+        };
+        let refuse = self.file_run.is_some();
+        let key = match crate::file_rollback::file_key(path) {
+            Ok(key) => key,
+            Err(reason) if refuse => {
+                return Err(ba_protocol::CommandError::new(
+                    ba_protocol::ErrorCode::InvalidState,
+                    format!("Did not write '{}': {reason}", path.display()),
+                )
+                .with_hint("Write to a path that resolves, or pass script.run atomic: false."));
+            }
+            Err(_) => return Ok(None),
+        };
         let store = self.file_store();
-        let point = self.latest_file_point();
-        let atomic = self.file_run.is_some();
-        self.files.before_write(&store, path, point, atomic, cap)
+        self.files.before_write(&store, &key, point, refuse, cap)?;
+        Ok(Some(key))
     }
 
-    pub fn after_file_write(&mut self, path: &Path) {
-        self.files.after_write(path);
+    pub fn after_file_write(&mut self, key: &Path) {
+        self.files.after_write(key);
     }
 
-    /// Put the files Baku wrote since `point` back as they were then.
-    pub fn restore_files(&mut self, point: u64, cap: u64) -> crate::file_rollback::Restored {
+    /// Decide how to put the files Baku wrote since `point` back (keeping what they hold now);
+    /// [`Self::apply_files`] writes it. `remove_new`: remove files made since the point (a failed
+    /// atomic run) rather than keep them (snapshot.restore). `refuse`: fail if a state cannot be
+    /// kept, before anything is touched.
+    pub fn plan_files(
+        &mut self,
+        point: u64,
+        cap: u64,
+        remove_new: bool,
+        refuse: bool,
+    ) -> Result<crate::file_rollback::Plan, ba_protocol::CommandError> {
         if !self.files.touched_since(point) {
-            return Default::default();
+            return Ok(Default::default());
         }
         let store = self.file_store();
-        let latest = self.latest_file_point();
-        self.files.restore_to(&store, point, latest, cap)
+        let latest = self.latest_file_point().unwrap_or(point).max(point);
+        self.files
+            .plan(&store, point, latest, remove_new, refuse, cap)
     }
 
+    pub fn apply_files(
+        &mut self,
+        plan: crate::file_rollback::Plan,
+    ) -> crate::file_rollback::Restored {
+        let store = self.file_store();
+        self.files.apply(&store, plan)
+    }
     /// Drop the kept file states no snapshot or running atomic run can need.
     pub fn forget_files(&mut self) {
         if self.files.is_empty() {
@@ -341,10 +373,8 @@ impl SessionState {
                 bytes: row.get("bytes").and_then(Value::as_u64).unwrap_or(0),
                 objects: row.get("objects").and_then(Value::as_u64).unwrap_or(0) as usize,
                 id_digest: digest_from_rows(&name, row.get("digest"))?,
-                file_seq: row
-                    .get("file_seq")
-                    .and_then(Value::as_u64)
-                    .ok_or_else(|| format!("snapshot '{name}' has no file_seq"))?,
+                // A park from a build without file rollback: the journal starts empty, at 0.
+                file_seq: row.get("file_seq").and_then(Value::as_u64).unwrap_or(0),
             };
             loaded.push((snapshot, source));
         }
@@ -402,7 +432,7 @@ impl SessionState {
         let files: crate::file_rollback::FileJournal = match meta.get("files") {
             Some(files) => serde_json::from_value(files.clone())
                 .map_err(|e| format!("snapshot manifest files: {e}"))?,
-            None => return Err("snapshot manifest has no files".into()),
+            None => Default::default(),
         };
         let from = blobs.with_file_name(crate::file_rollback::STORE_DIR);
         let store = self.file_store();
@@ -863,6 +893,39 @@ mod tests {
             restored.snapshots["snap-0002"].parent.as_deref(),
             Some("snap-0001")
         );
+    }
+
+    /// A park written before file rollback (a manifest with no files and snapshots with no
+    /// file_seq) loads: the journal starts empty, each snapshot's restore point at 0.
+    #[test]
+    fn a_park_from_before_file_rollback_loads_with_an_empty_journal() {
+        let source_root = TempDir::new("snap-old-src");
+        let target_root = TempDir::new("snap-old-dst");
+        let session = "teartest-snapshot-old-park";
+        let mut state = state_in(source_root.path(), session);
+        let meta = snapshot(
+            &state,
+            "snap-0001",
+            b"BLENDER-old",
+            None,
+            "",
+            BTreeMap::new(),
+        );
+        state.snapshots.insert(meta.name.clone(), meta);
+        state.snapshot_order = vec!["snap-0001".to_string()];
+        let checkpoint = source_root.path().join("logical/checkpoints/1");
+        let mut manifest = state.save_snapshots(&checkpoint).expect("save snapshots");
+        // What dev's format wrote: no files, no file_seq.
+        manifest.as_object_mut().unwrap().remove("files");
+        for row in manifest["snapshots"].as_array_mut().unwrap() {
+            row.as_object_mut().unwrap().remove("file_seq");
+        }
+        let mut restored = state_in(target_root.path(), session);
+        restored
+            .load_snapshots(&checkpoint, &manifest)
+            .expect("an old park loads");
+        assert_eq!(restored.snapshots["snap-0001"].file_seq, 0);
+        assert!(restored.files.is_empty() && restored.files.next_seq() == 0);
     }
 
     #[test]

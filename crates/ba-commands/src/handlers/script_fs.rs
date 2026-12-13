@@ -178,16 +178,21 @@ impl Roots {
             )));
         }
         let full = self.resolve("write", path, true).map_err(invalid)?;
+        // Through a symbolic link, the write goes to its target (inside the root too): the link
+        // itself is never replaced.
+        let full = crate::file_rollback::resolve_link(&full)
+            .map_err(|e| invalid(format!("fs.write '{path}': {e}")))?;
         if full.is_dir() {
             return Err(invalid(format!("fs.write '{path}' is a directory")));
         }
+        let root = self.root.as_ref().expect("resolve checked the root");
+        confined("write", path, root, &full, true).map_err(invalid)?;
         before(&full)?;
         let dir = full
             .parent()
             .ok_or_else(|| invalid(format!("fs.write '{path}': no file name")))?;
         std::fs::create_dir_all(dir).map_err(|e| io_error("write", path, e))?;
         // A directory created through a symlink would have escaped: check again.
-        let root = self.root.as_ref().expect("resolve checked the root");
         confined("write", path, root, &full, true).map_err(invalid)?;
         static SEQ: AtomicU64 = AtomicU64::new(0);
         let name = full.file_name().and_then(|n| n.to_str()).unwrap_or("file");

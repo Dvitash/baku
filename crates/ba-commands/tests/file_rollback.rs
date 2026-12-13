@@ -288,3 +288,229 @@ fn a_run_that_writes_no_file_keeps_nothing() {
         assert!(out.get("files").is_none(), "{out}");
     });
 }
+
+/// One file, two spellings: image.save through a symlinked folder or a `..`, fs.write through the
+/// root. Both are one journal entry, so the original comes back and nothing is "changed outside".
+#[test]
+fn every_spelling_of_one_file_rolls_back_as_one() {
+    shared_engine(|eng| {
+        let mut s = Session::new(eng, "test-file-rollback-spellings");
+        let d = dir("spellings");
+        std::fs::create_dir_all(d.join("real")).unwrap();
+        let tex = d.join("real/tex.png");
+        let before = red_texture(&mut s, &tex);
+        s.run(&format!("{MAKE} make('Blue', [0, 0, 1, 1]);"), json!({}));
+        // A symlinked folder is a second spelling where links can be made.
+        #[cfg_attr(not(unix), allow(unused_mut))]
+        let mut spellings = vec![d.join("real/../real/tex.png")];
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(d.join("real"), d.join("link")).unwrap();
+            spellings.push(d.join("link/tex.png"));
+        }
+        for other in spellings {
+            let err = s.fail(
+                "await ba.image.save({image: 'Blue', path: params.path}); fs.write('real/tex.png', 'text over it'); throw Error('boom');",
+                json!({"path": other}),
+                Some(&d),
+            );
+            assert!(err.message.contains("boom"), "{err:?}");
+            assert_eq!(std::fs::read(&tex).unwrap(), before, "{other:?}");
+            let files = &err.details.clone().unwrap_or_default()["files"];
+            assert!(files.get("changed_outside").is_none(), "{files}");
+            assert_eq!(files["restored"], json!([tex]), "{files}");
+        }
+    });
+}
+
+/// A write through a symbolic link writes its target: after a failed run the link is still a
+/// link and its target holds the original; through a dangling link, the file it made goes and the
+/// link stays as it was.
+#[cfg(unix)]
+#[test]
+fn writes_through_symbolic_links_roll_back_their_targets() {
+    shared_engine(|eng| {
+        let mut s = Session::new(eng, "test-file-rollback-links");
+        let d = dir("links");
+        let tex = d.join("tex.png");
+        let before = red_texture(&mut s, &tex);
+        s.run(&format!("{MAKE} make('Blue', [0, 0, 1, 1]);"), json!({}));
+        let (alias, dangling, target) = (
+            d.join("alias.png"),
+            d.join("dangling.png"),
+            d.join("made.png"),
+        );
+        std::os::unix::fs::symlink(&tex, &alias).unwrap();
+        std::os::unix::fs::symlink(&target, &dangling).unwrap();
+        let is_link = |p: &Path| {
+            std::fs::symlink_metadata(p)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        };
+        // A successful write keeps the link a link.
+        s.ok(
+            "script.run",
+            json!({"code": "fs.write('alias.png', 'text');", "root": d}),
+        );
+        assert!(is_link(&alias));
+        std::fs::write(&tex, &before).unwrap();
+        for code in [
+            "await ba.image.save({image: 'Blue', path: params.alias}); throw Error('boom');",
+            "fs.write('alias.png', 'text'); throw Error('boom');",
+            "await ba.image.save({image: 'Blue', path: params.dangling}); throw Error('boom');",
+            "fs.write('dangling.png', 'text'); throw Error('boom');",
+        ] {
+            let err = s.fail(
+                code,
+                json!({"alias": alias, "dangling": dangling}),
+                Some(&d),
+            );
+            assert!(err.message.contains("boom"), "{code}: {err:?}");
+            assert!(is_link(&alias) && is_link(&dangling), "{code}");
+            assert_eq!(std::fs::read_link(&dangling).unwrap(), target, "{code}");
+            assert_eq!(std::fs::read(&tex).unwrap(), before, "{code}");
+            assert!(
+                !target.exists(),
+                "{code}: the file the dangling link pointed at was made and stays"
+            );
+            let files = &err.details.clone().unwrap_or_default()["files"];
+            assert!(files.get("changed_outside").is_none(), "{code}: {files}");
+        }
+    });
+}
+
+#[test]
+fn a_failed_run_removes_every_folder_its_writes_made() {
+    shared_engine(|eng| {
+        let mut s = Session::new(eng, "test-file-rollback-folders");
+        let d = dir("folders");
+        let err = s.fail(
+            "fs.write('new/deeper/a.txt', 'a'); fs.write('new/b.txt', 'b'); fs.write('new/deeper/c.txt', 'c'); throw Error('boom');",
+            json!({}),
+            Some(&d),
+        );
+        assert!(err.message.contains("boom"), "{err:?}");
+        assert!(!d.join("new").exists());
+    });
+}
+
+/// snapshot.restore is a scene undo: files Baku made since the snapshot stay (a deliverable such as
+/// a saved bake atlas) and are listed; overwritten ones go back.
+#[test]
+fn snapshot_restore_keeps_new_files_and_lists_them() {
+    shared_engine(|eng| {
+        let mut s = Session::new(eng, "test-file-rollback-kept");
+        let d = dir("kept");
+        s.run(&format!("{MAKE} make('Blue', [0, 0, 1, 1]);"), json!({}));
+        s.ok("snapshot.save", json!({"name": "before"}));
+        let atlas = d.join("atlas.png");
+        s.ok("image.save", json!({"image": "Blue", "path": atlas}));
+        let out = s.ok("snapshot.restore", json!({"name": "before"}));
+        assert!(atlas.is_file());
+        assert_eq!(out["files"]["kept_new"], json!([atlas]), "{out}");
+    });
+}
+
+/// Files go back only once the snapshot opened: a snapshot that cannot be opened changes nothing.
+#[test]
+fn snapshot_restore_that_cannot_open_changes_no_file() {
+    shared_engine(|eng| {
+        let mut s = Session::new(eng, "test-file-rollback-open-fails");
+        let d = dir("open-fails");
+        let tex = d.join("tex.png");
+        red_texture(&mut s, &tex);
+        s.run(&format!("{MAKE} make('Blue', [0, 0, 1, 1]);"), json!({}));
+        s.ok("snapshot.save", json!({"name": "before"}));
+        s.ok("image.save", json!({"image": "Blue", "path": tex}));
+        let written = std::fs::read(&tex).unwrap();
+        std::fs::write(
+            s.state.snapshots["before"].path.clone(),
+            b"not a blend file",
+        )
+        .unwrap();
+        s.call("snapshot.restore", json!({"name": "before"}))
+            .expect_err("the snapshot cannot be opened");
+        assert_eq!(std::fs::read(&tex).unwrap(), written);
+    });
+}
+
+/// Inside an atomic run, snapshot.restore keeps what it overwrites like any write, and refuses
+/// before touching anything when it cannot.
+#[test]
+fn snapshot_restore_in_an_atomic_run_refuses_what_it_cannot_keep() {
+    shared_engine(|eng| {
+        let mut s = Session::new(eng, "test-file-rollback-restore-in-run");
+        let d = dir("restore-in-run");
+        let tex = d.join("tex.png");
+        red_texture(&mut s, &tex);
+        s.run(&format!("{MAKE} make('Blue', [0, 0, 1, 1]);"), json!({}));
+        s.ok("snapshot.save", json!({"name": "before"}));
+        s.ok("image.save", json!({"image": "Blue", "path": tex}));
+        let written = std::fs::read(&tex).unwrap();
+        s.ok(
+            "config.set",
+            json!({"file_rollback_max_bytes": 1, "persist": false}),
+        );
+        let err = s.fail(
+            "await ba.snapshot.restore({name: 'before'}); return 1;",
+            json!({}),
+            None,
+        );
+        assert!(err.message.contains("file_rollback_max_bytes"), "{err:?}");
+        assert_eq!(std::fs::read(&tex).unwrap(), written);
+    });
+}
+
+/// A renderer stub: answers every render, renders nothing.
+struct Stub;
+
+impl ba_commands::render_executor::RenderExecutor for Stub {
+    fn reserve(&mut self, _config: &BaConfig) -> Result<bool, CommandError> {
+        Ok(true)
+    }
+    fn configure(&mut self, _device: &str) -> Result<(), CommandError> {
+        Ok(())
+    }
+    fn execute(
+        &mut self,
+        _task: ba_commands::render_executor::Task,
+    ) -> Result<ba_commands::render_executor::Outcome, CommandError> {
+        Ok(ba_commands::render_executor::Outcome::Rendered(
+            json!({"ok": true, "elapsed_ms": 0.0, "render_ms": 0.0}),
+        ))
+    }
+    fn tick(&mut self) {}
+}
+
+/// Clears the stub even when an assertion fails: every test shares one engine thread.
+struct Installed;
+
+impl Drop for Installed {
+    fn drop(&mut self) {
+        ba_commands::render_executor::install(None);
+    }
+}
+
+/// After a rollback put a texture back, the next isolated render takes the restored file as the
+/// input it reads instead of refusing it as changed.
+#[test]
+fn the_next_render_after_a_rollback_reads_the_restored_texture() {
+    shared_engine(|eng| {
+        let mut s = Session::new(eng, "test-file-rollback-render");
+        let d = dir("render");
+        let tex = d.join("tex.png");
+        ba_commands::render_executor::install(Some(Box::new(Stub)));
+        let _installed = Installed;
+        let before = red_texture(&mut s, &tex);
+        s.run(&format!("{MAKE} make('Blue', [0, 0, 1, 1]);"), json!({}));
+        s.ok("render.frame", json!({"engine": "BLENDER_EEVEE"}));
+        s.fail(
+            "await ba.image.save({image: 'Blue', path: params.path}); throw Error('boom');",
+            json!({"path": tex}),
+            None,
+        );
+        assert_eq!(std::fs::read(&tex).unwrap(), before);
+        s.ok("render.frame", json!({"engine": "BLENDER_EEVEE"}));
+    });
+}

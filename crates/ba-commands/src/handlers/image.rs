@@ -64,6 +64,13 @@ pub fn handle_save(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Value
             "Use one of those extensions; the format follows from it.",
         )
     })?;
+    // A write through a symbolic link goes to its target: the link itself is never replaced.
+    let path = crate::file_rollback::resolve_link(&path).map_err(|e| {
+        invalid(
+            format!("Cannot write '{}': {e}", path.display()),
+            "Pass a path whose links resolve.",
+        )
+    })?;
     // The file's previous state is kept first when a restore point needs it; an atomic run that
     // cannot keep it refuses the write before anything is touched.
     let tracked = ctx
@@ -84,8 +91,8 @@ pub fn handle_save(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Value
         })?;
     }
     let saved = ctx.engine.image_save(image, &path, format);
-    if tracked {
-        ctx.state.after_file_write(&path);
+    if let Some(key) = &tracked {
+        ctx.state.after_file_write(key);
     }
     saved.map_err(|e| match e.code {
             blender_sys::BA_ERR_NOT_FOUND => map_shim_err(e)

@@ -340,8 +340,11 @@ fn restore_to(
 
     // The .blend the session has open, not the snapshot copy it opens to restore the scene.
     let prev_fp = engine.file_path();
-    // The files Baku wrote since the snapshot, first: the scene then reads them as they were.
-    let files = state.restore_files(file_seq, file_cap);
+    // The files Baku wrote since the snapshot: decided (and their current bytes kept, refusing
+    // inside an atomic run when they cannot be) before anything changes; written back only once
+    // the snapshot opened. New files stay: a restore is a scene undo, not a delete.
+    let refuse = state.file_run.is_some();
+    let plan = state.plan_files(file_seq, file_cap, false, refuse)?;
 
     let t0 = Instant::now();
     let objects = engine.file_open_copy(&path).map_err(|e| {
@@ -354,7 +357,10 @@ fn restore_to(
 
     state.current_snapshot = Some(name.to_string());
     state.dirty = false;
-    crate::file_rollback::reload_images(&files.changed_paths());
+    let files = state.apply_files(plan);
+    let changed = files.changed_paths();
+    crate::file_rollback::reload_images(&changed);
+    crate::file_rollback::rebase_inputs(&mut state.inputs, &changed);
 
     let mut out = json!({
         "name": name,

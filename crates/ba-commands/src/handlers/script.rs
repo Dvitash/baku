@@ -1279,9 +1279,13 @@ export default Object.freeze({ data: __D, context: __C, ops: __ops, path: __path
                 // The files the run wrote, before the scene: the reopened scene reads them as
                 // they were.
                 let files = match run.file_point {
+                    // Files made by the run go; a state that cannot be kept for a later snapshot is
+                    // reported, never a reason to leave the run's writes in place.
                     Some(point) if run.atomic => ctx
                         .state
-                        .restore_files(point, ctx.config.file_rollback_max_bytes),
+                        .plan_files(point, ctx.config.file_rollback_max_bytes, true, false)
+                        .map(|plan| ctx.state.apply_files(plan))
+                        .unwrap_or_default(),
                     _ => Default::default(),
                 };
                 let mut rolled = false;
@@ -1347,8 +1351,11 @@ export default Object.freeze({ data: __D, context: __C, ops: __ops, path: __path
                     }
                 }
                 if !files.is_empty() {
-                    // Images showing a restored file show it again, scene rolled back or not.
-                    crate::file_rollback::reload_images(&files.changed_paths());
+                    // Images showing a restored file show it again, scene rolled back or not, and
+                    // the next render takes the restored file as the input it reads.
+                    let changed = files.changed_paths();
+                    crate::file_rollback::reload_images(&changed);
+                    crate::file_rollback::rebase_inputs(&mut ctx.state.inputs, &changed);
                     error.details.get_or_insert_with(|| json!({}))["files"] = files.to_json();
                 }
                 // Kept changes (atomic: false, or a rollback that failed): say what they were.
@@ -3093,8 +3100,8 @@ export default Object.freeze({ data: __D, context: __C, ops: __ops, path: __path
                     refused = true;
                     Err(error)
                 }
-                Some(Ok(true)) => {
-                    tracked = Some(full.to_path_buf());
+                Some(Ok(Some(key))) => {
+                    tracked = Some(key);
                     Ok(())
                 }
                 _ => Ok(()),
