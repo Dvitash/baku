@@ -777,3 +777,88 @@ fn a_successful_retry_of_the_same_point_retires_the_failed_restore() {
         assert_eq!(std::fs::read(&tex).unwrap(), restored);
     });
 }
+
+/// A texture with a second name in a folder `locked`, snapshot s1, a write over it, and a restore
+/// of s1 whose in-place copy fails part way (injected): its sibling holds the original.
+#[cfg(unix)]
+fn after_a_failed_in_place_restore(
+    s: &mut Session<'_>,
+    d: &Path,
+) -> (PathBuf, PathBuf, Vec<u8>, PathBuf) {
+    std::fs::create_dir_all(d.join("locked")).unwrap();
+    let (tex, other) = (d.join("locked/tex.png"), d.join("other.png"));
+    let before = red_texture(s, &tex);
+    std::fs::hard_link(&tex, &other).unwrap();
+    s.run(&format!("{MAKE} make('Blue', [0, 0, 1, 1]);"), json!({}));
+    s.ok("snapshot.save", json!({"name": "s1"}));
+    s.ok("image.save", json!({"image": "Blue", "path": tex}));
+    ba_commands::file_rollback::fail_next_in_place_copy();
+    let out = s.ok("snapshot.restore", json!({"name": "s1"}));
+    let sibling = PathBuf::from(out["files"]["not_restored"][0]["kept"].as_str().unwrap());
+    assert_eq!(std::fs::read(&sibling).unwrap(), before);
+    (tex, other, before, sibling)
+}
+
+/// A staged sibling goes only when its file holds its bytes: after a second failed restore (it
+/// cannot stage) retired the first, the session's end leaves the first one's sibling, the only full
+/// copy of the original; the second failure lists it among its copies.
+#[cfg(unix)]
+#[test]
+fn the_session_end_keeps_the_only_full_copy_of_a_partial_file() {
+    use std::os::unix::fs::PermissionsExt;
+    shared_engine(|eng| {
+        let mut s = Session::new(eng, "test-file-rollback-end-keeps");
+        let d = dir("end-keeps");
+        let (tex, _other, before, sibling) = after_a_failed_in_place_restore(&mut s, &d);
+        let set_mode = |mode| {
+            std::fs::set_permissions(d.join("locked"), std::fs::Permissions::from_mode(mode))
+                .unwrap()
+        };
+        set_mode(0o555);
+        let out = s.ok("snapshot.restore", json!({"name": "s1"}));
+        let row = out["files"]["not_restored"][0].clone();
+        // Writable again before the session ends, so nothing but the rule keeps the sibling.
+        set_mode(0o755);
+        drop(s);
+        assert_eq!(
+            std::fs::read(&sibling).ok().as_deref(),
+            Some(before.as_slice()),
+            "a full copy of the original is still beside {tex:?}"
+        );
+        let copies: Vec<&str> = row["copies"]
+            .as_array()
+            .map(|c| c.iter().filter_map(Value::as_str).collect())
+            .unwrap_or_default();
+        assert!(copies.contains(&sibling.to_str().unwrap()), "{row}");
+    });
+}
+
+/// A park drops the session in the middle of a failed restore: the journal it carries still knows
+/// the restore and its sibling, and after the unpark a restore puts the original back under both
+/// names; the sibling then goes (the file holds its bytes).
+#[cfg(unix)]
+#[test]
+fn a_park_in_the_middle_of_a_failed_restore_still_restores() {
+    shared_engine(|eng| {
+        let name = "test-file-rollback-park-stuck";
+        let mut s = Session::new(eng, name);
+        let d = dir("park-stuck");
+        let (tex, other, before, sibling) = after_a_failed_in_place_restore(&mut s, &d);
+        let checkpoint = d.join("checkpoint");
+        let manifest = s
+            .state
+            .save_snapshots(&checkpoint)
+            .expect("park the snapshots");
+        drop(s);
+        assert!(sibling.exists(), "the park leaves the sibling");
+        let mut s = Session::new(eng, name);
+        s.state
+            .load_snapshots(&checkpoint, &manifest)
+            .expect("unpark the snapshots");
+        let out = s.ok("snapshot.restore", json!({"name": "s1"}));
+        assert_eq!(out["files"]["restored"], json!([tex]), "{out}");
+        assert_eq!(std::fs::read(&tex).unwrap(), before);
+        assert_eq!(std::fs::read(&other).unwrap(), before);
+        assert!(!sibling.exists(), "the file holds its bytes now");
+    });
+}

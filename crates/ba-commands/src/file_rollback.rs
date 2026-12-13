@@ -41,11 +41,12 @@
 //! - a live record only lets what its failure left count as the file's current state, and retries
 //!   its own failed restore, as the target, only where the journal has no entry for the path since
 //!   the point asked for, and only while the file is exactly as that failure left it;
-//! - retired or live, a record keeps its copy until the session ends (a retired sibling goes then,
-//!   or as soon as the file holds its bytes); it never drives a restore once retired.
+//! - retired or live, a record keeps its copy; it never drives a restore once retired.
 //!
-//! When the session ends with a file still partial, the stored blob goes with the scratch dir; the
-//! live record's sibling beside the file, left when the in-place copy had started, survives.
+//! A staged sibling is removed only when the file holds exactly its bytes (size and hash), checked
+//! at that moment ([`drop_sibling_if_redundant`]): after a success, at session end and at a park
+//! alike. Any other sibling stays beside the file, and the session's end names it in the log. The
+//! stored blob goes with the scratch dir when the session ends.
 //!
 //! Each kept state is stored once by its BLAKE3 hash in `scratch_dir/file-preimages`, copied with
 //! std::fs::copy (a clone where the filesystem has one: clonefile on APFS, copy_file_range on
@@ -129,8 +130,9 @@ pub struct Restored {
     pub kept_new: Vec<PathBuf>,
     /// Changed outside this session since Baku wrote it: left as it is.
     pub changed_outside: Vec<PathBuf>,
-    /// Paths it could not restore, why, and where a complete copy of their bytes is.
-    pub not_restored: Vec<(PathBuf, String, Option<PathBuf>)>,
+    /// Paths it could not restore, why, and every complete copy of their bytes still kept (the
+    /// failed restore's own first, then earlier staged siblings still on disk).
+    pub not_restored: Vec<(PathBuf, String, Vec<PathBuf>)>,
 }
 
 impl Restored {
@@ -174,10 +176,18 @@ impl Restored {
                 json!(
                     self.not_restored
                         .iter()
-                        .map(|(p, why, kept)| {
+                        .map(|(p, why, copies)| {
                             let mut row = json!({"path": p.to_string_lossy(), "reason": why});
-                            if let Some(kept) = kept {
+                            if let Some(kept) = copies.first() {
                                 row["kept"] = json!(kept.to_string_lossy());
+                            }
+                            if copies.len() > 1 {
+                                row["copies"] = json!(
+                                    copies
+                                        .iter()
+                                        .map(|c| c.to_string_lossy())
+                                        .collect::<Vec<_>>()
+                                );
                             }
                             row
                         })
@@ -441,7 +451,7 @@ pub fn copy_in_place(path: &Path, from: &mut impl Read) -> Result<(), (String, O
     }
     match std::fs::File::open(&staged).and_then(|mut file| write_in_place(path, &mut file)) {
         Ok(()) => {
-            remove_sibling(&staged);
+            drop_sibling_if_redundant(path, &staged);
             Ok(())
         }
         Err(e) => Err((io("restore", path, e), Some(staged))),
@@ -468,13 +478,28 @@ fn new_sibling(path: &Path) -> std::io::Result<(PathBuf, std::fs::File)> {
     }
 }
 
-/// Remove a staged sibling whose bytes are in place now; say so when it cannot be.
-fn remove_sibling(sibling: &Path) {
-    if let Err(e) = std::fs::remove_file(sibling) {
-        eprintln!(
-            "[baku] warning: could not remove the staged copy {}: {e}",
-            sibling.display()
-        );
+/// The one rule for a staged sibling of `path`: it goes only when the file holds exactly its bytes
+/// (size and hash) now. True when it is gone (removed now, or no longer there).
+fn drop_sibling_if_redundant(path: &Path, sibling: &Path) -> bool {
+    if std::fs::symlink_metadata(sibling).is_err() {
+        return true;
+    }
+    let redundant = match (stamp(sibling), stamp(path)) {
+        (Ok(copy @ Stamp::File { .. }), Ok(file)) => copy.same(&file),
+        _ => false,
+    };
+    if !redundant {
+        return false;
+    }
+    match std::fs::remove_file(sibling) {
+        Ok(()) => true,
+        Err(e) => {
+            eprintln!(
+                "[baku] warning: could not remove the staged copy {}: {e}",
+                sibling.display()
+            );
+            false
+        }
     }
 }
 
@@ -703,7 +728,7 @@ impl FileJournal {
                     plan.report.not_restored.push((
                         path,
                         format!("its previous bytes were not kept: {reason}"),
-                        None,
+                        Vec::new(),
                     ));
                     continue;
                 }
@@ -758,27 +783,56 @@ impl FileJournal {
         self.stuck.iter().find(|s| s.live && s.path == path)
     }
 
-    /// Retire the path's stuck records: they keep their copies, never drive a restore again. A
-    /// sibling holding the bytes the file holds now (`restored`) is redundant and goes.
-    fn retire(&mut self, path: &Path, restored: Option<&Before>) {
+    /// Retire the path's stuck records: they keep their copies and never drive a restore again.
+    fn retire(&mut self, path: &Path) {
         for stuck in self.stuck.iter_mut().filter(|s| s.path == path) {
             stuck.live = false;
-            if restored == Some(&stuck.before)
-                && let Some(sibling) = stuck.sibling.take()
+            Self::settle_sibling(stuck);
+        }
+    }
+
+    /// Drop the record's sibling if it is redundant (see [`drop_sibling_if_redundant`]).
+    fn settle_sibling(stuck: &mut Stuck) -> bool {
+        match &stuck.sibling {
+            Some(sibling) if drop_sibling_if_redundant(&stuck.path, sibling) => {
+                stuck.sibling = None;
+                true
+            }
+            Some(_) => false,
+            None => true,
+        }
+    }
+
+    /// The session ends (a park too): a sibling the file now holds the bytes of goes; every other
+    /// one stays beside its file, and the log says where.
+    pub fn end_session(&mut self) {
+        for stuck in &mut self.stuck {
+            if !Self::settle_sibling(stuck)
+                && let Some(sibling) = &stuck.sibling
             {
-                remove_sibling(&sibling);
+                eprintln!(
+                    "[baku] kept copy left beside {}: {}",
+                    stuck.path.display(),
+                    sibling.display()
+                );
             }
         }
     }
 
-    /// The session ends: the siblings of retired records go (a live record's stays: it may be the
-    /// only full copy of a partial file's bytes).
-    pub fn end_session(&mut self) {
-        for stuck in self.stuck.iter_mut().filter(|s| !s.live) {
-            if let Some(sibling) = stuck.sibling.take() {
-                remove_sibling(&sibling);
+    /// Every complete copy of bytes kept for `path` that is still on disk, after `first`.
+    fn copies(&self, path: &Path, first: Option<PathBuf>) -> Vec<PathBuf> {
+        let mut copies: Vec<PathBuf> = first.into_iter().collect();
+        for sibling in self
+            .stuck
+            .iter()
+            .filter(|s| s.path == path)
+            .filter_map(|s| s.sibling.as_ref())
+        {
+            if !copies.contains(sibling) && std::fs::symlink_metadata(sibling).is_ok() {
+                copies.push(sibling.clone());
             }
         }
+        copies
     }
 
     /// Write a [`Plan`] back.
@@ -827,7 +881,7 @@ impl FileJournal {
             match result {
                 Ok(()) => {
                     self.after_write(&path);
-                    self.retire(&path, Some(&before));
+                    self.retire(&path);
                     match before {
                         Before::Absent { .. } => report.removed.push(path),
                         Before::Blob { .. } => report.restored.push(path),
@@ -839,8 +893,9 @@ impl FileJournal {
                         Before::Blob { hash, .. } => Some(store.join(hash)),
                         Before::Absent { .. } => None,
                     });
-                    report.not_restored.push((path.clone(), e, kept));
-                    self.retire(&path, None);
+                    self.retire(&path);
+                    let copies = self.copies(&path, kept);
+                    report.not_restored.push((path.clone(), e, copies));
                     self.stuck.push(Stuck {
                         left: stamp(&path).ok(),
                         path,
