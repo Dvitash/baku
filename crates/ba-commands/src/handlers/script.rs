@@ -1363,6 +1363,8 @@ export default Object.freeze({ data: __D, context: __C, ops: __ops, path: __path
         let imports = loader.stats();
         let mut run = std::mem::take(&mut active.run);
         run.warnings
+            .extend(clobbered_key_warnings(&rna::clobbered_keys()));
+        run.warnings
             .extend(animated_write_warnings(&rna::animated_writes()));
         run.files.extend(
             written
@@ -2753,6 +2755,78 @@ export default Object.freeze({ data: __D, context: __C, ops: __ops, path: __path
                 };
                 format!(
                     "{id} {path}{elements} (action '{action}'): an F-curve animates it; the written value holds until the next frame change evaluates the F-curve again (keyframe_insert() keeps it)"
+                )
+            })
+            .collect()
+    }
+
+    /// One warning per property whose keys keyframe_insert stored over a replaced write: a frame
+    /// change or update between the write and the key put the F-curve's value back, so the keys
+    /// repeat old values and the animation comes out flat.
+    fn clobbered_key_warnings(keys: &[Value]) -> Vec<String> {
+        struct Prop<'a> {
+            id: &'a str,
+            path: &'a str,
+            indices: Vec<i64>,
+            frames: Vec<f64>,
+            example: (f64, f64, f64),
+        }
+        let mut props: Vec<Prop> = Vec::new();
+        for key in keys {
+            let id = key["id"].as_str().unwrap_or_default();
+            let path = key["data_path"].as_str().unwrap_or_default();
+            let index = key["index"].as_i64().unwrap_or(-1);
+            let number = |field: &str| key[field].as_f64().unwrap_or_default();
+            let (frame, written, keyed) = (number("frame"), number("written"), number("keyed"));
+            let prop = match props.iter().position(|p| p.id == id && p.path == path) {
+                Some(at) => &mut props[at],
+                None => {
+                    props.push(Prop {
+                        id,
+                        path,
+                        indices: Vec::new(),
+                        frames: Vec::new(),
+                        example: (frame, written, keyed),
+                    });
+                    props.last_mut().expect("just pushed")
+                }
+            };
+            if index >= 0 && !prop.indices.contains(&index) {
+                prop.indices.push(index);
+            }
+            if !prop.frames.contains(&frame) {
+                prop.frames.push(frame);
+            }
+        }
+        let number = |value: f64| {
+            let text = format!("{value:.4}");
+            text.trim_end_matches('0').trim_end_matches('.').to_string()
+        };
+        props
+            .into_iter()
+            .map(|mut prop| {
+                prop.indices.sort_unstable();
+                prop.frames.sort_by(f64::total_cmp);
+                let elements = if prop.indices.is_empty() {
+                    String::new()
+                } else {
+                    let list: Vec<String> = prop.indices.iter().map(i64::to_string).collect();
+                    format!("[{}]", list.join(", "))
+                };
+                let mut frames: Vec<String> = prop.frames.iter().take(10).map(|f| number(*f)).collect();
+                if prop.frames.len() > 10 {
+                    frames.push(format!("... ({} in all)", prop.frames.len()));
+                }
+                let (frame, written, keyed) = prop.example;
+                format!(
+                    "{} {}{elements}: keyframe_insert() at frame{} {} stored the F-curve's old value, not the value the script set (frame {}: set {}, keyed {}): frame_set() or a depsgraph/view_layer update between the write and the key evaluated the F-curve over it. Set the value after frame_set(), or insert the key before changing frames",
+                    prop.id,
+                    prop.path,
+                    if prop.frames.len() == 1 { "" } else { "s" },
+                    frames.join(", "),
+                    number(frame),
+                    number(written),
+                    number(keyed),
                 )
             })
             .collect()

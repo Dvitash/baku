@@ -1533,6 +1533,7 @@ pub mod rna {
             out: *mut Value,
         ) -> c_int;
         fn ba_rna_animated_writes(out_json: *mut *mut c_char) -> c_int;
+        fn ba_rna_clobbered_keys(out_json: *mut *mut c_char) -> c_int;
         fn ba_rna_idprop_get(handle: u64, key: *const c_char, out: *mut Value) -> c_int;
         fn ba_rna_idprop_set(handle: u64, key: *const c_char, value: *const Value) -> c_int;
         fn ba_rna_idprop_keys(handle: u64, out_json: *mut *const c_char) -> c_int;
@@ -1947,6 +1948,19 @@ pub mod rna {
     pub fn animated_writes() -> Vec<serde_json::Value> {
         let mut out: *mut c_char = std::ptr::null_mut();
         unsafe { ba_rna_animated_writes(&mut out) };
+        let json = unsafe { take_owned_string(out) };
+        match serde_json::from_str(&json) {
+            Ok(serde_json::Value::Array(entries)) => entries,
+            _ => Vec::new(),
+        }
+    }
+
+    /// Keys keyframe_insert stored over a write a frame change or update had already replaced
+    /// with a different F-curve value (the key holds the old value): the shim's list, with id,
+    /// data_path, index, frame, written and keyed per key. Called at script exit.
+    pub fn clobbered_keys() -> Vec<serde_json::Value> {
+        let mut out: *mut c_char = std::ptr::null_mut();
+        unsafe { ba_rna_clobbered_keys(&mut out) };
         let json = unsafe { take_owned_string(out) };
         match serde_json::from_str(&json) {
             Ok(serde_json::Value::Array(entries)) => entries,
