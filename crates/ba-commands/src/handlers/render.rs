@@ -2102,6 +2102,18 @@ struct FrameFiles {
     reference: Option<PathBuf>,
 }
 
+/// PNG is written literally by Rust. Blender's still writer can expand
+/// frame markers in JPEG and EXR paths, bypassing our file identity check.
+pub(super) fn check_still_path(out: &Path, format: &str) -> Result<(), CommandError> {
+    if matches!(format, "JPEG" | "OPEN_EXR") && out.as_os_str().as_encoded_bytes().contains(&b'#') {
+        return Err(invalid(
+            "JPEG and EXR still paths cannot contain '#'.",
+            "Use a literal frame number or render.sequence.",
+        ));
+    }
+    Ok(())
+}
+
 /// Resolve the actual name, including directory and extension defaults.
 /// Check before leasing a renderer and again at the point of use. A file
 /// identity check handles symlinks, hard links and case-insensitive paths.
@@ -2130,9 +2142,20 @@ fn frame_files(
         &format,
         &ctx.state.scratch_dir,
     );
-    ensure_parent(&out)?;
+    check_still_path(&out, &format)?;
     let reference = get_str(params, "reference")?.map(abs_path);
     if let Some(path) = &reference {
+        // Creating a missing `dir` can make `dir/../target` a live alias
+        // after the check. Only traverse `..` through existing directories.
+        if out
+            .ancestors()
+            .any(|dir| dir.ends_with("..") && !dir.is_dir())
+        {
+            return Err(invalid(
+                "Cannot check the reference through an unresolved '..' in the output path.",
+                "Use a direct path to a different output file.",
+            ));
+        }
         let missing = |error: String| {
             CommandError::new(ErrorCode::NotFound, format!("reference: {error}"))
                 .with_hint("Pass the path of a PNG or JPEG image to compare the render with.")
@@ -2253,6 +2276,7 @@ pub fn handle_frame(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Valu
         _ => ba_imaging::PngChannels::Rgb,
     };
     let attach = get_str(params, "attach")?.unwrap_or("full");
+    ensure_parent(&out)?;
     let (image, render_ms, bytes, encoded) = if format == "PNG" {
         let (image, res) = render_frame_rgba(
             eng,
@@ -4403,7 +4427,10 @@ fn dispatch(
                 && p["preset"].is_null()
                 && sheet_preview(ctx.engine, p)?)
         {
-            if matches!(op, Operation::Frame) && p["reference"].is_string() {
+            if matches!(op, Operation::Frame)
+                && (p["reference"].is_string()
+                    || p["path"].as_str().is_some_and(|s| s.contains('#')))
+            {
                 frame_files(ctx, p, preview)?;
             }
             return render_executor::dispatch(ctx, op, p);

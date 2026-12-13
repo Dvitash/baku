@@ -42,6 +42,93 @@ fn render_frame_compares_the_render_with_a_reference() {
 }
 
 #[test]
+fn still_frame_numbers_cannot_replace_a_reference() {
+    shared_engine(|eng| {
+        let mut state = SessionState::new("teartest-ref-hashes");
+        let dir = state.scratch_dir.clone();
+        let handlers = HandlerRegistry::new();
+        let specs = SpecRegistry::load_all();
+        let mut cfg = BaConfig {
+            gpu: ba_protocol::GpuMode::Off,
+            cycles_device: "CPU".into(),
+            ..BaConfig::default()
+        };
+        let mut call =
+            |cmd: &str, p: Value| handlers.dispatch(cmd, &p, eng, &mut state, &mut cfg, &specs);
+        call("session.reset", json!({"width":32,"height":32})).unwrap();
+        call("script.run", json!({"code":SCENE})).unwrap();
+        let target = dir.join("f_0001.jpg");
+        image::RgbImage::from_pixel(8, 8, image::Rgb([230, 10, 5]))
+            .save(&target)
+            .unwrap();
+        let original = std::fs::read(&target).unwrap();
+        let result = call(
+            "render.frame",
+            json!({
+                "frame":1, "file_format":"JPEG","path":dir.join("f_####.jpg"),"reference":target
+            }),
+        );
+        assert!(
+            std::fs::read(&target).unwrap() == original,
+            "Blender overwrote the numbered reference"
+        );
+        assert_eq!(result.unwrap_err().code, ErrorCode::ValidationError);
+        for (format, name) in [("OPEN_EXR", "f_#.exr"), ("JPEG", "shots#/frame.jpg")] {
+            let error = call(
+                "render.frame",
+                json!({"file_format":format,"path":dir.join(name)}),
+            )
+            .unwrap_err();
+            assert_eq!(error.code, ErrorCode::ValidationError, "{error:?}");
+            assert!(error.message.contains('#'));
+        }
+        assert!(!dir.join("shots#").exists());
+        let literal = dir.join("f_####.png");
+        call("render.frame", json!({"file_format":"PNG","path":literal})).unwrap();
+        assert!(literal.is_file(), "Rust writes PNG paths literally");
+    });
+}
+
+#[test]
+fn refused_references_leave_no_output_directories() {
+    shared_engine(|eng| {
+        let mut state = SessionState::new("teartest-ref-mkdir");
+        let dir = state.scratch_dir.clone();
+        let handlers = HandlerRegistry::new();
+        let specs = SpecRegistry::load_all();
+        let mut cfg = BaConfig {
+            gpu: ba_protocol::GpuMode::Off,
+            ..BaConfig::default()
+        };
+        let new = dir.join("not-created");
+        let same = new.join("same.png");
+        let target = dir.join("target.png");
+        image::RgbImage::new(8, 8).save(&target).unwrap();
+        for (path, reference) in [
+            (same.clone(), same),
+            (new.join("f.png"), dir.join("missing.png")),
+            (new.join("../target.png"), target),
+        ] {
+            let error = handlers
+                .dispatch(
+                    "render.frame",
+                    &json!({"engine":"CYCLES","path":path,"reference":reference}),
+                    eng,
+                    &mut state,
+                    &mut cfg,
+                    &specs,
+                )
+                .unwrap_err();
+            assert!(
+                matches!(error.code, ErrorCode::ValidationError | ErrorCode::NotFound),
+                "{error:?}"
+            );
+            assert!(!new.exists(), "refusing {path:?} created its parent");
+        }
+    });
+}
+
+#[test]
 fn render_never_overwrites_its_reference_even_through_an_alias() {
     shared_engine(|eng| {
         let mut state = SessionState::new("teartest-ref-alias");

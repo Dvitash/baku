@@ -280,6 +280,8 @@ fn an_invalid_destination_or_log_rejects_the_edit_before_it_runs() {
             json!({"save":existing}),
             json!({"save":dir.join("existing.blend/child.blend")}),
             json!({"save":dir.join("not-a-blend.png")}),
+            json!({"save":copy,"preview":{"path":dir.join("frame_####.jpg")}}),
+            json!({"save":copy,"preview":{"path":dir.join("frame_#"),"file_format":"OPEN_EXR"}}),
             json!({"save":copy,"preview":{"path":dir.join("existing.png")}}),
             json!({"save":copy,"preview":{"path":copy}}),
             json!({"save":dir.join("sub/../edit.blend"),"log":{"path":"edit.blend","entry":{}}}),

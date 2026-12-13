@@ -207,6 +207,8 @@ impl Output {
                 Some("exr") => "OPEN_EXR",
                 _ => return Err(invalid("expected a .png, .jpg or .exr preview path")),
             };
+            // Check the requested output before replacing it with the staging name.
+            crate::handlers::render::check_still_path(&path, format)?;
             if (!scene && format != "PNG") || args.get("file_format").is_some_and(|v| v != format) {
                 return Err(invalid(
                     "preview format must match its extension and preset",

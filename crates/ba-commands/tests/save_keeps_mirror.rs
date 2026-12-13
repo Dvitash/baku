@@ -311,18 +311,21 @@ fn a_reference_alias_is_refused_before_reserving_the_renderer() {
         let target = dir.join("ref.png");
         image::RgbImage::new(16, 16).save(&target).unwrap();
         let (log, _lane) = install(&s, "ref-lane");
-        let result = s.call(
-            "render.frame",
+        for params in [
             json!({
                 "engine":"BLENDER_EEVEE","file_format":"PNG",
                 "path":dir.join("ref"),"reference":target
             }),
-        );
-        assert!(log.borrow().reserved.is_none(), "must not wake a renderer");
-        assert_eq!(
-            result.unwrap_err().code,
-            ba_protocol::ErrorCode::ValidationError
-        );
+            json!({"engine":"BLENDER_EEVEE","file_format":"JPEG","path":dir.join("f_####.jpg")}),
+            json!({"engine":"BLENDER_EEVEE","file_format":"OPEN_EXR","path":dir.join("f_#.exr")}),
+        ] {
+            let result = s.call("render.frame", params);
+            assert!(log.borrow().reserved.is_none(), "must not wake a renderer");
+            assert_eq!(
+                result.unwrap_err().code,
+                ba_protocol::ErrorCode::ValidationError
+            );
+        }
     });
 }
 
