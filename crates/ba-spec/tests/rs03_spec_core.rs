@@ -649,11 +649,12 @@ fn mutating_and_image_flags_are_accurate() {
         ("asset.load", true, false),
         ("asset.catalog", false, false),
         ("asset.export", false, false),
+        ("image.save", false, false),
         ("schema.search", false, false),
         ("schema.describe", false, false),
         ("script.run", true, true),
     ];
-    assert_eq!(expectations.len(), 34);
+    assert_eq!(expectations.len(), 35);
     for (name, mutating, returns_image) in expectations {
         let spec = registry()
             .get(name)

@@ -3479,7 +3479,7 @@ index 2c262d52..c636c42e 100644
    GPU_init();
  
 diff --git a/source/creator/CMakeLists.txt b/source/creator/CMakeLists.txt
-index 75b66379..e8ee74db 100644
+index 75b66379..ca06813b 100644
 --- a/source/creator/CMakeLists.txt
 +++ b/source/creator/CMakeLists.txt
 @@ -11,10 +11,18 @@ set(INC
@@ -3510,7 +3510,7 @@ index 75b66379..e8ee74db 100644
    add_definitions(
      -DBLEN_VER_RC_STR="${BLENDER_VERSION}"
      -DBLEN_VER_RC_1=${BLENDER_VERSION_MAJOR}
-@@ -298,7 +306,40 @@ endif()
+@@ -298,7 +306,41 @@ endif()
  add_c_and_cxx_flags_custom_test(blender)
  
  # message(STATUS "Configuring blender")
@@ -3522,6 +3522,7 @@ index 75b66379..e8ee74db 100644
 +    ba_shim_nodes.cc
 +    ba_shim_anim.cc
 +    ba_shim_extra.cc
++    ba_shim_image.cc
 +    ba_shim_spatial.cc
 +    ba_shim_health.cc
 +    ba_shim_library.cc
@@ -3552,7 +3553,7 @@ index 75b66379..e8ee74db 100644
    add_definitions(-DWITH_PYTHON_MODULE)
  
    # Creates `./bpy/__init__.so` which can be imported as a Python module.
-@@ -422,7 +463,11 @@ elseif(WIN32)
+@@ -422,7 +464,11 @@ elseif(WIN32)
    else()
      set(TARGETDIR_VER "${BLENDER_VERSION}")
      set(TARGETDIR_TEXT ".")
@@ -3565,7 +3566,7 @@ index 75b66379..e8ee74db 100644
      set(TARGETDIR_EXE ".")
    endif()
    set(TARGETDIR_SITE_PACKAGES "${TARGETDIR_VER}/python/lib/site-packages")
-@@ -439,6 +484,10 @@ elseif(APPLE)
+@@ -439,6 +485,10 @@ elseif(APPLE)
        set(TARGETDIR_VER ${PYTHON_SITE_PACKAGES}/bpy/${BLENDER_VERSION})
        set(TARGETDIR_LIB ${PYTHON_SITE_PACKAGES}/bpy/lib)
      endif()
@@ -3576,7 +3577,7 @@ index 75b66379..e8ee74db 100644
    else()
      set(TARGETDIR_VER "Blender.app/Contents/Resources/${BLENDER_VERSION}")
      set(TARGETDIR_LIB "Blender.app/Contents/Resources/lib")
-@@ -854,6 +903,10 @@ if(UNIX AND NOT APPLE)
+@@ -854,6 +904,10 @@ if(UNIX AND NOT APPLE)
        DESTINATION "."
      )
  
@@ -3587,7 +3588,7 @@ index 75b66379..e8ee74db 100644
      if(WITH_CPU_CHECK)
        install(
          TARGETS blender_cpu_check
-@@ -1109,7 +1162,7 @@ if(UNIX AND NOT APPLE)
+@@ -1109,7 +1163,7 @@ if(UNIX AND NOT APPLE)
    endif()
  
  elseif(WIN32)
@@ -3596,7 +3597,7 @@ index 75b66379..e8ee74db 100644
      install(
        FILES ${CMAKE_BINARY_DIR}/blender.exe.manifest
        DESTINATION "."
-@@ -1767,7 +1820,7 @@ elseif(WIN32)
+@@ -1767,7 +1821,7 @@ elseif(WIN32)
    endif()
  
  
@@ -3605,7 +3606,7 @@ index 75b66379..e8ee74db 100644
      cmake_path(GET PYTHON_EXECUTABLE FILENAME PYTHON_EXECUTABLE_NAME_ONLY)
      # Configure then generate file. Note that this copies the literal generator
      # for the Python executable name. So the file needs to be generated afterwards
-@@ -1830,80 +1883,90 @@ elseif(WIN32)
+@@ -1830,80 +1884,90 @@ elseif(WIN32)
      windows_process_platform_bundled_libraries("${PLATFORM_BUNDLED_LIBRARIES}")
    endif()
  elseif(APPLE)
@@ -3756,7 +3757,7 @@ index 75b66379..e8ee74db 100644
    endif()
  
    if(PLATFORM_BUNDLED_LIBRARIES AND TARGETDIR_LIB)
-@@ -1951,7 +2014,7 @@ elseif(APPLE)
+@@ -1951,7 +2015,7 @@ elseif(APPLE)
      )
    endif()
  
@@ -3765,7 +3766,7 @@ index 75b66379..e8ee74db 100644
      cmake_path(GET PYTHON_EXECUTABLE FILENAME PYTHON_EXECUTABLE_NAME_ONLY)
      configure_file(
        ${CMAKE_SOURCE_DIR}/release/darwin/scripts/blender-system-info.sh.in
-@@ -2127,7 +2190,7 @@ if((DEFINED LIBDIR) AND TARGETDIR_LIB)
+@@ -2127,7 +2191,7 @@ if((DEFINED LIBDIR) AND TARGETDIR_LIB)
          ${USD_LIBRARY_DIR}/usd
          DESTINATION ${TARGETDIR_LIB}
        )
@@ -3774,7 +3775,7 @@ index 75b66379..e8ee74db 100644
      elseif(USD_PYTHON_SUPPORT)
        install(DIRECTORY
          ${USD_LIBRARY_DIR}/usd
-@@ -2225,7 +2288,10 @@ endif()
+@@ -2225,7 +2289,10 @@ endif()
  # -----------------------------------------------------------------------------
  # Setup launcher
  
@@ -3786,7 +3787,7 @@ index 75b66379..e8ee74db 100644
    set(BLENDER_BIN "blender.exe")
    install(
      TARGETS blender blender-launcher
-@@ -2248,7 +2314,7 @@ endif()
+@@ -2248,7 +2315,7 @@ endif()
  
  # -----------------------------------------------------------------------------
  # Windows shared library manifest
@@ -7055,10 +7056,10 @@ index 00000000..3f7445a3
 +}  // extern "C"
 diff --git a/source/creator/ba_shim.h b/source/creator/ba_shim.h
 new file mode 100644
-index 00000000..edad8b84
+index 00000000..e64a0336
 --- /dev/null
 +++ b/source/creator/ba_shim.h
-@@ -0,0 +1,414 @@
+@@ -0,0 +1,422 @@
 +/* SPDX-FileCopyrightText: 2026 Baku contributors
 + * SPDX-License-Identifier: GPL-3.0-or-later
 + *
@@ -7194,8 +7195,16 @@ index 00000000..edad8b84
 +BA_API int32_t ba_movie_append_files(const char *const *image_paths, int32_t count);
 +BA_API int32_t ba_movie_end(double *out_encode_ms);
 +
-+/* --- Blend file I/O --- */
-+BA_API int32_t ba_file_reset(int32_t width, int32_t height, int32_t samples, int32_t fps);
++/* --- Images --- */
++/* Image.save_render(filepath) of bpy.data.images[image_name], with the scene's file format
++ * (scene.render.image_settings) set to file_format first, as setting its file_format does:
++ * "PNG", "OPEN_EXR", "JPEG", "WEBP" or "TIFF". A colour image gets the scene's view transform,
++ * look and display; a data (Non-Color) image is written as it is; depth, compression, quality
++ * and dither are the scene's. The scene and the image are unchanged. BA_ERR_NOT_FOUND: no such
++ * image; BA_ERR_INVALID_STATE: it has no pixels; BA_ERR_IO: the write failed. */
++BA_API int32_t ba_image_save(const char *image_name, const char *filepath, const char *file_format);
++
++/* --- Blend file I/O --- */BA_API int32_t ba_file_reset(int32_t width, int32_t height, int32_t samples, int32_t fps);
 +/* Scripts in the file never run (G_script_autoexec). */
 +BA_API int32_t ba_file_open(const char *filepath, int32_t *out_object_count);
 +/* Restore the scene from an exact copy (ba_file_save exact): its paths as they were, and the file
@@ -10682,6 +10691,127 @@ index 00000000..d3037770
 +}
 +
 +}  // namespace blender::ba_internal
+diff --git a/source/creator/ba_shim_image.cc b/source/creator/ba_shim_image.cc
+new file mode 100644
+index 00000000..a1857b2e
+--- /dev/null
++++ b/source/creator/ba_shim_image.cc
+@@ -0,0 +1,114 @@
++/* SPDX-FileCopyrightText: 2026 Baku contributors
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ *
++ * Images written to files: Image.save_render, the file format the path's.
++ */
++
++#include "ba_shim_internal.hh"
++
++#include <cstring>
++#include <string>
++
++#include "MEM_guardedalloc.h"
++
++#include "DNA_image_types.h"
++#include "DNA_scene_types.h"
++
++#include "BKE_context.hh"
++#include "BKE_image.hh"
++#include "BKE_image_format.hh"
++#include "BKE_image_save.hh"
++#include "BKE_report.hh"
++
++namespace blender::ba_internal {
++namespace {
++
++/** The file formats ba_image_save writes, by their bpy identifiers (file_format). */
++bool imtype_from_name(const char *name, char *r_imtype)
++{
++  static const std::pair<const char *, char> types[] = {
++      {"PNG", R_IMF_IMTYPE_PNG},
++      {"OPEN_EXR", R_IMF_IMTYPE_OPENEXR},
++      {"JPEG", R_IMF_IMTYPE_JPEG90},
++      {"WEBP", R_IMF_IMTYPE_WEBP},
++      {"TIFF", R_IMF_IMTYPE_TIFF},
++  };
++  for (const auto &[identifier, imtype] : types) {
++    if (STREQ(name, identifier)) {
++      *r_imtype = imtype;
++      return true;
++    }
++  }
++  return false;
++}
++
++}  // namespace
++}  // namespace blender::ba_internal
++
++using namespace blender;
++using namespace blender::ba_internal;
++
++BA_API int32_t ba_image_save(const char *image_name, const char *filepath, const char *file_format)
++{
++  bContext *C = require_ctx();
++  if (!C) {
++    return BA_ERR_NOT_INIT;
++  }
++  char imtype = 0;
++  if (!image_name || !filepath || !filepath[0] || !file_format ||
++      !imtype_from_name(file_format, &imtype))
++  {
++    set_error("Invalid arguments to ba_image_save");
++    return BA_ERR_INVALID_ARG;
++  }
++  Main *bmain = CTX_data_main(C);
++  Scene *scene = CTX_data_scene(C);
++  Image *image = reinterpret_cast<Image *>(find_id_by_name(bmain, "images", image_name));
++  if (!image) {
++    set_error(std::string("No image '") + image_name + "' in bpy.data.images");
++    return BA_ERR_NOT_FOUND;
++  }
++
++  /* Image.save_render (rna_Image_save_render) with the scene's file format set to `file_format`
++   * first, as scene.render.image_settings.file_format = file_format sets it: the options start
++   * from the scene's format, and its colour space follows the type. The scene keeps its own. */
++  ImageFormatData scene_format = scene->r.im_format;
++  ImageFormatData chosen_format;
++  const bool other_type = scene_format.imtype != imtype;
++  if (other_type) {
++    BKE_image_format_copy(&chosen_format, &scene_format);
++    BKE_image_format_set(&chosen_format, &scene->id, imtype);
++    scene->r.im_format = chosen_format;
++  }
++  ImageSaveOptions opts;
++  const bool has_data = BKE_image_save_options_init(
++      &opts, bmain, scene, image, nullptr, false, true);
++  if (other_type) {
++    scene->r.im_format = scene_format;
++    BKE_image_format_free(&chosen_format);
++  }
++
++  int32_t rc = BA_OK;
++  if (has_data) {
++    opts.save_copy = true;
++    STRNCPY(opts.filepath, filepath);
++    ReportList reports;
++    BKE_reports_init(&reports, RPT_STORE);
++    if (!BKE_image_save(&reports, bmain, image, nullptr, &opts)) {
++      char *msg = BKE_reports_string(&reports, RPT_ERROR);
++      set_error(std::string("Image '") + image_name + "' could not be saved to '" + filepath +
++                "'" + (msg && msg[0] ? std::string(": ") + msg : std::string()));
++      if (msg) {
++        MEM_delete(msg);
++      }
++      rc = BA_ERR_IO;
++    }
++    BKE_reports_free(&reports);
++  }
++  else {
++    set_error(std::string("Image '") + image_name + "' does not have any image data");
++    rc = BA_ERR_INVALID_STATE;
++  }
++  BKE_image_save_options_free(&opts);
++  return rc;
++}
+\ No newline at end of file
 diff --git a/source/creator/ba_shim_internal.hh b/source/creator/ba_shim_internal.hh
 new file mode 100644
 index 00000000..56baefbc
@@ -12738,10 +12868,10 @@ index 00000000..bbef78dc
 +}  // extern "C"
 diff --git a/source/creator/ba_shim_rna.cc b/source/creator/ba_shim_rna.cc
 new file mode 100644
-index 00000000..45effb3c
+index 00000000..41be7f73
 --- /dev/null
 +++ b/source/creator/ba_shim_rna.cc
-@@ -0,0 +1,4961 @@
+@@ -0,0 +1,4964 @@
 +/* SPDX-FileCopyrightText: 2026 Baku contributors
 + * SPDX-License-Identifier: GPL-3.0-or-later
 + *
@@ -12993,8 +13123,11 @@ index 00000000..45effb3c
 +/** RNA functions that touch files: refused (see the design note), each with what a script can do
 + * instead: a real ba command or binding, or plainly none. */
 +const char *const SAVE_IMAGE =
-+    "no ba command saves an Image; Image.pixels reads its pixels without a file, render.frame writes "
-+    "a rendered image, fs.write writes text";
++    "ba.image.save({image, path}) (the image.save command) writes an Image as Image.save_render "
++    "does";
++const char *const SAVE_PACKED =
++    "no ba command writes a packed file; ba.image.save({image, path}) (the image.save command) "
++    "writes its Image as Image.save_render does";
 +const char *const UNPACK =
 +    "no ba command unpacks files; packed data stays in the .blend session.save writes";
 +const char *const NONE = "ba has no equivalent";
@@ -13002,7 +13135,7 @@ index 00000000..45effb3c
 +const std::pair<const char *, const char *> DENIED_FUNCTIONS[] = {
 +    {"Image.save", SAVE_IMAGE},
 +    {"Image.save_render", SAVE_IMAGE},
-+    {"ImagePackedFile.save", SAVE_IMAGE},
++    {"ImagePackedFile.save", SAVE_PACKED},
 +    {"Image.unpack", UNPACK},
 +    {"Sound.unpack", UNPACK},
 +    {"VectorFont.unpack", UNPACK},

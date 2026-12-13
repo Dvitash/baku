@@ -213,6 +213,7 @@ pub const PATH_PARAMS: &[(&str, &str)] = &[
     ("config.set", "cache_dir"),
     ("config.set", "gpu_slot_prefix"),
     ("config.set", "script_module_paths"),
+    ("image.save", "path"),
     ("render.contact_sheet", "images"),
     ("render.contact_sheet", "path"),
     ("render.frame", "path"),

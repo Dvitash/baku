@@ -1376,7 +1376,7 @@ fn refused_file_functions_name_what_exists() {
         }
         // Where ba has a real way, the message names it.
         for (family, name) in [
-            ("image", "render.frame"),
+            ("image", "image.save"),
             ("library", "session.open"),
             ("text", "fs.read"),
         ] {

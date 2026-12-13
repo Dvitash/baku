@@ -5,6 +5,7 @@ pub mod bake;
 pub mod config;
 pub mod gpu;
 pub(crate) mod health;
+pub mod image;
 pub mod jobs;
 pub mod mesh;
 pub mod render;
@@ -53,6 +54,7 @@ pub fn register_all(reg: &mut HandlerRegistry) {
     bake::register(reg);
     asset::register(reg);
     asset_library::register(reg);
+    image::register(reg);
     schema::register(reg);
     script::register(reg);
     config::register(reg);
