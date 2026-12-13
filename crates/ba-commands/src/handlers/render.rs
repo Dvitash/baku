@@ -411,6 +411,65 @@ pub fn init_cycles_device(eng: &BlenderEngine, config: &ba_protocol::BaConfig) {
     let _ = eng.cycles_warm_kernels();
 }
 
+/// The Cycles compute device type of this process and every device of that type switched on in
+/// the add-on's preferences, by id, exactly what Blender's device selection renders on
+/// (`addons["cycles"].preferences.devices`). The ids name each card and its bus, so two identical
+/// cards, or a card added or removed, are told apart.
+pub fn enabled_cycles_devices() -> Result<Value, CommandError> {
+    let fail = |e: blender_sys::ShimError| {
+        CommandError::new(
+            ErrorCode::BlenderError,
+            format!("Cannot read the Cycles devices: {}", e.message),
+        )
+    };
+    crate::mirror::with_scope(|| {
+        let context = blender_sys::rna::root(1).map_err(fail)?;
+        let prefs = blender_sys::rna::path_resolve(
+            context,
+            "preferences.addons[\"cycles\"].preferences",
+            false,
+        )
+        .map_err(fail)?;
+        let devices = blender_sys::rna::path_resolve(prefs.num, "devices", false).map_err(fail)?;
+        if prefs.tag != blender_sys::rna::HANDLE || devices.tag != blender_sys::rna::HANDLE {
+            return Err(CommandError::new(
+                ErrorCode::BlenderError,
+                "Cannot read the Cycles devices: the Cycles add-on's preferences are missing",
+            ));
+        }
+        let kind = blender_sys::rna::path_resolve(prefs.num, "compute_device_type", true)
+            .map_err(fail)?
+            .text()
+            .into_owned();
+        let items = blender_sys::rna::coll_items(devices.num, <[f64]>::to_vec).map_err(fail)?;
+        let mut enabled = Vec::new();
+        for item in items {
+            let field = |name: &str| blender_sys::rna::path_resolve(item, name, true).map_err(fail);
+            let used = field("use")?.num != 0.0;
+            let device_type = field("type")?.text().into_owned();
+            if used && device_type == kind {
+                enabled.push(field("id")?.text().into_owned());
+            }
+        }
+        enabled.sort();
+        Ok(json!({"compute_device_type": kind, "devices": enabled}))
+    })
+}
+
+/// Who renders in this process, for task recipe keys: Blender's GPU backend, vendor, device and
+/// driver version string, the Cycles devices ([`enabled_cycles_devices`]) and the driver and
+/// compute runtimes ([`ba_supervisor::driver::identity`]). Only a GPU renderer calls this: it
+/// reads the driver.
+pub fn renderer_identity(eng: &BlenderEngine) -> Result<Value, String> {
+    let info: Value = serde_json::from_str(&eng.gpu_info_json().map_err(|e| e.message)?)
+        .map_err(|e| format!("GPU info: {e}"))?;
+    Ok(json!({
+        "gpu": [info["backend"], info["vendor"], info["renderer"], info["version"]],
+        "cycles": enabled_cycles_devices().map_err(|e| e.message)?,
+        "driver": ba_supervisor::driver::identity()?,
+    }))
+}
+
 /// What decides where a Cycles render runs in this process, as the shim reports it: the
 /// add-on's compute device type ("NONE" = none resolved), `scene.cycles.device`, and how many
 /// devices of that type are switched on in the add-on's preferences.

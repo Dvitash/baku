@@ -149,6 +149,10 @@ impl RenderExecutor for Recorder {
     }
 
     fn tick(&mut self) {}
+
+    fn identity(&self) -> Option<serde_json::Value> {
+        None
+    }
 }
 
 /// Clears the stub even when an assertion fails: every test shares one engine thread.
