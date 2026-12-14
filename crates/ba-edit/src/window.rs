@@ -87,7 +87,7 @@ impl Timeline {
                 && (1..=256).contains(&limit),
             "invalid viewport or limit"
         );
-        let token = ba_frames::key("view:v1", &(self.revision, &self.name, a, b, shot))?;
+        let token = ba_frames::key("view:v2", &(self.revision, &self.name, a, b, shot))?;
         let offset = match cursor {
             Some(c) => {
                 let (guard, index) = c.split_once(':').context("invalid cursor")?;
@@ -126,10 +126,19 @@ impl Timeline {
                     }
                 }
             }
-            let start = self.clips.partition_point(|c| c.at[1] <= a);
+            // A join at c reads BOTH clips on [c-left,c+right). Widen the
+            // candidate interval before pagination. Joins cannot overlap,
+            // so at most one adjacent clip at either end can contribute.
+            let mut start = self.clips.partition_point(|c| c.at[1] <= a);
+            if let Some(c) = self.clips.get(start)
+                && c.transition
+                    .is_some_and(|t| c.at[0].saturating_add(t.right) > a)
+            {
+                start = start.saturating_sub(1);
+            }
             for c in self.clips[start..]
                 .iter()
-                .take_while(|c| c.at[0] < b)
+                .take_while(|c| c.at[0].saturating_sub(c.transition.map_or(0, |t| t.left)) < b)
                 .filter(|c| shot.is_none_or(|id| id == c.shot))
             {
                 let take = self.selected(&c.shot)?;

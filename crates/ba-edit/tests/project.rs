@@ -257,6 +257,33 @@ fn restored_old_head_cannot_erase_a_committed_revision() -> anyhow::Result<()> {
     Ok(())
 }
 
+#[test]
+fn recovery_after_revision_install_only_accepts_the_same_prepare() -> anyhow::Result<()> {
+    let (d, p) = init();
+    let first = p.apply(0, "A", pick("b"))?;
+    let history = d.path().join("history");
+    let slot = history.join("revisions/1.json");
+    let prepared = history.join("prepared.json");
+    let replay = history
+        .join("operations")
+        .join(blake3::hash(b"A").to_hex().as_str());
+    let original = fs::read(&slot)?;
+    let mut foreign: Value = serde_json::from_slice(&original)?;
+    foreign["request"] = json!("different");
+    fs::write(&prepared, serde_json::to_vec_pretty(&foreign)?)?;
+    assert!(p.summary().is_err());
+    assert_eq!(fs::read(&slot)?, original);
+
+    // Crash between installing the revision and writing the operation index.
+    fs::remove_file(&prepared)?;
+    fs::hard_link(&slot, &prepared)?;
+    fs::remove_file(&replay)?;
+    assert_eq!(Project::open(d.path())?.apply(0, "A", pick("b"))?, first);
+    assert!(!prepared.exists() && replay.exists());
+    assert_eq!(fs::read(&slot)?, original);
+    Ok(())
+}
+
 #[cfg(unix)]
 #[test]
 fn nested_journal_links_cannot_redirect_project_commits() -> anyhow::Result<()> {

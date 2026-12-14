@@ -3,16 +3,15 @@
 //! under the project's own `media/index/` tree, so a new ID over identical
 //! bytes reuses one entry while an ID or a revision is never trusted.
 use crate::{codec, color, evidence, mp4, project, sound, time::Rate};
-use anyhow::{Context, Result, ensure};
+use anyhow::{Result, ensure};
 use ba_frames::json;
 use serde::{Deserialize, Serialize};
 use std::{
     fs,
     path::{Component, Path},
 };
-use tempfile::Builder;
 
-const SCHEMA: &str = "baku.media-index/1";
+const SCHEMA: &str = "baku.media-index/2";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -74,6 +73,8 @@ pub struct AssetIndex {
 #[serde(deny_unknown_fields)]
 struct Evidence {
     schema: String,
+    #[serde(default)]
+    source_blake3: String,
     kind: MediaKind,
     bytes: u64,
     duration_samples: Option<u64>,
@@ -94,10 +95,18 @@ impl crate::Project {
             "blob changed"
         );
         let directory = format!("media/index/{hash}/{}", asset.kind.slug());
-        let dir = self.root.join(&directory);
-        let evidence = match read(&dir, asset.kind, asset.blob.bytes)? {
+        let dir = self.local(self.root.join(&directory))?;
+        let evidence = match read(&dir, &asset)? {
             Some(cached) => cached,
-            None => publish(&dir, asset.kind, &source, asset.blob.bytes)?,
+            None => {
+                // Pages are atomic, deterministic derivatives of this one
+                // immutable source. Publish the source-bound index last,
+                // including when replacing a stale or swapped index.
+                fs::create_dir_all(&dir)?;
+                let evidence = Evidence::derive(&dir, &source, &asset)?;
+                json(&dir.join("index.json"), &evidence)?;
+                evidence
+            }
         };
         Ok(AssetIndex {
             id: id.to_string(),
@@ -114,31 +123,19 @@ impl crate::Project {
     }
 }
 
-fn publish(dir: &Path, kind: MediaKind, source: &Path, bytes: u64) -> Result<Evidence> {
-    let parent = dir.parent().context("missing parent")?;
-    fs::create_dir_all(parent)?;
-    let staging = Builder::new().prefix(".stage-").tempdir_in(parent)?;
-    let evidence = Evidence::derive(staging.path(), kind, source, bytes)?;
-    json(&staging.path().join("index.json"), &evidence)?;
-    let staged = staging.keep();
-    if let Err(error) = fs::rename(&staged, dir) {
-        fs::remove_dir_all(&staged).ok();
-        // A complete directory from another writer wins; never merge into it.
-        return read(dir, kind, bytes)?.with_context(|| format!("publishing media index: {error}"));
-    }
-    Ok(evidence)
-}
-
-fn read(dir: &Path, kind: MediaKind, bytes: u64) -> Result<Option<Evidence>> {
-    if !dir.try_exists()? {
+fn read(dir: &Path, asset: &Asset) -> Result<Option<Evidence>> {
+    let path = dir.join("index.json");
+    if !path.try_exists()? {
         return Ok(None);
     }
-    let evidence: Evidence = project::load(&dir.join("index.json"))?;
-    ensure!(
-        evidence.schema == SCHEMA && evidence.kind == kind && evidence.bytes == bytes,
-        "media index {} does not match these bytes or kind",
-        dir.display()
-    );
+    let evidence: Evidence = project::load(&path)?;
+    if evidence.schema != SCHEMA
+        || evidence.kind != asset.kind
+        || evidence.bytes != asset.blob.bytes
+        || evidence.source_blake3 != asset.blob.blake3
+    {
+        return Ok(None);
+    }
     for page in &evidence.thumbnail_pages {
         ensure!(
             plain(&page.file),
@@ -175,11 +172,13 @@ fn step(frames: u32) -> u32 {
 }
 
 impl Evidence {
-    fn derive(dir: &Path, kind: MediaKind, source: &Path, bytes: u64) -> Result<Self> {
+    fn derive(dir: &Path, source: &Path, asset: &Asset) -> Result<Self> {
+        let kind = asset.kind;
         let mut evidence = Self {
             schema: SCHEMA.to_string(),
+            source_blake3: asset.blob.blake3.clone(),
             kind,
-            bytes,
+            bytes: asset.blob.bytes,
             duration_samples: None,
             keyframes: Vec::new(),
             peak_levels: Vec::new(),

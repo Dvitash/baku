@@ -71,8 +71,7 @@ impl Project {
             "invalid page digest"
         );
         let dir = self.root.join("history").join(kind);
-        ensure!(!dir.is_symlink(), "invalid history page directory");
-        Ok(if kind == "timelines" {
+        self.local(if kind == "timelines" {
             dir.join(hash).join("timeline.json")
         } else {
             dir.join(format!("{hash}.json"))
@@ -85,6 +84,10 @@ impl Project {
         let path = self.page_path(kind, &id)?;
         if !path.try_exists()? {
             ba_frames::atomic(&path, &data)?;
+            if kind == "timelines" {
+                // Also persist the new hash directory entry, not just its file.
+                ba_frames::sync_dir(&self.root.join("history/timelines"))?;
+            }
         } else {
             ensure!(std::fs::read(&path)? == data, "damaged {kind} page {id}");
         }
@@ -194,7 +197,15 @@ impl Project {
         let id = if let Some(id) = &s.media {
             id.clone()
         } else {
-            let id = format!("stem:{}", s.id);
+            // A copied arrangement may still play this stem's previous
+            // source. Only an explicit media.set may advance a shared ID.
+            let base = format!("stem:{}", s.id);
+            let mut id = base.clone();
+            let mut suffix = 1;
+            while index.media.contains_key(&id) {
+                id = format!("{base}:{suffix}");
+                suffix += 1;
+            }
             let kind = match s.role {
                 Role::Dialogue => MediaKind::Dialogue,
                 Role::Music => MediaKind::Music,

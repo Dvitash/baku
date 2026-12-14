@@ -270,13 +270,12 @@ impl Project {
             path.canonicalize()?
         };
         ensure!(root.is_dir(), "expected project directory");
-        for name in [".baku-edit", "masters", "media", "history", "project.json"] {
-            ensure!(!root.join(name).is_symlink(), "project state must be local");
-        }
         let state = root.join(".baku-edit");
         let store = ba_frames::Store::from_env()
             .unwrap_or_else(|| ba_frames::Store::new(state.join("source")));
-        Ok(Self { root, state, store })
+        let project = Self { root, state, store };
+        project.check_layout()?;
+        Ok(project)
     }
     pub fn with_store(mut self, store: ba_frames::Store) -> Self {
         self.store = store;
@@ -284,6 +283,51 @@ impl Project {
     }
     pub fn directory(&self) -> &Path {
         &self.root
+    }
+    /// Persistent project state must move with the project. Unlike an import
+    /// hint, a journal component cannot be an alias (even a dangling one).
+    pub(crate) fn local(&self, path: PathBuf) -> Result<PathBuf> {
+        let mut at = self.root.clone();
+        for part in path.strip_prefix(&self.root)?.components() {
+            let Component::Normal(component) = part else {
+                bail!("invalid project component")
+            };
+            at.push(component);
+            let metadata = match fs::symlink_metadata(&at) {
+                Ok(m) => m,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => break,
+                Err(e) => return Err(e.into()),
+            };
+            #[cfg(windows)]
+            let linked = {
+                use std::os::windows::fs::MetadataExt;
+                // Also covers directory junctions.
+                metadata.file_attributes() & 0x400 != 0
+            };
+            #[cfg(not(windows))]
+            let linked = metadata.file_type().is_symlink();
+            ensure!(!linked, "project state must be local: {}", at.display());
+        }
+        Ok(path)
+    }
+    fn check_layout(&self) -> Result<()> {
+        for name in [
+            ".baku-edit/lock",
+            "masters",
+            "media",
+            "project.json",
+            "history/prepared.json",
+            "history/revisions",
+            "history/operations",
+            "history/timelines",
+            "history/shots",
+            "history/scenes",
+            "history/media",
+            "history/reels",
+        ] {
+            self.local(self.root.join(name))?;
+        }
+        Ok(())
     }
     pub(crate) fn media(&self, hint: &str) -> Result<PathBuf> {
         ensure!(
@@ -306,20 +350,22 @@ impl Project {
     fn document(&self) -> PathBuf {
         self.root.join("project.json")
     }
-    fn revision_file(&self, r: u64) -> PathBuf {
-        self.root.join(format!("history/revisions/{r}.json"))
+    fn revision_file(&self, r: u64) -> Result<PathBuf> {
+        self.local(self.root.join(format!("history/revisions/{r}.json")))
     }
-    fn replay(&self, id: &str) -> PathBuf {
-        self.root
-            .join("history/operations")
-            .join(blake3::hash(id.as_bytes()).to_hex().as_str())
+    fn replay(&self, id: &str) -> Result<PathBuf> {
+        self.local(
+            self.root
+                .join("history/operations")
+                .join(blake3::hash(id.as_bytes()).to_hex().as_str()),
+        )
     }
     fn pending(&self) -> PathBuf {
         self.root.join("history/prepared.json")
     }
 
     fn record(&self, revision: u64) -> Result<Record> {
-        let record: Record = load(&self.revision_file(revision))?;
+        let record: Record = load(&self.revision_file(revision)?)?;
         ensure!(
             record.head.revision == revision
                 && record.head.schema == PROJECT_SCHEMA
@@ -333,21 +379,43 @@ impl Project {
 
     fn finish(&self, d: &Record) -> Result<()> {
         let rev = &d.delta.committed;
-        if rev.revision > 0 {
-            json(&self.replay(&rev.op_id), &rev.revision)?;
-        }
-        let file = self.revision_file(rev.revision);
+        let file = self.revision_file(rev.revision)?;
         let parent = file.parent().unwrap();
         fs::create_dir_all(parent)?;
-        fs::rename(self.pending(), &file)?;
+        // Linking the synced prepare is an atomic no-replace install. If a
+        // crash interrupted finish, tolerate only this exact same record.
+        if let Err(e) = fs::hard_link(self.pending(), &file) {
+            if e.kind() != std::io::ErrorKind::AlreadyExists {
+                return Err(e.into());
+            }
+            ensure!(
+                fs::read(&file)? == fs::read(self.pending())?,
+                "committed revision collision"
+            );
+        }
         ba_frames::sync_dir(parent)?;
+        if rev.revision > 0 {
+            let replay = self.replay(&rev.op_id)?;
+            if replay.try_exists()? {
+                ensure!(
+                    load::<u64>(&replay)? == rev.revision,
+                    "operation index collision"
+                );
+            } else {
+                json(&replay, &rev.revision)?;
+            }
+        }
+        fs::remove_file(self.pending())?;
         ba_frames::sync_dir(&self.root.join("history"))
     }
 
     /// The single replacement of project.json is the commit point. A crash
     /// either leaves the old head or installs the exact prepared head.
     fn lease(&self) -> Result<File> {
-        let lock = ba_frames::lock(&self.state.join("lock"))?;
+        let lock = ba_frames::lock(&self.local(self.state.join("lock"))?)?;
+        // A handle can outlive a relocation, or wait for another writer.
+        // Recheck journal paths with the lease held, before recovery.
+        self.check_layout()?;
         if self.pending().try_exists()? {
             let record: Record = load(&self.pending())?;
             let head = if self.document().try_exists()? {
@@ -367,11 +435,29 @@ impl Project {
     }
 
     fn read_locked(&self) -> Result<Summary> {
-        let head: Summary = load(&self.document())?;
+        let mut head: Summary = load(&self.document())?;
         ensure!(
             head == self.record(head.revision)?.head,
             "project modified outside revision authority"
         );
+        // A copied older, *valid* head is still not the tip. Follow only
+        // contiguous, hash-checked predecessor links. A deliberate branch
+        // is an undo/restore at the tip and receives a new revision.
+        let saved = head.revision;
+        while let Some(next) = head.revision.checked_add(1)
+            && self.revision_file(next)?.try_exists()?
+        {
+            let step = self.record(next)?;
+            ensure!(
+                step.before == Some(content_id(&head)?)
+                    && step.delta.previous.as_ref() == Some(&head.root),
+                "disconnected project history at {next}"
+            );
+            head = step.head;
+        }
+        if saved != head.revision {
+            json(&self.document(), &head)?;
+        }
         Ok(head)
     }
     pub fn summary(&self) -> Result<Summary> {
@@ -398,7 +484,7 @@ impl Project {
     pub fn init(&self, t: Timeline) -> Result<Revision> {
         let _lease = self.lease()?;
         ensure!(
-            !self.document().try_exists()? && !self.revision_file(0).try_exists()?,
+            !self.document().try_exists()? && !self.revision_file(0)?.try_exists()?,
             "project already initialized"
         );
         ensure!(t.revision == 0, "new project revision must be 0");
@@ -432,6 +518,10 @@ impl Project {
     }
 
     fn commit(&self, record: Record) -> Result<Revision> {
+        ensure!(
+            !self.revision_file(record.head.revision)?.try_exists()?,
+            "revision already committed"
+        );
         json(&self.pending(), &record)?;
         json(&self.document(), &record.head)?;
         self.finish(&record)?;
@@ -465,12 +555,14 @@ impl Project {
         self.transact(expected_revision, op_id, Action::Restore(name.into()))
     }
 
-    fn replayed(&self, id: &str, request: &str) -> Result<Option<Revision>> {
-        let replay = self.replay(id);
+    fn replayed(&self, id: &str, request: &str, tip: u64) -> Result<Option<Revision>> {
+        let replay = self.replay(id)?;
         if !replay.try_exists()? {
             return Ok(None);
         }
-        let old = self.record(load(&replay)?)?;
+        let revision = load(&replay)?;
+        ensure!(revision <= tip, "operation beyond committed history");
+        let old = self.record(revision)?;
         ensure!(
             old.delta.committed.op_id == id && old.request == request,
             "idempotency key reused with different request"
@@ -485,10 +577,10 @@ impl Project {
         catalog::valid_id(id)?;
         let request = content_id(&(expected, id, &action))?;
         let mut lease = self.lease()?;
-        if let Some(receipt) = self.replayed(id, &request)? {
+        let base = self.read_locked()?;
+        if let Some(receipt) = self.replayed(id, &request, base.revision)? {
             return Ok(receipt);
         }
-        let base = self.read_locked()?;
         ensure!(
             base.revision == expected,
             "REV_CONFLICT: expected {expected}, current {}",
@@ -506,10 +598,10 @@ impl Project {
                 drop(lease);
                 head.catalog = self.edit(&base.catalog, head.revision, &mut batch)?;
                 lease = self.lease()?;
-                if let Some(receipt) = self.replayed(id, &request)? {
+                let now = self.read_locked()?;
+                if let Some(receipt) = self.replayed(id, &request, now.revision)? {
                     return Ok(receipt);
                 }
-                let now = self.read_locked()?;
                 ensure!(
                     base == now,
                     "REV_CONFLICT: expected {expected}, current {}",

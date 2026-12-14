@@ -280,7 +280,7 @@ pub fn request(project: &Path, input: Value) -> Result<Value> {
             } else {
                 p.verify(rev)?
             };
-            let dir = project.join("masters").join(&b.generation);
+            let dir = p.directory().join("masters").join(&b.generation);
             let movies:Vec<_>=b.movies.iter().map(|m|json!({
                 "file":m.file,"frames":m.qa.decoded_frames,"samples":m.qa.timing.audio_samples,
                 "encoded_frames":m.segments.iter().filter(|s|s.encoded).map(|s|s.at[1]-s.at[0]).sum::<u32>(),
