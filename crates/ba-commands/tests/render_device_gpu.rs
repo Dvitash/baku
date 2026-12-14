@@ -16,7 +16,7 @@ use serde_json::json;
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// One emissive plane in front of a camera, black world: any render of it is bright.
 const SCENE: &str = r#"
@@ -135,17 +135,35 @@ fn a_cpu_render_in_a_gpu_session_needs_no_admission() {
     // Without the override the same render queues for the held slots until its client goes.
     let gone = Arc::new(AtomicBool::new(false));
     let flag = Arc::clone(&gone);
+    let queue_dir = ba_supervisor::gpu_slot::queue_dir(&prefix);
     let disconnect = std::thread::spawn(move || {
-        std::thread::sleep(Duration::from_millis(500));
+        // The client goes once the render waits in the slot queue (its ticket is there).
+        let deadline = Instant::now() + Duration::from_secs(120);
+        let queued = loop {
+            if ticket_in(&queue_dir) {
+                break true;
+            }
+            if Instant::now() > deadline {
+                break false;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        };
         flag.store(true, Ordering::SeqCst);
+        queued
     });
     let busy = ba_commands::handlers::jobs::with_request_cancel(gone, || {
         call("render.frame", json!({"path": out}))
     })
     .unwrap_err();
-    disconnect.join().unwrap();
+    assert!(
+        disconnect.join().unwrap(),
+        "the render never queued: {busy:?}"
+    );
     assert_eq!(busy.code, ba_protocol::ErrorCode::JobCancelled, "{busy:?}");
-    assert!(busy.details.unwrap()["gpu_wait_ms"].as_u64().unwrap() >= 400);
+    assert!(
+        busy.details.unwrap()["gpu_wait_ms"].is_number(),
+        "the wait is reported"
+    );
     // The snapshot sees a request that queued.
     assert_ne!(queue_files(&prefix), queue, "the GPU render queued");
 
@@ -163,4 +181,13 @@ fn a_cpu_render_in_a_gpu_session_needs_no_admission() {
         scene_device
     );
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Whether a request waits in the slot queue `dir` (its ticket file is there).
+fn ticket_in(dir: &Path) -> bool {
+    std::fs::read_dir(dir).is_ok_and(|entries| {
+        entries
+            .flatten()
+            .any(|entry| entry.file_name().to_string_lossy().ends_with(".ticket"))
+    })
 }
