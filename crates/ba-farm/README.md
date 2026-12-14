@@ -54,7 +54,9 @@ reference render gives `no_sandbox`, never a desktop-user fallback.
 
 On Windows the certified lane is **Cycles CPU**. The broker creates a
 per-job AppContainer with no network capabilities, a restricted token and
-a kill-on-close Job Object. A private runtime copy and the sealed scene
+a kill-on-close Job Object. The renderer gets its own noninteractive window
+station and desktop for the Blender DLL's Win32 dependencies, including
+when launched in a service session. A private runtime copy and the sealed scene
 are read-only to the child; the writable scratch tree is separate. Jobs
 therefore need local disk space for a copy of the runtime. A Windows
 GPU request does not silently switch to the CPU lane.

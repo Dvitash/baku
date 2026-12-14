@@ -9,8 +9,8 @@
 //!
 //! - The directory is created with an explicit, protected DACL that grants full control to the
 //!   current user and to nobody else (no `SYSTEM`, `Administrators`, `Everyone` or `CREATOR OWNER`
-//!   entry), and it must already be owned by that user. A folder owned by anybody else is refused,
-//!   never adopted.
+//!   entry). Its owner must be that user or the default owner SID of the creating token. On
+//!   elevated Windows sessions the default owner can be Administrators; it gets no ACL grant.
 //! - Every object is opened with `FILE_FLAG_OPEN_REPARSE_POINT` and rejected when it is a reparse
 //!   point, when its hard-link count is not one, or when its DACL names any other principal.
 //! - Network storage is refused twice: the requested root must not be a remote drive, and the path
@@ -51,7 +51,8 @@ use windows_sys::Win32::Security::{
     InitializeAcl, InitializeSecurityDescriptor, MakeSelfRelativeSD, OBJECT_INHERIT_ACE,
     OWNER_SECURITY_INFORMATION, PROTECTED_DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID,
     SE_DACL_PROTECTED, SECURITY_ATTRIBUTES, SECURITY_DESCRIPTOR, SetSecurityDescriptorControl,
-    SetSecurityDescriptorDacl, SetSecurityDescriptorOwner, TOKEN_QUERY, TOKEN_USER, TokenUser,
+    SetSecurityDescriptorDacl, SetSecurityDescriptorOwner, TOKEN_INFORMATION_CLASS, TOKEN_OWNER,
+    TOKEN_QUERY, TOKEN_USER, TokenOwner, TokenUser,
 };
 use windows_sys::Win32::Storage::FileSystem::{
     BY_HANDLE_FILE_INFORMATION, CREATE_NEW, CreateDirectoryW, CreateFileW, FILE_ALL_ACCESS,
@@ -85,11 +86,12 @@ const MAX_SID_TEXT: usize = 256;
 /// Create the directory if needed and make it an owner-only, local folder of this user.
 pub fn prepare_dir(dir: &Path) -> Result<()> {
     let user = Sid::current_user()?;
+    let default_owner = Sid::token_owner()?;
     let absolute = std::path::absolute(dir)
         .with_context(|| format!("resolve the farm trust directory {}", dir.display()))?;
     ensure_local("the farm trust directory", &absolute.to_string_lossy())?;
 
-    let acl = PrivateAcl::for_user(&user)?;
+    let acl = PrivateAcl::new(&user, &default_owner)?;
     match std::fs::symlink_metadata(dir) {
         Ok(meta) => ensure!(
             meta.is_dir(),
@@ -117,18 +119,19 @@ pub fn prepare_dir(dir: &Path) -> Result<()> {
         "{} is a reparse point (symbolic link or junction); farm trust needs a plain local folder",
         dir.display()
     );
-    let owner = named_owner(dir)?;
+    let actual = named_owner(dir)?;
     ensure!(
-        user.equals(owner.as_ptr()),
-        "{} belongs to {}; farm trust needs a folder owned by this user ({})",
+        user.equals(actual.as_ptr()) || default_owner.equals(actual.as_ptr()),
+        "{} belongs to {}; farm trust needs a folder owned by this user ({}) or by this process's default owner ({})",
         dir.display(),
-        owner.text(),
-        user.text()
+        actual.text(),
+        user.text(),
+        default_owner.text()
     );
 
     set_private_dir(dir, &acl)?;
     let handle = open_directory(dir)?;
-    verify_handle(handle.as_raw_handle(), dir, &user, true)?;
+    verify_handle(handle.as_raw_handle(), dir, &user, &default_owner, true)?;
     verify_local(dir, handle.as_raw_handle())
 }
 
@@ -136,7 +139,8 @@ pub fn prepare_dir(dir: &Path) -> Result<()> {
 pub fn lock(dir: &Path) -> Result<File> {
     let path = child(dir, super::LOCK_FILE)?;
     let user = Sid::current_user()?;
-    let acl = PrivateAcl::for_user(&user)?;
+    let default_owner = Sid::token_owner()?;
+    let acl = PrivateAcl::new(&user, &default_owner)?;
     let file = open_raw(
         &path,
         GENERIC_READ | GENERIC_WRITE,
@@ -146,7 +150,7 @@ pub fn lock(dir: &Path) -> Result<File> {
         Some(&acl),
     )
     .with_context(|| format!("open the farm trust lock {}", path.display()))?;
-    verify_handle(file.as_raw_handle(), &path, &user, false)?;
+    verify_handle(file.as_raw_handle(), &path, &user, &default_owner, false)?;
 
     let mut overlapped = OVERLAPPED::default();
     // SAFETY: LOCKFILE_* on a handle this process owns; the OVERLAPPED outlives the call.
@@ -177,6 +181,7 @@ pub fn lock(dir: &Path) -> Result<File> {
 pub fn read(dir: &Path, name: &str, max: usize) -> Result<Option<Vec<u8>>> {
     let path = child(dir, name)?;
     let user = Sid::current_user()?;
+    let default_owner = Sid::token_owner()?;
     let file = match open_raw(
         &path,
         GENERIC_READ,
@@ -189,7 +194,7 @@ pub fn read(dir: &Path, name: &str, max: usize) -> Result<Option<Vec<u8>>> {
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(error).with_context(|| format!("open {}", path.display())),
     };
-    verify_handle(file.as_raw_handle(), &path, &user, false)?;
+    verify_handle(file.as_raw_handle(), &path, &user, &default_owner, false)?;
 
     // The sealed key carries a DPAPI envelope, so the bound that counts is the plaintext one.
     let stored_limit = if is_key(name) {
@@ -249,7 +254,8 @@ fn write_file(dir: &Path, name: &str, bytes: &[u8], replace: bool) -> Result<()>
     let path = child(dir, name)?;
     let temp = dir.join(format!(".{name}.{}.tmp", hex::encode(crate::random::<8>())));
     let user = Sid::current_user()?;
-    let acl = PrivateAcl::for_user(&user)?;
+    let default_owner = Sid::token_owner()?;
+    let acl = PrivateAcl::new(&user, &default_owner)?;
     let payload = stored_payload(name, bytes)?;
 
     let written = (|| -> Result<()> {
@@ -262,7 +268,7 @@ fn write_file(dir: &Path, name: &str, bytes: &[u8], replace: bool) -> Result<()>
             Some(&acl),
         )
         .with_context(|| format!("create the temporary file {}", temp.display()))?;
-        verify_handle(file.as_raw_handle(), &temp, &user, false)?;
+        verify_handle(file.as_raw_handle(), &temp, &user, &default_owner, false)?;
         file.write_all(&payload)
             .with_context(|| format!("write {}", temp.display()))?;
         file.sync_all()
@@ -385,7 +391,13 @@ fn open_raw(
 }
 
 /// A trust object must be a single, plain, owner-only local object; anything else fails closed.
-fn verify_handle(handle: HANDLE, path: &Path, user: &Sid, directory: bool) -> Result<()> {
+fn verify_handle(
+    handle: HANDLE,
+    path: &Path,
+    user: &Sid,
+    default_owner: &Sid,
+    directory: bool,
+) -> Result<()> {
     let mut info = BY_HANDLE_FILE_INFORMATION::default();
     // SAFETY: info is a zeroed BY_HANDLE_FILE_INFORMATION this process owns.
     if unsafe { GetFileInformationByHandle(handle, &mut info) } == 0 {
@@ -415,10 +427,10 @@ fn verify_handle(handle: HANDLE, path: &Path, user: &Sid, directory: bool) -> Re
         path.display(),
         info.nNumberOfLinks
     );
-    verify_handle_acl(handle, path, user)
+    verify_handle_acl(handle, path, user, default_owner)
 }
 
-fn verify_handle_acl(handle: HANDLE, path: &Path, user: &Sid) -> Result<()> {
+fn verify_handle_acl(handle: HANDLE, path: &Path, user: &Sid, default_owner: &Sid) -> Result<()> {
     let mut owner: PSID = ptr::null_mut();
     let mut dacl: *mut ACL = ptr::null_mut();
     let mut descriptor: PSECURITY_DESCRIPTOR = ptr::null_mut();
@@ -444,11 +456,12 @@ fn verify_handle_acl(handle: HANDLE, path: &Path, user: &Sid) -> Result<()> {
         path.display()
     );
     ensure!(
-        user.equals(owner),
-        "{} belongs to {}; farm trust needs an object owned by this user ({})",
+        user.equals(owner) || default_owner.equals(owner),
+        "{} belongs to {}; farm trust needs an object owned by this user ({}) or by this process's default owner ({})",
         path.display(),
         Sid::copy_from(owner)?.text(),
-        user.text()
+        user.text(),
+        default_owner.text()
     );
     verify_dacl(dacl, path, user)
 }
@@ -792,8 +805,20 @@ struct Sid {
 }
 
 impl Sid {
-    /// The SID of the account this process runs as.
+    /// The SID of the account this process runs as (`TokenUser`).
     fn current_user() -> Result<Self> {
+        Self::token_sid(TokenUser)
+    }
+
+    /// The SID Windows assigns as default owner for objects this process creates (`TokenOwner`).
+    ///
+    /// An elevated token's default owner is BUILTIN\Administrators, not the user SID. The store
+    /// still grants only the user SID; this owner is accepted because Windows assigns it.
+    fn token_owner() -> Result<Self> {
+        Self::token_sid(TokenOwner)
+    }
+
+    fn token_sid(class: TOKEN_INFORMATION_CLASS) -> Result<Self> {
         let mut token: HANDLE = ptr::null_mut();
         // SAFETY: token is an out-parameter; GetCurrentProcess needs no rights.
         let opened = unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) };
@@ -805,31 +830,34 @@ impl Sid {
         let mut needed = 0u32;
         // The measuring call always fails and fills in the required length.
         // SAFETY: A zero-length query only writes the required size into needed.
-        let _ = unsafe { GetTokenInformation(token.0, TokenUser, ptr::null_mut(), 0, &mut needed) };
+        let _ = unsafe { GetTokenInformation(token.0, class, ptr::null_mut(), 0, &mut needed) };
         ensure!(
             needed as usize >= size_of::<TOKEN_USER>(),
-            "the process token reports no user"
+            "the process token reports no SID"
         );
-        // `TOKEN_USER` holds a pointer, so the buffer must be pointer aligned too.
+        // The token structures hold a pointer, so the buffer must be pointer aligned too.
         let mut buffer: Vec<u64> = vec![0; (needed as usize).div_ceil(8)];
         // SAFETY: buffer is pointer aligned and needed bytes long.
         let read = unsafe {
             GetTokenInformation(
                 token.0,
-                TokenUser,
+                class,
                 buffer.as_mut_ptr().cast::<c_void>(),
                 needed,
                 &mut needed,
             )
         };
         if read == 0 {
-            return Err(last("read this process's user SID"));
+            return Err(last("read a process token SID"));
         }
-        // SAFETY: The token API filled a TOKEN_USER at a pointer-aligned address.
-        let user = unsafe { &*buffer.as_ptr().cast::<TOKEN_USER>() };
-        Self::copy_from(user.User.Sid)
+        // SAFETY: The token API filled the requested structure at a pointer-aligned address.
+        let psid = if class == TokenUser {
+            unsafe { (*buffer.as_ptr().cast::<TOKEN_USER>()).User.Sid }
+        } else {
+            unsafe { (*buffer.as_ptr().cast::<TOKEN_OWNER>()).Owner }
+        };
+        Self::copy_from(psid)
     }
-
     fn copy_from(sid: PSID) -> Result<Self> {
         ensure!(!sid.is_null(), "a security principal has no SID");
         // SAFETY: sid is a valid SID owned by the caller, as every caller ensures.
@@ -879,7 +907,7 @@ struct PrivateAcl {
 }
 
 impl PrivateAcl {
-    fn for_user(user: &Sid) -> Result<Self> {
+    fn new(user: &Sid, owner: &Sid) -> Result<Self> {
         // SAFETY: user.as_ptr is a valid SID for the lifetime of self.
         let sid_length = unsafe { GetLengthSid(user.as_ptr()) } as usize;
         ensure!(sid_length >= 8, "the current user SID is malformed");
@@ -913,8 +941,8 @@ impl PrivateAcl {
         {
             return Err(last("initialize the private security descriptor"));
         }
-        // SAFETY: The descriptor and the copied SID both outlive the call.
-        if unsafe { SetSecurityDescriptorOwner(absolute_ptr, user.as_ptr(), 0) } == 0 {
+        // SAFETY: The descriptor and both copied SIDs outlive the call.
+        if unsafe { SetSecurityDescriptorOwner(absolute_ptr, owner.as_ptr(), 0) } == 0 {
             return Err(last("set the owner of the private security descriptor"));
         }
         // SAFETY: The ACL is initialized and outlives the descriptor.

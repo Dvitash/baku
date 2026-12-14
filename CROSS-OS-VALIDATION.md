@@ -1,11 +1,286 @@
 # Cross-OS render validation
 
-Two live runs on **14 December 2026 (CET)**. Linux (RTX 5090, OptiX) hosted the
-`crossmetal` session. The Apple M4 Max (macOS 27.2.1, Metal) pulled work over
-direct iroh QUIC, ALPN `baku/render/1`. Both operators explicitly selected
-`mixed: true`; relay and mDNS were both disabled. No shared filesystem. Both
-invocations returned `device: "MIXED"` and the mixed-preview warning. The
-temporary trial grants were revoked on both machines.
+Linux OptiX and Apple Metal contributed **verified frames concurrently**
+on 14 December 2026 (CET). Four `ba render.sequence` calls across two
+test pairs published **144 PNGs**. Each file's SHA-256 was checked
+independently against the broker's accepted receipt. No relay was used.
+
+## Post-rebase LAN verification
+
+**72 verified frames in two calls.** The release binaries on Linux (RTX
+5090, OptiX) and macOS (M4 Max, Metal) came from the same source revision
+`20f56f28af8061173480377c61a1ea9085a882af`. Its base was
+`75485a1ca924a4e1306bb8f0bc8a5a2e0d34972e`, the latest `origin/dev` after
+the published `v0.6.1` tag and #185. Both runs used the `crosscheck`
+session, the same 36-frame animated scene and the same settings as the
+first trial below. The home held one `team-gpu.sh` token. Both sides
+enabled mixed previews; neither enabled relay or mDNS. A distinct private
+output directory was used per pass. The temporary grants were revoked
+on both sides after verification.
+
+| Pass | Path | Ready RTT | Simultaneous RTT | OptiX | Metal | Verified | Retries | Input B | BLAKE3 hits B | Returned B | Relay B | Elapsed ms |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| 1 (cold) | direct | 903 µs | 1,714 µs | 22 | 14 | 36/36 | 0 | 473,000 | 0 | 1,240,812 | 0 | 29,142.75 |
+| 2 (warm) | direct | 2,826 µs | 2,890 µs | 19 | 17 | 36/36 | 0 | 33,818 | 439,182 | 1,516,586 | 0 | 60,877.93 |
+
+RTTs are the selected iroh path estimates at readiness and while both
+GPUs held leases. Run two reused **439,182 bytes** of verified BLAKE3
+leaves, cutting input transfers by **92.85%**. Disk checksums matched all 72
+canonical receipts. Both calls returned `device: "MIXED"`. The additional
+comparison of frame 1 had a rounded-up MAE of 0.001 and maximum error 2
+on both passes. No comparison frame counted toward the 36.
+
+To repeat the on-disk check, capture the completed job's status **before**
+submitting the next pass. In the output directory on Linux, with that
+snapshot in `status.json`:
+
+```sh
+set -eo pipefail
+jq -e '.farm.jobs[0] | .stage=="complete" and .verified==36 and
+  (.provenance | map(.frame) | sort)==[range(1;37)]' status.json
+jq -r '.farm.jobs[0].provenance[] | [.frame,.sha256] | @tsv' status.json |
+  awk '{printf "%s  frame_%04d.png\n", $2, $1}' | sha256sum --check --strict
+```
+
+Across the two complete passes, independent RGBA8 decoding found 1,787
+different channel samples out of 132,710,400 (max 5; MAE 0.000014686).
+Command times exclude Metal rearming (about 165 seconds between passes).
+The Linux host was under load; these runs measure correctness and actual
+overlap. They do not establish a speedup.
+
+**Concurrent rendering.** These intervals bracket render calls through
+closed output, in Unix microseconds. The M4 clock offset relative to Linux
+was bounded by paired clock observations before and after the sessions.
+Using the wider envelope [-517,342, +442,510] µs, including full
+observation round trips and a 2 ms rounding margin, the intersections
+remain positive even at the extremes (assuming stable clocks).
+
+| Pass | OptiX frame | OptiX interval | Metal frame | Metal interval | Conservative overlap |
+|---|---:|---|---:|---|---:|
+| cold | 33 | 1797212723704938–1797212724328137 | 32 | 1797212723646449–1797212724663690 | 57,389 µs |
+| warm | 23 | 1797212915681223–1797212916565353 | 24 | 1797212915642410–1797212916750367 | 148,105 µs |
+
+<details>
+<summary>Rebased <code>ba status</code> farm snapshots (home during both runs, worker after run two)</summary>
+
+The snapshots below shorten the public worker ID, show only the current
+job and omit the per-frame arrays. The verification table contains the
+frame hashes. The M4 recorded 33 render intervals, including two
+comparisons. Its released lease list is empty while it warms again.
+
+**Home, cold**
+
+```json
+{
+  "farm": {
+    "age_ms": 810,
+    "epoch": 3,
+    "jobs": [
+      {
+        "cache_hit_bytes": 0,
+        "calibration": [
+          {
+            "accepted": true,
+            "device": "METAL",
+            "frame": 1,
+            "mae_milli": 1,
+            "max": 2
+          }
+        ],
+        "cycles": "OPTIX",
+        "eta_s": 1,
+        "home_frames": 21,
+        "in_flight": 2,
+        "input_bytes_sent": 473000,
+        "job": null,
+        "lanes": [
+          {
+            "id": "80a0f9e37c",
+            "verified": 13
+          }
+        ],
+        "output_bytes": 1147191,
+        "relay_bytes": 0,
+        "retries": 0,
+        "session": "crosscheck",
+        "stage": "render",
+        "total": 36,
+        "verified": 34
+      }
+    ],
+    "role": "home",
+    "stale": false,
+    "workers": [
+      {
+        "cycles": "OPTIX",
+        "id": "home",
+        "leased": [
+          36
+        ],
+        "state": "rendering"
+      },
+      {
+        "cache_hit_bytes": 0,
+        "cycles": "METAL",
+        "id": "80a0f9e37c",
+        "input_bytes_sent": 473000,
+        "leased": [
+          35
+        ],
+        "path": "direct",
+        "reason": null,
+        "rtt_ms": 1,
+        "rtt_us": 1714,
+        "state": "rendering"
+      }
+    ]
+  }
+}
+```
+
+**Home, warm**
+
+```json
+{
+  "farm": {
+    "age_ms": 1450,
+    "epoch": 3,
+    "jobs": [
+      {
+        "cache_hit_bytes": 439182,
+        "calibration": [
+          {
+            "accepted": true,
+            "device": "METAL",
+            "frame": 1,
+            "mae_milli": 1,
+            "max": 2
+          }
+        ],
+        "cycles": "OPTIX",
+        "eta_s": 2,
+        "home_frames": 18,
+        "in_flight": 2,
+        "input_bytes_sent": 33818,
+        "job": null,
+        "lanes": [
+          {
+            "id": "80a0f9e37c",
+            "verified": 15
+          }
+        ],
+        "output_bytes": 1329462,
+        "relay_bytes": 0,
+        "retries": 0,
+        "session": "crosscheck",
+        "stage": "render",
+        "total": 36,
+        "verified": 33
+      }
+    ],
+    "role": "home",
+    "stale": false,
+    "workers": [
+      {
+        "cycles": "OPTIX",
+        "id": "home",
+        "leased": [
+          34
+        ],
+        "state": "rendering"
+      },
+      {
+        "cache_hit_bytes": 439182,
+        "cycles": "METAL",
+        "id": "80a0f9e37c",
+        "input_bytes_sent": 506818,
+        "leased": [
+          35
+        ],
+        "path": "direct",
+        "reason": null,
+        "rtt_ms": 2,
+        "rtt_us": 2890,
+        "state": "rendering"
+      }
+    ]
+  }
+}
+```
+
+**Worker after the warm run**
+
+```json
+{
+  "farm": {
+    "age_ms": 532,
+    "epoch": 3,
+    "jobs": [],
+    "role": "worker",
+    "stale": false,
+    "workers": [
+      {
+        "cache_hit_bytes": 439182,
+        "cycles": "METAL",
+        "id": "80a0f9e37c",
+        "input_bytes_sent": 506818,
+        "leased": [],
+        "path": "direct",
+        "reason": null,
+        "rtt_ms": 3,
+        "rtt_us": 3046,
+        "state": "warming"
+      }
+    ]
+  }
+}
+```
+
+</details>
+
+<details>
+<summary>Rebased frame checksums: all 72 SHA-256 receipts verified on disk</summary>
+
+| Frame | Cold backend | Cold SHA-256 | Warm backend | Warm SHA-256 |
+|---:|---|---|---|---|
+| 1 | OPTIX | `b5b4948d326ac97400ffc10a71c842cadfd103f6b6996a774bd210cdc7c8e264` | OPTIX | `8339a38c8fbed637f7df8a674955cccd34f24ee20e6cfe5f8c9bcb055f00703a` |
+| 2 | OPTIX | `e8be1ec9debdef7705209ce5f8ebe026db64ab14ac5a8e019e1668d23a2e2337` | OPTIX | `ebacff412c5b616509e5e6703ac15fd2887e47f5fcd68dbe369d5541be8d5cd1` |
+| 3 | OPTIX | `8bba3a378fd6ca872c349b581c6bf2918eb50e3d74a9fcd776bf23ad23174081` | OPTIX | `f73b240ddbc894e0e2a42eb4950fdd70255353897da209851d973ba34edee5ca` |
+| 4 | OPTIX | `ee7d1ad933c009058e5017e9966f26496b1340fa2198ff5bd68267cc1fbb0226` | OPTIX | `02cf6b537a97bf4f823895f1529219cbef2f2e7f196f6604a3072b7695c7c1db` |
+| 5 | METAL | `1bffe52003a7d639bc3a03b54f47f1f833c10ac36a5e703b6fc42bd7593c0861` | METAL | `8dc18ef38285bb8ba5f7e79dd99f254933f131932827da977697a044d41ff9c6` |
+| 6 | OPTIX | `1514fdcb0148fb1acdf5b9d4d28cc4ba940f3acdebeb88a9d8a58cc8f199e587` | OPTIX | `a8f27d6b8463b0d17cb43fb16ff6a5e6cbea8806f37a4fa0eeeb04b27b030791` |
+| 7 | OPTIX | `7282df9531502eca321c19ee9ac27650bac45e6b9f0205a10d9f55131a73dde0` | METAL | `0e06978f4a495ca4408e80a9019c86a152f7e380d07be23c79740db1a69bfa0f` |
+| 8 | METAL | `dbba10fcfafcb74c99f28aeacc175540e57b354035396ce7531b3bce0a0a3d14` | OPTIX | `f87beec1e5401ff4f2f5785c428f334a20d94b32c0d73da8e2a5155ab9f2a885` |
+| 9 | OPTIX | `d8b12c4cfd5ea3761c9948a20b0c3465c641ffdd39d801dac8ef5218cdf80ff4` | METAL | `4074cf7265c288baaa956a5abd3e1a5026944c753e1943effc00db70e1459efb` |
+| 10 | OPTIX | `234ac2e1e9d0dd8a0d97a0ccdeae5787d2e27a451ed2d70ef4e8f31900aa80f9` | OPTIX | `3d3896469c03ec790f9f47dd67420edce3df1cbdc877e2490f23d89da0434c3b` |
+| 11 | METAL | `8678768cca4880172f6bd468258d6d3c15036ba8c0c6dc6ed330d891f244544f` | METAL | `efb878f3240262ed11949ef5a635779d68a6915a9a26f0ef73413fd72197f09a` |
+| 12 | OPTIX | `2871e3eb67ed9d52fefa50137b3c8ce8e146ca4ea214eb22397ed94593b26fe5` | OPTIX | `f99e971af95718652896e48a89ee38c53eacad998e99cedbf58f3fc2ba163376` |
+| 13 | OPTIX | `0672b695f55f23fd025dfcc7ba680fbe0a0a6e0eb0da07e117618f06f4e02062` | METAL | `5a456cb11d551cfb3ac3649d39291b4c3e32f2cdb68a4a9d202e20f43879c74c` |
+| 14 | METAL | `4f77b5ab9ccd4388a2cd3e3ae679801a01565c027d3c3b1e436337dc74a3d6ae` | OPTIX | `f3dc9a78e900a972b4b4f20a87c0116a0f7e6c069df9793c4538e71d5713a980` |
+| 15 | OPTIX | `e268cf9b650a803d3abfecdb18ca0bc9e4b816a4e681467db63724382b326c2e` | METAL | `247c41aca2220b00440ba62764acf9f93711c2b1de81d26a00e0a9687ab3b238` |
+| 16 | METAL | `4fa2d7c4877794c4162dfe3aaa82c04f2b98d33f7b9c85432af89b1fbe00e6c4` | OPTIX | `732cb9533ca2b4fbf1e4d3e56f2a06a8c71e83a4efe4f0870cfb3186b31ccac1` |
+| 17 | OPTIX | `a720ece758ad5baa77c36eea8fae1deb6b3ff68aae52feb587cd6a6888d309c7` | METAL | `8def19c1d4c53fab6c6ce35520eccbfa2f47f8dc0ce34ecf436c7bc0b47614fb` |
+| 18 | METAL | `4ae722b6705319887834b5536cd1e5e8d1bcd90c9449cc966bd069222b16a42f` | OPTIX | `8522f76f142b52920ce6e446ecda28515fd8cb5e55258d24067e503ebec4df8c` |
+| 19 | OPTIX | `37b44c70c68c8a2d3a4a95e3ab73071e90694d6aedaf428a5bc7d1de9efd6ef9` | METAL | `9fba557d60a8557a6154753c096d842811b69404582ad4fa0c14b827d445e3a8` |
+| 20 | METAL | `c9ec01e24244315c198a9e3089aa9a8ff4bcdc9bcf85fc59422039bd8237f508` | OPTIX | `abdde9ad5167ebf02ac404f305e8dd5d8b7893ae1d569c382079c699ec5852a5` |
+| 21 | OPTIX | `461a04ab3d68af83a511c4d319dac40802fc55fc74d50b38fbe4ce96387d4bfb` | METAL | `676dcc04dc0a2907f8db22aa8b17808710e2ba702c58df3ddf05f2868fdf7142` |
+| 22 | METAL | `e89d7ba6ab7b0493f55b6ed05228aad75d2b88f3cfbcc45a4cf56ebe6af24c99` | OPTIX | `f2e847dba120880ef21142534ec8fb05480558bd0e0f9b07f5d0b2529a5b2fec` |
+| 23 | OPTIX | `e0df4be0cb29a9213f048b4acc581bc1225f6975a5d792a151ebc2dbdc6c21c6` | OPTIX | `b5c20d9842fbea77174350e735307bfbc9c4bbab26a61b418715f1e04812f572` |
+| 24 | METAL | `63fbb4e1947250e538dbaa80348cc7f90d49dc30a80ad44bc9a52ed61bf67295` | METAL | `9da6c3bfa860ff847aea104275daf5b10316317b3358f9a30f973a3fc76643d1` |
+| 25 | OPTIX | `49d543166a116e209799a4164f9259e6790d3f99529fb6c7eb6b84a63bd886ba` | METAL | `df9e2b3eb967eee1d6a69e260b39db1a1bc719a0df86caa824108c2d7d61bfd0` |
+| 26 | METAL | `ae1121655b2663771ba0adafea066351c1b8081aa04e2de42fa9bc00139df453` | OPTIX | `e1b32b90c0a1bc6baaba660a1cc87d5c6cd8752adc49e39d07600cccb2c3eb06` |
+| 27 | OPTIX | `f61770cbf86005dee1c05821d4cebeb013ed1cc16c3343bff61429a6d4fc1fca` | METAL | `3fabad460565ea0ba9e4a6166fb3520cd0d100f37c86d079f76a294e40940766` |
+| 28 | METAL | `891a7b9da30b65bb9d9e626990702c990899a3897ce03f1ae0e3c1eae8952273` | OPTIX | `bf124b2d1f6b2e31c14fd0c3f7514f23703d04c05caaf45036a90aa79d6fea62` |
+| 29 | OPTIX | `442cca51f727f32efba5e49d684468448409081de3c58701716cafb1a13b34b0` | METAL | `1c5298d31adcf8e3cfb5fbe8bc972188395b228d80bd327423edc1a88c92b23e` |
+| 30 | METAL | `df117741b95167d0f437c99c65de6d4e608008787bc2266f934a65aeed7fa9bf` | OPTIX | `e8e32fca6c1f9b5f1c952eca5200df4f0edc5bee81f916f0d27ba36a40d55c4f` |
+| 31 | OPTIX | `3625889ee3cc1429480a544d28ee0a879b20608ed06a795536bf1a1046110ea1` | METAL | `685735c33078df8b4fa7447004184cda707e8e4db7d14a3def76906cd9e96550` |
+| 32 | METAL | `e21a36cc74685598b357e34314aaca5a505d35c27a1e368e23a4d7f983a0d77f` | OPTIX | `0978d46abda648d994874a7e203b760e776add53a35fad3eadcdcdf92f1c1da2` |
+| 33 | OPTIX | `905150ddc26c050b693c99bc67670da8e0e166932b8b8e92688c2edb427676bd` | METAL | `788ea2302ce480b1ccd48c08a86370c4ee383de82b96b5d8af8fbb1d3788db0c` |
+| 34 | OPTIX | `dc760d49416f7e5114134b78687db18fb2a9459b5cb013b95e72861cb746a486` | OPTIX | `b42177dde1ae2c81d6de99a419e249a58b366cc9ca6b7ba6b342e98db6e2e38a` |
+| 35 | METAL | `d4cf83d349cbcb9b4e021543ecdf5e2bbc1008cd4b93853b1fabc7a2a0e9f1b6` | METAL | `63d896c2c2b49ae7ba14aad2346c8c8a686bf7f0224e4d5bc03af7ad27f3f5ca` |
+| 36 | OPTIX | `36bf3aa9cb118a07e4b4546c9f59ae22877e53e8294acb33eac658b2b671efbb` | METAL | `32956777931b1935b3476d99523324929009fed86dc5bef6d1e8bfa20a99807c` |
+
+</details>
 
 ## Containment checks
 
@@ -17,7 +292,10 @@ or output. Running the **same test executable directly on Linux** exercised
 the positive branch: real contained Cycles CPU sequence and tile pixels
 matched the home lane, and a scene with an external image was refused.
 In both environments a bare `ba-daemon --render-child` was refused even with
-a well-formed factory probe. The standard release build also passed all
+a well-formed factory probe. Direct `cargo test --release --locked -p ba-farm
+--lib -- --nocapture` passed 113 tests, including live containment and
+process-tree teardown (no sandbox skips). The sole ignored test is the
+sentinel that runs inside the containment test. The release build passed all
 12 real iroh loopback tests and `tools/farm-smoke.sh … --stress`: two 24/24
 sequences (16 home and 4 on each of two workers), a 12-cell sheet, home
 MP4/AAC, priority, one retry after SIGKILL, resume, cancel and revoke.
@@ -53,20 +331,91 @@ test passed in **159.55 s** on the M4. It checked the 64×64 warm probe,
 replaced the placeholder with a freshly sealed scene, validated two 128×72
 frame receipts through the same pipe, then closed the parent end. The child
 exited with the expected parent-loss status (125) within the 5 s deadline.
-The native `ba-farm` library suite passed 92 tests. Its two ignored entries
+The native `ba-farm` library suite passed 93 tests. Its two ignored entries
 are the child-only sentinel (run through the Seatbelt test) and a manual
 login-Keychain write test.
+
+The Mac release-profile binaries used local ad hoc signatures. After a
+rebuild, reading the old trial identity stalled; that read was stopped.
+A separate test root created a fresh Keychain item and reopened the same
+public ID, then completed the post-rebase trial. Cross-build access to the
+previous ad hoc binary's item was not verified.
+
+**Windows 11 Pro.** Build 26300 x64, Rust 1.100.1 MSVC, Intel UHD
+Graphics. The installed 0.6.0 runtime had the same OCIO hash as the
+Linux and Apple machines. The Windows CLI passed 27 library tests and
+eight worker-command tests, including the private-stdin invitation path.
+The compute lane under test is CPU.
+
+## Post-v0.6.1 gates
+
+Linux ran the unmodified `pr-gate.sh` on clean revision `20f56f2` with
+the matched `pr163` library, isolated home and the team's shared locks.
+The runner returned `GATES_RC=0` and `GATE4_RC=0`.
+
+| Check | Result |
+|---|---|
+| Workspace and Tear formatting, strict Clippy, old-name check | Pass |
+| Workspace suite | 1,316 passed, 0 failed, 43 ignored |
+| Tear test binaries (includes the farm model) | 85 passed, 0 failed |
+| Tear daemon models | 8/8 passed |
+| Gate 4, including the physical OptiX sequence | 37/37 passed |
+| Tear `render_gpu` | 5/5 trials, 80 steps |
+
+Strict Clippy also passed with explicit farm, with farm disabled and
+for `x86_64-pc-windows-gnu` (workspace plus both new Tear targets).
+The Linux GPU checks used the gate's two-token reservation; the separate
+live LAN checks used `team-gpu.sh 1`.
+
+## Tear verification
+
+The isolated Linux run of `cargo test --manifest-path tear/Cargo.toml --locked`
+passed **85 tests across 15 binaries**, with no failures or ignored tests.
+This includes eight farm property functions covering P-FARM-1 through 9
+and four model tests covering M-FARM-1 through 4. See the
+[property catalogue](tear/PROPERTIES.md) for the replay commands.
+
+The model uses the real home broker with three controlled peers and two
+session generations. It checks every delivered scene, every live lease
+and each canonical PNG against a separate frame ledger. Silence advances a
+logical lease period with heartbeats for the surviving lanes. An explicit
+disconnect fences the attempt immediately. The SIGKILL test
+kills a child only after a pipe acknowledgement identifying the exact
+pending frame. Its surviving worker's receipt stays committed; exactly
+one unfinished frame retries. Other traces cover a worker completing
+another worker's lost frame and a cancelled job alongside a live one.
+
+Repeated foreground yields originally exhausted the last retry on a remote
+lane (`attempt limit exceeded`). The fixed trace now drains through home.
+The scheduler also stops a multi-frame worker slice before a frame reserved
+for that last attempt. The ordinary daemon dependency graph includes no
+`ba-farm/test-hooks`; real QUIC and native containment run separately.
 
 ## Post-rebase MCP comparison
 
 The 0.6.1 changes include their own edits to the tool descriptions. To
 isolate the worker feature's contribution, the Rust `tools/farm-idle.rs`
 harness compared real `tools/list` replies from a fresh release build of
-`origin/dev` at `6f66abc` against the default feature build at `c005643`.
+`v0.6.1` at `6f66abc` against the default feature build at `20f56f2`.
 Both responses were **49,566 bytes**, byte-for-byte identical (SHA-256
 `eb99caf2b8c241810f5076527041f5815c32be0618d58fb11b861c37176154bc`).
 That is zero new MCP tools and zero additional tool-list tokens. The
 earlier measurements in [VALIDATION.md](VALIDATION.md) used a different base.
+With farm disabled, the CLI and daemon's combined normal dependency set
+matched that base exactly (136 distinct package/version pairs). The default
+CLI still has no iroh, Tokio or rustls dependency.
+
+## Earlier LAN measurement at the v0.6.1 base
+
+<details>
+<summary>Original pairing, commands, RTT samples, raw status and all 72 frame checksums</summary>
+
+Two live runs on **14 December 2026 (CET)**. Linux (RTX 5090, OptiX) hosted the
+`crossmetal` session. The Apple M4 Max (macOS 27.2.1, Metal) pulled work over
+direct iroh QUIC, ALPN `baku/render/1`. Both operators explicitly selected
+`mixed: true`; relay and mDNS were both disabled. No shared filesystem. Both
+invocations returned `device: "MIXED"` and the mixed-preview warning. The
+temporary trial grants were revoked on both machines.
 
 ## Exact test setup
 
@@ -283,6 +632,41 @@ per-frame provenance moved to the verification table.
 }
 ```
 
+**Metal worker after run two.** The remote counters span both runs:
+473,000 + 33,818 = 506,818 input bytes. The 19 entries in `timings`
+(two sentinel comparisons and 17 production renders) are omitted below;
+the overlap table uses the original entries. This snapshot also exposed
+an old frame number in `leased` after the worker had begun rearming.
+The subsequent status fix clears released frames before warm-up and
+samples the selected path once for both RTT units on each peer.
+
+```json
+{
+  "farm": {
+    "age_ms": 397,
+    "epoch": 3,
+    "jobs": [],
+    "role": "worker",
+    "stale": false,
+    "workers": [
+      {
+        "cache_hit_bytes": 439182,
+        "cycles": "METAL",
+        "id": "45a21ce406",
+        "input_bytes_sent": 506818,
+        "leased": [
+          36
+        ],
+        "path": "direct",
+        "reason": null,
+        "rtt_ms": 16,
+        "state": "warming"
+      }
+    ]
+  }
+}
+```
+
 ### Published PNG SHA-256
 
 | Frame | Cold backend | Cold SHA-256 | Warm backend | Warm SHA-256 |
@@ -323,3 +707,5 @@ per-frame provenance moved to the verification table.
 | 34 | OPTIX | `f303de4e3f2ae59f0b5baa03438a101182f44ce0c91fd84f781c4c33d06101ae` | OPTIX | `128376dc4352dab59a3242fa1c6b5abd5e8a8c601e728909ea1ab113386243a2` |
 | 35 | OPTIX | `af7cc6c142a1d9c802da3abf8c3773adb199e7050c800983a942265f4a60a6d4` | OPTIX | `51d3f15aa8e38b5666b1a5aae215af46d871b75cccc9679c7689dcdebab9ce98` |
 | 36 | OPTIX | `4a723c80f0495ac2ab77aa76e0b8f973ea23a111351744a642ae8ea54a74c17b` | METAL | `b001eccb785233ef1c8c9393726a28695cb09e80ed4d07c7ee78b67303a0138b` |
+
+</details>
