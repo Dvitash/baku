@@ -1213,6 +1213,8 @@ fn evict(root: &Path, entry: &Entry, reason: &str) -> Res<bool> {
     durable::write_atomic(&dir.join("expired.json"), tombstone.to_string().as_bytes())
         .map_err(|e| e.to_string())?;
     crate::receipt::close_locked(root, id)?;
+    #[cfg(feature = "farm")]
+    crate::farm::rotate(root, id).map_err(|e| e.to_string())?;
     durable::remove_file(&dir.join(MANIFEST_FILE)).map_err(|e| format!("evict {id}: {e}"))?;
     remove_tree(&dir.join("checkpoints"))?;
     sync(&dir)?;
@@ -1430,10 +1432,18 @@ mod tests {
         commit_scene(&root, "expired", limits(u64::MAX, 10), false, b"aaaa");
         age_manifest(&root, "expired", 100);
         commit_scene(&root, "keep", limits(u64::MAX, 10), true, b"bbbb");
+        #[cfg(feature = "farm")]
+        crate::farm::grant(&root, "keep").unwrap();
         age_manifest(&root, "keep", 100);
         commit_scene(&root, "fresh", limits(u64::MAX, 10), false, b"cccc");
         assert!(parked(&root, "expired").unwrap().is_none());
         assert!(parked(&root, "keep").unwrap().is_none());
+        #[cfg(feature = "farm")]
+        assert_eq!(
+            crate::farm::generation(&root, "keep").unwrap(),
+            None,
+            "an expired document retained its grant generation"
+        );
         let why = fs::read_to_string(session(&root, "keep").join("expired.json")).unwrap();
         assert!(why.contains("retention expired"));
         let manager = crate::SessionManager::new(Some(root.clone()), BaConfig::default());

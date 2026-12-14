@@ -151,6 +151,8 @@ struct Stored {
     pending_home: Option<PendingHome>,
 }
 
+type CurrentGenerations = dyn Fn(&[Id]) -> std::io::Result<BTreeSet<Id>> + Send + Sync;
+
 /// This installation's identity, role, grants and pending invitations.
 pub struct Trust {
     dir: PathBuf,
@@ -159,6 +161,7 @@ pub struct Trust {
     /// The exclusive lock; released when this value is dropped.
     _lock: File,
     state: Stored,
+    current_generations: Option<Box<CurrentGenerations>>,
 }
 
 // The supervisor holds one `Trust` behind a mutex from any thread.
@@ -201,6 +204,7 @@ impl Trust {
             key,
             _lock: lock,
             state,
+            current_generations: None,
         };
         if !trust.state.invites.is_empty() {
             // A token is only good in the process that issued it: restart kills it.
@@ -215,6 +219,16 @@ impl Trust {
     /// The persistent endpoint key of this installation.
     pub fn key(&self) -> SecretKey {
         self.key.clone()
+    }
+
+    /// Install the home supervisor's inventory. Without an authoritative
+    /// inventory no generation can safely be discarded to make space.
+    pub fn with_current_generations(
+        mut self,
+        current: impl Fn(&[Id]) -> std::io::Result<BTreeSet<Id>> + Send + Sync + 'static,
+    ) -> Self {
+        self.current_generations = Some(Box::new(current));
+        self
     }
 
     /// The public endpoint identity derived from the persistent key.
@@ -312,33 +326,37 @@ impl Trust {
         );
         invite::check_routes(&addr.addrs)?;
 
-        let tree = self.live_peer(worker);
-        let granted = tree.is_some_and(|entry| entry.grants.contains(&generation));
-        let admitted = tree.is_some_and(|entry| self.entry_admitted(entry));
-        if admitted {
-            if !granted {
-                self.update(|state| {
-                    let entry = state
-                        .peers
-                        .iter_mut()
-                        .find(|entry| entry.id == worker)
-                        .ok_or_else(|| {
-                            anyhow!(
-                                "worker {} disappeared from the trust store",
-                                worker.fmt_short()
-                            )
-                        })?;
-                    if !entry.grants.contains(&generation) {
-                        ensure!(
-                            entry.grants.len() < MAX_GRANTS,
-                            "worker {} already holds {MAX_GRANTS} session grants",
-                            worker.fmt_short()
-                        );
-                        entry.grants.push(generation);
-                    }
-                    Ok(())
-                })?;
+        if let Some(peer) = self.live_peer(worker).filter(|p| self.entry_admitted(p)) {
+            if peer.grants.contains(&generation) {
+                return Ok(None);
             }
+            // Replace the grants in a single durable mutation. In particular
+            // a worker whose last document was destroyed stays paired while
+            // the new generation is added. Never evict a live grant.
+            let mut grants = peer.grants.clone();
+            grants.push(generation);
+            if let Some(current) = &self.current_generations {
+                let live = current(&grants)?;
+                ensure!(
+                    live.contains(&generation),
+                    "session generation changed during host"
+                );
+                grants.retain(|id| live.contains(id));
+            }
+            ensure!(
+                grants.len() <= MAX_GRANTS,
+                "worker {} already holds {MAX_GRANTS} session grants",
+                worker.fmt_short()
+            );
+            self.update(|state| {
+                state
+                    .peers
+                    .iter_mut()
+                    .find(|entry| entry.id == worker)
+                    .context("worker disappeared from the trust store")?
+                    .grants = grants;
+                Ok(())
+            })?;
             return Ok(None);
         }
 

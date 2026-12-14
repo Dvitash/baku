@@ -25,6 +25,7 @@ use crate::paths::{
 };
 use crate::process::FileLock;
 use serde_json::{Map, Value, json};
+use std::collections::BTreeSet;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -172,8 +173,11 @@ fn require_local(root: &Path) -> io::Result<()> {
 /// broker must fail closed rather than treat it as "never granted".
 pub fn generation(root: &Path, session: &str) -> io::Result<Option<[u8; 16]>> {
     require_local(root)?;
-    let path = generation_file(root, session)?;
-    match std::fs::read(&path) {
+    read_generation(&generation_file(root, session)?)
+}
+
+fn read_generation(path: &Path) -> io::Result<Option<[u8; 16]>> {
+    match std::fs::read(path) {
         Ok(bytes) => parse_generation(&bytes).map(Some).ok_or_else(|| {
             io::Error::new(
                 io::ErrorKind::InvalidData,
@@ -183,6 +187,37 @@ pub fn generation(root: &Path, session: &str) -> io::Result<Option<[u8; 16]>> {
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
         Err(error) => Err(error),
     }
+}
+
+/// Intersect a peer's grants with the supervisor's current generations.
+/// Only an explicit re-host needs this scan. Generation files survive
+/// parking and include pending pre-boot grants; lock files are empty.
+pub fn current_generations(root: &Path, candidates: &[[u8; 16]]) -> io::Result<BTreeSet<[u8; 16]>> {
+    require_local(root)?;
+    let mut current = BTreeSet::new();
+    for entry in std::fs::read_dir(generations_dir(root))? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let Some(name) = name.to_str().filter(|s| validate_session_id(s).is_ok()) else {
+            continue; // including unpublished .ba-write-* files
+        };
+        let meta = match entry.metadata() {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => continue, // concurrent rotation
+            result => result?,
+        };
+        if !meta.is_file() || (meta.len() == 0 && name.ends_with(".lock")) {
+            continue;
+        }
+        if let Some(id) = read_generation(&entry.path())?
+            && candidates.contains(&id)
+        {
+            current.insert(id);
+            if current.len() == candidates.len() {
+                break;
+            }
+        }
+    }
+    Ok(current)
 }
 
 /// The generation grants are scoped to, creating it once under the generation lock when the

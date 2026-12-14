@@ -108,6 +108,8 @@ an error on Windows instead of an empty list, so GPU-leak properties run on Linu
 - **P-FARM-4** Wrong peer, invite ID or token cannot consume a grant. Parking, verifying and
   resuming a checkpoint preserve it; reuse of a destroyed name does not. Revocation cuts off
   every grant immediately, is idempotent, survives a restart and requires explicit re-pairing.
+  Re-hosting after 65 generation rotations reclaims retired grants, without evicting any of
+  the 64 current grants or silently admitting a 65th.
 - **P-FARM-5** Signed invitations are worker-bound and single-use. Whitespace around a pasted
   line is legal; damage, truncation, prefix/suffix junk and replay are not.
 - **P-FARM-6** The real FsStore survives a close/reopen. Every leaf must match the length,

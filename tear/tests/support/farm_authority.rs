@@ -15,7 +15,10 @@ use std::{fs, path::Path};
 use tear_pbt::prelude::*;
 
 fn open(root: &Path) -> Trust {
-    Trust::fixture(&root.join("trust"), Role::Home, [17; 32]).unwrap()
+    let root = root.to_owned();
+    Trust::fixture(&root.join("trust"), Role::Home, [17; 32])
+        .unwrap()
+        .with_current_generations(move |ids| farm::current_generations(&root, ids))
 }
 
 fn invite(home: &mut Trust, worker: EndpointId, generation: Id) -> Invite {
@@ -28,6 +31,46 @@ fn authorized(home: &Trust, root: &Path, name: &str, id: EndpointId) -> bool {
     farm::generation(root, name)
         .unwrap()
         .is_some_and(|g| home.allowed(id, g))
+}
+
+#[test]
+fn recycled_session_does_not_consume_live_grant_capacity() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let mut home = open(root);
+    let worker = peer(1, COHORT).id;
+    let addr = address(home.id());
+    // A still-current pre-boot grant must survive another name's churn.
+    let keep = farm::grant(root, "keep").unwrap();
+    let ticket = invite(&mut home, worker, keep);
+    home.redeem(worker, ticket.id, ticket.token).unwrap();
+    let mut retired = Vec::new();
+    for _ in 0..65 {
+        let current = farm::grant(root, "shot").unwrap();
+        assert!(
+            home.host(worker, current, addr.clone())
+                .expect("retired generations filled the grant table")
+                .is_none()
+        );
+        assert!(home.allowed(worker, current));
+        farm::rotate(root, "shot").unwrap();
+        retired.push(current);
+    }
+    // A different name should also reclaim the last destroyed generation.
+    for n in 1..64 {
+        let next = farm::grant(root, &format!("live-{n}")).unwrap();
+        assert!(home.host(worker, next, addr.clone()).unwrap().is_none());
+    }
+    let overflow = farm::grant(root, "overflow").unwrap();
+    assert!(
+        home.host(worker, overflow, addr).is_err(),
+        "must not evict a live grant"
+    );
+    drop(home);
+    let home = open(root);
+    assert!(home.allowed(worker, keep));
+    assert!(retired.iter().all(|&id| !home.allowed(worker, id)));
+    assert!(!home.allowed(worker, overflow));
 }
 
 #[tear_pbt::test(profile = "pr")]

@@ -184,6 +184,9 @@ struct Broker {
 
 impl Broker {
     async fn home(mut self, trust: Trust, cap: Hash) -> Result<()> {
+        let inventory_root = self.root.clone();
+        let trust = trust
+            .with_current_generations(move |ids| farm::current_generations(&inventory_root, ids));
         let root = self.root.clone();
         let mut cohorts = vec![launcher::cohort(Device::Cpu, self.policy.mixed)?];
         let device = self.policy.device()?;
