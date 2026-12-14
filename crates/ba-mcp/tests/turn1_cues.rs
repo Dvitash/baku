@@ -20,6 +20,7 @@ fn the_instructions_carry_the_primer_recipes() {
         "Actions, slots, keys",
         "render_contact_sheet",
         r#"Before Cycles, check geometry/motion with preset:"workbench" or render_contact_sheet"#,
+        "Cuts/audio/MP4: ba edit; GPU pool: ba worker (topics edit, farm).",
         "render_sequence",
         "new name each round",
         "existing paths are refused",
