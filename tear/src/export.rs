@@ -162,6 +162,8 @@ return out;
 "#;
 
 impl ExportTest {
+    // The fields of one AddMesh action, unpacked at its single call site.
+    #[allow(clippy::too_many_arguments)]
     fn add_mesh(
         &self,
         app: &mut App,
