@@ -91,7 +91,7 @@ pub fn gpu_available() -> bool {
         PROBE_AVAILABLE => true,
         PROBE_UNAVAILABLE => false,
         _ => {
-            let instance = wgpu::Instance::default();
+            let instance = create_instance();
             let available = pollster::block_on(request_adapter(&instance)).is_ok();
             GPU_PROBE.store(
                 if available {
@@ -104,6 +104,22 @@ pub fn gpu_available() -> bool {
             available
         }
     }
+}
+
+/// Build a headless `wgpu::Instance` honoring `WGPU_BACKEND` (defaulting to DX12 on Windows,
+/// Metal on macOS, Vulkan on Linux for maximum stability across headless drivers).
+fn create_instance() -> wgpu::Instance {
+    let default_backends = if cfg!(target_os = "windows") {
+        wgpu::Backends::DX12
+    } else if cfg!(target_os = "macos") {
+        wgpu::Backends::METAL
+    } else {
+        wgpu::Backends::VULKAN
+    };
+    let backends = wgpu::Backends::from_env().unwrap_or(default_backends);
+    let mut desc = wgpu::InstanceDescriptor::new_without_display_handle();
+    desc.backends = backends;
+    wgpu::Instance::new(desc)
 }
 
 /// Stable, serialisable description of the GPU that backs a [`GpuContext`].
@@ -176,7 +192,7 @@ impl GpuContext {
 
     /// Creates a fresh device, bypassing the shared cache.
     fn create() -> FluidResult<Self> {
-        let instance = wgpu::Instance::default();
+        let instance = create_instance();
         let adapter = pollster::block_on(request_adapter(&instance))?;
         let info = adapter.get_info();
         let adapter_limits = adapter.limits();

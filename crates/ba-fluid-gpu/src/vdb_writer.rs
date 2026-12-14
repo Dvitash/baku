@@ -364,8 +364,8 @@ fn validate_frame(frame: &GasVolumeFrame) -> FluidResult<()> {
     ];
     let mut seen = BTreeSet::new();
     for brick in &frame.active_bricks {
-        for axis in 0..3 {
-            if brick.brick_coord[axis] >= brick_dims[axis] {
+        for (coord, limit) in brick.brick_coord.iter().zip(brick_dims.iter()) {
+            if coord >= limit {
                 return Err(FluidError::InvalidConfig(format!(
                     "vdb export brick {:?} lies outside resolution {:?}",
                     brick.brick_coord, frame.resolution
@@ -413,16 +413,14 @@ fn build_tree(frame: &GasVolumeFrame, field: Field) -> FluidResult<GridTree> {
 
     for brick in &frame.active_bricks {
         let mut origin = [0i32; 3];
-        for axis in 0..3 {
-            let cell = brick.brick_coord[axis]
-                .checked_mul(BRICK_DIM)
-                .ok_or_else(|| {
-                    FluidError::InvalidConfig(format!(
-                        "vdb export brick {:?} origin overflows u32",
-                        brick.brick_coord
-                    ))
-                })?;
-            origin[axis] = i32::try_from(cell).map_err(|_| {
+        for (&coord, slot) in brick.brick_coord.iter().zip(origin.iter_mut()) {
+            let cell = coord.checked_mul(BRICK_DIM).ok_or_else(|| {
+                FluidError::InvalidConfig(format!(
+                    "vdb export brick {:?} origin overflows u32",
+                    brick.brick_coord
+                ))
+            })?;
+            *slot = i32::try_from(cell).map_err(|_| {
                 FluidError::InvalidConfig(format!(
                     "vdb export brick {:?} origin overflows i32",
                     brick.brick_coord

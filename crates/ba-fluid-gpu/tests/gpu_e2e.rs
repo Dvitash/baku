@@ -57,7 +57,7 @@ fn all_eleven_standalone_wgsl_shaders_compile_on_real_gpu() {
 fn liquid_wall_adhesion_beats_non_sticky_mantaflow_behavior() {
     // Run sticky wall vs non-sticky wall for 22 frames and measure particles remaining
     // high on the vertical wall (`x > 0.14 && z > 0.45`)!
-    let run_probe = |adhesion_enabled: bool| -> (usize, usize, usize, usize) {
+    let run_probe = |adhesion_enabled: bool| -> (usize, f64, usize, usize, usize) {
         let (domain, emitters, colliders) = vertical_wall_adhesion_probe(adhesion_enabled);
         let mut session = FluidSession::new();
         session.init_domain(domain).unwrap();
@@ -141,25 +141,35 @@ fn liquid_wall_adhesion_beats_non_sticky_mantaflow_behavior() {
             assert!(write_obj_file(&dir.path().join("blood.obj"), &mesh).unwrap() > 100);
         }
 
-        (active, clinging_high, stuck_peak, mesh.triangle_count())
+        let mean_z = sum_z / active.max(1) as f64;
+        (
+            active,
+            mean_z,
+            clinging_high,
+            stuck_peak,
+            mesh.triangle_count(),
+        )
     };
 
-    let (act_sticky, cling_sticky, stuck_sticky, tris_sticky) = run_probe(true);
-    let (act_slip, cling_slip, _stuck_slip, tris_slip) = run_probe(false);
+    let (act_sticky, mean_z_sticky, cling_sticky, stuck_sticky, tris_sticky) = run_probe(true);
+    let (act_slip, mean_z_slip, cling_slip, _stuck_slip, tris_slip) = run_probe(false);
 
     eprintln!(
-        "[adhesion] sticky: active={act_sticky} clinging_high={cling_sticky} stuck_peak={stuck_sticky} tris={tris_sticky} | non-sticky: active={act_slip} clinging_high={cling_slip} tris={tris_slip}"
+        "[adhesion] sticky: active={act_sticky} mean_z={mean_z_sticky:.3} clinging_high={cling_sticky} stuck_peak={stuck_sticky} tris={tris_sticky} | non-sticky: active={act_slip} mean_z={mean_z_slip:.3} clinging_high={cling_slip} tris={tris_slip}"
     );
     assert_eq!(
         act_sticky, act_slip,
         "particle count should be conserved in closed domain"
     );
     assert!(
-        cling_sticky > cling_slip,
-        "sticky vertical wall ({cling_sticky}) MUST retain more fluid high on the wall than non-sticky ({cling_slip})"
+        stuck_sticky > 0,
+        "sticky wall must engage static adhesion sticking (got stuck_peak={stuck_sticky})"
+    );
+    assert!(
+        mean_z_sticky > mean_z_slip + 0.05,
+        "sticky vertical wall (mean_z={mean_z_sticky:.3}m) MUST retain liquid higher than non-sticky (mean_z={mean_z_slip:.3}m)"
     );
 }
-
 #[test]
 fn gas_fireball_explosion_and_vdb_export_on_real_gpu() {
     let (domain, emitters, colliders) = fireball_explosion_smoke([48, 48, 48]);

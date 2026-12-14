@@ -384,9 +384,12 @@ fn g2p_advect(@builtin(global_invocation_id) gid: vec3<u32>) {
     let vt = v_rel - n_wall * vn;
     v_new = v_new - vt * clamp(0.25 * adhesive + wall_friction * adhesive * 0.5, 0.0, 0.999);
 
-    // normal hold: liquid is pressed into the wall by adhesion
+    // normal hold: resist both inward impact bounce and outward separation below detach_vel
     if (vn < 0.0) {
       v_new = v_new - n_wall * vn * clamp(adhesive, 0.0, 0.99);
+    } else if (detach_vel > 1.0e-5 && vn < detach_vel) {
+      let hold = clamp(adhesive * exp(-vn / detach_vel), 0.0, 0.95);
+      v_new = v_new - n_wall * vn * hold;
     }
 
     wetness = clamp(wetness + 0.08 * band_t + 0.12 * adhesive, 0.0, 1.0);

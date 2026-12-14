@@ -1462,9 +1462,13 @@ mod tests {
             let offset = sub(position(particle), [0.1, -0.2, 0.05]);
             assert!(vec_norm(offset) <= 0.5 + 1.0e-5, "particle outside sphere");
             let pos = position(particle);
-            for axis in 0..3 {
-                assert!(pos[axis] >= domain.domain_min[axis] - 1.0e-6);
-                assert!(pos[axis] <= domain.domain_max[axis] + 1.0e-6);
+            for ((&p, &lo), &hi) in pos
+                .iter()
+                .zip(domain.domain_min.iter())
+                .zip(domain.domain_max.iter())
+            {
+                assert!(p >= lo - 1.0e-6);
+                assert!(p <= hi + 1.0e-6);
             }
             let mass = f64::from(particle.pos_mass[3]);
             assert!((mass - expected_mass).abs() <= expected_mass * 1.0e-6);
