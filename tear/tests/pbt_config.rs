@@ -5,9 +5,9 @@
 //! - BaConfig is JSON with every field defaulted: save_to then load_file round-trips any config,
 //!   the file is pretty JSON with a trailing newline, a missing/blank file is the default, a
 //!   missing field takes its default and an unknown field is ignored.
-//! - ENV_OVERRIDES lists, in order, the 15 canonical BAKU_* variables mapped by name to
+//! - ENV_OVERRIDES lists, in order, the 16 canonical BAKU_* variables mapped by name to
 //!   gpu, default_engine, cycles_device, cache_dir, default_timeout_ms, idle_shutdown_secs,
-//!   log_level, shader_cache_size, gpu_slots, gpu_min_free_mib, gpu_slot_prefix, gpu_slots_for_cpu_renders, script_max_source_bytes
+//!   render_stall_secs, log_level, shader_cache_size, gpu_slots, gpu_min_free_mib, gpu_slot_prefix, gpu_slots_for_cpu_renders, script_max_source_bytes
 //!   script_module_paths (the platform's path list, empty entries dropped) and tasks.
 //! - Precedence is environment over file over default. Values are trimmed first. Booleans accept
 //!   1/true/yes/on and 0/false/no/off case-insensitively; integer fields parse as integers of
@@ -95,6 +95,7 @@ const KEYS: &[KeySpec] = &[
     key("BAKU_CACHE_DIR", "cache_dir", Kind::CacheDir),
     key("BAKU_DEFAULT_TIMEOUT_MS", "default_timeout_ms", Kind::U64),
     key("BAKU_IDLE_SHUTDOWN_SECS", "idle_shutdown_secs", Kind::U64),
+    key("BAKU_RENDER_STALL_SECS", "render_stall_secs", Kind::U64),
     key("BAKU_LOG_LEVEL", "log_level", Kind::Text),
     key("BAKU_SHADER_CACHE_SIZE", "shader_cache_size", Kind::U64),
     key("BAKU_GPU_SLOTS", "gpu_slots", Kind::Usize),
@@ -159,6 +160,7 @@ fn reference_default(env: &str) -> RefValue {
         "BAKU_CACHE_DIR" => RefValue::CacheDir(None),
         "BAKU_DEFAULT_TIMEOUT_MS" => RefValue::UInt(600_000),
         "BAKU_IDLE_SHUTDOWN_SECS" => RefValue::UInt(600),
+        "BAKU_RENDER_STALL_SECS" => RefValue::UInt(300),
         "BAKU_LOG_LEVEL" => RefValue::Text("info".to_string()),
         "BAKU_SHADER_CACHE_SIZE" => RefValue::UInt(DEFAULT_SHADER_CACHE_SIZE),
         "BAKU_GPU_SLOTS" => RefValue::UInt(DEFAULT_GPU_SLOTS as u64),
@@ -180,6 +182,7 @@ fn field(config: &BaConfig, env: &str) -> RefValue {
         "BAKU_CACHE_DIR" => RefValue::CacheDir(config.cache_dir.clone()),
         "BAKU_DEFAULT_TIMEOUT_MS" => RefValue::UInt(config.default_timeout_ms),
         "BAKU_IDLE_SHUTDOWN_SECS" => RefValue::UInt(config.idle_shutdown_secs),
+        "BAKU_RENDER_STALL_SECS" => RefValue::UInt(config.render_stall_secs),
         "BAKU_LOG_LEVEL" => RefValue::Text(config.log_level.clone()),
         "BAKU_SHADER_CACHE_SIZE" => RefValue::UInt(config.shader_cache_size),
         "BAKU_GPU_SLOTS" => RefValue::UInt(config.gpu_slots as u64),
@@ -409,6 +412,7 @@ fn config_gen() -> Gen<BaConfig> {
         r#gen::tuple((
             r#gen::bool(),
             r#gen::u64_range(0..=FILE_ROLLBACK_MAX_BYTES_CEILING),
+            r#gen::u64_range(0..=u64::MAX),
         )),
     ))
     .map(
@@ -418,7 +422,7 @@ fn config_gen() -> Gen<BaConfig> {
             (shader_cache_size, gpu_slots, gpu_min_free_mib, gpu_slot_prefix),
             (gpu_slots_for_cpu_renders, priority, script_max_source_bytes, script_module_paths),
             (max_gpu_sessions, max_parked_bytes, parked_ttl_secs),
-            (tasks, file_rollback_max_bytes),
+            (tasks, file_rollback_max_bytes, render_stall_secs),
         )| BaConfig {
             max_gpu_sessions: max_gpu_sessions as usize,
             max_parked_bytes,
@@ -430,6 +434,7 @@ fn config_gen() -> Gen<BaConfig> {
             cache_dir,
             default_timeout_ms,
             idle_shutdown_secs,
+            render_stall_secs,
             log_level,
             shader_cache_size,
             gpu_slots,

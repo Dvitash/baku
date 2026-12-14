@@ -727,6 +727,25 @@ fn current_frame(eng: &BlenderEngine) -> i32 {
     rna_i32(eng, "scene.frame_current").unwrap_or(1)
 }
 
+/// The first frame and stride a GPU render of `op` walks, as its handler resolves them; None
+/// for a contact sheet, whose tiles need not be evenly spaced.
+pub(crate) fn frame_range(
+    eng: &BlenderEngine,
+    op: crate::render_executor::Operation,
+    p: &Value,
+) -> Option<(i32, i32)> {
+    use crate::render_executor::Operation;
+    let int = |key: &str| p[key].as_i64().and_then(|v| i32::try_from(v).ok());
+    match op {
+        Operation::Frame => Some((int("frame").unwrap_or_else(|| current_frame(eng)), 1)),
+        Operation::Sequence => Some((
+            int("frame_start").or_else(|| rna_i32(eng, "scene.frame_start"))?,
+            int("frame_step").unwrap_or(1).max(1),
+        )),
+        _ => None,
+    }
+}
+
 fn film_transparent(eng: &BlenderEngine) -> bool {
     rna_bool(eng, "scene.render.film_transparent").unwrap_or(false)
 }
@@ -4055,6 +4074,12 @@ fn frame_rate(eng: &BlenderEngine, params: &Value) -> Result<(i32, f32), Command
     Ok((fps, base))
 }
 
+/// The stage a GPU render reports as it starts its MP4 encode, which reports nothing until it
+/// returns: a renderer's stall clock stops until the next stage.
+pub const ENCODE_STAGE: &str = "encode";
+/// The stage reported when the encode returned, restarting the stall clock.
+pub const ENCODED_STAGE: &str = "encoded";
+
 /// Encode the frames into `video` through the library's FFmpeg (Blender's movie writer, as stock
 /// writes FFMPEG output): H.264 at CRF 20, yuv420p, at the scene's rate `fps / fps_base`. With
 /// `audio`, the file is its sound as AAC from the first frame, padded with silence or cut to last
@@ -4363,6 +4388,8 @@ pub fn handle_sequence(
 
     let mut frame_rows = Vec::with_capacity(frames.len());
     for (frame, path) in frames.iter().zip(&frame_files) {
+        // Work after the last frame reports per frame too: a renderer's stall deadline counts it.
+        super::jobs::stage("stats");
         let mut row = json!({"frame": frame, "path": path});
         if let Ok(s) = ba_imaging::compute_image_stats(Path::new(path)) {
             row["mean_luma"] = json!(s.mean_luma);
@@ -4389,7 +4416,11 @@ pub fn handle_sequence(
                     resolution[0] * resolution[2] / 100,
                     resolution[1] * resolution[2] / 100,
                 ];
-                encode_mp4(&out_dir, &frames, size, rate, audio.as_deref(), &video)?;
+                // Nothing inside the encode reports progress: it is not timed (stall clock off).
+                super::jobs::stage(ENCODE_STAGE);
+                let encoded = encode_mp4(&out_dir, &frames, size, rate, audio.as_deref(), &video);
+                super::jobs::stage(ENCODED_STAGE);
+                encoded?;
                 json!(video.to_string_lossy())
             }
         }
