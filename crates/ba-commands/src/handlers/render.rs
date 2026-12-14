@@ -727,6 +727,25 @@ fn current_frame(eng: &BlenderEngine) -> i32 {
     rna_i32(eng, "scene.frame_current").unwrap_or(1)
 }
 
+/// The first frame and stride a GPU render of `op` walks, as its handler resolves them; None
+/// for a contact sheet, whose tiles need not be evenly spaced.
+pub(crate) fn frame_range(
+    eng: &BlenderEngine,
+    op: crate::render_executor::Operation,
+    p: &Value,
+) -> Option<(i32, i32)> {
+    use crate::render_executor::Operation;
+    let int = |key: &str| p[key].as_i64().and_then(|v| i32::try_from(v).ok());
+    match op {
+        Operation::Frame => Some((int("frame").unwrap_or_else(|| current_frame(eng)), 1)),
+        Operation::Sequence => Some((
+            int("frame_start").or_else(|| rna_i32(eng, "scene.frame_start"))?,
+            int("frame_step").unwrap_or(1).max(1),
+        )),
+        _ => None,
+    }
+}
+
 fn film_transparent(eng: &BlenderEngine) -> bool {
     rna_bool(eng, "scene.render.film_transparent").unwrap_or(false)
 }
@@ -4077,11 +4096,17 @@ fn encode_mp4(
         .with_hint("Check that the output path is writable and the audio file is a sound file.")
     };
     blender_sys::movie::begin(video, size, rate, frames.len() as i32, audio).map_err(movie_err)?;
-    let images: Vec<PathBuf> = frames
-        .iter()
-        .map(|frame| frame_png_path(out_dir, *frame))
-        .collect();
-    let appended = blender_sys::movie::append_files(&images).map_err(movie_err);
+    // A batch per core count (the shim decodes one frame per core), each reported: a long
+    // encode is progress, not a stall.
+    let batch = std::thread::available_parallelism().map_or(1, std::num::NonZero::get);
+    let appended = frames.chunks(batch).try_for_each(|batch| {
+        super::jobs::stage("encode");
+        let images: Vec<PathBuf> = batch
+            .iter()
+            .map(|frame| frame_png_path(out_dir, *frame))
+            .collect();
+        blender_sys::movie::append_files(&images).map_err(movie_err)
+    });
     let ended = blender_sys::movie::end().map_err(movie_err);
     appended?;
     ended?;
@@ -4363,6 +4388,8 @@ pub fn handle_sequence(
 
     let mut frame_rows = Vec::with_capacity(frames.len());
     for (frame, path) in frames.iter().zip(&frame_files) {
+        // Work after the last frame reports per frame too: a renderer's stall deadline counts it.
+        super::jobs::stage("stats");
         let mut row = json!({"frame": frame, "path": path});
         if let Ok(s) = ba_imaging::compute_image_stats(Path::new(path)) {
             row["mean_luma"] = json!(s.mean_luma);

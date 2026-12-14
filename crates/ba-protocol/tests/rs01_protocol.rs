@@ -346,7 +346,16 @@ fn config_json_roundtrip_defaults_and_env_overrides() {
     );
     assert!(config.gpu_slots_for_cpu_renders);
 
-    assert_eq!(ENV_OVERRIDES.len(), 15);
+    let mut config = BaConfig::default();
+    assert_eq!(config.render_stall_secs, 300);
+    config
+        .apply_env_overrides_with(|name| {
+            (name == "BAKU_RENDER_STALL_SECS").then(|| "0".to_string())
+        })
+        .unwrap();
+    assert_eq!(config.render_stall_secs, 0);
+
+    assert_eq!(ENV_OVERRIDES.len(), 16);
     assert!(BaConfig::config_path().ends_with("config.json"));
 
     let _ = fs::remove_dir_all(&dir);

@@ -22,6 +22,7 @@ pub const ENV_OVERRIDES: &[&str] = &[
     "BAKU_CACHE_DIR",
     "BAKU_DEFAULT_TIMEOUT_MS",
     "BAKU_IDLE_SHUTDOWN_SECS",
+    "BAKU_RENDER_STALL_SECS",
     "BAKU_LOG_LEVEL",
     "BAKU_SHADER_CACHE_SIZE",
     "BAKU_GPU_SLOTS",
@@ -147,6 +148,8 @@ pub const DEFAULT_FILE_ROLLBACK_MAX_BYTES: u64 = 4 << 30;
 /// Hard ceiling for config file_rollback_max_bytes (1 TiB).
 pub const FILE_ROLLBACK_MAX_BYTES_CEILING: u64 = 1 << 40;
 
+/// Default config render_stall_secs: five minutes between the frames of a multi-frame render.
+pub const DEFAULT_RENDER_STALL_SECS: u64 = 300;
 /// Default bound for the shared shader cache (4 GiB).
 pub const DEFAULT_SHADER_CACHE_SIZE: u64 = 4 * 1024 * 1024 * 1024;
 /// Hard ceiling for config shader_cache_size (64 GiB).
@@ -175,6 +178,10 @@ pub struct BaConfig {
     /// parks its scene and stops, giving up its GPU worker; a GPU-free worker, or a refused or
     /// unavailable park, shuts down instead. 0 disables both.
     pub idle_shutdown_secs: u64,
+    /// Stops a multi-frame GPU render that writes no frame for this long (or 10x its slowest
+    /// frame, if longer) after its first, the work after its last frame included; a single frame
+    /// isn't timed. 0 disables.
+    pub render_stall_secs: u64,
     /// Daemon log filter (error, warn, info, debug, trace).
     pub log_level: String,
     /// Startup budget in bytes: half GL/Vulkan, one eighth each OptiX and CUDA,
@@ -228,6 +235,7 @@ impl Default for BaConfig {
             cache_dir: None,
             default_timeout_ms: 600_000,
             idle_shutdown_secs: 600,
+            render_stall_secs: DEFAULT_RENDER_STALL_SECS,
             log_level: "info".to_string(),
             shader_cache_size: DEFAULT_SHADER_CACHE_SIZE,
             gpu_slots: DEFAULT_GPU_SLOTS,
@@ -501,6 +509,9 @@ impl BaConfig {
         }
         if let Some(value) = clean(&mut get, "BAKU_IDLE_SHUTDOWN_SECS") {
             self.idle_shutdown_secs = parse_env("BAKU_IDLE_SHUTDOWN_SECS", &value)?;
+        }
+        if let Some(value) = clean(&mut get, "BAKU_RENDER_STALL_SECS") {
+            self.render_stall_secs = parse_env("BAKU_RENDER_STALL_SECS", &value)?;
         }
         if let Some(value) = clean(&mut get, "BAKU_LOG_LEVEL") {
             self.log_level = require_non_empty("BAKU_LOG_LEVEL", value)?;

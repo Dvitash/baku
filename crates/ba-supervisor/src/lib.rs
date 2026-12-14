@@ -41,7 +41,7 @@ pub use serde_json;
 pub use cache::{CacheBucket, CacheStats, ShaderCache};
 pub use error::{Result, SupervisorError};
 pub use liveness::{
-    Holder, LifeLock, Liveness, OwnedDir, Signalled, dir_owned, life_lock_path, probe,
+    Holder, LifeLock, Liveness, OwnedDir, Signalled, dir_owned, life_lock_path, logs_dir, probe,
     remove_unowned_dir, signal, wait_gone,
 };
 pub use paths::{

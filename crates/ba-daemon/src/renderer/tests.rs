@@ -129,7 +129,7 @@ fn resync_progress_rejection_and_capacity_cross_the_private_protocol() {
             .arg(NAME)
             .arg("--nocapture")
             .stdout(Stdio::null());
-        let lane = Lane::spawn(cmd).unwrap();
+        let lane = Lane::spawn(cmd, None).unwrap();
         let mut local = Local::new(&Default::default());
         local.lane = Some(lane);
         render_executor::install(Some(Box::new(local)));
@@ -232,12 +232,12 @@ fn a_live_but_silent_render_is_not_a_hung_connection() {
             peer.arg(NAME)
                 .env("RENDER_TEST_ROLE", "peer")
                 .stdout(Stdio::null());
-            let mut lane = Lane::spawn(peer).unwrap();
+            let mut lane = Lane::spawn(peer, None).unwrap();
             // Reserved but unanswered: only a heartbeat may arrive.
             write_frame(&mut lane.socket, &Request::Reserve).unwrap();
             heartbeat(&mut lane.socket);
             write_frame(&mut lane.socket, &Request::Reserve).unwrap();
-            assert!(matches!(lane.receive(), Ok(Message::Ready(_))));
+            assert!(matches!(lane.receive(None), Ok(Message::Ready(_))));
             // Working on a long frame, with no progress of its own.
             heartbeat(&mut lane.socket);
             write_frame(&mut lane.socket, &Request::Reserve).unwrap();
@@ -245,11 +245,11 @@ fn a_live_but_silent_render_is_not_a_hung_connection() {
             assert!(matches!(answer(&mut lane.socket), Message::Progress(..)));
             heartbeat(&mut lane.socket);
             write_frame(&mut lane.socket, &Request::Reserve).unwrap();
-            assert!(matches!(lane.receive(), Ok(Message::Done(..))));
+            assert!(matches!(lane.receive(None), Ok(Message::Done(..))));
             // The peer never writes again, so a zero limit is already exceeded
             // by the silence on the wire; no clock is involved.
             lane.timeout = Duration::ZERO;
-            assert!(matches!(lane.receive(), Err(e) if e.code == ErrorCode::Timeout));
+            assert!(matches!(lane.receive(None), Err(e) if e.code == ErrorCode::Timeout));
         }
         _ => {
             let status = Command::new(std::env::current_exe().unwrap())
@@ -261,4 +261,313 @@ fn a_live_but_silent_render_is_not_a_hung_connection() {
             assert!(status.success());
         }
     }
+}
+
+// --- The stall deadline -------------------------------------------------------------------
+//
+// The author counts heartbeats instead of seconds (`Clock::Beats`, one second each) and the
+// fake renderer writes every frame itself, so a stall is a number of frames on the wire: no
+// sleep, no wall-clock assertion. config.render_stall_secs = 2 makes the floor 2 beats between
+// frames; nothing before the first frame is timed.
+const STALL_ROLE: &str = "RENDER_STALL_ROLE";
+/// Heartbeats a stalled peer sends before it gives up and answers anyway: without a deadline
+/// the render then succeeds, which fails the test instead of hanging it.
+const GIVE_UP: u32 = 1000;
+
+fn written(frame: i32, done: i32) -> Message {
+    Message::Progress(
+        ProgressEvent {
+            job_id: "local".into(),
+            frame,
+            frames_done: done,
+            total_frames: 9,
+            progress: done as f32 / 9.,
+            stage: "render".into(),
+        },
+        None,
+    )
+}
+fn admission(queued: bool) -> Message {
+    Message::Progress(
+        ProgressEvent {
+            job_id: "local".into(),
+            frame: 0,
+            frames_done: 0,
+            total_frames: 9,
+            progress: 0.,
+            stage: if queued { "gpu_wait" } else { "running" }.into(),
+        },
+        queued.then(|| json!({"position":1})),
+    )
+}
+/// Progress that is not a frame: the stats and encode steps after the last one.
+fn step(stage: &str) -> Message {
+    Message::Progress(
+        ProgressEvent {
+            job_id: "local".into(),
+            frame: 9,
+            frames_done: 3,
+            total_frames: 3,
+            progress: 1.,
+            stage: stage.into(),
+        },
+        None,
+    )
+}
+fn beats(s: &mut Stream, n: u32) -> std::io::Result<()> {
+    for _ in 0..n {
+        write_frame(s, &Message::Heartbeat)?;
+    }
+    Ok(())
+}
+fn done(s: &mut Stream) {
+    write_frame(
+        s,
+        &Message::Done(json!({"device":"fake"}), json!({"enabled":true})),
+    )
+    .unwrap()
+}
+
+/// The renderer side of each scenario, after the author sent its render.
+fn stall_peer(role: &str) {
+    let mut s = inherited().unwrap();
+    assert!(matches!(next(&mut s), Request::Execute(..)));
+    match role {
+        "stuck" => {
+            eprintln!("stuck renderer: waiting for a pipeline nobody builds");
+            // One frame after a beat, then only heartbeats: alive, never progressing.
+            beats(&mut s, 1).unwrap();
+            write_frame(&mut s, &written(7, 1)).unwrap();
+            if beats(&mut s, GIVE_UP).is_ok() {
+                done(&mut s);
+            }
+            // Killed: the author stops reading. Wait for the end without writing.
+            let _: Result<Option<Request>, _> = read_frame(&mut s);
+        }
+        "steady" => {
+            // An hour queued for GPU admission counts for nothing.
+            write_frame(&mut s, &admission(true)).unwrap();
+            beats(&mut s, 3600).unwrap();
+            write_frame(&mut s, &admission(false)).unwrap();
+            // Frames slower than the floor, each within 10x the slowest before it.
+            let mut frame = 7;
+            for gap in [5, 3, 9, 40, 90] {
+                beats(&mut s, gap).unwrap();
+                frame += 1;
+                write_frame(&mut s, &written(frame, frame - 7)).unwrap();
+            }
+            done(&mut s);
+        }
+        "long_first" => {
+            // Kernels compile and an 8K first frame renders, with nothing to report.
+            beats(&mut s, GIVE_UP).unwrap();
+            write_frame(&mut s, &written(1, 1)).unwrap();
+            done(&mut s);
+        }
+        "still" => {
+            // An in-memory render.frame reports no frame at all.
+            beats(&mut s, GIVE_UP).unwrap();
+            done(&mut s);
+        }
+        "tail" => {
+            // Three fast frames (limit: the floor or 10 beats), then 4K frame stats and an MP4
+            // encode, far longer in all, each step within the limit.
+            for frame in 7..=9 {
+                beats(&mut s, 1).unwrap();
+                write_frame(&mut s, &written(frame, frame - 6)).unwrap();
+            }
+            for stage in ["stats", "encode"] {
+                for _ in 0..20 {
+                    beats(&mut s, 9).unwrap();
+                    write_frame(&mut s, &step(stage)).unwrap();
+                }
+            }
+            done(&mut s);
+        }
+        "bystander" => done(&mut s),
+        _ => unreachable!("{role}"),
+    }
+}
+
+fn stall_lane(name: &str, role: &str, logs: Option<&Logs>) -> Lane {
+    let mut cmd = Command::new(std::env::current_exe().unwrap());
+    cmd.arg(name)
+        .args(["--exact", "--nocapture"])
+        .env(STALL_ROLE, role)
+        .stdout(Stdio::null());
+    let mut lane = Lane::spawn(cmd, logs).unwrap();
+    lane.clock = Clock::Beats(0, Duration::from_secs(1));
+    lane
+}
+
+fn render(
+    local: &mut Local,
+    op: Operation,
+    frames: Option<(i32, i32)>,
+) -> Result<Outcome, CommandError> {
+    local.execute(Task {
+        op,
+        params: json!({}),
+        scene: Scene::Exact {
+            revision: 1,
+            digest: 0,
+        },
+        scratch: std::env::temp_dir(),
+        config: BaConfig {
+            render_stall_secs: 2,
+            ..Default::default()
+        },
+        frames,
+    })
+}
+
+/// Run `author` in a process of its own, as production does: other daemon unit tests set
+/// process-wide STOPPING, which cancels every render. Each renderer is a process too.
+fn stall_test(name: &str, author: impl FnOnce()) {
+    match std::env::var(STALL_ROLE).as_deref() {
+        Ok("author") => author(),
+        Ok(role) => stall_peer(role),
+        Err(_) => {
+            let status = Command::new(std::env::current_exe().unwrap())
+                .arg(name)
+                .args(["--exact", "--nocapture"])
+                .env(STALL_ROLE, "author")
+                .status()
+                .unwrap();
+            assert!(status.success(), "stall test author: {status}");
+        }
+    }
+}
+
+#[test]
+fn a_heartbeating_renderer_that_writes_no_frame_is_stopped_as_stalled() {
+    const NAME: &str =
+        "renderer::tests::a_heartbeating_renderer_that_writes_no_frame_is_stopped_as_stalled";
+    stall_test(NAME, || {
+        let dir = std::env::temp_dir().join(format!("ba-stall-logs-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let logs = Logs {
+            dir: dir.clone(),
+            session: "shot".into(),
+        };
+        let mut local = Local::new(&Default::default());
+        let stuck = stall_lane(NAME, "stuck", Some(&logs));
+        let pid = stuck.child.id();
+        let log = stuck.log.clone().expect("a renderer log");
+        assert_eq!(log, dir.join(format!("shot.renderer-{pid}.log")));
+        local.lane = Some(stuck);
+        // Another session's renderer, alive through all of this.
+        let mut other = Local::new(&Default::default());
+        other.lane = Some(stall_lane(NAME, "bystander", None));
+
+        let err = match render(&mut local, Operation::Sequence, Some((6, 1))) {
+            Ok(_) => panic!("a renderer that stopped writing frames rendered"),
+            Err(err) => err,
+        };
+        assert_eq!(err.code, ErrorCode::Timeout, "{err:?}");
+        // Frame 7 was written; the next one of the range stalled.
+        assert!(
+            err.message.starts_with("GPU render stalled on frame 8:"),
+            "{}",
+            err.message
+        );
+        assert!(
+            err.message.contains("last frame written: 7 (1 of 9)"),
+            "{}",
+            err.message
+        );
+        assert!(
+            err.message.contains(&log.display().to_string()),
+            "{}",
+            err.message
+        );
+        let details = err.details.unwrap();
+        assert_eq!(details["frame"], 8);
+        assert_eq!(details["worker_pid"], pid);
+        assert_eq!(details["worker_log"], json!(log));
+        // The lane is gone and its process ended by pid; the other renderer still works.
+        assert!(local.lane.is_none());
+        assert!(gpu::state(true, false)["worker_pid"].is_null());
+        assert!(matches!(
+            render(&mut other, Operation::Sequence, Some((6, 1))),
+            Ok(Outcome::Rendered(_))
+        ));
+        // The same executor serves the next render on a fresh renderer.
+        local.lane = Some(stall_lane(NAME, "bystander", None));
+        assert!(matches!(
+            render(&mut local, Operation::Sequence, Some((6, 1))),
+            Ok(Outcome::Rendered(_))
+        ));
+        // The stuck renderer's stderr is in its log. Its copier finishes once the pipe closes;
+        // the wait only guards against a hung gate, nothing measures it.
+        let deadline = Instant::now() + Duration::from_secs(60);
+        while !std::fs::read_to_string(&log)
+            .unwrap_or_default()
+            .contains("waiting for a pipeline nobody builds")
+        {
+            assert!(
+                Instant::now() < deadline,
+                "no renderer stderr in {}",
+                log.display()
+            );
+            std::thread::yield_now();
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    });
+}
+
+#[test]
+fn slow_steady_frames_and_admission_waits_are_never_a_stall() {
+    const NAME: &str = "renderer::tests::slow_steady_frames_and_admission_waits_are_never_a_stall";
+    stall_test(NAME, || {
+        let mut local = Local::new(&Default::default());
+        local.lane = Some(stall_lane(NAME, "steady", None));
+        assert!(matches!(
+            render(&mut local, Operation::Sequence, Some((7, 1))),
+            Ok(Outcome::Rendered(_))
+        ));
+        assert!(local.lane.is_some());
+    });
+}
+
+#[test]
+fn a_long_first_frame_is_never_timed() {
+    const NAME: &str = "renderer::tests::a_long_first_frame_is_never_timed";
+    stall_test(NAME, || {
+        let mut local = Local::new(&Default::default());
+        local.lane = Some(stall_lane(NAME, "long_first", None));
+        assert!(matches!(
+            render(&mut local, Operation::Sequence, Some((1, 1))),
+            Ok(Outcome::Rendered(_))
+        ));
+        assert!(local.lane.is_some());
+    });
+}
+
+#[test]
+fn a_single_frame_without_progress_is_never_timed() {
+    const NAME: &str = "renderer::tests::a_single_frame_without_progress_is_never_timed";
+    stall_test(NAME, || {
+        let mut local = Local::new(&Default::default());
+        local.lane = Some(stall_lane(NAME, "still", None));
+        assert!(matches!(
+            render(&mut local, Operation::Frame, Some((1, 1))),
+            Ok(Outcome::Rendered(_))
+        ));
+        assert!(local.lane.is_some());
+    });
+}
+
+#[test]
+fn work_after_the_last_frame_is_progress() {
+    const NAME: &str = "renderer::tests::work_after_the_last_frame_is_progress";
+    stall_test(NAME, || {
+        let mut local = Local::new(&Default::default());
+        local.lane = Some(stall_lane(NAME, "tail", None));
+        assert!(matches!(
+            render(&mut local, Operation::Sequence, Some((7, 1))),
+            Ok(Outcome::Rendered(_))
+        ));
+        assert!(local.lane.is_some());
+    });
 }

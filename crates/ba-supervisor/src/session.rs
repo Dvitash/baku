@@ -320,7 +320,7 @@ impl SessionManager {
         Self {
             sessions_dir: runtime_root.join("sessions"),
             sockets_dir: runtime_root.join("sockets"),
-            logs_dir: runtime_root.join("logs"),
+            logs_dir: liveness::logs_dir(&runtime_root),
             locks_dir: runtime_root.join("locks"),
             runtime_root,
             config,

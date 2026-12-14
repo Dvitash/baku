@@ -30,6 +30,9 @@ pub struct Task {
     pub scene: Scene,
     pub scratch: PathBuf,
     pub config: BaConfig,
+    /// The first frame and stride when the operation renders a regular range, so a stalled
+    /// render can name the frame it stopped on.
+    pub frames: Option<(i32, i32)>,
 }
 
 pub enum Outcome {
@@ -182,12 +185,14 @@ fn dispatch_timed(
         let same = executor.reserve(ctx.config)?;
         phases.reserve = since(started);
         let scratch = ctx.state.scratch_dir.clone();
+        let frames = crate::handlers::render::frame_range(ctx.engine, op, params);
         let task = |scene| Task {
             op,
             params: params.clone(),
             scene,
             scratch: scratch.clone(),
             config: ctx.config.clone(),
+            frames,
         };
         if same && let Some(delta) = ctx.state.mirror.delta() {
             let started = Instant::now();

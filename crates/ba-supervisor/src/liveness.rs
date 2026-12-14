@@ -53,6 +53,11 @@ pub const TERM: i32 = 15;
 pub const KILL: i32 = 9;
 
 /// The lock file of a session's daemon.
+/// Where daemons and their renderers write logs: `<runtime>/logs`.
+pub fn logs_dir(runtime_root: &Path) -> PathBuf {
+    runtime_root.join("logs")
+}
+
 pub fn life_lock_path(runtime_root: &Path, session_id: &str) -> PathBuf {
     runtime_root
         .join("sessions")
