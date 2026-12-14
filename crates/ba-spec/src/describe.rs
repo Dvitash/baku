@@ -9,7 +9,7 @@ use serde_json::{Map, Value, json};
 
 /// Size cap of the short text: about 150 tokens at 4 bytes per token. An example that does not fit
 /// beside the signature is shown past it rather than dropped.
-pub const SHORT_MAX_BYTES: usize = 600;
+pub const SHORT_MAX_BYTES: usize = 610;
 
 /// The signature's share of [`SHORT_MAX_BYTES`] when long examples compete for it.
 const MIN_SIGNATURE_BYTES: usize = 240;

@@ -141,9 +141,9 @@ fn preset_schema() -> Value {
     json!({
         "title": "scene: the scene's settings; the others: small fast previews",
         "type": "string",
-        "enum": ["scene", "workbench", "eevee_fast", "eevee_full"],
+        "enum": ["scene", "workbench", "wireframe", "eevee_fast", "eevee_full"],
         "default": "scene",
-        "description": "scene: the scene's own engine, samples, Simplify and size with any per-call overrides. Preview presets render 320x180 at 4 samples unless width/height/samples override, always PNG, and need a GPU session (without a GPU use preset scene with engine CYCLES): workbench (solid shading, no materials, lights or shadows, samples ignored), eevee_fast (simplify on, simplify_subdiv=0, materials and lighting intact, no shader recompile), eevee_full (production fidelity, simplify off)."
+        "description": "scene: the scene's own engine, samples, Simplify and size with any per-call overrides. Preview presets render 320x180 at 4 samples unless width/height/samples override, always PNG, and need a GPU session (without a GPU use preset scene with engine CYCLES): workbench (solid shading, no materials, lights or shadows, samples ignored), wireframe (workbench clay with every edge drawn black by Freestyle, hidden lines removed: topology and silhouette; slower than workbench), eevee_fast (simplify on, simplify_subdiv=0, materials and lighting intact, no shader recompile), eevee_full (production fidelity, simplify off)."
     })
 }
 
@@ -323,7 +323,7 @@ pub fn specs() -> Vec<CommandSpec> {
             }),
             result_schema: still_result_schema(
                 json!({
-                    "preset": {"type": "string", "enum": ["scene", "workbench", "eevee_fast", "eevee_full"]},
+                    "preset": {"type": "string", "enum": ["scene", "workbench", "wireframe", "eevee_fast", "eevee_full"]},
                     "engine": {"type": "string"},
                     "device": {"type": "string", "description": "Processor the frame rendered on: CPU, or the Cycles GPU backend (OPTIX, CUDA, HIP, METAL, ONEAPI); GPU for the GPU engines."},
                     "samples": {"type": "integer", "description": "Samples rendered with (override, preset's, else the scene's); absent for Workbench in preset scene."},
@@ -414,9 +414,9 @@ pub fn specs() -> Vec<CommandSpec> {
                     "samples": {"type": "integer", "minimum": 1, "maximum": 256, "description": "Render samples per tile; ignored by workbench. Defaults to the scene's own samples with preset scene, 4 in the preview presets."},
                     "preset": {
                         "type": "string",
-                        "enum": ["scene", "workbench", "eevee_fast", "eevee_full"],
+                        "enum": ["scene", "workbench", "wireframe", "eevee_fast", "eevee_full"],
                         "default": "scene",
-                        "description": "How tiles render: scene = the scene's engine, samples, Simplify, colour management and compositor, matching render.frame of that frame at the tile size; workbench, eevee_fast and eevee_full are render.frame's preview presets. Defaults to eevee_fast when shots is true."
+                        "description": "How tiles render: scene = the scene's engine, samples, Simplify, colour management and compositor, matching render.frame of that frame at the tile size; workbench, wireframe, eevee_fast and eevee_full are render.frame's preview presets. Defaults to eevee_fast when shots is true."
                     },
                     "gutter": {"type": "integer", "minimum": 0, "maximum": 32, "default": 2, "description": "Gutter between the tiles, in pixels (nothing to do with a render border, which ba never sets)."},
                     "label_scale": {"type": "integer", "minimum": 0, "maximum": 16, "description": "Pixel-font scale; 0 auto-sizes from the tile dimensions. Custom labels shrink to half, then clip with '..' to fit the tile width."},
@@ -454,7 +454,7 @@ pub fn specs() -> Vec<CommandSpec> {
                     "labels": {"type": "array", "items": {"type": "string"}, "description": "Label drawn on each tile, in grid order: custom text or the F001-style frame label."},
                     "title": {"type": ["string", "null"]},
                     "label_position": {"type": "string", "enum": ["over", "above", "none"], "description": "Resolved label placement."},
-                    "preset": {"type": "string", "enum": ["scene", "workbench", "eevee_fast", "eevee_full"]},
+                    "preset": {"type": "string", "enum": ["scene", "workbench", "wireframe", "eevee_fast", "eevee_full"]},
                     "engine": {"type": "string", "description": "Render engine the tiles used."},
                     "source": {"type": "string", "enum": ["shots", "cameras", "frames", "still"], "description": "What the tiles show; absent with images."},
                     "tile_width": {"type": "integer", "description": "Resolved tile width in pixels."},
