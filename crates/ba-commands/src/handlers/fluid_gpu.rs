@@ -905,6 +905,8 @@ fn cache_dirs(
 }
 
 /// Validate the domain and finish the plan.
+// The parsed parts of one bake plan, assembled at its single call site.
+#[allow(clippy::too_many_arguments)]
 fn finish_plan(
     domain: DomainConfig,
     liquid: Vec<LiquidEmitter>,
