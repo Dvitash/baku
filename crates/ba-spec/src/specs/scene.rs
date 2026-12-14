@@ -200,6 +200,58 @@ fn fcurve_summary() -> Value {
     })
 }
 
+fn target() -> Value {
+    let ratio = |d: &str| json!({"type": "number", "minimum": 0, "maximum": 1, "description": d});
+    let deg = |d: &str| json!({"type": "number", "description": d});
+    // Two json! calls: one holding every field exceeds the macro's recursion limit.
+    let mut schema = json!({
+        "type": "object",
+        "description": "Geometric evidence for one target, from evaluated meshes at the current frame (viewport evaluation, as camera.project). Deterministic 9×9 ray grids, cast against one object at a time. Support: rays straight down (world −Z), a grid over the subject's XY bounds plus rays from its lowest geometry (triangle vertices, and centres of triangles, in the bottom 5% of the height of the whole subject and of each connected part; loose vertices and edges ignored; at most 256, shared evenly). Per ray the subject's first and last hits are its top and bottom; the clearance is vertical, from its bottom to the nearest support surface at or below it, negative where a support surface lies between its top and bottom. A subject whose top is inside a closed support (an odd number of support surfaces above it) with no support surface between its top and bottom is inside_support on that ray: a hollow shell (a room made of an outward-facing box) and a solid block look the same there, so it is not measured, and with every measured ray so the target is unknown (support:inside_support). A closed support wholly above the subject (a ceiling, a shelf) takes no part. A ray is unpaired where the subject's hits are odd (open, like a cup with no lid) or a support above the subject is not closed and outward-facing along it; with every ray unpaired the target is unknown (open_mesh). Not box distance. Limits: vertical rays meet no vertical wall, so an open tube's walls are not sampled; a support feature narrower than the grid cell and away from the subject's lowest geometry can be missed. Light: rays from the light's position (point, spot, area: the light is a point at its origin, an area light's size is not sampled) or along a sun's direction (its location never matters) to the subject; the first hit is a sample. Blockers: the first surface the camera sees in a render between a sample and the light (objects with camera visibility off are not seen). Only rendering objects take part (hide_render or a render-disabled collection: not_rendered). Not evaluated: light linking (reason light_linking), transmission (glass blocks), indirect, world and emissive light, an elliptical spot cone (non-uniform scale across its axis), and shading: this is geometry, never a promise of illumination. An object that emits instances (instancing, particles, a geometry-nodes tree with an instancing node) is unknown, never partly measured.",
+        "properties": {
+            "subject": {"type": "string"},
+            "support": {"type": "string"},
+            "light": {"type": "string"},
+            "state": {"type": "string", "enum": ["resting", "floating", "penetrating", "measured", "unknown"], "description": "Support: resting when |clearance| ≤ tolerance, floating above it, penetrating below it. Light: measured. unknown: see reasons."},
+            "reasons": {"type": "array", "items": {"type": "string"}, "description": "Why the state is unknown: <role>:not_a_mesh, <role>:not_rendered, <role>:not_evaluated (hidden in the viewport or excluded), <role>:instances, <role>:no_triangles, <role>:too_many_triangles (over 4M), <role>:open_mesh (every ray unpaired), support:inside_support (every measured ray inside a closed support), subject:no_rays_hit, support_not_below, light_inside_subject, light_linking, spot_non_uniform_scale."},
+            "tolerance": {"type": "number"},
+            "samples": {"type": "integer", "minimum": 0, "description": "Rays that hit the subject (support: grid and lowest-geometry rays together)."},
+            "low_samples": {"type": "integer", "minimum": 0, "description": "Support: samples from the lowest-geometry rays."},
+            "unpaired": {"type": "integer", "minimum": 0, "description": "Support: samples left out as unpaired (an open subject, or a support above it that is not closed along the ray)."},
+            "inside_support": {"type": "integer", "minimum": 0, "description": "Support: samples whose top is inside a closed support with no support surface crossing the subject (hollow shell or solid block: not measured)."},
+            "support_hits": {"type": "integer", "minimum": 0, "description": "Samples with a support surface at or below the subject's bottom, or inside it."},
+            "support_hit_ratio": ratio("support_hits / measured samples (samples − unpaired − inside_support)."),
+            "cell": {"type": "number", "description": "Grid spacing: the sampling uncertainty; features smaller than a cell can be missed."},
+            "clearance": {"type": "number", "description": "Least signed clearance over the support hits, grid and lowest-geometry rays alike: positive is a gap, negative a penetration."},
+            "penetration": {"type": "number", "minimum": 0, "description": "Deepest penetration, 0 when none."},
+            "contact_ratio": ratio("Support hits within tolerance (a chair on four legs: the legs' share of all rays)."),
+        },
+        "required": ["subject", "state"]
+    });
+    let light = json!({
+            "type": {"type": "string", "enum": ["POINT", "SUN", "SPOT", "AREA"]},
+            "unblocked_ratio": ratio("Samples with a clear line to the light."),
+            "blockers": {"type": "array", "items": {"type": "object", "properties": {"name": {"type": "string"}, "ratio": ratio("Samples it blocks."), "visible_shadow": {"type": "boolean", "description": "Present and false when the object casts no shadow."}}, "required": ["name", "ratio"]}},
+            "cone_half_angle_deg": deg("Spot: half of spot_size."),
+            "blend": deg("Spot: spot_blend."),
+            "axis_to_subject_deg": deg("Spot: angle from the cone axis to the subject's bounds centre."),
+            "subject_angular_radius_deg": deg("Spot: widest angle from that centre to a bounds corner, seen from the light."),
+            "in_cone_ratio": ratio("Spot: samples inside the cone."),
+            "full_ratio": ratio("Spot: samples inside the cone before its blend falloff."),
+            "emitting_side": {"type": "string", "enum": ["front", "back", "mixed"], "description": "Area: whether the samples lie on the emitting side (local −Z)."},
+            "facing_ratio": ratio("Area: samples on the emitting side. Sun: sample normals facing the sun."),
+            "angle_to_subject_deg": deg("Area: angle from the emitting normal to the subject's bounds centre."),
+            "spread_deg": deg("Area: spread."),
+            "in_spread_ratio": ratio("Area: samples within half the spread of the emitting normal."),
+            "direction": {"type": "array", "items": {"type": "number"}, "minItems": 3, "maxItems": 3, "description": "Sun: the direction light travels."},
+            "elevation_deg": deg("Sun: height above the horizon; negative lights from below."),
+            "incidence_deg": {"type": "object", "description": "Sun: angle between sample normals and the sun, min/mean/max (90 is grazing).", "properties": {"min": {"type": "number"}, "mean": {"type": "number"}, "max": {"type": "number"}}}
+    });
+    if let (Some(properties), Value::Object(light)) = (schema["properties"].as_object_mut(), light)
+    {
+        properties.extend(light);
+    }
+    schema
+}
 fn issue() -> Value {
     json!({
         "type": "object",
@@ -207,7 +259,7 @@ fn issue() -> Value {
             "severity": {"type": "string", "enum": ["error", "warning", "info"], "description": "error makes ok false; warning and info never do. info is a plain fact about the scene that is often intentional."},
             "code": {
                 "type": "string",
-                "description": "Machine-readable check code: missing_camera, non_simple_driver, invalid_driver, dependency_cycle, zero_energy_light, empty_mesh, missing_image, no_material, invalid_resolution, invalid_samples, zero_scale, compositor_unbound, compositor_disabled, compositor_unlinked_image_input."
+                "description": "Machine-readable check code: missing_camera, non_simple_driver, invalid_driver, dependency_cycle, zero_energy_light, empty_mesh, missing_image, no_material, invalid_resolution, invalid_samples, zero_scale, compositor_unbound, compositor_disabled, compositor_unlinked_image_input; with targets also support_gap, support_penetration, light_misses_subject, light_faces_away, light_blocked (warnings) and target_unknown (info)."
             },
             "object": {"type": ["string", "null"], "description": "Offending object or datablock name; null for scene-level issues."},
             "message": {"type": "string"},
@@ -783,11 +835,16 @@ pub fn specs() -> Vec<CommandSpec> {
         CommandSpec {
             name: "scene.validate".into(),
             category: "scene".into(),
-            summary: "Runs read-only scene health checks (drivers, dependency cycles, missing images or materials, zero scale, render settings).".into(),
-            description: "Every issue carries severity, code, the offending object/datablock and a message.\nDependency cycles are severity warning.\nHealth facts cover drivers, dependency cycles, missing images, missing materials and zero scale.\nUse scene.inspect for settings and objects, scene.object_inspect for one reported object.".into(),
+            summary: "Runs read-only scene health checks (drivers, dependency cycles, missing images or materials, zero scale, render settings); targets add support/light evidence.".into(),
+            description: "Every issue carries severity, code, the offending object/datablock and a message.\nDependency cycles are severity warning.\nHealth facts cover drivers, dependency cycles, missing images, missing materials and zero scale.\nUse scene.inspect for settings and objects, scene.object_inspect for one reported object.\ntargets: each {subject, support[, tolerance]} or {subject, light} returns geometric evidence in targets, or state unknown with reasons; evaluated meshes at the current frame, 9×9 ray grids, one object at a time.\nSupport: vertical (world −Z) clearance from the subject's bottom to the nearest support surface at or below it, over a grid plus rays from the bottom 5% of each connected part (thin legs count; loose vertices ignored); negative where a support surface passes between the subject's top and bottom; a subject whose top is inside a closed support with no surface crossing it (a hollow room made of one box, or buried in a block) is unknown (inside_support); a closed support above it (a ceiling) is ignored; not box distance. resting within tolerance (default 0.001), floating or penetrating.\nUnpaired rays (an open subject such as a lidless cup, or an open support above the subject) are left out; all unpaired: unknown (open_mesh). Vertical rays meet no vertical wall: an open tube's walls are not sampled.\nLight: rays from a point, spot or area light's origin (an area light's size is not sampled) or along a sun's direction; blockers are what the camera sees in a render between a sample and the light.\nOnly rendering objects take part; an object that emits instances, or over 4M triangles, is unknown.\nNot evaluated: light linking, transmission (glass blocks), indirect, world and emissive light, an elliptical (unevenly scaled) spot cone, shading. Field meanings: --full --json.".into(),
             side_effects: "".into(),
-            cost_hint: "Cheap; grows with drivers, F-curves and objects.".into(),
-            params_schema: json!({"type": "object", "properties": {}, "additionalProperties": false}),
+            cost_hint: "Cheap; grows with drivers, F-curves and objects. Each target reads its objects' evaluated meshes.".into(),
+            params_schema: json!({"type": "object", "properties": {
+                "targets": {"type": "array", "maxItems": 16, "items": {"type": "object", "properties": {
+                    "subject": {"type": "string"}, "support": {"type": "string"}, "light": {"type": "string"},
+                    "tolerance": {"type": "number", "minimum": 0}
+                }, "required": ["subject"], "additionalProperties": false}}
+            }, "additionalProperties": false}),
             result_schema: json!({
                 "type": "object",
                 "properties": {
@@ -795,12 +852,14 @@ pub fn specs() -> Vec<CommandSpec> {
                     "error_count": {"type": "integer", "minimum": 0},
                     "warning_count": {"type": "integer", "minimum": 0},
                     "info_count": {"type": "integer", "minimum": 0, "description": "Issues with severity info; zero_scale and no_material count only here."},
-                    "issues": {"type": "array", "items": issue()}
+                    "issues": {"type": "array", "items": issue()},
+                    "targets": {"type": "array", "items": target(), "description": "Present when targets are given: one entry per target, in order."}
                 },
                 "required": ["ok", "error_count", "warning_count", "info_count", "issues"]
             }),
             examples: vec![
                 CommandExample { params: json!({}), note: "Validate the current scene before rendering.".into() },
+                CommandExample { params: json!({"targets": [{"subject": "Cup", "support": "Table"}, {"subject": "Cup", "light": "Key"}]}), note: "Does the cup rest on the table, and does the key light reach it?".into() },
             ],
             mutating: false,
             scene_write: crate::schema::SceneWrite::Never,

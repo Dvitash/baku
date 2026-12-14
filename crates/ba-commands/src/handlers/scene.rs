@@ -1439,8 +1439,10 @@ fn push_issue(
 
 pub fn handle_validate(
     ctx: &mut CommandContext<'_>,
-    _params: &Value,
+    params: &Value,
 ) -> Result<Value, CommandError> {
+    // Opt-in geometric targets first: a bad target is refused before any other work.
+    let (targets, target_issues) = super::scene_targets::evaluate(ctx, params)?;
     // Drivers, cycles, images, zero scale and missing materials: the same facts python runs report.
     let health = health_facts(ctx.engine, 0)?;
     let inspect: Value = serde_json::from_str(&ctx.engine.scene_inspect_json().map_err(shim_err)?)
@@ -1528,6 +1530,7 @@ pub fn handle_validate(
     }
 
     push_health_issues(ctx.engine, &mut issues, &health);
+    issues.extend(target_issues);
 
     let resolution: Vec<i64> = facts
         .get("resolution")
@@ -1570,13 +1573,17 @@ pub fn handle_validate(
         .filter(|i| i.get("severity").and_then(Value::as_str) == Some("warning"))
         .count();
     let info_count = issues.len() - error_count - warning_count;
-    Ok(json!({
+    let mut out = json!({
         "ok": error_count == 0,
         "error_count": error_count,
         "warning_count": warning_count,
         "info_count": info_count,
         "issues": issues,
-    }))
+    });
+    if params.get("targets").is_some() {
+        out["targets"] = Value::Array(targets);
+    }
+    Ok(out)
 }
 
 pub fn register(reg: &mut HandlerRegistry) {
