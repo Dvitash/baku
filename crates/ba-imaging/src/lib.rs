@@ -18,6 +18,7 @@ mod contact_sheet;
 mod font;
 mod model_image;
 mod stats;
+pub mod texture_cap;
 mod thumbnail;
 
 pub use compare::{PixelDiff, PixelTolerance, diff_rgba8};
@@ -28,6 +29,8 @@ pub use contact_sheet::{
     compose_contact_sheet_rgb8, compose_contact_sheet_with, frame_label, label_band_height,
     title_strip_height,
 };
+#[cfg(feature = "test-hooks")]
+pub use contact_sheet::{SheetWork, take_sheet_work};
 pub use model_image::{
     MODEL_IMAGE_MAX_BASE64_BYTES, MODEL_IMAGE_MAX_EDGE, ModelImage, base64_len, is_transparent,
     model_image_extension, model_image_file, model_image_rgb8, model_image_rgba8,
@@ -39,5 +42,5 @@ pub use stats::{
 };
 pub use thumbnail::{
     PngChannels, decode_rgba8, decode_tga, encode_png_rgb8, encode_png_rgba8, fit_image_rgb8,
-    image_dimensions, write_png_rgba8,
+    fit_image_rgba8, image_dimensions, write_png_rgba8,
 };

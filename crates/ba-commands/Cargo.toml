@@ -12,6 +12,7 @@ ba-spec = { path = "../ba-spec" }
 ba-imaging = { path = "../ba-imaging" }
 ba-supervisor = { path = "../ba-supervisor" }
 blake3 = "1"
+base64 = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 getrandom = { workspace = true }
@@ -35,7 +36,6 @@ windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Storage
 [dev-dependencies]
 ba-commands = { path = ".", features = ["test-hooks"] }
 ba-mcp = { path = "../ba-mcp" }
-base64 = { workspace = true }
 image = { workspace = true }
 
 [target.'cfg(windows)'.dev-dependencies]

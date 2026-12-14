@@ -87,3 +87,51 @@ fn a_close_spelling_of_a_given_parameter_is_not_suggested_back() {
     );
     assert!(!error.hint.contains("did you mean path"), "{}", error.hint);
 }
+
+#[test]
+fn the_short_describe_always_shows_an_example_and_keeps_its_parameters() {
+    // A long signature never pushes the example out: it goes on its own line past the cap.
+    let registry = SpecRegistry::load_all();
+    for spec in registry.all() {
+        if spec.examples.is_empty() {
+            continue;
+        }
+        let more = format!("More: ba describe {} --full; ba guide", spec.name);
+        let text = short_text(spec, &more);
+        assert!(
+            text.contains("\ne.g. "),
+            "{} shows no example:\n{text}",
+            spec.name
+        );
+        let without: usize = text
+            .lines()
+            .filter(|l| !l.starts_with("e.g. "))
+            .map(|l| l.len() + 1)
+            .sum();
+        assert!(
+            without <= ba_spec::describe::SHORT_MAX_BYTES,
+            "{}: {without} bytes:\n{text}",
+            spec.name
+        );
+    }
+    // Showing the example takes no parameter name off the signature.
+    for (command, param) in [
+        ("script.run", "post"),
+        ("config.set", "script_module_paths"),
+        ("render.contact_sheet", "tile_height"),
+    ] {
+        let line = signature(command);
+        assert!(shows_param(&line, param), "{command} hides {param}: {line}");
+    }
+    // Nor does a new parameter in the guide's key signatures.
+    let guide = ba_spec::guide::guide();
+    let line = guide
+        .lines()
+        .map(str::trim_start)
+        .find(|l| l.starts_with("render.contact_sheet "))
+        .unwrap();
+    assert!(
+        shows_param(line, "images"),
+        "the guide hides images: {line}"
+    );
+}

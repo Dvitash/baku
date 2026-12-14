@@ -1,13 +1,14 @@
 //! The short form of a command's description (`ba describe X`, MCP `ba_describe`): one
 //! signature line with types, units and defaults, the summary's first sentence, the result's
-//! keys and one example, within [`SHORT_MAX_BYTES`]. The full form is the spec itself
+//! keys within [`SHORT_MAX_BYTES`], and one example on its own line. The full form is the spec itself
 //! (`ba describe X --full`, `ba_describe {"full": true}`).
 
 use crate::job_options::JOB_OPTION_KEYS;
 use crate::schema::{CommandExample, CommandSpec};
 use serde_json::{Map, Value, json};
 
-/// Size cap of the short text: about 150 tokens at 4 bytes per token.
+/// Size cap of the short text: about 150 tokens at 4 bytes per token. An example that does not fit
+/// beside the signature is shown past it rather than dropped.
 pub const SHORT_MAX_BYTES: usize = 600;
 
 /// The signature's share of [`SHORT_MAX_BYTES`] when long examples compete for it.
@@ -55,9 +56,10 @@ pub fn short_text(spec: &CommandSpec, more: &str) -> String {
     text
 }
 
-/// The signature and the example that fit [`SHORT_MAX_BYTES`] with the summary and a
-/// `more`-byte footer: the signature gets the room the shortest example leaves (at least
-/// [`MIN_SIGNATURE_BYTES`]), then the first example that still fits.
+/// The signature and the example: the signature gets the room [`SHORT_MAX_BYTES`] leaves beside
+/// the summary, a `more`-byte footer and the shortest example (at least [`MIN_SIGNATURE_BYTES`]);
+/// then the first example that still fits, else the shortest (a command with examples always
+/// shows one).
 fn parts(spec: &CommandSpec, more: usize) -> (String, Option<&CommandExample>) {
     let room = SHORT_MAX_BYTES.saturating_sub(first_sentence(&spec.summary).len() + more + 3);
     let shortest = spec.examples.iter().map(example_bytes).min().unwrap_or(0);
@@ -66,7 +68,8 @@ fn parts(spec: &CommandSpec, more: usize) -> (String, Option<&CommandExample>) {
     let example = spec
         .examples
         .iter()
-        .find(|example| example_bytes(example) <= left);
+        .find(|example| example_bytes(example) <= left)
+        .or_else(|| spec.examples.iter().min_by_key(|e| example_bytes(e)));
     (signature, example)
 }
 

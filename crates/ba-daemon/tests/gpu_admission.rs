@@ -217,8 +217,19 @@ fn two_daemons_share_one_gpu_slot() {
         json!({"path": out("queued.png"), "background": true}),
     );
     let id = job["job_id"].as_str().unwrap().to_string();
-    std::thread::sleep(Duration::from_millis(600));
-    let view = job_state(&b, &id);
+    // Until it waits for the slot: a job reaches its GPU wait after it starts.
+    let deadline = Instant::now() + Duration::from_secs(60);
+    let view = loop {
+        let view = job_state(&b, &id);
+        if view["stage"] == "gpu_wait" {
+            break view;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the job never waited for the slot: {view}"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    };
     assert_eq!(view["state"], "running", "{view}");
     assert_eq!(view["stage"], "gpu_wait", "{view}");
     assert!(!Path::new(&out("queued.png")).exists());
@@ -228,16 +239,24 @@ fn two_daemons_share_one_gpu_slot() {
     assert!(!Path::new(&out("queued.png")).exists());
 
     // A synchronous render waits for as long as the slot is held, with no deadline of its own:
-    // here past 2 s. Meanwhile session.ping answers on the control plane and shows where the
-    // render stands in the queue and who holds the slot.
+    // here 2 s more once it is seen waiting, so its wait is longer than that. Meanwhile
+    // session.ping answers on the control plane and shows where the render stands in the queue
+    // and who holds the slot.
     let releaser = {
         let b = b.clone();
         std::thread::spawn(move || {
-            std::thread::sleep(Duration::from_millis(800));
-            let ping = b
-                .call("session.ping", json!({}))
-                .expect("ping during the wait");
-            std::thread::sleep(Duration::from_millis(1400));
+            let deadline = Instant::now() + Duration::from_secs(60);
+            let ping = loop {
+                let ping = b
+                    .call("session.ping", json!({}))
+                    .expect("ping during the wait");
+                if ping["gpu_queue"] != Value::Null {
+                    break ping;
+                }
+                assert!(Instant::now() < deadline, "the render never queued: {ping}");
+                std::thread::sleep(Duration::from_millis(20));
+            };
+            std::thread::sleep(Duration::from_secs(2));
             drop(held);
             ping
         })

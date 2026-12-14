@@ -1393,6 +1393,7 @@ fn compose_tiles(
     label_scale: u32,
     label_position: ba_imaging::LabelPosition,
     title: Option<&str>,
+    alpha: bool,
     out: &Path,
 ) -> Result<ba_imaging::ContactSheetInfo, CommandError> {
     if tiles.is_empty() {
@@ -1432,6 +1433,14 @@ fn compose_tiles(
             rgb,
             frame: *frame as i64,
             label: labels.get(index).cloned().flatten(),
+            alpha: alpha.then(|| {
+                tile.data
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .map(|px| px[3])
+                    .collect()
+            }),
         });
     }
     let options = ba_imaging::ContactSheetOptions {
@@ -1442,6 +1451,7 @@ fn compose_tiles(
         max_pixels: MAX_CONTACT_PIXELS,
         title: title.map(str::to_string),
         label_position,
+        alpha,
         ..ba_imaging::ContactSheetOptions::default()
     };
     ba_imaging::compose_contact_sheet_rgb8(rgb_tiles, &options, out).map_err(|e| {
@@ -2709,6 +2719,7 @@ pub fn handle_contact_sheet(
         label_scale,
         label_position,
         title,
+        get_bool(params, "alpha")?.unwrap_or(false),
         &out,
     )?;
     let (sheet_w_out, sheet_h_out, png_len, sheet_cells) =
@@ -3444,6 +3455,21 @@ fn sheet_image_tile_size(params: &Value, first: &Path) -> Result<(u32, u32), Com
 
 /// render.contact_sheet with 'images': tile existing files without rendering, so it takes no
 /// GPU slot and works in GPU-free sessions.
+/// An image file fitted to a sheet cell: (width, height, RGB, and its alpha when `alpha`).
+type SheetTile = (u32, u32, Vec<u8>, Option<Vec<u8>>);
+
+fn fit_sheet_image(path: &Path, width: u32, height: u32, alpha: bool) -> Result<SheetTile, String> {
+    if !alpha {
+        let image = ba_imaging::fit_image_rgb8(path, width, height)?;
+        return Ok((image.width(), image.height(), image.into_raw(), None));
+    }
+    let image = ba_imaging::fit_image_rgba8(path, width, height)?;
+    let pixels = image.as_raw().as_chunks::<4>().0;
+    let rgb = pixels.iter().flat_map(|px| [px[0], px[1], px[2]]).collect();
+    let alpha = pixels.iter().map(|px| px[3]).collect();
+    Ok((image.width(), image.height(), rgb, Some(alpha)))
+}
+
 fn contact_sheet_from_images(
     ctx: &mut CommandContext<'_>,
     params: &Value,
@@ -3563,6 +3589,7 @@ fn contact_sheet_from_images(
     )?;
     let out = sheet_out_path(ctx, params)?;
 
+    let alpha = get_bool(params, "alpha")?.unwrap_or(false);
     let compose_start = Instant::now();
     // Decoding dominates; spread it over the cores.
     let threads = std::thread::available_parallelism()
@@ -3575,7 +3602,7 @@ fn contact_sheet_from_images(
             .map(|part| {
                 scope.spawn(move || {
                     part.iter()
-                        .map(|im| ba_imaging::fit_image_rgb8(&im.path, tile_width, tile_height))
+                        .map(|im| fit_sheet_image(&im.path, tile_width, tile_height, alpha))
                         .collect::<Vec<_>>()
                 })
             })
@@ -3593,12 +3620,14 @@ fn contact_sheet_from_images(
                 "Pass PNG or JPEG files.",
             )
         })?;
+        let (width, height, rgb, alpha) = image;
         tiles.push(ba_imaging::RgbTile {
-            width: image.width(),
-            height: image.height(),
-            rgb: image.into_raw(),
+            width,
+            height,
+            rgb,
             frame: frame.unwrap_or_default() as i64,
             label: Some(label.clone()),
+            alpha,
         });
     }
     let options = ba_imaging::ContactSheetOptions {
@@ -3609,6 +3638,7 @@ fn contact_sheet_from_images(
         max_pixels: MAX_CONTACT_PIXELS,
         title: title.map(str::to_string),
         label_position,
+        alpha,
         ..ba_imaging::ContactSheetOptions::default()
     };
     let info = ba_imaging::compose_contact_sheet_rgb8(tiles, &options, &out).map_err(|e| {
@@ -4651,6 +4681,7 @@ mod tests {
             1,
             ba_imaging::LabelPosition::Over,
             None,
+            false,
             &out,
         )
         .unwrap();
@@ -4683,6 +4714,7 @@ mod tests {
             6,
             ba_imaging::LabelPosition::Over,
             Some("Lens sweep"),
+            false,
             &out,
         )
         .unwrap();
@@ -4957,6 +4989,7 @@ mod tests {
                 4,
                 ba_imaging::LabelPosition::Over,
                 None,
+                false,
                 &path,
             )
             .unwrap();
