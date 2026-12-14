@@ -277,6 +277,82 @@ fn ply(path: &Path, x: f64) {
     fs::write(path, body).unwrap();
 }
 
+/// A driver-free Cycles material reads the evaluated scene's RNA through
+/// two View Layer attributes. The first controls strength, the second color.
+pub fn attribute(eng: &BlenderEngine) {
+    let mut p = Probe::new(eng);
+    p.fresh();
+    rna::begin().unwrap();
+    let mat = new(
+        get(rna::root(0).unwrap(), "materials"),
+        "new",
+        &[text(c"Range")],
+    );
+    // Newer Blender versions always enable nodes; require the tree itself.
+    let _ = rna::set(
+        mat,
+        index(mat, "props", "use_nodes"),
+        -1,
+        &Arg::number(rna::BOOL, 1.),
+    );
+    let tree = get(mat, "node_tree");
+    let nodes = get(tree, "nodes");
+    let attribute = |name| {
+        let node = new(nodes, "new", &[text(c"ShaderNodeAttribute")]);
+        set(node, "attribute_type", text(c"VIEW_LAYER"));
+        set(node, "attribute_name", text(name));
+        node
+    };
+    let end = attribute(c"frame_end");
+    let step = attribute(c"frame_step");
+    let emission = new(nodes, "new", &[text(c"ShaderNodeEmission")]);
+    let output = rna::coll_get(nodes, 0, Some("Material Output"))
+        .unwrap()
+        .unwrap_or_else(|| new(nodes, "new", &[text(c"ShaderNodeOutputMaterial")]));
+    let links = get(tree, "links");
+    let socket = |node, side: &str, name: &str| {
+        handle(
+            rna::coll_get(get(node, side), 0, Some(name))
+                .unwrap()
+                .unwrap(),
+        )
+    };
+    for (from, src, to, dst) in [
+        (end, "Fac", emission, "Strength"),
+        (step, "Color", emission, "Color"),
+        (emission, "Emission", output, "Surface"),
+    ] {
+        new(
+            links,
+            "new",
+            &[socket(from, "outputs", src), socket(to, "inputs", dst)],
+        );
+    }
+    new(
+        get(get(object("Cube"), "data"), "materials"),
+        "append",
+        &[handle(mat)],
+    );
+    rna::end();
+    eng.scene_set_frame(1).unwrap();
+    eng.depsgraph_update().unwrap();
+
+    let before = p.render(1);
+    p.remove_first_blob();
+    let repaired = p.render(1);
+    let stepped = p.render(2);
+    p.fresh();
+    let cold = p.render(2);
+    assert_eq!(
+        repaired, before,
+        "a sparse repair changed frame_end (attribute node)"
+    );
+    assert_eq!(
+        stepped, cold,
+        "frame_step returned stale pixels (attribute node)"
+    );
+}
+
 pub fn geometry(eng: &BlenderEngine, x: f64) {
     let mut p = Probe::new(eng);
     p.fresh();

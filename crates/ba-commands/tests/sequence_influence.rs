@@ -17,6 +17,11 @@ fn range_drivers_cannot_observe_sparse_repair_bounds() {
 }
 
 #[test]
+fn view_layer_attributes_cannot_observe_sparse_repair_bounds() {
+    inputs::isolated(inputs::attribute);
+}
+
+#[test]
 fn external_ply_changes_match_a_fresh_render() {
     inputs::isolated(|eng| inputs::geometry(eng, 1.0));
 }

@@ -353,12 +353,13 @@ fn p_edit_5_actual_scene_influence() {
             |_, (axis, bounds, quad)| {
                 scene::constraint(eng, f64::from(axis) / 100.);
                 scene::driver(eng, f64::from(bounds) / 100.);
+                scene::attribute(eng);
                 scene::geometry(eng, f64::from(quad) / 100.);
             },
         )
         .suppress_health_check(HealthCheck::TooSlow)
         .property_id("P-EDIT-5")
-        .title("Cycles constraint, driver and imported file mutations equal fresh pixels")
+        .title("Cycles constraints, drivers, View Layer attributes and imports equal fresh pixels")
         .runs(3)
         .example((130, 120, 100))
         .check();
