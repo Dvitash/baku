@@ -207,6 +207,12 @@ farm
   renders then use them with no extra parameters. ba worker revoke <id> removes access.
   Pack external assets; stills, previews and bakes stay local.
 
+physics
+  Fluid: bake.physics {kind:"FLUID", solver:"GPU", gpu_fluid:{...}} runs Baku's pure-Rust +
+  standalone WGSL 3D liquid/smoke/fire solver; omit solver for Mantaflow.
+  Psychoscript: ba.fluid.solve(cfg), ba.fluid.presets(). CLI, no Blender: ba fluid solve|bench|presets.
+  gpu_fluid: mode, preset, resolution, domain_min/max, emitters, gas_emitters, colliders, vdb_dir.
+
 CLI
 ```js
 // @input: js <<'END'

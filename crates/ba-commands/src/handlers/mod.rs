@@ -4,6 +4,7 @@ pub mod asset_gltf;
 pub mod asset_library;
 pub mod bake;
 pub mod config;
+pub mod fluid_gpu;
 pub mod gpu;
 pub(crate) mod health;
 pub mod image;

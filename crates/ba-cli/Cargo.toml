@@ -19,6 +19,7 @@ path = "src/main.rs"
 [dependencies]
 ba-edit = { path = "../ba-edit" }
 ba-ext = { path = "../ba-ext" }
+ba-fluid-gpu = { path = "../ba-fluid-gpu" }
 ba-protocol = { path = "../ba-protocol" }
 ba-spec = { path = "../ba-spec" }
 ba-supervisor = { path = "../ba-supervisor" }

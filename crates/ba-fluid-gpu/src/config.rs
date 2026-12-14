@@ -1,0 +1,1004 @@
+//! Serializable, strictly validated configuration types for `ba-fluid-gpu`.
+
+use crate::error::{FluidError, FluidResult};
+use serde::{Deserialize, Serialize};
+
+/// Minimum allowed grid dimension along any axis (at least 1 full 8^3 brick).
+pub const MIN_GRID_RES: u32 = 8;
+/// Maximum allowed grid dimension along any axis (512^3 = 64^3 bricks = 1 MiB page table).
+pub const MAX_GRID_RES: u32 = 512;
+/// Sparse brick edge length in voxels (maps 1:1 to OpenVDB LeafNode<3> 8x8x8 leaves).
+pub const BRICK_DIM: u32 = 8;
+/// Voxels per brick (8^3 = 512).
+pub const BRICK_VOXELS: u32 = BRICK_DIM * BRICK_DIM * BRICK_DIM;
+
+/// Bytes of dense grid state a liquid solver keeps resident for **one cell**.
+///
+/// Sum of the buffers `GpuLiquidSolver` allocates per padded cell:
+/// fixed-point momentum (16 B), velocity (16 B), the pre-forces velocity
+/// snapshot used by FLIP/viscosity (16 B), pressure (4 B), divergence (4 B),
+/// volumetric expansion (4 B), the obstacle SDF (16 B) and the obstacle surface
+/// velocity (16 B).
+pub const LIQUID_GRID_BYTES_PER_CELL: u64 = 92;
+
+/// Bytes of dense grid state a gas solver keeps resident for **one cell**.
+///
+/// Sum of the buffers `GpuGasSolver` allocates per cell: velocity ping-pong
+/// (2 x 16 B), scalar ping-pong (2 x 16 B), pressure (4 B), divergence (4 B),
+/// volumetric expansion (4 B), the obstacle SDF (16 B) and the obstacle surface
+/// velocity (16 B).
+pub const GAS_GRID_BYTES_PER_CELL: u64 = 108;
+
+/// Simulation mode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum SolverMode {
+    /// 3D Hybrid APIC/MLS-MPM + Divergence-Free Pressure Projection liquid solver.
+    #[default]
+    Liquid,
+    /// EmberGen-class sparse 3D GPU smoke, fire & explosion solver.
+    Gas,
+    /// Coupled liquid + gas/smoke simulation on the shared sparse 8^3 brick grid.
+    Coupled,
+}
+
+/// Physical preset for liquid rheology, surface tension, and wall adhesion.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum LiquidPreset {
+    Water,
+    #[default]
+    ArterialBlood,
+    ThickBlood,
+    Ooze,
+    Honey,
+    Custom,
+}
+
+/// Physical preset for gas/smoke/fire simulations.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum GasPreset {
+    Smoke,
+    #[default]
+    Fire,
+    Explosion,
+    Steam,
+    Custom,
+}
+
+/// Domain boundary behavior per face (`x_min`, `x_max`, `y_min`, `y_max`, `z_min`, `z_max`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BoundaryMask {
+    pub x_min_closed: bool,
+    pub x_max_closed: bool,
+    pub y_min_closed: bool,
+    pub y_max_closed: bool,
+    pub z_min_closed: bool,
+    pub z_max_closed: bool,
+}
+
+impl Default for BoundaryMask {
+    fn default() -> Self {
+        Self::all_closed()
+    }
+}
+
+impl BoundaryMask {
+    pub const fn all_closed() -> Self {
+        Self {
+            x_min_closed: true,
+            x_max_closed: true,
+            y_min_closed: true,
+            y_max_closed: true,
+            z_min_closed: true,
+            z_max_closed: true,
+        }
+    }
+
+    pub const fn open_top() -> Self {
+        Self {
+            x_min_closed: true,
+            x_max_closed: true,
+            y_min_closed: true,
+            y_max_closed: true,
+            z_min_closed: true,
+            z_max_closed: false,
+        }
+    }
+
+    pub const fn open_sides_and_top() -> Self {
+        Self {
+            x_min_closed: false,
+            x_max_closed: false,
+            y_min_closed: false,
+            y_max_closed: false,
+            z_min_closed: true,
+            z_max_closed: false,
+        }
+    }
+
+    pub const fn to_bitmask(self) -> u32 {
+        (self.x_min_closed as u32)
+            | ((self.x_max_closed as u32) << 1)
+            | ((self.y_min_closed as u32) << 2)
+            | ((self.y_max_closed as u32) << 3)
+            | ((self.z_min_closed as u32) << 4)
+            | ((self.z_max_closed as u32) << 5)
+    }
+}
+
+/// Real wall/surface adhesion & contact-angle friction parameters (solving Mantaflow's wall detachment).
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AdhesionConfig {
+    /// Enable wall/obstacle adhesion & wetting.
+    pub enabled: bool,
+    /// Characteristic adhesion acceleration scale `a0` (m/s^2). Higher = stronger clinging to vertical walls.
+    pub strength: f32,
+    /// Equilibrium contact angle in degrees (0 = super-hydrophilic, 25 = blood on glass, 65 = parchment, 120 = hydrophobic).
+    pub contact_angle_deg: f32,
+    /// Static Coulomb friction coefficient `mu_s` against obstacle walls.
+    pub wall_friction: f32,
+    /// Kinetic/static friction ratio (`mu_k / mu_s`, typically 0.65..0.85).
+    pub kinetic_friction_ratio: f32,
+    /// Tangential yield stress (Pa) that must be exceeded before a clinging film starts creeping downward.
+    pub yield_stress: f32,
+    /// Normal separation velocity scale `v_detach` (m/s) above which adhesion releases cleanly without rubber-banding.
+    pub detach_velocity: f32,
+    /// Gravity-aligned mobility anisotropy (0 = isotropic, 0.35 = organic downward rivulets).
+    pub rivulet_anisotropy: f32,
+    /// Spatial width of the adhesion band around obstacle SDFs in voxels (typically 1.5..3.5).
+    pub band_voxels: f32,
+    /// Deterministic spatial contact-line pinning noise amplitude (0..0.6) to break up uniform sheets into drips.
+    pub pin_noise: f32,
+}
+
+impl Default for AdhesionConfig {
+    fn default() -> Self {
+        Self::arterial_blood()
+    }
+}
+
+impl AdhesionConfig {
+    pub fn water() -> Self {
+        Self {
+            enabled: true,
+            strength: 2.5,
+            contact_angle_deg: 55.0,
+            wall_friction: 0.15,
+            kinetic_friction_ratio: 0.8,
+            yield_stress: 0.2,
+            detach_velocity: 0.8,
+            rivulet_anisotropy: 0.2,
+            band_voxels: 1.5,
+            pin_noise: 0.1,
+        }
+    }
+
+    pub fn arterial_blood() -> Self {
+        Self {
+            enabled: true,
+            strength: 18.0,
+            contact_angle_deg: 28.0,
+            wall_friction: 0.85,
+            kinetic_friction_ratio: 0.7,
+            yield_stress: 4.5,
+            detach_velocity: 1.4,
+            rivulet_anisotropy: 0.38,
+            band_voxels: 2.5,
+            pin_noise: 0.25,
+        }
+    }
+
+    pub fn thick_blood() -> Self {
+        Self {
+            enabled: true,
+            strength: 28.0,
+            contact_angle_deg: 22.0,
+            wall_friction: 1.35,
+            kinetic_friction_ratio: 0.65,
+            yield_stress: 12.0,
+            detach_velocity: 1.8,
+            rivulet_anisotropy: 0.45,
+            band_voxels: 3.0,
+            pin_noise: 0.35,
+        }
+    }
+
+    pub fn ooze() -> Self {
+        Self {
+            enabled: true,
+            strength: 35.0,
+            contact_angle_deg: 18.0,
+            wall_friction: 1.8,
+            kinetic_friction_ratio: 0.6,
+            yield_stress: 22.0,
+            detach_velocity: 2.2,
+            rivulet_anisotropy: 0.3,
+            band_voxels: 3.0,
+            pin_noise: 0.4,
+        }
+    }
+
+    pub fn honey() -> Self {
+        Self {
+            enabled: true,
+            strength: 24.0,
+            contact_angle_deg: 30.0,
+            wall_friction: 1.2,
+            kinetic_friction_ratio: 0.75,
+            yield_stress: 6.0,
+            detach_velocity: 1.5,
+            rivulet_anisotropy: 0.25,
+            band_voxels: 2.5,
+            pin_noise: 0.15,
+        }
+    }
+
+    pub fn validate(&self) -> FluidResult<()> {
+        check_finite_range("adhesion.strength", self.strength, 0.0, 1e4)?;
+        check_finite_range(
+            "adhesion.contact_angle_deg",
+            self.contact_angle_deg,
+            0.0,
+            180.0,
+        )?;
+        check_finite_range("adhesion.wall_friction", self.wall_friction, 0.0, 100.0)?;
+        check_finite_range(
+            "adhesion.kinetic_friction_ratio",
+            self.kinetic_friction_ratio,
+            0.0,
+            1.0,
+        )?;
+        check_finite_range("adhesion.yield_stress", self.yield_stress, 0.0, 1e5)?;
+        check_finite_range("adhesion.detach_velocity", self.detach_velocity, 1e-4, 1e4)?;
+        check_finite_range(
+            "adhesion.rivulet_anisotropy",
+            self.rivulet_anisotropy,
+            0.0,
+            0.95,
+        )?;
+        check_finite_range("adhesion.band_voxels", self.band_voxels, 0.25, 16.0)?;
+        check_finite_range("adhesion.pin_noise", self.pin_noise, 0.0, 1.0)?;
+        Ok(())
+    }
+}
+
+/// Liquid rheology, surface tension, and APIC/FLIP solver settings.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct LiquidConfig {
+    pub preset: LiquidPreset,
+    /// Rest fluid density in kg/m^3 (water ~1000, blood ~1060, honey ~1420).
+    pub rest_density: f32,
+    /// Weak-compressibility bulk modulus (Pa) used in Tait EOS safeguard.
+    pub bulk_modulus: f32,
+    /// Dynamic viscosity (Pa.s) — handled unconditionally stably via implicit Red-Black Gauss-Seidel.
+    pub viscosity: f32,
+    /// Power-law shear-thinning index `n` (1.0 = Newtonian, 0.65..0.85 = shear-thinning blood/ooze).
+    pub shear_thinning_index: f32,
+    /// Bingham plastic bulk yield stress (Pa) for thick blood/mud/ooze.
+    pub yield_stress: f32,
+    /// Surface tension coefficient (N/m: water 0.072, blood 0.058).
+    pub surface_tension: f32,
+    /// APIC/FLIP blend factor (0.0 = pure APIC, 0.95 = FLIP-dominant; default 0.08 keeps crisp splashes with zero jitter).
+    pub flip_ratio: f32,
+    /// Number of Red-Black SOR pressure projection iterations per substep (0 disables grid pressure solve).
+    pub pressure_iters: u32,
+    /// SOR relaxation factor `omega` in (1.0, 1.95).
+    pub sor_omega: f32,
+    /// Number of implicit viscous diffusion sweeps per substep.
+    pub viscosity_iters: u32,
+    /// Maximum particles allowed in the GPU particle buffer.
+    pub max_particles: u32,
+    /// Enable Morton / Z-order spatial sorting of particles for L1/L2 cache locality.
+    pub enable_morton_sort: bool,
+    /// Wall/obstacle adhesion & wetting model.
+    pub adhesion: AdhesionConfig,
+    /// Secondary whitewater (spray, foam, bubbles) configuration.
+    pub whitewater: WhitewaterConfig,
+}
+
+impl Default for LiquidConfig {
+    fn default() -> Self {
+        Self::from_preset(LiquidPreset::ArterialBlood)
+    }
+}
+
+impl LiquidConfig {
+    pub fn from_preset(preset: LiquidPreset) -> Self {
+        match preset {
+            LiquidPreset::Water => Self {
+                preset,
+                rest_density: 1000.0,
+                bulk_modulus: 4000.0,
+                viscosity: 0.001,
+                shear_thinning_index: 1.0,
+                yield_stress: 0.0,
+                surface_tension: 0.072,
+                flip_ratio: 0.12,
+                pressure_iters: 24,
+                sor_omega: 1.72,
+                viscosity_iters: 2,
+                max_particles: 500_000,
+                enable_morton_sort: true,
+                adhesion: AdhesionConfig::water(),
+                whitewater: WhitewaterConfig::default(),
+            },
+            LiquidPreset::ArterialBlood => Self {
+                preset,
+                rest_density: 1060.0,
+                bulk_modulus: 4500.0,
+                viscosity: 0.025,
+                shear_thinning_index: 0.78,
+                yield_stress: 0.4,
+                surface_tension: 0.058,
+                flip_ratio: 0.08,
+                pressure_iters: 24,
+                sor_omega: 1.72,
+                viscosity_iters: 4,
+                max_particles: 500_000,
+                enable_morton_sort: true,
+                adhesion: AdhesionConfig::arterial_blood(),
+                whitewater: WhitewaterConfig::blood_splatter(),
+            },
+            LiquidPreset::ThickBlood => Self {
+                preset,
+                rest_density: 1080.0,
+                bulk_modulus: 5000.0,
+                viscosity: 0.35,
+                shear_thinning_index: 0.68,
+                yield_stress: 3.5,
+                surface_tension: 0.064,
+                flip_ratio: 0.04,
+                pressure_iters: 24,
+                sor_omega: 1.7,
+                viscosity_iters: 8,
+                max_particles: 500_000,
+                enable_morton_sort: true,
+                adhesion: AdhesionConfig::thick_blood(),
+                whitewater: WhitewaterConfig::blood_splatter(),
+            },
+            LiquidPreset::Ooze => Self {
+                preset,
+                rest_density: 1250.0,
+                bulk_modulus: 5500.0,
+                viscosity: 2.5,
+                shear_thinning_index: 0.6,
+                yield_stress: 12.0,
+                surface_tension: 0.08,
+                flip_ratio: 0.02,
+                pressure_iters: 20,
+                sor_omega: 1.65,
+                viscosity_iters: 12,
+                max_particles: 500_000,
+                enable_morton_sort: true,
+                adhesion: AdhesionConfig::ooze(),
+                whitewater: WhitewaterConfig {
+                    enabled: false,
+                    ..WhitewaterConfig::default()
+                },
+            },
+            LiquidPreset::Honey => Self {
+                preset,
+                rest_density: 1420.0,
+                bulk_modulus: 6000.0,
+                viscosity: 6.0,
+                shear_thinning_index: 0.95,
+                yield_stress: 0.5,
+                surface_tension: 0.068,
+                flip_ratio: 0.02,
+                pressure_iters: 20,
+                sor_omega: 1.65,
+                viscosity_iters: 14,
+                max_particles: 500_000,
+                enable_morton_sort: true,
+                adhesion: AdhesionConfig::honey(),
+                whitewater: WhitewaterConfig {
+                    enabled: false,
+                    ..WhitewaterConfig::default()
+                },
+            },
+            LiquidPreset::Custom => Self::from_preset(LiquidPreset::Water),
+        }
+    }
+
+    pub fn validate(&self) -> FluidResult<()> {
+        check_finite_range("liquid.rest_density", self.rest_density, 1.0, 1e5)?;
+        check_finite_range("liquid.bulk_modulus", self.bulk_modulus, 1.0, 1e8)?;
+        check_finite_range("liquid.viscosity", self.viscosity, 0.0, 1e4)?;
+        check_finite_range(
+            "liquid.shear_thinning_index",
+            self.shear_thinning_index,
+            0.1,
+            2.0,
+        )?;
+        check_finite_range("liquid.yield_stress", self.yield_stress, 0.0, 1e5)?;
+        check_finite_range("liquid.surface_tension", self.surface_tension, 0.0, 10.0)?;
+        check_finite_range("liquid.flip_ratio", self.flip_ratio, 0.0, 1.0)?;
+        check_finite_range("liquid.sor_omega", self.sor_omega, 0.5, 1.98)?;
+        if self.pressure_iters > 512 {
+            return Err(FluidError::InvalidConfig(
+                "liquid.pressure_iters must be <= 512".into(),
+            ));
+        }
+        if self.viscosity_iters > 128 {
+            return Err(FluidError::InvalidConfig(
+                "liquid.viscosity_iters must be <= 128".into(),
+            ));
+        }
+        if self.max_particles == 0 || self.max_particles > 20_000_000 {
+            return Err(FluidError::InvalidConfig(
+                "liquid.max_particles must be in 1..=20_000_000".into(),
+            ));
+        }
+        self.adhesion.validate()?;
+        self.whitewater.validate()?;
+        Ok(())
+    }
+}
+
+/// Secondary spray, foam & bubble particle configuration.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct WhitewaterConfig {
+    pub enabled: bool,
+    pub max_particles: u32,
+    pub velocity_threshold: f32,
+    pub crest_threshold: f32,
+    pub air_drag: f32,
+    pub lifetime_s: f32,
+}
+
+impl Default for WhitewaterConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            max_particles: 100_000,
+            velocity_threshold: 2.5,
+            crest_threshold: 0.35,
+            air_drag: 0.45,
+            lifetime_s: 1.5,
+        }
+    }
+}
+
+impl WhitewaterConfig {
+    pub fn blood_splatter() -> Self {
+        Self {
+            enabled: true,
+            max_particles: 80_000,
+            velocity_threshold: 3.0,
+            crest_threshold: 0.4,
+            air_drag: 0.25,
+            lifetime_s: 2.0,
+        }
+    }
+
+    pub fn validate(&self) -> FluidResult<()> {
+        if self.max_particles > 10_000_000 {
+            return Err(FluidError::InvalidConfig(
+                "whitewater.max_particles must be <= 10_000_000".into(),
+            ));
+        }
+        check_finite_range(
+            "whitewater.velocity_threshold",
+            self.velocity_threshold,
+            0.0,
+            1e4,
+        )?;
+        check_finite_range(
+            "whitewater.crest_threshold",
+            self.crest_threshold,
+            0.0,
+            100.0,
+        )?;
+        check_finite_range("whitewater.air_drag", self.air_drag, 0.0, 100.0)?;
+        check_finite_range("whitewater.lifetime_s", self.lifetime_s, 0.01, 600.0)?;
+        Ok(())
+    }
+}
+
+/// EmberGen-class GPU gas, smoke, fire & explosion parameters.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct GasConfig {
+    pub preset: GasPreset,
+    /// Gravity soot drag factor (`alpha`, pulls heavy smoke downward).
+    pub buoyancy_alpha: f32,
+    /// Thermal buoyancy lift factor (`beta`, pushes hot gas upward).
+    pub buoyancy_beta: f32,
+    /// Ambient temperature in Kelvin (default 300 K).
+    pub ambient_temp_k: f32,
+    /// Vorticity confinement strength (`epsilon`, 0.0..20.0).
+    pub vorticity: f32,
+    /// Smoke density dissipation rate (1/s).
+    pub density_dissipation: f32,
+    /// Linear temperature cooling rate (1/s).
+    pub temp_cooling: f32,
+    /// Radiative T^4 cooling coefficient.
+    pub radiative_cooling: f32,
+    /// Fuel dissipation rate (1/s).
+    pub fuel_dissipation: f32,
+    /// Flame decay rate (1/s).
+    pub flame_dissipation: f32,
+    /// Ignition threshold temperature in Kelvin (e.g. 520 K).
+    pub ignition_temp_k: f32,
+    /// Fuel burn rate (1/s).
+    pub burn_rate: f32,
+    /// Temperature increase (K) per unit fuel burned.
+    pub heat_release_k: f32,
+    /// Smoke soot density generated per unit fuel burned.
+    pub soot_rate: f32,
+    /// Volumetric explosive divergence expansion (`div(u) = S_burn`) per unit fuel burned.
+    pub expansion_rate: f32,
+    /// Velocity damping rate (1/s).
+    pub velocity_damping: f32,
+    /// Pressure projection SOR iterations per substep.
+    pub pressure_iters: u32,
+    /// SOR relaxation factor `omega`.
+    pub sor_omega: f32,
+    /// Use MacCormack/BFECC clamped advection (true = razor-sharp curls; false = 1st-order semi-Lagrangian).
+    pub maccormack: bool,
+}
+
+impl Default for GasConfig {
+    fn default() -> Self {
+        Self::from_preset(GasPreset::Fire)
+    }
+}
+
+impl GasConfig {
+    pub fn from_preset(preset: GasPreset) -> Self {
+        match preset {
+            GasPreset::Smoke => Self {
+                preset,
+                buoyancy_alpha: 0.15,
+                buoyancy_beta: 0.015,
+                ambient_temp_k: 300.0,
+                vorticity: 4.5,
+                density_dissipation: 0.08,
+                temp_cooling: 0.35,
+                radiative_cooling: 1e-11,
+                fuel_dissipation: 0.5,
+                flame_dissipation: 2.0,
+                ignition_temp_k: 900.0,
+                burn_rate: 0.0,
+                heat_release_k: 0.0,
+                soot_rate: 0.0,
+                expansion_rate: 0.0,
+                velocity_damping: 0.04,
+                pressure_iters: 24,
+                sor_omega: 1.72,
+                maccormack: true,
+            },
+            GasPreset::Fire => Self {
+                preset,
+                buoyancy_alpha: 0.08,
+                buoyancy_beta: 0.028,
+                ambient_temp_k: 300.0,
+                vorticity: 6.0,
+                density_dissipation: 0.18,
+                temp_cooling: 0.55,
+                radiative_cooling: 2.5e-10,
+                fuel_dissipation: 0.15,
+                flame_dissipation: 2.4,
+                ignition_temp_k: 500.0,
+                burn_rate: 3.5,
+                heat_release_k: 1850.0,
+                soot_rate: 1.35,
+                expansion_rate: 1.8,
+                velocity_damping: 0.03,
+                pressure_iters: 24,
+                sor_omega: 1.72,
+                maccormack: true,
+            },
+            GasPreset::Explosion => Self {
+                preset,
+                buoyancy_alpha: 0.05,
+                buoyancy_beta: 0.035,
+                ambient_temp_k: 300.0,
+                vorticity: 9.5,
+                density_dissipation: 0.12,
+                temp_cooling: 0.45,
+                radiative_cooling: 3.0e-10,
+                fuel_dissipation: 0.08,
+                flame_dissipation: 1.8,
+                ignition_temp_k: 450.0,
+                burn_rate: 7.5,
+                heat_release_k: 2600.0,
+                soot_rate: 2.2,
+                expansion_rate: 6.5,
+                velocity_damping: 0.02,
+                pressure_iters: 28,
+                sor_omega: 1.74,
+                maccormack: true,
+            },
+            GasPreset::Steam => Self {
+                preset,
+                buoyancy_alpha: 0.02,
+                buoyancy_beta: 0.018,
+                ambient_temp_k: 300.0,
+                vorticity: 2.5,
+                density_dissipation: 0.35,
+                temp_cooling: 0.8,
+                radiative_cooling: 1e-11,
+                fuel_dissipation: 1.0,
+                flame_dissipation: 4.0,
+                ignition_temp_k: 1200.0,
+                burn_rate: 0.0,
+                heat_release_k: 0.0,
+                soot_rate: 0.0,
+                expansion_rate: 0.0,
+                velocity_damping: 0.08,
+                pressure_iters: 20,
+                sor_omega: 1.7,
+                maccormack: true,
+            },
+            GasPreset::Custom => Self::from_preset(GasPreset::Fire),
+        }
+    }
+
+    pub fn validate(&self) -> FluidResult<()> {
+        check_finite_range("gas.buoyancy_alpha", self.buoyancy_alpha, 0.0, 100.0)?;
+        check_finite_range("gas.buoyancy_beta", self.buoyancy_beta, 0.0, 10.0)?;
+        check_finite_range("gas.ambient_temp_k", self.ambient_temp_k, 1.0, 5000.0)?;
+        check_finite_range("gas.vorticity", self.vorticity, 0.0, 100.0)?;
+        check_finite_range(
+            "gas.density_dissipation",
+            self.density_dissipation,
+            0.0,
+            100.0,
+        )?;
+        check_finite_range("gas.temp_cooling", self.temp_cooling, 0.0, 100.0)?;
+        check_finite_range("gas.radiative_cooling", self.radiative_cooling, 0.0, 1.0)?;
+        check_finite_range("gas.fuel_dissipation", self.fuel_dissipation, 0.0, 100.0)?;
+        check_finite_range("gas.flame_dissipation", self.flame_dissipation, 0.0, 100.0)?;
+        check_finite_range("gas.ignition_temp_k", self.ignition_temp_k, 1.0, 10000.0)?;
+        check_finite_range("gas.burn_rate", self.burn_rate, 0.0, 100.0)?;
+        check_finite_range("gas.heat_release_k", self.heat_release_k, 0.0, 20000.0)?;
+        check_finite_range("gas.soot_rate", self.soot_rate, 0.0, 100.0)?;
+        check_finite_range("gas.expansion_rate", self.expansion_rate, 0.0, 100.0)?;
+        check_finite_range("gas.velocity_damping", self.velocity_damping, 0.0, 100.0)?;
+        check_finite_range("gas.sor_omega", self.sor_omega, 0.5, 1.98)?;
+        if self.pressure_iters > 512 {
+            return Err(FluidError::InvalidConfig(
+                "gas.pressure_iters must be <= 512".into(),
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// GPU surface meshing (Anisotropic PCA SDF + Narrow-Band Smoothing + Marching Cubes) config.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct MeshingConfig {
+    pub enabled: bool,
+    /// Enable Yu & Turk anisotropic PCA kernel for razor-thin liquid sheets (zero blobby metaballs).
+    pub anisotropic: bool,
+    /// Maximum eigenvalue aspect ratio `kr` for anisotropic kernels (default 4.0).
+    pub anisotropic_kr: f32,
+    /// Particle splat radius in voxels (default 1.35).
+    pub particle_radius_voxels: f32,
+    /// Isosurface density/SDF threshold (default 0.35).
+    pub iso_level: f32,
+    /// Narrow-band SDF smoothing passes on GPU (default 2).
+    pub sdf_smoothing_iters: u32,
+    /// Post-extraction Taubin volume-preserving mesh smoothing iterations (default 1).
+    pub taubin_iters: u32,
+    /// Maximum output vertices allocated on GPU (prevents OOM / device loss).
+    pub max_vertices: u32,
+    /// Maximum output triangles allocated on GPU.
+    pub max_triangles: u32,
+    /// Compute smooth vertex normals from SDF gradient.
+    pub smooth_normals: bool,
+}
+
+impl Default for MeshingConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            anisotropic: true,
+            anisotropic_kr: 4.0,
+            particle_radius_voxels: 1.35,
+            iso_level: 0.35,
+            sdf_smoothing_iters: 2,
+            taubin_iters: 1,
+            max_vertices: 2_000_000,
+            max_triangles: 2_000_000,
+            smooth_normals: true,
+        }
+    }
+}
+
+impl MeshingConfig {
+    pub fn validate(&self) -> FluidResult<()> {
+        check_finite_range("meshing.anisotropic_kr", self.anisotropic_kr, 1.0, 16.0)?;
+        check_finite_range(
+            "meshing.particle_radius_voxels",
+            self.particle_radius_voxels,
+            0.3,
+            6.0,
+        )?;
+        check_finite_range("meshing.iso_level", self.iso_level, 0.01, 10.0)?;
+        if self.sdf_smoothing_iters > 16 {
+            return Err(FluidError::InvalidConfig(
+                "meshing.sdf_smoothing_iters must be <= 16".into(),
+            ));
+        }
+        if self.taubin_iters > 16 {
+            return Err(FluidError::InvalidConfig(
+                "meshing.taubin_iters must be <= 16".into(),
+            ));
+        }
+        if self.max_vertices == 0 || self.max_vertices > 20_000_000 {
+            return Err(FluidError::InvalidConfig(
+                "meshing.max_vertices must be in 1..=20_000_000".into(),
+            ));
+        }
+        if self.max_triangles == 0 || self.max_triangles > 20_000_000 {
+            return Err(FluidError::InvalidConfig(
+                "meshing.max_triangles must be in 1..=20_000_000".into(),
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// VRAM budget and sparse brick pool guardrails.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct MemoryBudgetConfig {
+    /// Hard VRAM budget in bytes (default 2 GiB).
+    pub max_vram_bytes: u64,
+    /// Optional explicit cap on sparse active 8^3 bricks (0 = auto-derived from grid size & VRAM budget).
+    pub max_sparse_bricks: u32,
+}
+
+impl Default for MemoryBudgetConfig {
+    fn default() -> Self {
+        Self {
+            max_vram_bytes: 2 * 1024 * 1024 * 1024,
+            max_sparse_bricks: 0,
+        }
+    }
+}
+
+/// Top-level 3D fluid domain configuration.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DomainConfig {
+    pub mode: SolverMode,
+    /// Grid resolution `[nx, ny, nz]` (each rounded/required in `8..=512`, multiple of 8 recommended).
+    pub resolution: [u32; 3],
+    /// World-space AABB minimum corner `[x, y, z]` in meters.
+    pub domain_min: [f32; 3],
+    /// World-space AABB maximum corner `[x, y, z]` in meters.
+    pub domain_max: [f32; 3],
+    /// Gravity vector in m/s^2 (Blender Z-up default: `[0.0, 0.0, -9.81]`).
+    pub gravity: [f32; 3],
+    /// Ambient wind velocity in m/s.
+    pub wind: [f32; 3],
+    /// Procedural vortex field strength (rad/s).
+    pub vortex_strength: f32,
+    /// Frames per second (default 24.0).
+    pub fps: f32,
+    /// Time scale multiplier (default 1.0).
+    pub time_scale: f32,
+    /// CFL safety factor (typically 0.4..0.8).
+    pub cfl: f32,
+    /// Minimum substeps per frame.
+    pub min_substeps: u32,
+    /// Maximum substeps per frame.
+    pub max_substeps: u32,
+    /// Maximum velocity clamp (m/s) preventing numerical explosions.
+    pub max_speed: f32,
+    /// Deterministic RNG seed for emitters & contact-line pinning.
+    pub seed: u64,
+    /// Domain boundary closed/open flags.
+    pub boundaries: BoundaryMask,
+    /// Liquid solver parameters.
+    pub liquid: LiquidConfig,
+    /// Gas/smoke/fire solver parameters.
+    pub gas: GasConfig,
+    /// Surface extraction / Marching Cubes parameters.
+    pub meshing: MeshingConfig,
+    /// VRAM & buffer guardrails.
+    pub memory_budget: MemoryBudgetConfig,
+}
+
+impl Default for DomainConfig {
+    fn default() -> Self {
+        Self {
+            mode: SolverMode::Liquid,
+            resolution: [128, 128, 128],
+            domain_min: [-1.0, -1.0, 0.0],
+            domain_max: [1.0, 1.0, 2.0],
+            gravity: [0.0, 0.0, -9.81],
+            wind: [0.0, 0.0, 0.0],
+            vortex_strength: 0.0,
+            fps: 24.0,
+            time_scale: 1.0,
+            cfl: 0.5,
+            min_substeps: 1,
+            max_substeps: 12,
+            max_speed: 60.0,
+            seed: 0xBA5E_F100_D00D,
+            boundaries: BoundaryMask::all_closed(),
+            liquid: LiquidConfig::default(),
+            gas: GasConfig::default(),
+            meshing: MeshingConfig::default(),
+            memory_budget: MemoryBudgetConfig::default(),
+        }
+    }
+}
+
+impl DomainConfig {
+    /// Uniform voxel size `dx` derived from the longest domain axis / resolution.
+    pub fn voxel_size(&self) -> f32 {
+        let sx = (self.domain_max[0] - self.domain_min[0]) / self.resolution[0].max(1) as f32;
+        let sy = (self.domain_max[1] - self.domain_min[1]) / self.resolution[1].max(1) as f32;
+        let sz = (self.domain_max[2] - self.domain_min[2]) / self.resolution[2].max(1) as f32;
+        sx.max(sy).max(sz)
+    }
+
+    /// Total cell count `nx * ny * nz` checked for overflow.
+    pub fn total_cells(&self) -> Option<u64> {
+        let nx = self.resolution[0] as u64;
+        let ny = self.resolution[1] as u64;
+        let nz = self.resolution[2] as u64;
+        nx.checked_mul(ny)?.checked_mul(nz)
+    }
+
+    /// Brick grid dimensions `[ceil(nx/8), ceil(ny/8), ceil(nz/8)]`.
+    pub fn brick_dims(&self) -> [u32; 3] {
+        [
+            self.resolution[0].div_ceil(BRICK_DIM),
+            self.resolution[1].div_ceil(BRICK_DIM),
+            self.resolution[2].div_ceil(BRICK_DIM),
+        ]
+    }
+
+    /// Frame delta time in seconds (`time_scale / fps`).
+    pub fn frame_dt(&self) -> f32 {
+        self.time_scale / self.fps
+    }
+
+    /// Estimate total GPU VRAM required by this configuration.
+    ///
+    /// Every resident solver contributes its **actual** per-cell field set: a
+    /// `Coupled` domain keeps the liquid and the gas solver alive at the same
+    /// time, so its grid cost is the sum of both. The previous table (48/64/96 B
+    /// per cell) underestimated the liquid grid (92 B) and the gas grid (108 B)
+    /// by roughly two, which let `validate` accept domains that then failed
+    /// inside `GpuLiquidSolver::new`/`GpuGasSolver::new` with
+    /// [`FluidError::MemoryBudgetExceeded`] — or worse, overcommitted a card
+    /// shared with the renderer.
+    pub fn estimate_vram_bytes(&self) -> u64 {
+        let cells = self.total_cells().unwrap_or(u64::MAX);
+        let grid_bytes_per_cell: u64 = match self.mode {
+            SolverMode::Liquid => LIQUID_GRID_BYTES_PER_CELL,
+            SolverMode::Gas => GAS_GRID_BYTES_PER_CELL,
+            SolverMode::Coupled => LIQUID_GRID_BYTES_PER_CELL + GAS_GRID_BYTES_PER_CELL,
+        };
+        let grid_bytes = cells.saturating_mul(grid_bytes_per_cell);
+        let particle_bytes = if matches!(self.mode, SolverMode::Liquid | SolverMode::Coupled) {
+            let p = (self.liquid.max_particles as u64).saturating_mul(80 * 2 + 16); // ping-pong + sort keys
+            let ww = if self.liquid.whitewater.enabled {
+                (self.liquid.whitewater.max_particles as u64).saturating_mul(48)
+            } else {
+                0
+            };
+            p.saturating_add(ww)
+        } else {
+            0
+        };
+        let mesh_bytes = if self.meshing.enabled
+            && matches!(self.mode, SolverMode::Liquid | SolverMode::Coupled)
+        {
+            let v = (self.meshing.max_vertices as u64).saturating_mul(48);
+            let t = (self.meshing.max_triangles as u64).saturating_mul(12);
+            let sdf = cells.saturating_mul(12); // sdf + smooth + active list
+            v.saturating_add(t).saturating_add(sdf)
+        } else {
+            0
+        };
+        grid_bytes
+            .saturating_add(particle_bytes)
+            .saturating_add(mesh_bytes)
+    }
+
+    /// Validate all fields strictly (rejecting NaN, Inf, zero/negative volumes, out-of-range caps, OOM).
+    pub fn validate(&self) -> FluidResult<()> {
+        for (i, &r) in self.resolution.iter().enumerate() {
+            if !(MIN_GRID_RES..=MAX_GRID_RES).contains(&r) {
+                return Err(FluidError::InvalidConfig(format!(
+                    "resolution[{i}]={r} must be in {MIN_GRID_RES}..={MAX_GRID_RES}"
+                )));
+            }
+        }
+        let cells = self
+            .total_cells()
+            .ok_or_else(|| FluidError::InvalidConfig("resolution product overflows u64".into()))?;
+        if cells > 134_217_728 {
+            return Err(FluidError::InvalidConfig(format!(
+                "total cells {cells} exceeds 512^3 limit"
+            )));
+        }
+        for i in 0..3 {
+            let lo = self.domain_min[i];
+            let hi = self.domain_max[i];
+            if !lo.is_finite() || !hi.is_finite() {
+                return Err(FluidError::InvalidConfig(format!(
+                    "domain bounds along axis {i} must be finite"
+                )));
+            }
+            if hi - lo <= 1e-4 {
+                return Err(FluidError::InvalidConfig(format!(
+                    "domain extent along axis {i} must be > 1e-4 m (got min={lo}, max={hi})"
+                )));
+            }
+            if hi - lo > 1e4 {
+                return Err(FluidError::InvalidConfig(format!(
+                    "domain extent along axis {i} exceeds 10,000 m"
+                )));
+            }
+            if !self.gravity[i].is_finite() || self.gravity[i].abs() > 1e4 {
+                return Err(FluidError::InvalidConfig(format!(
+                    "gravity[{i}] must be finite and |g| <= 1e4"
+                )));
+            }
+            if !self.wind[i].is_finite() || self.wind[i].abs() > 1e4 {
+                return Err(FluidError::InvalidConfig(format!(
+                    "wind[{i}] must be finite and |w| <= 1e4"
+                )));
+            }
+        }
+        check_finite_range("vortex_strength", self.vortex_strength, -1e3, 1e3)?;
+        check_finite_range("fps", self.fps, 1.0, 1000.0)?;
+        check_finite_range("time_scale", self.time_scale, 1e-4, 100.0)?;
+        check_finite_range("cfl", self.cfl, 0.05, 4.0)?;
+        check_finite_range("max_speed", self.max_speed, 0.1, 1e4)?;
+        if self.min_substeps == 0 || self.max_substeps == 0 || self.min_substeps > self.max_substeps
+        {
+            return Err(FluidError::InvalidConfig(format!(
+                "invalid substeps range: min={} max={}",
+                self.min_substeps, self.max_substeps
+            )));
+        }
+        if self.max_substeps > 64 {
+            return Err(FluidError::InvalidConfig(
+                "max_substeps must be <= 64".into(),
+            ));
+        }
+        if self.memory_budget.max_vram_bytes < 16 * 1024 * 1024 {
+            return Err(FluidError::InvalidConfig(
+                "memory_budget.max_vram_bytes must be >= 16 MiB".into(),
+            ));
+        }
+        self.liquid.validate()?;
+        self.gas.validate()?;
+        self.meshing.validate()?;
+
+        let est = self.estimate_vram_bytes();
+        if est > self.memory_budget.max_vram_bytes {
+            return Err(FluidError::MemoryBudgetExceeded {
+                requested_bytes: est,
+                budget_bytes: self.memory_budget.max_vram_bytes,
+                context: format!("domain {:?} mode {:?}", self.resolution, self.mode),
+            });
+        }
+        Ok(())
+    }
+}
+
+pub(crate) fn check_finite_range(name: &str, v: f32, min: f32, max: f32) -> FluidResult<()> {
+    if !v.is_finite() || v < min || v > max {
+        return Err(FluidError::InvalidConfig(format!(
+            "{name}={v} must be finite and within [{min}, {max}]"
+        )));
+    }
+    Ok(())
+}

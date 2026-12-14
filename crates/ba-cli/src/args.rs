@@ -77,6 +77,9 @@ pub enum Invocation {
     SessionList(Vec<String>),
     /// "ba extension <install|list|describe|verify|remove>": generic extension host CLI.
     Extension(Vec<String>),
+    /// "ba fluid <presets|solve|bench>": the standalone pure-Rust + WGSL GPU fluid CLI,
+    /// answered locally so it never needs a Blender daemon or `libbaku.so`.
+    Fluid(Vec<String>),
     /// "ba worker join|host|revoke": the render-farm pairing verbs (feature `farm`),
     /// answered before registry dispatch because they are not `ba-spec` commands.
     #[cfg(feature = "farm")]
@@ -332,6 +335,7 @@ pub fn parse(argv: &[String]) -> Result<Parsed, CliError> {
         "daemon" => Invocation::Daemon(rest),
         "session.list" => Invocation::SessionList(rest),
         "extension" => Invocation::Extension(rest),
+        "fluid" => Invocation::Fluid(rest),
         #[cfg(feature = "farm")]
         "worker" => Invocation::Worker(rest),
         "script" => script_invocation(rest)?,
@@ -410,6 +414,20 @@ pub fn subcommand_help(command: &str, first: Option<&String>) -> Option<&'static
             "  describe <id|ext:sel> [--operation OP] [--full]        inspect one operation schema\n",
             "  verify [--project DIR]                                 re-verify lock, blobs & index\n",
             "  remove <id> [--project DIR]                            remove from lock & re-index\n"
+        ),
+        "fluid" => concat!(
+            "Usage: ba fluid <presets|solve|bench> [OPTIONS]\n\n",
+            "Run the standalone pure-Rust + WGSL GPU fluid solver: no Blender daemon, no Python.\n",
+            "  presets                                     list liquid, gas and adhesion presets (no GPU)\n",
+            "  solve [--scene blood|fireball|adhesion] [--preset NAME] [--res N|x,y,z] [--frames F]\n",
+            "        [--particles P] [--out-dir DIR] [--format bfluid|ply|obj|vdb] [--no-mesh]\n",
+            "                                              simulate a scene, print a JSON summary\n",
+            "  bench [--scene blood|fireball] [--res N] [--frames F] [--particles P] [--no-mesh]\n",
+            "                                              run the canonical GPU benchmark (JSON BenchReport)\n",
+            "Defaults: solve blood, 24 frames, 128^3, 200000 particles; bench blood, 100 frames.\n",
+            "--format follows the scene (bfluid for blood and adhesion, vdb for fireball), and\n",
+            "--out-dir writes one frame_<N>.<ext> per frame. Only solve and bench initialize the\n",
+            "GPU (on the first simulated frame); presets, help and every other ba command do not.\n"
         ),
         "mcp" => concat!(
             "Usage: ba mcp [--session NAME] [--edit DIR] [--extensions DIR] [--no-output-schema]\n\n",
@@ -1052,6 +1070,61 @@ mod tests {
     fn worker_is_unknown_without_the_farm_feature() {
         let parsed = parsed_for(&["worker", "join"]);
         assert!(matches!(parsed.invocation, Invocation::Run { ref cmd, .. } if cmd == "worker"));
+    }
+
+    /// "ba fluid ..." is its own invocation, so its verbs never reach registry dispatch: the
+    /// word adds no command, and its usage is the CLI's own text.
+    #[test]
+    fn fluid_verbs_are_read_before_registry_dispatch() {
+        match parsed_for(&["fluid", "presets"]).invocation {
+            Invocation::Fluid(args) => assert_eq!(args, vec!["presets"]),
+            other => panic!("expected fluid, got {other:?}"),
+        }
+        let solve = [
+            "solve",
+            "--scene",
+            "blood",
+            "--preset",
+            "arterial_blood",
+            "--res",
+            "96x64x96",
+            "--frames",
+            "2",
+            "--particles",
+            "1000",
+            "--out-dir",
+            "/tmp/fluid-out",
+            "--format",
+            "ply",
+            "--no-mesh",
+        ];
+        let mut argv = vec!["fluid"];
+        argv.extend_from_slice(&solve);
+        let parsed = parsed_for(&argv);
+        match parsed.invocation {
+            Invocation::Fluid(args) => assert_eq!(args, solve),
+            other => panic!("expected fluid solve, got {other:?}"),
+        }
+        // Global flags may still stand anywhere while the fluid verbs stay verbatim.
+        let parsed = parsed_for(&["--pretty", "fluid", "bench", "--scene", "fireball"]);
+        assert!(parsed.globals.pretty);
+        assert!(
+            matches!(parsed.invocation, Invocation::Fluid(ref args) if args == &["bench", "--scene", "fireball"])
+        );
+
+        for help in [&["fluid", "--help"][..], &["fluid", "solve", "--help"][..]] {
+            match parsed_for(help).invocation {
+                Invocation::SubHelp(text) => {
+                    assert!(text.contains("Usage: ba fluid"));
+                    assert!(text.contains("  presets"));
+                    assert!(text.contains("  solve"));
+                    assert!(text.contains("  bench"));
+                }
+                other => panic!("expected fluid help, got {other:?}"),
+            }
+        }
+        // No registry command is named "fluid": the MCP catalog gains nothing.
+        assert!(ba_spec::SpecRegistry::find_command("fluid").is_none());
     }
 
     #[cfg(windows)]
