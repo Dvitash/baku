@@ -1,0 +1,928 @@
+//! A glTF export as asset.export writes it: into a staging directory beside the destination,
+//! measured from the written file itself (the `gltf` receipt), its textures capped
+//! (`max_texture_edge`) and its `budget` checked there, then published by renaming. A refused or
+//! failed export leaves nothing at the destination, sidecars included.
+//!
+//! Measuring the written file counts exactly what was emitted, whichever exporter wrote it:
+//! accessor counts stay in the JSON under Draco and meshopt, and image sizes come from their
+//! headers.
+
+use ba_imaging::texture_cap::{TextureUse, cap_texture};
+use base64::Engine;
+use serde_json::{Map, Value, json};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::path::{Path, PathBuf};
+
+/// The glTF exporter's export_image_quality, which Blender 5.3 uses for every JPEG and WebP it
+/// encodes (its export_jpeg_quality is declared but never read): passed to the exporter on every
+/// glTF export, the exporter's own default, and used to re-encode a JPEG max_texture_edge
+/// resizes.
+pub(crate) const GLTF_IMAGE_QUALITY: u8 = 75;
+
+/// Name prefix of a staging directory, `.ba-export-<16 hex digits>` beside the destination. A
+/// crash between the export and its publication leaves one behind, as #179's script publication
+/// can leave `.ba-<16 hex>.<ext>` files: nothing reads it back, and it is safe to delete.
+pub(crate) const STAGING_PREFIX: &str = ".ba-export-";
+
+/// The budget's limits, named as the receipt's fields.
+pub(crate) const LIMITS: [&str; 7] = [
+    "triangles",
+    "primitives",
+    "materials",
+    "textures",
+    "max_texture_edge",
+    "texture_bytes",
+    "total_bytes",
+];
+
+const KTX2_ID: &[u8; 12] = b"\xABKTX 20\xBB\r\n\x1A\n";
+const CHUNK_JSON: u32 = 0x4E4F_534A;
+const CHUNK_BIN: u32 = 0x004E_4942;
+/// Top contributors reported per violated limit.
+const TOP: usize = 3;
+
+/// The staging directory an export is written into, removed when dropped: after publication it
+/// is empty, and on a refusal or an error it takes the whole export with it.
+pub(crate) struct Staging {
+    dir: PathBuf,
+    file: PathBuf,
+}
+
+impl Staging {
+    /// A new directory beside `dest` (created only if no such entry exists), and the path the
+    /// exporter writes in it: `dest`'s own file name, so a .gltf's sidecars get their final names.
+    pub(crate) fn new(dest: &Path) -> Result<Self, String> {
+        let parent = parent_of(dest);
+        let name = dest
+            .file_name()
+            .ok_or_else(|| format!("'{}' has no file name", dest.display()))?;
+        for _ in 0..8 {
+            let id = getrandom::u64().map_err(|e| e.to_string())?;
+            let dir = parent.join(format!("{STAGING_PREFIX}{id:016x}"));
+            match std::fs::create_dir(&dir) {
+                Ok(()) => {
+                    return Ok(Self {
+                        file: dir.join(name),
+                        dir,
+                    });
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(format!("could not create {}: {e}", dir.display())),
+            }
+        }
+        Err(format!(
+            "could not create a staging directory in {}",
+            parent.display()
+        ))
+    }
+
+    pub(crate) fn file(&self) -> &Path {
+        &self.file
+    }
+
+    /// Moves every staged file to its place beside `dest`, each by one rename (atomic per file),
+    /// the main file last so whoever reads it finds its sidecars. A `dest` that is a symbolic link
+    /// is written through, as the exporter writing in place does: its target is replaced.
+    pub(crate) fn publish(self, dest: &Path) -> Result<(), String> {
+        let parent = parent_of(dest);
+        let main = match std::fs::symlink_metadata(dest) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                let target = std::fs::read_link(dest).map_err(|e| e.to_string())?;
+                parent.join(target)
+            }
+            _ => dest.to_path_buf(),
+        };
+        let mut files = Vec::new();
+        staged_files(&self.dir, Path::new(""), &mut files)?;
+        let name = Path::new(self.file.file_name().unwrap_or_default());
+        files.sort_by_key(|rel| (rel.as_path() == name, rel.clone()));
+        for rel in files {
+            let target = if rel.as_path() == name {
+                main.clone()
+            } else {
+                parent.join(&rel)
+            };
+            if let Some(dir) = target.parent() {
+                std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+            }
+            std::fs::rename(self.dir.join(&rel), &target)
+                .map_err(|e| format!("could not move the export to {}: {e}", target.display()))?;
+        }
+        Ok(())
+    }
+}
+
+impl Drop for Staging {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+fn parent_of(path: &Path) -> &Path {
+    path.parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."))
+}
+
+fn staged_files(root: &Path, rel: &Path, out: &mut Vec<PathBuf>) -> Result<(), String> {
+    for entry in std::fs::read_dir(root.join(rel)).map_err(|e| e.to_string())? {
+        let entry = entry.map_err(|e| e.to_string())?;
+        let rel = rel.join(entry.file_name());
+        if entry.file_type().map_err(|e| e.to_string())?.is_dir() {
+            staged_files(root, &rel, out)?;
+        } else {
+            out.push(rel);
+        }
+    }
+    Ok(())
+}
+
+/// What the receipt says, and who contributes most to each limit.
+pub(crate) struct Receipt {
+    pub value: Value,
+    top: BTreeMap<&'static str, Vec<(String, u64)>>,
+}
+
+impl Receipt {
+    /// The limits `budget` sets that the export exceeds, as {limit, max, actual, top}.
+    pub(crate) fn violations(&self, budget: &Map<String, Value>) -> Vec<Value> {
+        LIMITS
+            .iter()
+            .filter_map(|&limit| {
+                let max = budget.get(limit)?.as_u64()?;
+                let actual = self.value[limit].as_u64()?;
+                (actual > max).then(|| {
+                    let top: Vec<Value> = self
+                        .top
+                        .get(limit)
+                        .into_iter()
+                        .flatten()
+                        .map(|(name, value)| json!({"name": name, "value": value}))
+                        .collect();
+                    json!({"limit": limit, "max": max, "actual": actual, "top": top})
+                })
+            })
+            .collect()
+    }
+}
+
+/// A written .glb or .gltf: its JSON and every buffer's bytes (a GLB's BIN chunk is its first,
+/// uri-less buffer).
+pub(crate) struct GltfFile {
+    path: PathBuf,
+    glb: bool,
+    json: Value,
+    buffers: Vec<Vec<u8>>,
+}
+
+fn le32(bytes: &[u8], at: usize) -> Option<u32> {
+    Some(u32::from_le_bytes(bytes.get(at..at + 4)?.try_into().ok()?))
+}
+
+/// A relative URI as a path: percent-escapes decoded, as the exporter writes them.
+fn uri_path(uri: &str) -> String {
+    let bytes = uri.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && let Some(byte) = uri
+                .get(i + 1..i + 3)
+                .and_then(|hex| u8::from_str_radix(hex, 16).ok())
+        {
+            out.push(byte);
+            i += 3;
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn data_uri(uri: &str) -> Option<Result<Vec<u8>, String>> {
+    let rest = uri.strip_prefix("data:")?;
+    let (head, data) = rest.split_once(',')?;
+    Some(if head.ends_with(";base64") {
+        base64::engine::general_purpose::STANDARD
+            .decode(data)
+            .map_err(|e| e.to_string())
+    } else {
+        Ok(uri_path(data).into_bytes())
+    })
+}
+
+fn name_of(item: &Value, kind: &str, index: usize) -> String {
+    item["name"]
+        .as_str()
+        .filter(|n| !n.is_empty())
+        .map(str::to_string)
+        .or_else(|| {
+            item["uri"]
+                .as_str()
+                .filter(|u| !u.starts_with("data:"))
+                .map(uri_path)
+        })
+        .unwrap_or_else(|| format!("{kind} {index}"))
+}
+
+/// Width and height of an encoded image from its header, and whether it is KTX2.
+fn image_size(bytes: &[u8]) -> Result<(u32, u32, bool), String> {
+    if bytes.starts_with(KTX2_ID) {
+        let width = le32(bytes, 20).ok_or("truncated KTX2 header")?;
+        let height = le32(bytes, 24).ok_or("truncated KTX2 header")?;
+        return Ok((width.max(1), height.max(1), true));
+    }
+    let (width, height) = ba_imaging::texture_cap::encoded_dimensions(bytes)?;
+    Ok((width, height, false))
+}
+
+/// Texels in a full mip chain down to 1x1.
+fn mip_texels(width: u32, height: u32) -> u64 {
+    let (mut w, mut h, mut total) = (width.max(1) as u64, height.max(1) as u64, 0u64);
+    loop {
+        total += w * h;
+        if w == 1 && h == 1 {
+            return total;
+        }
+        w = (w / 2).max(1);
+        h = (h / 2).max(1);
+    }
+}
+
+/// How a material's texture slot (`baseColorTexture`, `normalTexture`, ...) reads its image.
+fn slot_use(key: &str) -> TextureUse {
+    let key = key.to_ascii_lowercase();
+    if key.contains("normal") {
+        TextureUse::Normal
+    } else if ["color", "emissive", "diffuse", "specularglossiness"]
+        .iter()
+        .any(|k| key.contains(k))
+    {
+        TextureUse::Colour
+    } else {
+        TextureUse::Data
+    }
+}
+
+/// Every texture a material samples, with how: any `...Texture` object holding an index, core
+/// and extension slots alike.
+fn texture_slots(value: &Value, key: Option<&str>, out: &mut Vec<(usize, TextureUse)>) {
+    match value {
+        Value::Object(map) => {
+            if let (Some(key), Some(index)) = (key, map.get("index").and_then(Value::as_u64))
+                && key.ends_with("Texture")
+            {
+                out.push((index as usize, slot_use(key)));
+            }
+            for (k, v) in map {
+                texture_slots(v, Some(k), out);
+            }
+        }
+        Value::Array(items) => items.iter().for_each(|v| texture_slots(v, None, out)),
+        _ => {}
+    }
+}
+
+/// The images a texture may load: the extension's (KHR_texture_basisu, EXT_texture_webp,
+/// EXT_texture_avif) first, the one a renderer that supports it loads, then its fallback source.
+fn texture_images(texture: &Value) -> Vec<usize> {
+    let mut out: Vec<usize> = ["KHR_texture_basisu", "EXT_texture_webp", "EXT_texture_avif"]
+        .iter()
+        .filter_map(|ext| texture["extensions"][ext]["source"].as_u64())
+        .map(|i| i as usize)
+        .collect();
+    out.extend(texture["source"].as_u64().map(|i| i as usize));
+    out
+}
+
+fn merge_use(previous: Option<TextureUse>, next: TextureUse) -> TextureUse {
+    match previous {
+        Some(prev) if prev != next => TextureUse::Data,
+        _ => next,
+    }
+}
+
+fn top(mut items: Vec<(String, u64)>) -> Vec<(String, u64)> {
+    items.retain(|(_, v)| *v > 0);
+    items.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    items.truncate(TOP);
+    items
+}
+
+impl GltfFile {
+    pub(crate) fn read(path: &Path) -> Result<Self, String> {
+        let bytes = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
+        let glb = bytes.starts_with(b"glTF");
+        let (json, bin): (Value, Option<Vec<u8>>) = if glb {
+            let length = le32(&bytes, 8).ok_or("truncated GLB header")? as usize;
+            let bytes = bytes
+                .get(..length)
+                .ok_or("GLB shorter than its header says")?;
+            let (mut json, mut bin) = (None, None);
+            let mut at = 12;
+            while at + 8 <= bytes.len() {
+                let len = le32(bytes, at).unwrap_or(0) as usize;
+                let kind = le32(bytes, at + 4).unwrap_or(0);
+                let data = bytes
+                    .get(at + 8..at + 8 + len)
+                    .ok_or("GLB chunk past the end of the file")?;
+                match kind {
+                    CHUNK_JSON => {
+                        json = Some(serde_json::from_slice(data).map_err(|e| e.to_string())?)
+                    }
+                    CHUNK_BIN if bin.is_none() => bin = Some(data.to_vec()),
+                    _ => {}
+                }
+                at += 8 + len;
+            }
+            (json.ok_or("GLB without a JSON chunk")?, bin)
+        } else {
+            (
+                serde_json::from_slice(&bytes).map_err(|e| e.to_string())?,
+                None,
+            )
+        };
+        let dir = parent_of(path);
+        let mut bin = bin;
+        let mut buffers = Vec::new();
+        for buffer in json["buffers"].as_array().into_iter().flatten() {
+            buffers.push(match buffer["uri"].as_str() {
+                None => bin
+                    .take()
+                    .ok_or("a buffer has no uri and no GLB binary chunk")?,
+                Some(uri) => match data_uri(uri) {
+                    Some(data) => data?,
+                    None => std::fs::read(dir.join(uri_path(uri)))
+                        .map_err(|e| format!("buffer {uri}: {e}"))?,
+                },
+            });
+        }
+        Ok(Self {
+            path: path.to_path_buf(),
+            glb,
+            json,
+            buffers,
+        })
+    }
+
+    fn view(&self, index: usize) -> Result<&[u8], String> {
+        let view = &self.json["bufferViews"][index];
+        let buffer = view["buffer"]
+            .as_u64()
+            .ok_or("bufferView without a buffer")? as usize;
+        let offset = view["byteOffset"].as_u64().unwrap_or(0) as usize;
+        let length = view["byteLength"].as_u64().unwrap_or(0) as usize;
+        self.buffers
+            .get(buffer)
+            .and_then(|b| b.get(offset..offset + length))
+            .ok_or_else(|| format!("bufferView {index} is outside its buffer"))
+    }
+
+    fn image_bytes(&self, index: usize) -> Result<Vec<u8>, String> {
+        let image = &self.json["images"][index];
+        if let Some(view) = image["bufferView"].as_u64() {
+            return self.view(view as usize).map(<[u8]>::to_vec);
+        }
+        let uri = image["uri"]
+            .as_str()
+            .ok_or_else(|| format!("image {index} has no data"))?;
+        match data_uri(uri) {
+            Some(data) => data,
+            None => std::fs::read(parent_of(&self.path).join(uri_path(uri)))
+                .map_err(|e| format!("image {uri}: {e}")),
+        }
+    }
+
+    /// Every image a material samples, with how it is read (an image read two ways is data).
+    fn image_uses(&self, counted_only: bool) -> BTreeMap<usize, TextureUse> {
+        let mut slots = Vec::new();
+        for material in self.json["materials"].as_array().into_iter().flatten() {
+            texture_slots(material, None, &mut slots);
+        }
+        let mut uses = BTreeMap::new();
+        for (texture, usage) in slots {
+            let images = texture_images(&self.json["textures"][texture]);
+            let images = if counted_only {
+                &images[..images.len().min(1)]
+            } else {
+                &images[..]
+            };
+            for &image in images {
+                let previous = uses.get(&image).copied();
+                uses.insert(image, merge_use(previous, usage));
+            }
+        }
+        uses
+    }
+
+    /// The receipt: what this file makes a renderer draw and hold.
+    pub(crate) fn measure(&self) -> Result<Receipt, String> {
+        let json = &self.json;
+        let count = |accessor: &Value| -> u64 {
+            accessor
+                .as_u64()
+                .and_then(|i| json["accessors"][i as usize]["count"].as_u64())
+                .unwrap_or(0)
+        };
+        let meshes = json["meshes"].as_array().cloned().unwrap_or_default();
+        // Per mesh: triangles, primitives, and each primitive's material.
+        let per_mesh: Vec<(u64, u64, Vec<Option<u64>>)> = meshes
+            .iter()
+            .map(|mesh| {
+                let prims = mesh["primitives"].as_array().cloned().unwrap_or_default();
+                let triangles = prims
+                    .iter()
+                    .map(|p| {
+                        let n = if p["indices"].is_null() {
+                            count(&p["attributes"]["POSITION"])
+                        } else {
+                            count(&p["indices"])
+                        };
+                        match p["mode"].as_u64().unwrap_or(4) {
+                            4 => n / 3,
+                            5 | 6 => n.saturating_sub(2),
+                            _ => 0,
+                        }
+                    })
+                    .sum();
+                let materials = prims.iter().map(|p| p["material"].as_u64()).collect();
+                (triangles, prims.len() as u64, materials)
+            })
+            .collect();
+        // Instances per mesh: nodes of the default scene that draw it (GPU instancing counts).
+        let mut instances = vec![0u64; meshes.len()];
+        let roots: Vec<u64> = match json["scenes"].as_array() {
+            Some(scenes) if !scenes.is_empty() => {
+                let scene = json["scene"].as_u64().unwrap_or(0) as usize;
+                scenes
+                    .get(scene)
+                    .and_then(|s| s["nodes"].as_array())
+                    .into_iter()
+                    .flatten()
+                    .filter_map(Value::as_u64)
+                    .collect()
+            }
+            _ => (0..json["nodes"].as_array().map_or(0, Vec::len) as u64).collect(),
+        };
+        let mut stack = roots;
+        let mut seen = BTreeSet::new();
+        while let Some(index) = stack.pop() {
+            if !seen.insert(index) {
+                continue;
+            }
+            let node = &json["nodes"][index as usize];
+            if let Some(mesh) = node["mesh"].as_u64().map(|m| m as usize)
+                && mesh < instances.len()
+            {
+                let gpu = &node["extensions"]["EXT_mesh_gpu_instancing"]["attributes"];
+                instances[mesh] += gpu
+                    .as_object()
+                    .and_then(|attrs| attrs.values().next())
+                    .map_or(1, count);
+            }
+            stack.extend(
+                node["children"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(Value::as_u64),
+            );
+        }
+        let mesh_names: Vec<String> = meshes
+            .iter()
+            .enumerate()
+            .map(|(i, m)| name_of(m, "mesh", i))
+            .collect();
+        let drawn_triangles: Vec<(String, u64)> = per_mesh
+            .iter()
+            .zip(&instances)
+            .zip(&mesh_names)
+            .map(|(((t, _, _), n), name)| (name.clone(), t * n))
+            .collect();
+        let drawn_primitives: Vec<(String, u64)> = per_mesh
+            .iter()
+            .zip(&instances)
+            .zip(&mesh_names)
+            .map(|(((_, p, _), n), name)| (name.clone(), p * n))
+            .collect();
+        let materials = json["materials"].as_array().cloned().unwrap_or_default();
+        let mut material_draws = vec![0u64; materials.len()];
+        for ((_, _, slots), n) in per_mesh.iter().zip(&instances) {
+            for slot in slots.iter().flatten() {
+                if let Some(draws) = material_draws.get_mut(*slot as usize) {
+                    *draws += n;
+                }
+            }
+        }
+
+        // Textures: the images materials sample, each once.
+        let mut texture_bytes = 0u64;
+        let mut max_edge = 0u32;
+        let mut by_bytes = Vec::new();
+        let mut by_edge = Vec::new();
+        let images = json["images"].as_array().cloned().unwrap_or_default();
+        let mut encoded = vec![0u64; images.len()];
+        for (index, _) in self.image_uses(true) {
+            let image = images.get(index).ok_or_else(|| {
+                format!("a texture names image {index}, which the file has not got")
+            })?;
+            let bytes = self.image_bytes(index)?;
+            let name = name_of(image, "image", index);
+            let (w, h, ktx2) = image_size(&bytes).map_err(|e| format!("image '{name}': {e}"))?;
+            let resident = mip_texels(w, h) * if ktx2 { 1 } else { 4 };
+            texture_bytes += resident;
+            max_edge = max_edge.max(w.max(h));
+            by_bytes.push((name.clone(), resident));
+            by_edge.push((name, w.max(h) as u64));
+        }
+        let counted = by_bytes.len();
+
+        // Bytes: a GLB's length; a .gltf's JSON and every file it references.
+        let file_len = std::fs::metadata(&self.path)
+            .map_err(|e| e.to_string())?
+            .len();
+        let mut total = file_len;
+        let mut files = BTreeSet::new();
+        let mut by_file = Vec::new();
+        for (index, image) in images.iter().enumerate() {
+            if let Some(view) = image["bufferView"].as_u64() {
+                encoded[index] = self.json["bufferViews"][view as usize]["byteLength"]
+                    .as_u64()
+                    .unwrap_or(0);
+            } else if let Some(uri) = image["uri"].as_str() {
+                encoded[index] = match data_uri(uri) {
+                    Some(_) => uri.len() as u64,
+                    None => {
+                        let file = parent_of(&self.path).join(uri_path(uri));
+                        let len = std::fs::metadata(&file).map(|m| m.len()).unwrap_or(0);
+                        if !self.glb && files.insert(file) {
+                            total += len;
+                        }
+                        len
+                    }
+                };
+            }
+            by_file.push((name_of(image, "image", index), encoded[index]));
+        }
+        for (index, buffer) in json["buffers"].as_array().into_iter().flatten().enumerate() {
+            let len = self.buffers.get(index).map_or(0, |b| b.len() as u64);
+            if let Some(uri) = buffer["uri"].as_str().filter(|u| !u.starts_with("data:")) {
+                let file = parent_of(&self.path).join(uri_path(uri));
+                if !self.glb && files.insert(file) {
+                    total += len;
+                }
+            }
+            // A buffer's own bytes, without the images it holds (listed above).
+            let images_in: u64 = images
+                .iter()
+                .filter_map(|im| im["bufferView"].as_u64())
+                .filter(|&v| {
+                    json["bufferViews"][v as usize]["buffer"].as_u64() == Some(index as u64)
+                })
+                .map(|v| {
+                    json["bufferViews"][v as usize]["byteLength"]
+                        .as_u64()
+                        .unwrap_or(0)
+                })
+                .sum();
+            let name = match buffer["uri"].as_str() {
+                Some(uri) if !uri.starts_with("data:") => uri_path(uri),
+                _ if self.glb && index == 0 => "binary chunk (geometry, animation)".to_string(),
+                _ => format!("buffer {index}"),
+            };
+            by_file.push((name, len.saturating_sub(images_in)));
+        }
+
+        let value = json!({
+            "triangles": drawn_triangles.iter().map(|t| t.1).sum::<u64>(),
+            "unique_triangles": per_mesh.iter().map(|m| m.0).sum::<u64>(),
+            "primitives": drawn_primitives.iter().map(|p| p.1).sum::<u64>(),
+            "materials": materials.len(),
+            "textures": counted,
+            "max_texture_edge": max_edge,
+            "texture_bytes": texture_bytes,
+            "extensions_required": json["extensionsRequired"].as_array().cloned().unwrap_or_default(),
+            "total_bytes": total,
+        });
+        let material_names: Vec<(String, u64)> = materials
+            .iter()
+            .enumerate()
+            .map(|(i, m)| (name_of(m, "material", i), material_draws[i]))
+            .collect();
+        let mut tops = BTreeMap::new();
+        tops.insert("triangles", top(drawn_triangles));
+        tops.insert("primitives", top(drawn_primitives));
+        tops.insert("materials", top(material_names));
+        tops.insert("textures", top(by_bytes.clone()));
+        tops.insert("texture_bytes", top(by_bytes));
+        tops.insert("max_texture_edge", top(by_edge));
+        tops.insert("total_bytes", top(by_file));
+        Ok(Receipt { value, top: tops })
+    }
+
+    /// Brings every image's longest side down to `max_edge` (see [`cap_texture`]) and rewrites
+    /// the file and the sidecars it changed; the number of images resized.
+    pub(crate) fn cap_textures(&mut self, max_edge: u32) -> Result<usize, String> {
+        let uses = self.image_uses(false);
+        let images = self.json["images"].as_array().cloned().unwrap_or_default();
+        let mut views: HashMap<usize, Vec<u8>> = HashMap::new();
+        let mut resized = 0;
+        for (index, image) in images.iter().enumerate() {
+            let bytes = self.image_bytes(index)?;
+            let name = name_of(image, "image", index);
+            if bytes.starts_with(KTX2_ID) {
+                let (w, h, _) = image_size(&bytes)?;
+                if w.max(h) > max_edge {
+                    return Err(format!(
+                        "image '{name}' is KTX2 ({w}x{h}), which max_texture_edge cannot resize after encoding"
+                    ));
+                }
+                continue;
+            }
+            let usage = uses.get(&index).copied().unwrap_or(TextureUse::Data);
+            let Some(new) = cap_texture(&bytes, max_edge, usage, GLTF_IMAGE_QUALITY)
+                .map_err(|e| format!("image '{name}': {e}"))?
+            else {
+                continue;
+            };
+            resized += 1;
+            if let Some(view) = image["bufferView"].as_u64() {
+                views.insert(view as usize, new);
+            } else if let Some(uri) = image["uri"].as_str() {
+                if uri.starts_with("data:") {
+                    let head = uri.split_once(',').map_or("data:", |h| h.0);
+                    let head = head.trim_end_matches(";base64");
+                    self.json["images"][index]["uri"] = json!(format!(
+                        "{head};base64,{}",
+                        base64::engine::general_purpose::STANDARD.encode(&new)
+                    ));
+                } else {
+                    let file = parent_of(&self.path).join(uri_path(uri));
+                    std::fs::write(&file, &new).map_err(|e| format!("{}: {e}", file.display()))?;
+                }
+            }
+        }
+        if resized == 0 {
+            return Ok(0);
+        }
+        let touched = self.relayout(views)?;
+        self.write(&touched)?;
+        Ok(resized)
+    }
+
+    /// Packs the buffers holding replaced bufferViews again, every view 4-byte aligned in its
+    /// original order; the buffers it changed.
+    fn relayout(
+        &mut self,
+        mut replaced: HashMap<usize, Vec<u8>>,
+    ) -> Result<BTreeSet<usize>, String> {
+        let touched: BTreeSet<usize> = replaced
+            .keys()
+            .filter_map(|&v| {
+                self.json["bufferViews"][v]["buffer"]
+                    .as_u64()
+                    .map(|b| b as usize)
+            })
+            .collect();
+        if touched.is_empty() {
+            return Ok(touched);
+        }
+        // Its extension addresses buffer ranges of its own, which moving views would break.
+        if self.json["extensionsUsed"]
+            .as_array()
+            .is_some_and(|e| e.iter().any(|e| e == "EXT_meshopt_compression"))
+        {
+            return Err(
+                "max_texture_edge cannot repack a file that uses EXT_meshopt_compression".into(),
+            );
+        }
+        let count = self.json["bufferViews"].as_array().map_or(0, Vec::len);
+        for &buffer in &touched {
+            let mut order: Vec<usize> = (0..count)
+                .filter(|&v| self.json["bufferViews"][v]["buffer"].as_u64() == Some(buffer as u64))
+                .collect();
+            order.sort_by_key(|&v| {
+                self.json["bufferViews"][v]["byteOffset"]
+                    .as_u64()
+                    .unwrap_or(0)
+            });
+            let mut packed = Vec::new();
+            for v in order {
+                let bytes = match replaced.remove(&v) {
+                    Some(bytes) => bytes,
+                    None => self.view(v)?.to_vec(),
+                };
+                packed.resize(packed.len().next_multiple_of(4), 0);
+                let view = &mut self.json["bufferViews"][v];
+                view["byteOffset"] = json!(packed.len());
+                view["byteLength"] = json!(bytes.len());
+                packed.extend_from_slice(&bytes);
+            }
+            packed.resize(packed.len().next_multiple_of(4), 0);
+            self.json["buffers"][buffer]["byteLength"] = json!(packed.len());
+            self.buffers[buffer] = packed;
+        }
+        Ok(touched)
+    }
+
+    /// Writes the JSON (and a GLB's binary chunk), and the touched buffers kept in files.
+    fn write(&mut self, touched: &BTreeSet<usize>) -> Result<(), String> {
+        let dir = parent_of(&self.path).to_path_buf();
+        for &index in touched {
+            match self.json["buffers"][index]["uri"]
+                .as_str()
+                .map(str::to_string)
+            {
+                Some(uri) if uri.starts_with("data:") => {
+                    self.json["buffers"][index]["uri"] = json!(format!(
+                        "data:application/octet-stream;base64,{}",
+                        base64::engine::general_purpose::STANDARD.encode(&self.buffers[index])
+                    ));
+                }
+                Some(uri) => {
+                    let file = dir.join(uri_path(&uri));
+                    std::fs::write(&file, &self.buffers[index])
+                        .map_err(|e| format!("{}: {e}", file.display()))?;
+                }
+                None => {}
+            }
+        }
+        let mut text = serde_json::to_vec(&self.json).map_err(|e| e.to_string())?;
+        let bytes = if self.glb {
+            text.resize(text.len().next_multiple_of(4), b' ');
+            let bin = self.json["buffers"][0]["uri"]
+                .is_null()
+                .then(|| self.buffers.first())
+                .flatten();
+            let total = 12 + 8 + text.len() + bin.map_or(0, |b| 8 + b.len());
+            let mut out = Vec::with_capacity(total);
+            out.extend_from_slice(b"glTF");
+            out.extend_from_slice(&2u32.to_le_bytes());
+            out.extend_from_slice(&(total as u32).to_le_bytes());
+            out.extend_from_slice(&(text.len() as u32).to_le_bytes());
+            out.extend_from_slice(&CHUNK_JSON.to_le_bytes());
+            out.extend_from_slice(&text);
+            if let Some(bin) = bin {
+                out.extend_from_slice(&(bin.len() as u32).to_le_bytes());
+                out.extend_from_slice(&CHUNK_BIN.to_le_bytes());
+                out.extend_from_slice(bin);
+            }
+            out
+        } else {
+            text
+        };
+        std::fs::write(&self.path, bytes).map_err(|e| format!("{}: {e}", self.path.display()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A GLB of `json` and `bin`, as an exporter lays one out.
+    fn glb(json: &Value, bin: &[u8]) -> Vec<u8> {
+        let mut text = serde_json::to_vec(json).unwrap();
+        text.resize(text.len().next_multiple_of(4), b' ');
+        let mut bin = bin.to_vec();
+        bin.resize(bin.len().next_multiple_of(4), 0);
+        let total = 12 + 8 + text.len() + 8 + bin.len();
+        let mut out = b"glTF".to_vec();
+        for word in [2, total as u32, text.len() as u32, CHUNK_JSON] {
+            out.extend_from_slice(&word.to_le_bytes());
+        }
+        out.extend_from_slice(&text);
+        out.extend_from_slice(&(bin.len() as u32).to_le_bytes());
+        out.extend_from_slice(&CHUNK_BIN.to_le_bytes());
+        out.extend_from_slice(&bin);
+        out
+    }
+
+    fn png(w: u32, h: u32) -> Vec<u8> {
+        ba_imaging::encode_png_rgba8(
+            w,
+            h,
+            &vec![128; (w * h * 4) as usize],
+            ba_imaging::PngChannels::Rgba,
+        )
+        .unwrap()
+    }
+
+    fn ktx2(w: u32, h: u32) -> Vec<u8> {
+        let mut out = KTX2_ID.to_vec();
+        out.extend_from_slice(&[0; 8]);
+        out.extend_from_slice(&w.to_le_bytes());
+        out.extend_from_slice(&h.to_le_bytes());
+        out.resize(80, 0);
+        out
+    }
+
+    #[test]
+    fn counts_only_triangles_per_instance_and_each_sampled_image_once() {
+        let (a, b) = (png(64, 32), ktx2(256, 128));
+        let mut bin = a.clone();
+        bin.resize(bin.len().next_multiple_of(4), 0);
+        let b_at = bin.len();
+        bin.extend_from_slice(&b);
+        let json = json!({
+            "asset": {"version": "2.0"},
+            "extensionsUsed": ["KHR_texture_basisu", "EXT_mesh_gpu_instancing"],
+            "extensionsRequired": ["KHR_texture_basisu"],
+            "scene": 0,
+            "scenes": [{"nodes": [0, 3]}],
+            "nodes": [
+                {"children": [1, 2]},
+                {"mesh": 0},
+                {"mesh": 0},
+                {"mesh": 1, "extensions": {"EXT_mesh_gpu_instancing": {"attributes": {"TRANSLATION": 5}}}},
+                {"mesh": 2}
+            ],
+            "meshes": [
+                {"name": "Tris", "primitives": [
+                    {"attributes": {"POSITION": 0}, "indices": 1, "material": 0},
+                    {"attributes": {"POSITION": 0}, "mode": 1, "indices": 2, "material": 1}
+                ]},
+                {"name": "Strip", "primitives": [
+                    {"attributes": {"POSITION": 3}, "mode": 5},
+                    {"attributes": {"POSITION": 3}, "mode": 0}
+                ]},
+                {"name": "Unplaced", "primitives": [{"attributes": {"POSITION": 0}, "indices": 1}]}
+            ],
+            "accessors": [
+                {"count": 8}, {"count": 36}, {"count": 24}, {"count": 6}, {}, {"count": 4}
+            ],
+            "materials": [
+                {"name": "Painted", "pbrMetallicRoughness": {"baseColorTexture": {"index": 0}},
+                 "normalTexture": {"index": 1}, "occlusionTexture": {"index": 2}},
+                {"name": "Wire"}
+            ],
+            "textures": [
+                {"source": 0},
+                {"source": 0, "extensions": {"KHR_texture_basisu": {"source": 1}}},
+                {"source": 0}
+            ],
+            "images": [
+                {"name": "Paint", "mimeType": "image/png", "bufferView": 0},
+                {"name": "Bumps", "mimeType": "image/ktx2", "bufferView": 1}
+            ],
+            "bufferViews": [
+                {"buffer": 0, "byteOffset": 0, "byteLength": a.len()},
+                {"buffer": 0, "byteOffset": b_at, "byteLength": b.len()}
+            ],
+            "buffers": [{"byteLength": bin.len()}]
+        });
+        let dir = std::env::temp_dir().join(format!("ba-gltf-receipt-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("a.glb");
+        let bytes = glb(&json, &bin);
+        std::fs::write(&path, &bytes).unwrap();
+        let receipt = GltfFile::read(&path).unwrap().measure().unwrap();
+        // Tris: 12 triangles in 2 placements (its lines count nothing); Strip: 4 strip
+        // triangles in 4 GPU instances (its points nothing); Unplaced is in no scene node.
+        assert_eq!(receipt.value["triangles"], 12 * 2 + 4 * 4);
+        assert_eq!(receipt.value["unique_triangles"], 12 + 4 + 12);
+        assert_eq!(receipt.value["primitives"], 2 * 2 + 2 * 4);
+        assert_eq!(receipt.value["materials"], 2);
+        // Paint (PNG, RGBA8) and Bumps (KTX2, 1 byte a texel), each once; full mip chains.
+        assert_eq!(receipt.value["textures"], 2);
+        assert_eq!(receipt.value["max_texture_edge"], 256);
+        assert_eq!(
+            receipt.value["texture_bytes"],
+            mip_texels(64, 32) * 4 + mip_texels(256, 128)
+        );
+        assert_eq!(mip_texels(64, 32), 2048 + 512 + 128 + 32 + 8 + 2 + 1);
+        assert_eq!(
+            receipt.value["extensions_required"],
+            json!(["KHR_texture_basisu"])
+        );
+        assert_eq!(receipt.value["total_bytes"], bytes.len());
+        let violations = receipt.violations(
+            json!({"triangles": 39, "primitives": 12, "texture_bytes": 1})
+                .as_object()
+                .unwrap(),
+        );
+        assert_eq!(
+            violations,
+            vec![
+                json!({"limit": "triangles", "max": 39, "actual": 40,
+                       "top": [{"name": "Tris", "value": 24}, {"name": "Strip", "value": 16}]}),
+                json!({"limit": "texture_bytes", "max": 1, "actual": receipt.value["texture_bytes"],
+                       "top": [{"name": "Bumps", "value": mip_texels(256, 128)},
+                               {"name": "Paint", "value": mip_texels(64, 32) * 4}]}),
+            ]
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn uris_are_percent_decoded_and_slots_read_by_their_meaning() {
+        assert_eq!(uri_path("My%20Image.png"), "My Image.png");
+        assert_eq!(uri_path("100%.png"), "100%.png");
+        assert_eq!(slot_use("baseColorTexture"), TextureUse::Colour);
+        assert_eq!(slot_use("emissiveTexture"), TextureUse::Colour);
+        assert_eq!(slot_use("sheenColorTexture"), TextureUse::Colour);
+        assert_eq!(slot_use("clearcoatNormalTexture"), TextureUse::Normal);
+        assert_eq!(slot_use("metallicRoughnessTexture"), TextureUse::Data);
+        assert_eq!(slot_use("occlusionTexture"), TextureUse::Data);
+    }
+}

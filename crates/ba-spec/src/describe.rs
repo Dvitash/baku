@@ -116,9 +116,17 @@ pub fn signature(spec: &CommandSpec, budget: usize) -> String {
     let budget = budget.saturating_sub(result.len() + 4);
     let mut line = spec.name.clone();
     let mut rest: Vec<&String> = Vec::new();
-    for (_, name) in names {
+    let total = names.len();
+    for (index, (_, name)) in names.into_iter().enumerate() {
         let item = param(name, &properties[name.as_str()], required.contains(name));
-        if rest.is_empty() && line.len() + item.len() < budget {
+        // Room for the " +N more" that follows when parameters are left after this one.
+        let after = total - index - 1;
+        let more = if after > 0 {
+            format!(" +{after} more").len()
+        } else {
+            0
+        };
+        if rest.is_empty() && line.len() + item.len() + more < budget {
             line.push(' ');
             line.push_str(&item);
         } else {
