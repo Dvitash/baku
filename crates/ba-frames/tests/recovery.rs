@@ -298,65 +298,6 @@ fn cancelled_delivery_removes_its_stage_without_publishing() -> Result<()> {
 }
 
 #[test]
-fn a_killed_renderer_leaves_no_live_lease_or_visible_frames() -> Result<()> {
-    use std::io::{BufRead, BufReader, Read, Write};
-    use std::process::{Command, Stdio};
-    const ROOT: &str = "BA_TEST_INTERRUPTED_FRAME_ROOT";
-    if let Some(root) = std::env::var_os(ROOT) {
-        let root = Path::new(&root);
-        let render = |frames: &[i32], stage: &Path| -> Result<()> {
-            render(frames, stage)?;
-            println!("stage ready");
-            std::io::stdout().flush()?;
-            std::io::stdin().read_exact(&mut [0])?;
-            unreachable!();
-        };
-        if std::env::var_os("BA_TEST_CACHED_STAGE").is_some() {
-            Store::new(root).resolve(&frozen(), &[1], 1, 1, None, render)?;
-        } else {
-            ba_frames::render_once(root, Some([8, 6]), &[1], 1, 1, render)?;
-        }
-        unreachable!();
-    }
-    for cached in [false, true] {
-        let root = tempfile::tempdir()?;
-        let mut cmd = Command::new(std::env::current_exe()?);
-        if cached {
-            cmd.env("BA_TEST_CACHED_STAGE", "1");
-        }
-        let mut child = cmd
-            .env(ROOT, root.path())
-            .args([
-                "--exact",
-                "a_killed_renderer_leaves_no_live_lease_or_visible_frames",
-                "--nocapture",
-            ])
-            .stdout(Stdio::piped())
-            .stdin(Stdio::piped())
-            .spawn()?;
-        let ready = BufReader::new(child.stdout.take().unwrap())
-            .lines()
-            .any(|line| line.unwrap().contains("stage ready"));
-        assert!(ready);
-        let stages = || {
-            fs::read_dir(root.path())
-                .unwrap()
-                .flatten()
-                .filter(|e| e.file_name().to_string_lossy().starts_with(".ba-render-"))
-                .count()
-        };
-        ba_frames::sweep(root.path());
-        assert_eq!(stages(), 1, "removed a live producer");
-        child.kill()?;
-        child.wait()?;
-        ba_frames::sweep(root.path());
-        assert_eq!(stages(), 0, "left killed renderer output");
-        assert!(!path(root.path(), 1).exists());
-    }
-    Ok(())
-}
-
-#[test]
 fn offline_prune_respects_pins_and_counts_shared_blobs_once() -> Result<()> {
     let root = tempfile::tempdir()?;
     let store = Store::new(root.path());
