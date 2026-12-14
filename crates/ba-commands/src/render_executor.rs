@@ -248,6 +248,16 @@ fn dispatch_timed(
         }
         Err(err) => {
             ctx.state.mirror.invalidate();
+            if matches!(op, Operation::Sequence) {
+                // The failed worker has been reaped. Its OS stage leases
+                // have dropped even if a kill bypassed Rust destructors.
+                if let Some(dir) = params["out_dir"].as_str().filter(|s| !s.is_empty()) {
+                    ba_frames::sweep(std::path::Path::new(dir));
+                }
+                if let Some(store) = ba_frames::Store::from_env() {
+                    store.sweep();
+                }
+            }
             Err(err)
         }
     }

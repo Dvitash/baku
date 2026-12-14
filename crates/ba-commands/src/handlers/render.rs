@@ -12,17 +12,14 @@
 //!   uncompressed `TARGA_RAW` still/sequence (the shim can write any Blender image format via
 //!   RNA when `png_compression < 0`) and decoding it in pure Rust. The final PNG is written by
 //!   the small pure-Rust encoder below, so no Python and no extra crates are involved.
-//! - `render.sequence` renders chunk-by-chunk with `ba_render_anim` in this session.
+//! - `render.sequence` uses one explicit frame list per run. The request selects frames
+//!   without changing the scene range a driver or shader sees.
 //!
 // Possible future C entry points (not needed today; the current paths are pure Rust):
 // - `ba_render_result_pixels(filepath, out_rgba, out_width, out_height, out_bytes)` would
 //   return the in-memory RenderResult RGBA and remove the TARGA_RAW file round-trip used for
 //   stats, previews and contact-sheet tiles. Today that path is pure Rust and uses only
 //   ba_render_frame/ba_render_anim + a Rust TGA decoder.
-// - `ba_render_frames(opts, frames, frame_count, cb, user_data, out_res)` would take an
-//   arbitrary frame list, where `ba_render_anim` only accepts a contiguous stepped range.
-//   Arbitrary contact-sheet lists currently use a gcd step or one call per frame (see
-//   `plan_tiles`); a frame-list primitive would make every selection one RE_RenderAnim call.
 // Every operation in this file is implemented with ba_* C primitives (render/RNA/cycles
 // device) plus pure-Rust imaging; no Python is involved.
 
@@ -45,7 +42,7 @@ use std::time::Instant;
 // Constants
 // --------------------------------------------------------------------------- //
 
-/// `ba_render_frame` / `ba_render_anim` write PNG (and override the scene image format) when
+/// `ba_render_frame` / `ba_render_frames` write PNG (and override the scene image format) when
 /// this is >= 0. `-1` keeps the format configured through RNA, which we use for TARGA_RAW.
 const PNG_COMPRESSION: i32 = 15;
 const TGA_FORMAT: &str = "TARGA_RAW";
@@ -466,7 +463,7 @@ pub fn renderer_identity(eng: &BlenderEngine) -> Result<Value, String> {
     Ok(json!({
         "gpu": [info["backend"], info["vendor"], info["renderer"], info["version"]],
         "cycles": enabled_cycles_devices().map_err(|e| e.message)?,
-        "driver": ba_supervisor::driver::identity()?,
+        "driver": ba_supervisor::driver::gpu_identity()?,
     }))
 }
 
@@ -588,9 +585,11 @@ impl ProgressSpan {
     }
 
     /// Count a finished call's frames, so the next one continues the range.
-    fn advance(&self, done: i32) {
+    fn advance(&self, done: i32) -> i32 {
         let (written, total) = PROGRESS_SPAN.get();
-        PROGRESS_SPAN.set((written + done, total));
+        let complete = (written + done).min(total);
+        PROGRESS_SPAN.set((complete, total));
+        complete
     }
 }
 
@@ -615,7 +614,8 @@ unsafe extern "C" fn on_timed_frame(
     FRAME_MARKS.with(|m| m.borrow_mut().push(Instant::now()));
     let (frames_done, total_frames, progress) = match PROGRESS_SPAN.get() {
         (written, total) if total > 0 => {
-            let done = written + frames_done;
+            // A retry can produce a second callback for a rejected write.
+            let done = (written + frames_done).min(total);
             (done, total, done as f32 / total as f32)
         }
         _ => (frames_done, total_frames, progress),
@@ -1125,47 +1125,48 @@ fn render_frame_raw(
     Ok(res)
 }
 
-#[allow(clippy::too_many_arguments)]
-fn render_anim_raw(
+/// Both cold renders and repairs receive a nonempty, already chunked list
+/// from ba_frames. ba_render_anim would replace sfra/efra/frame_step with
+/// the bounds of that list. ba_render_frames advances only current time:
+/// the saved range in the take digest remains the one Blender evaluates.
+fn render_sequence_run(
     eng: &BlenderEngine,
-    engine: Option<&str>,
-    frame_start: i32,
-    frame_end: i32,
-    frame_step: i32,
-    width: i32,
-    height: i32,
-    percentage: i32,
-    samples: i32,
-    simplify_subdiv: i32,
-    png_compression: i32,
-    pattern: &Path,
+    frames: &[i32],
+    step: i32,
+    [width, height, percentage, samples]: [i32; 4],
+    stage: &Path,
 ) -> Result<(BaAnimResult, Vec<f64>), CommandError> {
-    ensure_render_device(eng, engine)?;
-    let c_pattern = cpath(pattern)?;
-    let c_engine = engine.map(CString::new).transpose().map_err(|_| {
-        invalid(
-            format!("Render engine name contains a NUL byte: {:?}", engine),
-            "Use BLENDER_EEVEE, BLENDER_WORKBENCH or CYCLES.",
-        )
-    })?;
+    ensure_render_device(eng, None)?;
+    let _guard = SceneFormatGuard::capture(eng);
+    set_use_file_extension(eng, true)?;
+    let c_pattern = cpath(&stage.join("frame_####"))?;
     let opts = BaAnimOpts {
         filepath_pattern: c_pattern.as_ptr(),
-        engine: c_engine.as_ref().map_or(std::ptr::null(), |c| c.as_ptr()),
-        frame_start,
-        frame_end,
-        frame_step,
+        engine: std::ptr::null(),
+        frame_start: frames[0],
+        frame_end: frames[frames.len() - 1],
+        frame_step: step,
         width,
         height,
         percentage,
         samples,
-        simplify_subdiv,
-        png_compression,
+        simplify_subdiv: -1,
+        png_compression: PNG_COMPRESSION,
     };
     let mut res = BaAnimResult::default();
     FRAME_MARKS.with(|m| m.borrow_mut().clear());
     let start = Instant::now();
+    // SAFETY: the pattern and bounded (MAX_SEQUENCE_FRAMES) frame slice
+    // outlive this synchronous call. The callback uses thread-local marks.
     let rc = unsafe {
-        blender_sys::ba_render_anim(&opts, Some(on_timed_frame), std::ptr::null_mut(), &mut res)
+        blender_sys::ba_render_frames(
+            &opts,
+            frames.as_ptr(),
+            frames.len() as u32,
+            Some(on_timed_frame),
+            std::ptr::null_mut(),
+            &mut res,
+        )
     };
     let marks = FRAME_MARKS.with(|m| std::mem::take(&mut *m.borrow_mut()));
     if rc != blender_sys::BA_OK {
@@ -4050,17 +4051,7 @@ fn cache_report(sr: &ShotRender, cache: &crate::shots::TileCache) -> Value {
 // --------------------------------------------------------------------------- //
 
 fn frame_png_path(out_dir: &Path, frame: i32) -> PathBuf {
-    out_dir.join(format!("frame_{:04}.png", frame))
-}
-
-/// Split a frame list into contiguous render chunks, returning (first, last) per chunk.
-///
-/// Each chunk is rendered by exactly one `ba_render_anim` call with the sequence step.
-fn chunk_ranges(frames: &[i32], chunk_size: usize) -> Vec<(i32, i32)> {
-    frames
-        .chunks(chunk_size.max(1))
-        .map(|chunk| (chunk[0], *chunk.last().unwrap_or(&chunk[0])))
-        .collect()
+    ba_frames::path(out_dir, frame)
 }
 
 /// The sequence's frame rate as scene.render gives it, (fps, fps_base): the fps param, else the
@@ -4079,6 +4070,7 @@ fn frame_rate(eng: &BlenderEngine, params: &Value) -> Result<(i32, f32), Command
 pub const ENCODE_STAGE: &str = "encode";
 /// The stage reported when the encode returned, restarting the stall clock.
 pub const ENCODED_STAGE: &str = "encoded";
+pub const CACHE_HIT_STAGE: &str = "cache_hit";
 
 /// Encode the frames into `video` through the library's FFmpeg (Blender's movie writer, as stock
 /// writes FFMPEG output): H.264 at CRF 20, yuv420p, at the scene's rate `fps / fps_base`. With
@@ -4112,57 +4104,128 @@ fn encode_mp4(
     ended?;
     Ok(())
 }
-/// The in-process render of render.sequence: one ba_render_anim call per chunk.
-#[allow(clippy::too_many_arguments)]
-fn render_chunks(
-    eng: &BlenderEngine,
-    engine: &Option<String>,
-    frames: &[i32],
-    chunk_size: usize,
-    step: i32,
-    [width, height, percentage, samples, simplify]: [i32; 5],
-    out_dir: &Path,
-    chunks: &mut Vec<Value>,
-    chunk_intervals: &mut Vec<Vec<f64>>,
-    total_frames: &mut i32,
-) -> Result<(), CommandError> {
-    let guard = SceneFormatGuard::capture(eng);
-    let pattern = out_dir.join("frame_####");
-    let span = ProgressSpan::of(frames.len() as i32);
-    let render_result: Result<(), CommandError> = (|| {
-        set_use_file_extension(eng, true)?;
-        for (chunk_start, chunk_end) in chunk_ranges(frames, chunk_size) {
-            let t0 = Instant::now();
-            let (res, intervals) = render_anim_raw(
-                eng,
-                engine.as_deref(),
-                chunk_start,
-                chunk_end,
-                step,
-                width,
-                height,
-                percentage,
-                samples,
-                simplify,
-                PNG_COMPRESSION,
-                &pattern,
-            )?;
-            chunks.push(json!({
-                "frame_start": chunk_start,
-                "frame_end": chunk_end,
-                "frame_count": res.frames_rendered,
-                "elapsed_ms": ms_since(t0),
-                "first_frame_ms": intervals.first().map(|v| round2(*v)),
-            }));
-            chunk_intervals.push(intervals);
-            span.advance(res.frames_rendered);
-            *total_frames += res.frames_rendered;
+#[cfg(feature = "test-hooks")]
+pub static SEQUENCE_FREEZES: AtomicU64 = AtomicU64::new(0);
+
+/// Entire, canonical evaluated take. Do this on the actual rendering actor,
+/// after the device override. Unsealed inputs must never authorize a hit.
+fn freeze_sequence(
+    ctx: &mut CommandContext<'_>,
+    size: [u32; 2],
+    resolution: [i32; 3],
+    samples: Option<i32>,
+    device: &str,
+) -> anyhow::Result<ba_frames::Frozen> {
+    #[cfg(feature = "test-hooks")]
+    SEQUENCE_FREEZES.fetch_add(1, Ordering::Relaxed);
+    let build = crate::BUILD
+        .get()
+        .filter(|(version, commit, date)| {
+            [*version, *commit, *date]
+                .iter()
+                .all(|s| !s.trim().is_empty() && *s != "unknown")
+        })
+        .ok_or_else(|| anyhow::anyhow!("missing Baku build identity"))?;
+    let eng = ctx.engine;
+    crate::render_flush::prepare(eng)?;
+    ctx.state.inputs.refresh(eng)?;
+    ctx.state.inputs.verify_render()?;
+    anyhow::ensure!(
+        ctx.state.inputs.is_empty(),
+        "external inputs are not sealed; pack them to reuse frames"
+    );
+    anyhow::ensure!(
+        !crate::render_bake::dirty_pixels()?,
+        "unsaved pixel buffers"
+    );
+    let ocio = sequence_color()?;
+    anyhow::ensure!(
+        !rna_bool(eng, "scene.render.use_stamp").unwrap_or(true),
+        "render stamp may include wall time"
+    );
+    let active = rna_str(eng, "scene.name").ok_or_else(|| anyhow::anyhow!("no active scene"))?;
+    let snapshot = eng
+        .file_save_exact_bytes(ctx.state.scratch_dir.join("sequence.blend"))
+        .map_err(map_err)?;
+    let scene = crate::blend_digest::sequence_digest(&snapshot).map_err(anyhow::Error::msg)?;
+    // Software graphics and CPU renders need a machine identity too. Never
+    // initialize a graphics context or NVML just to fingerprint a CPU job.
+    let cpu = ba_supervisor::cpu::identity().map_err(anyhow::Error::msg)?;
+    let renderer = if eng.gpu_enabled() && device != "CPU" {
+        renderer_identity(eng).map_err(anyhow::Error::msg)?
+    } else {
+        json!({"driver":ba_supervisor::driver::identity().map_err(anyhow::Error::msg)?})
+    };
+    let cohort = (
+        "sequence-machine:v1",
+        build,
+        eng.version(),
+        blender_sys::lib_patch(),
+        ocio,
+        device,
+        cpu,
+        renderer,
+        std::env::consts::OS,
+        std::env::consts::ARCH,
+        PNG_COMPRESSION,
+    );
+    // Match the settings, not only the raster: a driver can distinguish
+    // 1920 at 50 percent from 960 at 100 percent.
+    ba_frames::Frozen::new(size, &(scene, active, resolution, samples), &cohort)
+}
+
+/// Blender sets OCIO to the installed profile at initialization. Fingerprint
+/// its tables once per loaded, immutable SDK. A custom search path may refer
+/// to arbitrary outside LUTs, so that case stays on the cold path.
+fn sequence_color() -> anyhow::Result<String> {
+    use std::{collections::BTreeMap, fs, sync::OnceLock};
+    static PROFILE: OnceLock<String> = OnceLock::new();
+    if let Some(digest) = PROFILE.get() {
+        return Ok(digest.clone());
+    }
+    let config = PathBuf::from(std::env::var_os("OCIO").unwrap_or_default()).canonicalize()?;
+    let lib = blender_sys::loaded_lib_path();
+    let root = lib.parent().ok_or_else(|| anyhow::anyhow!("missing SDK"))?;
+    anyhow::ensure!(
+        config.starts_with(root) && config.ends_with("colormanagement/config.ocio"),
+        "unsealed OCIO profile"
+    );
+    let mut hashes = BTreeMap::new();
+    let mut todo = vec![config.parent().unwrap().to_owned()];
+    while let Some(dir) = todo.pop() {
+        for entry in fs::read_dir(dir)? {
+            let e = entry?;
+            let kind = e.file_type()?;
+            if kind.is_dir() {
+                todo.push(e.path());
+            } else {
+                anyhow::ensure!(kind.is_file(), "unsealed LUT");
+                hashes.insert(
+                    e.path().strip_prefix(root)?.to_owned(),
+                    ba_frames::file_hash(&e.path())?,
+                );
+            }
         }
-        Ok(())
-    })();
-    drop(span);
-    drop(guard);
-    render_result
+    }
+    let vars: BTreeMap<_, _> = std::env::vars_os()
+        .filter_map(|(k, v)| {
+            let k = k.to_str()?;
+            k.starts_with("OCIO_")
+                .then(|| (k.to_owned(), v.as_encoded_bytes().to_vec()))
+        })
+        .collect();
+    let digest = ba_frames::key("color:v1", &(hashes, vars))?;
+    Ok(PROFILE.get_or_init(|| digest).clone())
+}
+
+fn sequence_error(error: anyhow::Error) -> CommandError {
+    match error.downcast::<CommandError>() {
+        Ok(cmd) => cmd,
+        Err(err) => CommandError::new(
+            ErrorCode::BlenderError,
+            format!("Sequence verification: {err:#}"),
+        ),
+    }
 }
 
 /// Where a render with `engine` ran: Cycles' compute backend (CPU in a GPU-free session or when the
@@ -4191,7 +4254,7 @@ fn render_device_report(eng: &BlenderEngine, engine: &str) -> (String, Option<St
     ("CPU".into(), warning)
 }
 
-/// Render a frame range to `frame_####.png`, chunked through `ba_render_anim`, optional MP4.
+/// Render selected frames to `frame_####.png`, one frame list per run, optional MP4.
 pub fn handle_sequence(
     ctx: &mut CommandContext<'_>,
     params: &Value,
@@ -4303,39 +4366,12 @@ pub fn handle_sequence(
         check_range("samples", samples, 1, SAMPLES_MAX)?;
     }
     // Sequences render with the scene's own engine and Simplify (samples and size may be overridden).
-    let (engine, simplify): (Option<String>, i32) = (None, -1);
-    ensure_cycles_default_device(ctx, engine.as_deref())?;
+    ensure_cycles_default_device(ctx, None)?;
     // Held until the call ends: every chunk, and every worker's slice, renders on the
     // requested device (the result's device says which).
-    let _device = DeviceOverride::apply(ctx, params, engine.as_deref(), "the scene's engine")?;
+    let _device = DeviceOverride::apply(ctx, params, None, "the scene's engine")?;
 
-    let mut chunks = Vec::new();
-    let mut chunk_intervals: Vec<Vec<f64>> = Vec::new();
-    let mut total_frames = 0i32;
-    render_chunks(
-        eng,
-        &engine,
-        &frames,
-        chunk_size,
-        step,
-        [width, height, percentage, samples, simplify],
-        &out_dir,
-        &mut chunks,
-        &mut chunk_intervals,
-        &mut total_frames,
-    )?;
-    // Every frame is rendered: the image statistics and the MP4 encode need no GPU.
-    super::gpu::release_slot();
-    let engine_name = engine
-        .clone()
-        .unwrap_or_else(|| rna_str(eng, "scene.render.engine").unwrap_or_default());
-    let (timing, first_render_in_session) = (
-        frame_timing(&chunk_intervals),
-        note_engine_render(&engine_name),
-    );
-    note_gpu_backend(eng);
-    let (first_frame_ms, steady_frame_ms, warmup_ms) = timing_fields(timing);
-    // The settings the frames rendered with: overrides, else the scene's own.
+    let engine_name = rna_str(eng, "scene.render.engine").unwrap_or_default();
     let or_scene = |value: i32, path: &str, default: i32| {
         if value != 0 {
             value
@@ -4355,49 +4391,132 @@ pub fn handle_sequence(
     };
     let (device, cpu_warning) = render_device_report(eng, &engine_name);
     warnings.extend(cpu_warning);
+    let scale = |v: i32| (i64::from(v) * i64::from(resolution[2]) / 100).max(1) as u32;
+    let crop = rna_bool(eng, "scene.render.use_border") == Some(true)
+        && rna_bool(eng, "scene.render.use_crop_to_border") == Some(true);
+    let size = (!crop).then(|| [scale(resolution[0]), scale(resolution[1])]);
+    let cache = ba_frames::Store::from_env()
+        .zip(size)
+        .and_then(|(store, size)| {
+            match freeze_sequence(ctx, size, resolution, effective_samples, &device) {
+                Ok(proof) => Some((store, proof)),
+                Err(e) => {
+                    warnings.push(format!("No frame reuse: {e:#}"));
+                    None
+                }
+            }
+        });
 
-    let mut frame_files = Vec::with_capacity(frames.len());
-    let mut missing = Vec::new();
-    for frame in &frames {
-        let exact = frame_png_path(&out_dir, *frame);
-        let resolved = if exact.is_file() {
-            Some(exact)
-        } else {
-            find_anim_file(&out_dir, "frame_", *frame)
-        };
-        match resolved {
-            Some(path) => frame_files.push(path.to_string_lossy().into_owned()),
-            None => missing.push(
-                frame_png_path(&out_dir, *frame)
-                    .to_string_lossy()
-                    .into_owned(),
-            ),
+    let mut chunks = Vec::new();
+    let mut chunk_intervals = Vec::new();
+    let mut total_frames = 0;
+    let span = ProgressSpan::of(frames.len() as i32);
+    let render = |run: &[i32], stage: &Path| -> anyhow::Result<()> {
+        if super::jobs::is_cancelled() {
+            return Err(cancelled_render().into());
         }
-    }
-    if !missing.is_empty() {
-        return Err(CommandError::new(
-            ErrorCode::BlenderError,
-            format!(
-                "Sequence render finished with {} missing frame file(s)",
-                missing.len()
-            ),
+        let t0 = Instant::now();
+        let (res, intervals) =
+            render_sequence_run(eng, run, step, [width, height, percentage, samples], stage)
+                .map_err(|mut error| {
+                    // Native write failures should identify the public frame, not a
+                    // transient staging file which has already been cleaned up.
+                    error.message = error.message.replace(
+                        stage.to_string_lossy().as_ref(),
+                        out_dir.to_string_lossy().as_ref(),
+                    );
+                    error
+                })?;
+        chunks.push(json!({
+            "frame_start": res.frame_start,
+            "frame_end": res.frame_end,
+            "frame_count": res.frames_rendered,
+            "elapsed_ms": ms_since(t0),
+            "first_frame_ms": intervals.first().map(|v| round2(*v)),
+        }));
+        chunk_intervals.push(intervals);
+        span.advance(res.frames_rendered);
+        total_frames += res.frames_rendered;
+        // Blender's sign padding for negative frame numbers differs by build.
+        for &f in run {
+            let dst = frame_png_path(stage, f);
+            if !dst.exists()
+                && let Some(src) = find_anim_file(stage, "frame_", f)
+            {
+                std::fs::rename(src, dst)?;
+            }
+        }
+        Ok(())
+    };
+    let progress = |event: ba_frames::Event<'_>| -> anyhow::Result<()> {
+        use super::jobs;
+        use ba_frames::Event;
+        match event {
+            Event::Hit(frame) => {
+                let done = span.advance(1);
+                if let Some(job) = jobs::current_scope() {
+                    let total = frames.len() as i32;
+                    job.record_frame_stage(
+                        frame,
+                        done,
+                        total,
+                        done as f32 / total as f32,
+                        CACHE_HIT_STAGE,
+                    );
+                }
+                jobs::stage("stats");
+            }
+            Event::Pending(missing) => {
+                if let Some(job) = jobs::current_scope() {
+                    job.pending_frames(missing);
+                }
+            }
+            Event::Rendered => super::gpu::release_slot(),
+            Event::Verified(_) => jobs::stage("stats"),
+        }
+        if jobs::is_cancelled() {
+            return Err(cancelled_render().into());
+        }
+        Ok(())
+    };
+    let stats = match cache {
+        Some((store, proof)) => store
+            .resolve_with_progress(
+                &proof,
+                &frames,
+                step,
+                chunk_size,
+                Some(&out_dir),
+                render,
+                progress,
+            )
+            .map_err(sequence_error)?
+            .0
+            .frames
+            .into_iter()
+            .map(|r| r.stats)
+            .collect(),
+        None => ba_frames::render_once_with_progress(
+            &out_dir, size, &frames, step, chunk_size, render, progress,
         )
-        .with_hint("Check the Blender render log; a frame may have failed to write.")
-        .with_details(json!({"missing": missing, "out_dir": out_dir.to_string_lossy()})));
-    }
-
-    let mut frame_rows = Vec::with_capacity(frames.len());
-    for (frame, path) in frames.iter().zip(&frame_files) {
-        // Work after the last frame reports per frame too: a renderer's stall deadline counts it.
-        super::jobs::stage("stats");
-        let mut row = json!({"frame": frame, "path": path});
-        if let Ok(s) = ba_imaging::compute_image_stats(Path::new(path)) {
-            row["mean_luma"] = json!(s.mean_luma);
-            row["clipped_pct"] = json!(s.clipped_pct);
-            row["is_blank"] = json!(s.is_blank);
-        }
-        frame_rows.push(row);
-    }
+        .map_err(sequence_error)?,
+    };
+    drop(span);
+    super::gpu::release_slot();
+    let first_render_in_session = total_frames > 0 && note_engine_render(&engine_name);
+    note_gpu_backend(eng);
+    let (first_frame_ms, steady_frame_ms, warmup_ms) =
+        timing_fields(frame_timing(&chunk_intervals));
+    let frame_rows: Vec<_> = frames
+        .iter()
+        .zip(stats)
+        .map(|(&frame, s)| {
+            json!({
+                "frame":frame, "path":frame_png_path(&out_dir,frame).to_string_lossy(),
+                "mean_luma":s.mean_luma, "clipped_pct":s.clipped_pct, "is_blank":s.is_blank,
+            })
+        })
+        .collect();
 
     let video_path = match get_str(params, "encode_mp4")? {
         None => Value::Null,
@@ -4917,10 +5036,10 @@ mod tests {
     #[test]
     fn sequence_chunks_carry_range_and_step() {
         let frames: Vec<i32> = (1..=7).step_by(2).collect();
-        assert_eq!(frames, vec![1, 3, 5, 7]);
-        assert_eq!(chunk_ranges(&frames, 3), vec![(1, 5), (7, 7)]);
-        assert_eq!(chunk_ranges(&frames, 10), vec![(1, 7)]);
-        assert_eq!(chunk_ranges(&[1], 10), vec![(1, 1)]);
+        let chunks = |size| ba_frames::runs(&frames, 2, size).collect::<Vec<_>>();
+        assert_eq!(chunks(3), [&[1, 3, 5][..], &[7]]);
+        assert_eq!(chunks(10), [&[1, 3, 5, 7][..]]);
+        assert_eq!(chunks(1), [&[1], &[3], &[5], &[7]]);
     }
 
     #[test]

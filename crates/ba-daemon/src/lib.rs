@@ -350,6 +350,16 @@ pub fn serve_with_parking(opts: ServerOptions, park_on_idle: bool) -> Result<(),
     serve_with_setup(opts, park_on_idle, |_| {})
 }
 
+/// The author and its render worker run in separate processes;
+/// each must seed the process-local identity used by render receipts.
+pub(crate) fn install_build_identity() {
+    let _ = ba_commands::BUILD.set((
+        env!("BA_BUILD_VERSION"),
+        env!("BA_BUILD_COMMIT"),
+        env!("BA_BUILD_DATE"),
+    ));
+}
+
 /// Let the single-threaded daemon configure its own process after taking
 /// ownership of scratch and before Blender starts. Embedders keep their environment.
 pub fn serve_with_setup(
@@ -357,11 +367,7 @@ pub fn serve_with_setup(
     park_on_idle: bool,
     setup: impl FnOnce(&Path),
 ) -> Result<(), String> {
-    let _ = ba_commands::BUILD.set((
-        env!("BA_BUILD_VERSION"),
-        env!("BA_BUILD_COMMIT"),
-        env!("BA_BUILD_DATE"),
-    ));
+    install_build_identity();
     if let Some(path) = &opts.config_path {
         config::set_config_path_override(Some(path.clone()));
     }

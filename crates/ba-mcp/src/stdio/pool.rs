@@ -121,7 +121,20 @@ fn classify(tools: &ToolIndex, message: &Value) -> (Lane, String) {
         .unwrap_or_default()
         .to_string();
     let name = tool_name(tools, message);
-    if name == "job.wait" || name == "wait" {
+    if name == crate::edit::TOOL {
+        // The opt-in edit tool is local and session-less. A build or write may take as long
+        // as a wait, so it takes the wait lane instead of holding one of the few control
+        // slots that describe, list and status need; help and get stay quick.
+        let action = arguments
+            .and_then(|arguments| arguments.get("action"))
+            .and_then(Value::as_str);
+        let lane = if crate::edit::blocks(action) {
+            Lane::Wait
+        } else {
+            Lane::Quick
+        };
+        (lane, String::new())
+    } else if name == "job.wait" || name == "wait" {
         (Lane::Wait, String::new())
     } else if policy(name) == ToolPolicy::Local || quick_command(tools, name) {
         (Lane::Quick, String::new())
@@ -931,6 +944,15 @@ mod tests {
         assert_eq!(
             classify(&tools, &invoke("job_wait", json!({}))).0,
             Lane::Wait
+        );
+        // The opt-in edit tool is local: cheap reads stay quick, builds and writes wait.
+        assert_eq!(
+            classify(&tools, &invoke("edit", json!({"action": "help"}))),
+            (Lane::Quick, String::new())
+        );
+        assert_eq!(
+            classify(&tools, &invoke("edit", json!({"action": "build"}))),
+            (Lane::Wait, String::new())
         );
         assert_eq!(
             classify(&tools, &invoke("job_status", json!({"session": "s"}))).0,

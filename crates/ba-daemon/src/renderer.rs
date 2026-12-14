@@ -66,6 +66,9 @@ enum Message {
     Ready(Value),
     Status(Value),
     Progress(ProgressEvent, Option<Value>),
+    /// Authoritative cache misses, replaced before a retry. Private wire;
+    /// this can be sparse even when the public request has unit stride.
+    FramePlan(Vec<i32>),
     NeedBase,
     Done(Value, Value),
     Rejected(ErrorBody, Value),
@@ -173,6 +176,7 @@ impl Lane {
     /// frames must also keep coming, or the render is stalled and the renderer is stopped.
     fn receive(&mut self, mut watch: Option<&mut Watch>) -> Result<Message, CommandError> {
         let mut admission = gpu::RendererWait::default();
+        let mut pending = None;
         let mut activity = Instant::now();
         loop {
             if jobs::is_cancelled() {
@@ -204,10 +208,13 @@ impl Lane {
                     continue;
                 }
                 self.terminate();
-                return Err(CommandError::new(
-                    ErrorCode::Timeout,
-                    "GPU renderer stopped responding",
-                ));
+                let mut error =
+                    CommandError::new(ErrorCode::Timeout, "GPU renderer stopped responding");
+                if let Some(frame) = next_pending(&pending) {
+                    error.message.push_str(&format!(" on frame {frame}"));
+                    error = error.with_details(json!({"frame":frame}));
+                }
+                return Err(error);
             }
             let msg = read_frame(&mut self.socket)
                 .map_err(failure)?
@@ -216,14 +223,32 @@ impl Lane {
             match msg {
                 Message::Heartbeat => self.clock.beat(),
                 Message::Status(status) => gpu::renderer_state(status, Some(self.child.id())),
+                Message::FramePlan(frames) => pending = Some(frames.into_iter()),
                 Message::Progress(e, queue) => {
                     if let Some(watch) = watch.as_deref_mut() {
                         watch.progress(self.clock.now(), &e, queue.is_some());
                     }
                     admission.update(queue);
+                    if e.stage == "render"
+                        && let Some(plan) = pending.as_mut()
+                    {
+                        // A failed native write can skip its callback. Its
+                        // retry gets a separate plan after verification.
+                        let offset = plan
+                            .as_slice()
+                            .binary_search(&e.frame)
+                            .map_err(|_| failure("frame outside renderer's pending plan"))?;
+                        plan.nth(offset);
+                    }
                     if let Some(scope) = jobs::current_scope() {
-                        if e.stage == "render" {
-                            scope.record_frame(e.frame, e.frames_done, e.total_frames, e.progress)
+                        if e.stage == "render" || e.stage == render::CACHE_HIT_STAGE {
+                            scope.record_frame_stage(
+                                e.frame,
+                                e.frames_done,
+                                e.total_frames,
+                                e.progress,
+                                &e.stage,
+                            )
                         } else {
                             scope.record_progress(
                                 e.frames_done,
@@ -264,6 +289,9 @@ impl Lane {
         }
         self.receive(watch)
     }
+}
+fn next_pending(plan: &Option<std::vec::IntoIter<i32>>) -> Option<i32> {
+    plan.as_ref()?.as_slice().first().copied()
 }
 fn shutdown(s: &Stream, how: std::net::Shutdown) {
     if let Err(e) = s.shutdown(how)
@@ -715,6 +743,7 @@ fn inherited() -> Result<Stream, String> {
     Ok(input)
 }
 pub fn serve() -> Result<(), String> {
+    crate::install_build_identity();
     let mut input = inherited()?;
     // No listener or user-facing command mode: the parent must own the inherited
     // duplex socket and reserve a lane before Blender is initialized.
@@ -872,9 +901,16 @@ pub fn serve() -> Result<(), String> {
                 }
                 let sender = output.clone();
                 let cancelled = watcher.cancel_flag();
+                let schedule = output.clone();
+                let disconnected = watcher.cancel_flag();
                 let scope = jobs::JobScope::new("render", watcher.cancel_flag(), move |e| {
                     if sender.send(Message::Progress(e, gpu::waiting())).is_err() {
                         cancelled.store(true, Ordering::SeqCst)
+                    }
+                })
+                .with_frame_plan(move |pending| {
+                    if schedule.send(Message::FramePlan(pending.to_vec())).is_err() {
+                        disconnected.store(true, Ordering::SeqCst)
                     }
                 });
                 jobs::with_job_scope(Arc::new(scope), || replica.render(*task))

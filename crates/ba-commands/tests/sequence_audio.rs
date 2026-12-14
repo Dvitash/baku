@@ -7,12 +7,13 @@
 
 #![cfg(feature = "script")]
 
-use ba_commands::{HandlerRegistry, SessionState};
+use ba_commands::{HandlerRegistry, SessionState, handlers::jobs};
 use ba_protocol::{BaConfig, CommandError, ErrorCode};
 use ba_spec::SpecRegistry;
 use blender_sys::shared_engine;
 use serde_json::{Value, json};
 use std::path::Path;
+use std::sync::{Arc, Mutex, atomic::AtomicBool};
 
 const SCENE: &str = r#"
 const sc = C.scene;
@@ -245,12 +246,31 @@ fn audio_is_muxed_as_long_as_the_frames_at_the_scene_frame_rate() {
             )
             .unwrap();
             let video = dir.join(format!("shot_{fps}_{frames}.mp4"));
-            call(
-                "render.sequence",
-                json!({"out_dir": dir.join("frames"), "frame_start": 1, "frame_end": frames,
+            let events = Arc::new(Mutex::new(Vec::new()));
+            let sink = events.clone();
+            let scope = jobs::JobScope::new("audio", Arc::new(AtomicBool::new(false)), move |e| {
+                sink.lock().unwrap().push(e)
+            });
+            jobs::with_job_scope(Arc::new(scope), || {
+                call(
+                    "render.sequence",
+                    json!({"out_dir": dir.join("frames"), "frame_start": 1, "frame_end": frames,
                        "encode_mp4": video, "audio": audio}),
-            )
+                )
+            })
             .unwrap_or_else(|e| panic!("render.sequence with {}: {e:?}", audio.display()));
+            let events = events.lock().unwrap();
+            let stages: Vec<_> = events.iter().map(|e| e.stage.as_str()).collect();
+            assert!(stages.ends_with(&["encode", "encoded"]));
+            assert_eq!(
+                stages.iter().filter(|s| **s == "stats").count(),
+                frames as usize
+            );
+            let first = events.iter().find(|e| e.stage == "stats").unwrap();
+            assert_eq!(
+                first.frames_done as u64, frames,
+                "all native writes precede stats"
+            );
             video
         };
 

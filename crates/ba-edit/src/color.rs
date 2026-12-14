@@ -1,0 +1,442 @@
+//! Display-referred sRGB plates to delivery YUV 4:2:0, and the inverse for QA.
+//! [`to_yuv`] reads an RGB8 image as sRGB (BT.709 primaries, sRGB transfer, D65)
+//! and writes planar 4:2:0 with no padding: 8-bit BT.709, or 10-bit BT.2020 NCL
+//! PQ when `hdr` is set. [`to_rgb`] is the inverse. PQ places sRGB white at
+//! [`SDR_WHITE_NITS`]; chroma is a 2x2 box filter in the encoded domain.
+
+use anyhow::{Result, anyhow, bail};
+use image::RgbImage;
+use std::sync::OnceLock;
+
+const KR_709: f32 = 0.2126;
+const KB_709: f32 = 0.0722;
+const KG_709: f32 = 1.0 - KR_709 - KB_709;
+const KR_2020: f32 = 0.2627;
+const KB_2020: f32 = 0.0593;
+const KG_2020: f32 = 1.0 - KR_2020 - KB_2020;
+const CB_SDR: f32 = 224.0 / (2.0 * (1.0 - KB_709));
+const CR_SDR: f32 = 224.0 / (2.0 * (1.0 - KR_709));
+const CB_HDR: f32 = 896.0 / (2.0 * (1.0 - KB_2020));
+const CR_HDR: f32 = 896.0 / (2.0 * (1.0 - KR_2020));
+
+const M_709_TO_2020: [[f32; 3]; 3] = [
+    [0.627_404, 0.329_282, 0.043_313_6],
+    [0.069_097, 0.919_540_4, 0.011_362_6],
+    [0.016_391_6, 0.088_013_2, 0.895_595_2],
+];
+
+const M_2020_TO_709: [[f32; 3]; 3] = [
+    [1.660_491, -0.587_641_1, -0.072_849_9],
+    [-0.124_550_5, 1.132_899_9, -0.008_349_4],
+    [-0.018_150_8, -0.100_578_9, 1.118_729_7],
+];
+
+pub const SDR_WHITE_NITS: f32 = 203.0;
+const TABLE: usize = 4096;
+const SRGB_TABLE: usize = 8192;
+
+/// Encode a display-referred sRGB plate to limited-range planar 4:2:0.
+pub fn to_yuv(image: &image::RgbImage, hdr: bool) -> Result<[Vec<u8>; 3]> {
+    let (w, h) = (image.width() as usize, image.height() as usize);
+    check_size(w, h)?;
+    let rgb = image.as_raw();
+    Ok(if hdr {
+        encode_pq(w, h, rgb)
+    } else {
+        encode_sdr(w, h, rgb)
+    })
+}
+
+/// Decode planar 4:2:0 back to a display-referred sRGB plate; `size` is `[w, h]`.
+pub fn to_rgb(size: [u32; 2], planes: [&[u8]; 3], hdr: bool) -> Result<RgbImage> {
+    let (w, h) = (size[0] as usize, size[1] as usize);
+    check_size(w, h)?;
+    let (cw, ch) = (w / 2, h / 2);
+    let bytes = if hdr { 2 } else { 1 };
+    let want = [w * h * bytes, cw * ch * bytes, cw * ch * bytes];
+    for (i, plane) in planes.iter().enumerate() {
+        if plane.len() != want[i] {
+            bail!(
+                "plane {i} holds {} bytes, expected {}",
+                plane.len(),
+                want[i]
+            );
+        }
+    }
+    let out = if hdr {
+        decode_pq(w, h, &planes)
+    } else {
+        decode_sdr(w, h, &planes)
+    };
+    RgbImage::from_raw(size[0], size[1], out).ok_or_else(|| anyhow!("RGB buffer size mismatch"))
+}
+
+fn check_size(w: usize, h: usize) -> Result<()> {
+    if w == 0 || h == 0 {
+        bail!("empty frame: {w}x{h}");
+    }
+    if !w.is_multiple_of(2) || !h.is_multiple_of(2) {
+        bail!("4:2:0 needs even dimensions, got {w}x{h}");
+    }
+    Ok(())
+}
+
+fn encode_sdr(w: usize, h: usize, rgb: &[u8]) -> [Vec<u8>; 3] {
+    let l = LUTS.get_or_init(Luts::new);
+    let (cw, ch) = (w / 2, h / 2);
+    let (mut y, mut cb, mut cr) = (vec![0u8; w * h], vec![0u8; cw * ch], vec![0u8; cw * ch]);
+    for by in 0..ch {
+        for bx in 0..cw {
+            let (mut sb, mut sr) = (0.0f32, 0.0f32);
+            for (dy, dx) in [(0, 0), (0, 1), (1, 0), (1, 1)] {
+                let (row, col) = (by * 2 + dy, bx * 2 + dx);
+                let p = (row * w + col) * 3;
+                let r = l.oetf_709[rgb[p] as usize];
+                let g = l.oetf_709[rgb[p + 1] as usize];
+                let b = l.oetf_709[rgb[p + 2] as usize];
+                let yy = KR_709 * r + KG_709 * g + KB_709 * b;
+                y[row * w + col] = q8(16.0 + 219.0 * yy, 16.0, 235.0);
+                sb += b - yy;
+                sr += r - yy;
+            }
+            let i = by * cw + bx;
+            cb[i] = q8(128.0 + 0.25 * CB_SDR * sb, 16.0, 240.0);
+            cr[i] = q8(128.0 + 0.25 * CR_SDR * sr, 16.0, 240.0);
+        }
+    }
+    [y, cb, cr]
+}
+
+fn encode_pq(w: usize, h: usize, rgb: &[u8]) -> [Vec<u8>; 3] {
+    let l = LUTS.get_or_init(Luts::new);
+    let m = &M_709_TO_2020;
+    let (cw, ch) = (w / 2, h / 2);
+    let (mut y, mut cb, mut cr) = (
+        vec![0u8; w * h * 2],
+        vec![0u8; cw * ch * 2],
+        vec![0u8; cw * ch * 2],
+    );
+    for by in 0..ch {
+        for bx in 0..cw {
+            let (mut sb, mut sr) = (0.0f32, 0.0f32);
+            for (dy, dx) in [(0, 0), (0, 1), (1, 0), (1, 1)] {
+                let (row, col) = (by * 2 + dy, bx * 2 + dx);
+                let p = (row * w + col) * 3;
+                let r = l.srgb_lin[rgb[p] as usize];
+                let g = l.srgb_lin[rgb[p + 1] as usize];
+                let b = l.srgb_lin[rgb[p + 2] as usize];
+                let pr = pq_signal(&l.pq_sig, m[0][0] * r + m[0][1] * g + m[0][2] * b);
+                let pg = pq_signal(&l.pq_sig, m[1][0] * r + m[1][1] * g + m[1][2] * b);
+                let pb = pq_signal(&l.pq_sig, m[2][0] * r + m[2][1] * g + m[2][2] * b);
+                let yy = KR_2020 * pr + KG_2020 * pg + KB_2020 * pb;
+                put10(&mut y, row * w + col, q10(64.0 + 876.0 * yy, 64.0, 940.0));
+                sb += pb - yy;
+                sr += pr - yy;
+            }
+            let i = by * cw + bx;
+            put10(&mut cb, i, q10(512.0 + 0.25 * CB_HDR * sb, 64.0, 960.0));
+            put10(&mut cr, i, q10(512.0 + 0.25 * CR_HDR * sr, 64.0, 960.0));
+        }
+    }
+    [y, cb, cr]
+}
+
+fn decode_sdr(w: usize, h: usize, p: &[&[u8]; 3]) -> Vec<u8> {
+    let l = LUTS.get_or_init(Luts::new);
+    let cw = w / 2;
+    let mut out = vec![0u8; w * h * 3];
+    for row in 0..h {
+        let crow = (row / 2) * cw;
+        for col in 0..w {
+            let yy = ((p[0][row * w + col] as f32 - 16.0) * (1.0 / 219.0)).clamp(0.0, 1.0);
+            let cb = (p[1][crow + col / 2] as f32 - 128.0) * (1.0 / 224.0);
+            let cr = (p[2][crow + col / 2] as f32 - 128.0) * (1.0 / 224.0);
+            let r = (yy + 2.0 * (1.0 - KR_709) * cr).clamp(0.0, 1.0);
+            let b = (yy + 2.0 * (1.0 - KB_709) * cb).clamp(0.0, 1.0);
+            let g = (yy - KR_709 * r - KB_709 * b) / KG_709;
+            let i = (row * w + col) * 3;
+            out[i] = lut_u8(&l.srgb_code, lut_f(&l.oetf_709_inv, r));
+            out[i + 1] = lut_u8(&l.srgb_code, lut_f(&l.oetf_709_inv, g));
+            out[i + 2] = lut_u8(&l.srgb_code, lut_f(&l.oetf_709_inv, b));
+        }
+    }
+    out
+}
+
+fn decode_pq(w: usize, h: usize, p: &[&[u8]; 3]) -> Vec<u8> {
+    let l = LUTS.get_or_init(Luts::new);
+    let m = &M_2020_TO_709;
+    let cw = w / 2;
+    let mut out = vec![0u8; w * h * 3];
+    for row in 0..h {
+        let crow = (row / 2) * cw;
+        for col in 0..w {
+            let yc = get10(p[0], row * w + col) as f32;
+            let cb = (get10(p[1], crow + col / 2) as f32 - 512.0) * (1.0 / 896.0);
+            let cr = (get10(p[2], crow + col / 2) as f32 - 512.0) * (1.0 / 896.0);
+            let yy = ((yc - 64.0) * (1.0 / 876.0)).clamp(0.0, 1.0);
+            let pr = (yy + 2.0 * (1.0 - KR_2020) * cr).clamp(0.0, 1.0);
+            let pb = (yy + 2.0 * (1.0 - KB_2020) * cb).clamp(0.0, 1.0);
+            let pg = (yy - KR_2020 * pr - KB_2020 * pb) / KG_2020;
+            let (r, g, b) = (
+                lut_f(&l.pq_lin, pr),
+                lut_f(&l.pq_lin, pg),
+                lut_f(&l.pq_lin, pb),
+            );
+            let i = (row * w + col) * 3;
+            out[i] = lut_u8(&l.srgb_code, m[0][0] * r + m[0][1] * g + m[0][2] * b);
+            out[i + 1] = lut_u8(&l.srgb_code, m[1][0] * r + m[1][1] * g + m[1][2] * b);
+            out[i + 2] = lut_u8(&l.srgb_code, m[2][0] * r + m[2][1] * g + m[2][2] * b);
+        }
+    }
+    out
+}
+
+#[inline]
+fn q8(v: f32, lo: f32, hi: f32) -> u8 {
+    (v.clamp(lo, hi) + 0.5) as u8
+}
+#[inline]
+fn q10(v: f32, lo: f32, hi: f32) -> u16 {
+    (v.clamp(lo, hi) + 0.5) as u16
+}
+#[inline]
+fn put10(p: &mut [u8], i: usize, v: u16) {
+    p[2 * i] = v as u8;
+    p[2 * i + 1] = (v >> 8) as u8;
+}
+#[inline]
+fn get10(p: &[u8], i: usize) -> u16 {
+    p[2 * i] as u16 | (((p[2 * i + 1] as u16) << 8) & 0x3ff)
+}
+#[inline]
+fn lut_f(t: &[f32], v: f32) -> f32 {
+    t[(v.clamp(0.0, 1.0) * (t.len() - 1) as f32).round() as usize]
+}
+#[inline]
+fn lut_u8(t: &[u8], v: f32) -> u8 {
+    t[(v.clamp(0.0, 1.0) * (t.len() - 1) as f32).round() as usize]
+}
+fn pq_signal(t: &[f32], v: f32) -> f32 {
+    if v <= 0.0 {
+        0.0
+    } else {
+        t[(v.min(1.0).sqrt() * (t.len() - 1) as f32).round() as usize]
+    }
+}
+
+struct Luts {
+    srgb_lin: [f32; 256],
+    oetf_709: [f32; 256],
+    pq_sig: [f32; TABLE],
+    pq_lin: [f32; TABLE],
+    oetf_709_inv: [f32; TABLE],
+    srgb_code: [u8; SRGB_TABLE],
+}
+
+static LUTS: OnceLock<Luts> = OnceLock::new();
+
+fn table<const N: usize>(f: impl Fn(f64) -> f64) -> [f32; N] {
+    std::array::from_fn(|i| f(i as f64 / (N - 1) as f64) as f32)
+}
+
+impl Luts {
+    fn new() -> Self {
+        let srgb_lin: [f32; 256] = std::array::from_fn(|i| srgb_eotf(i as u8) as f32);
+        let oetf_709: [f32; 256] = std::array::from_fn(|i| bt709_oetf(srgb_lin[i] as f64) as f32);
+        let pq_sig = table::<TABLE>(|t| pq_st2084(t * t * SDR_WHITE_NITS as f64));
+        let pq_lin = table::<TABLE>(|t| pq_eotf(t) / SDR_WHITE_NITS as f64);
+        let oetf_709_inv = table::<TABLE>(bt709_eotf);
+        let mut srgb_code = [0u8; SRGB_TABLE];
+        for (i, code) in srgb_code.iter_mut().enumerate() {
+            *code = (255.0 * srgb_oetf(i as f64 / (SRGB_TABLE - 1) as f64)).round() as u8;
+        }
+        // Pin exact decode values so an 8-bit plate keeps its own codes.
+        for (code, lin) in srgb_lin.iter().enumerate() {
+            let i = (lin * (SRGB_TABLE - 1) as f32).round() as usize;
+            srgb_code[i.min(SRGB_TABLE - 1)] = code as u8;
+        }
+        Self {
+            srgb_lin,
+            oetf_709,
+            pq_sig,
+            pq_lin,
+            oetf_709_inv,
+            srgb_code,
+        }
+    }
+}
+
+fn srgb_eotf(code: u8) -> f64 {
+    let v = code as f64 / 255.0;
+    if v <= 0.040_45 {
+        v / 12.92
+    } else {
+        ((v + 0.055) / 1.055).powf(2.4)
+    }
+}
+
+fn srgb_oetf(lin: f64) -> f64 {
+    if lin <= 0.003_130_8 {
+        12.92 * lin
+    } else {
+        1.055 * lin.powf(1.0 / 2.4) - 0.055
+    }
+}
+
+fn bt709_oetf(lin: f64) -> f64 {
+    if lin < 0.018 {
+        4.5 * lin
+    } else {
+        1.099 * lin.powf(0.45) - 0.099
+    }
+}
+
+fn bt709_eotf(sig: f64) -> f64 {
+    if sig < 0.081 {
+        sig / 4.5
+    } else {
+        ((sig + 0.099) / 1.099).powf(1.0 / 0.45)
+    }
+}
+
+const M1: f64 = 2610.0 / 16384.0;
+const M2: f64 = 2523.0 / 4096.0 * 128.0;
+const C1: f64 = 3424.0 / 4096.0;
+const C2: f64 = 2413.0 / 4096.0 * 32.0;
+const C3: f64 = 2392.0 / 4096.0 * 32.0;
+
+fn pq_st2084(nits: f64) -> f64 {
+    let x = (nits / 10000.0).max(0.0).powf(M1);
+    ((C1 + C2 * x) / (1.0 + C3 * x)).powf(M2)
+}
+
+fn pq_eotf(sig: f64) -> f64 {
+    let e = sig.clamp(0.0, 1.0).powf(1.0 / M2);
+    let (num, den) = ((e - C1).max(0.0), C2 - C3 * e);
+    if den <= 0.0 {
+        10000.0
+    } else {
+        10000.0 * (num / den).powf(1.0 / M1)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use image::Rgb;
+
+    fn flat(w: u32, h: u32, c: [u8; 3]) -> RgbImage {
+        RgbImage::from_pixel(w, h, Rgb(c))
+    }
+
+    fn cells() -> RgbImage {
+        let c: [u8; 36] = [
+            0, 0, 0, 255, 255, 255, 128, 128, 128, 255, 0, 0, 0, 255, 0, 0, 0, 255, 255, 255, 0, 0,
+            255, 255, 255, 0, 255, 203, 102, 51, 17, 34, 51, 240, 240, 240,
+        ];
+        let row: Vec<u8> = c
+            .as_chunks::<3>()
+            .0
+            .iter()
+            .flat_map(|p| [p[0], p[1], p[2], p[0], p[1], p[2]])
+            .collect();
+        RgbImage::from_raw(row.len() as u32 / 3, 4, row.repeat(4)).unwrap()
+    }
+
+    fn worst(a: &RgbImage, b: &RgbImage) -> i32 {
+        a.pixels()
+            .zip(b.pixels())
+            .flat_map(|(a, b)| (0..3usize).map(move |c| (a.0[c] as i32 - b.0[c] as i32).abs()))
+            .max()
+            .unwrap_or(0)
+    }
+
+    #[test]
+    fn levels_are_limited_range() {
+        let p = to_yuv(&flat(2, 2, [0, 0, 0]), false).unwrap();
+        assert_eq!((p[0][0], p[1][0], p[2][0]), (16, 128, 128));
+        let p = to_yuv(&flat(2, 2, [255, 255, 255]), false).unwrap();
+        assert_eq!((p[0][0], p[1][0]), (235, 128));
+        let p = to_yuv(&flat(2, 2, [128, 128, 128]), false).unwrap();
+        assert!((113..=117).contains(&p[0][0]));
+        let p = to_yuv(&flat(2, 2, [255, 0, 0]), false).unwrap();
+        assert_eq!(p[2][0], 240);
+        assert!((100..=106).contains(&p[1][0]));
+        let p = to_yuv(&flat(2, 2, [0, 0, 255]), false).unwrap();
+        assert_eq!(p[1][0], 240);
+        for (nits, want) in [
+            (0.0, 0.0),
+            (100.0, 0.5081),
+            (1000.0, 0.7518),
+            (10000.0, 1.0),
+        ] {
+            assert!((pq_st2084(nits) - want).abs() < 5e-4);
+        }
+        let white = pq_signal(&LUTS.get_or_init(Luts::new).pq_sig, 1.0);
+        assert!((white - pq_st2084(SDR_WHITE_NITS as f64) as f32).abs() < 1e-3);
+        let p = to_yuv(&flat(2, 2, [0, 0, 0]), true).unwrap();
+        assert_eq!(
+            (get10(&p[0], 0), get10(&p[1], 0), get10(&p[2], 0)),
+            (64, 512, 512)
+        );
+        let p = to_yuv(&flat(2, 2, [255, 255, 255]), true).unwrap();
+        let y = get10(&p[0], 0);
+        assert!((570..=576).contains(&y), "SDR white Y code {y}");
+        assert_eq!((get10(&p[1], 0), get10(&p[2], 0)), (512, 512));
+        let p = to_yuv(&flat(4, 4, [128, 128, 128]), true).unwrap();
+        assert_eq!((get10(&p[1], 0), get10(&p[2], 0)), (512, 512));
+    }
+
+    #[test]
+    fn chroma_is_a_two_by_two_box_filter() {
+        let mut img = RgbImage::new(2, 2);
+        for x in 0..2 {
+            img.put_pixel(x, 0, Rgb([255, 0, 0]));
+            img.put_pixel(x, 1, Rgb([0, 0, 255]));
+        }
+        let p = to_yuv(&img, false).unwrap();
+        let cb = p[1][0];
+        assert!((160..=182).contains(&cb), "mixed Cb {cb}");
+        assert_ne!(p[0][0], p[0][2]);
+    }
+
+    #[test]
+    fn roundtrip_of_constant_cells() {
+        let img = cells();
+        let size = [img.width(), img.height()];
+        let p = to_yuv(&img, false).unwrap();
+        let back = to_rgb(size, [&p[0], &p[1], &p[2]], false).unwrap();
+        assert!(worst(&img, &back) <= 4);
+        let p = to_yuv(&img, true).unwrap();
+        let back = to_rgb(size, [&p[0], &p[1], &p[2]], true).unwrap();
+        assert!(worst(&img, &back) <= 16);
+        let lin = img
+            .pixels()
+            .zip(back.pixels())
+            .flat_map(|(a, b)| {
+                (0..3usize).map(move |c| (srgb_eotf(a.0[c]) - srgb_eotf(b.0[c])).abs())
+            })
+            .fold(0.0f64, f64::max);
+        assert!(lin <= 0.01, "worst HDR error {lin} of SDR white");
+    }
+
+    #[test]
+    fn sdr_grey_ramp_roundtrips_tightly() {
+        let img = RgbImage::from_fn(512, 2, |x, _| Rgb([(x / 2) as u8; 3]));
+        let p = to_yuv(&img, false).unwrap();
+        let back = to_rgb([512, 2], [&p[0], &p[1], &p[2]], false).unwrap();
+        let (w, sum) = img
+            .pixels()
+            .zip(back.pixels())
+            .flat_map(|(a, b)| (0..3usize).map(move |c| i32::from(a[c].abs_diff(b[c]))))
+            .fold((0i32, 0i32), |(w, s), d| (w.max(d), s + d));
+        let mean = sum as f64 / (img.width() * img.height() * 3) as f64;
+        assert!(w <= 2, "worst grey roundtrip error {w}");
+        assert!(mean < 0.5, "mean grey roundtrip error {mean}");
+        // The neutral axis is the accurate one in PQ too.
+        let p = to_yuv(&img, true).unwrap();
+        let back = to_rgb([512, 2], [&p[0], &p[1], &p[2]], true).unwrap();
+        assert!(worst(&img, &back) <= 2, "worst HDR grey roundtrip error");
+    }
+}

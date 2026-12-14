@@ -65,6 +65,8 @@ while IFS= read -r link; do
 ${link#"$pkg/"} links to $(readlink "$link")" ;; esac
 done < <(find "$pkg" -type l)
 if [ "$platform" = linux-x64 ]; then
+  [ -f "$pkg/lib/edit/libba_media.so" ] && [ -s "$pkg/lib/edit/libba_media.so" ] ||
+    die "missing or empty lib/edit/libba_media.so in Linux package"
   newest() { tr ' ' '\n' | { grep -o "^$1[0-9.]*[0-9]" || true; } | sed "s/^$1//" | sort -uV | tail -1; }
   newer() { [ "$(printf '%s\n%s\n' "$1" "$2" | sort -V | tail -1)" != "$2" ]; }
   elves=0

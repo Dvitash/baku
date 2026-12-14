@@ -818,6 +818,125 @@ fn modern_lists_task_tools_only_when_tasks_are_enabled() {
     let _ = std::fs::remove_dir_all(root);
 }
 
+/// `edit` is opt-in: without the flag both catalogs are byte-identical and describe
+/// knows no such command; once bound it is one session-less local tool that never asks a
+/// Blender client, and its arguments are strictly validated before the editor is called.
+#[test]
+fn edit_tool_is_opt_in_and_takes_no_session() {
+    let root = temp_dir("modern-edit");
+
+    // Off: no edit tool, no describe, and the default catalog is untouched.
+    let mut off = modern_registry(modern_routing(&root));
+    let baseline = modern_list(&mut off);
+    assert!(baseline.iter().all(|entry| entry["name"] != "edit"));
+    let reply = roundtrip(
+        &mut off,
+        &[modern_call(1, DESCRIBE_TOOL, json!({"command": "edit"}))],
+    );
+    assert_eq!(text_payload(&reply[0])["code"], "UNKNOWN_COMMAND");
+
+    // On: exactly one added tool, appended after the unchanged default definitions.
+    let mut on = modern_registry(modern_routing(&root));
+    on.enable_edit(root.clone());
+    let tools = modern_list(&mut on);
+    assert_eq!(tools.len(), baseline.len() + 1);
+    assert_eq!(
+        &tools[..baseline.len()],
+        &baseline[..],
+        "enabling edit must not change a default definition or its order"
+    );
+    let edit = tool(&tools, "edit");
+    assert_eq!(edit["inputSchema"]["required"], json!(["action"]));
+    assert!(
+        edit["inputSchema"]["properties"].get("session").is_none(),
+        "edit takes no session"
+    );
+    assert_eq!(edit["annotations"]["readOnlyHint"], json!(false));
+    let added: usize = tools[baseline.len()..]
+        .iter()
+        .map(|entry| entry.to_string().len() + 1)
+        .sum();
+    assert!(added <= 1024, "the enabled edit tool adds {added} bytes");
+
+    // A session is refused as a session error, and an invalid action never reaches the
+    // editor: both prove the tool is local and strictly validated.
+    let replies = roundtrip(
+        &mut on,
+        &[
+            modern_call(
+                2,
+                "edit",
+                json!({"session": "film7-shot04", "action": "help"}),
+            ),
+            modern_call(3, "edit", json!({})),
+            modern_call(4, "edit", json!({"action": "summon"})),
+        ],
+    );
+    for reply in &replies {
+        assert_eq!(reply["result"]["isError"], true, "{reply}");
+        assert_eq!(text_payload(reply)["code"], "VALIDATION_ERROR");
+    }
+    assert!(
+        text_payload(&replies[0])["message"]
+            .as_str()
+            .unwrap()
+            .contains("no session parameter"),
+        "{}",
+        replies[0]
+    );
+
+    // Help and all project writes are local to the chosen directory.
+    let replies = roundtrip(
+        &mut on,
+        &[
+            modern_call(5, "edit", json!({"action": "help"})),
+            modern_call(6, DESCRIBE_TOOL, json!({"command": "edit"})),
+            modern_call(
+                7,
+                "edit",
+                json!({"action":"init","args":{"canvas":[96,64]}}),
+            ),
+            modern_call(
+                8,
+                "edit",
+                json!({"action":"apply","rev":0,"id":"fork","args":{"ops":[{"op":"timeline.add","id":"v1","copy_from":"main"}]}}),
+            ),
+            modern_call(9, "edit", json!({"action":"undo","rev":1,"id":"undo"})),
+            modern_call(10, "edit", json!({"action":"summary"})),
+        ],
+    );
+    for reply in &replies {
+        assert_eq!(reply["result"]["isError"], false, "{reply}");
+    }
+    let summary = text_payload(&replies[5]);
+    assert_eq!(summary["revision"], 2);
+    assert!(summary["catalog"]["timelines"].get("v1").is_none());
+    assert!(
+        !has_session_record(&root),
+        "edit never opens or routes a Blender session"
+    );
+
+    // Legacy lists the same opt-in tool and refuses the session locally too.
+    let before = {
+        let mut legacy = server(FakeClient::ok(json!({})), specs());
+        legacy_list(&mut legacy)
+    };
+    let legacy_client = FakeClient::ok(json!({}));
+    let mut legacy = server(legacy_client.clone(), specs());
+    legacy.enable_edit(root.clone());
+    let after = legacy_list(&mut legacy);
+    assert_eq!(after.len(), before.len() + 1);
+    assert_eq!(&after[..before.len()], &before[..]);
+    let reply = roundtrip(
+        &mut legacy,
+        &[json!({"jsonrpc": "2.0", "id": 7, "method": "tools/call",
+                 "params": {"name": "edit", "arguments": {"session": "s", "action": "help"}}})],
+    );
+    assert_eq!(text_payload(&reply[0])["code"], "VALIDATION_ERROR");
+    assert!(legacy_client.calls().is_empty());
+    let _ = std::fs::remove_dir_all(root);
+}
+
 /// Metadata is validated on every request, not only the first; malformed metadata
 /// is -32602, an unsupported revision -32022, and neither dispatches a tool.
 #[test]

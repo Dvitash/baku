@@ -29,6 +29,13 @@ image = { version = "0.25", default-features = false, features = ["png"] }
 
 # Crates that link libbaku.so are test-only so the host binary stays small.
 [dev-dependencies]
+ba-edit = { path = "../crates/ba-edit" }
+ba-frames = { path = "../crates/ba-frames" }
+blender-sys = { path = "../crates/blender-sys" }
+anyhow = "1"
+tempfile = "3"
+hound = "3.5"
+crc32fast = "1"
 ba-commands = { path = "../crates/ba-commands" }
 ba-daemon = { path = "../crates/ba-daemon" }
 ba-mcp = { path = "../crates/ba-mcp" }

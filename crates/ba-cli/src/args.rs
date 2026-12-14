@@ -87,24 +87,65 @@ pub enum Invocation {
 pub struct McpArgs {
     /// Leave each tool's outputSchema out of tools/list.
     pub no_output_schema: bool,
+    /// Bind one local `edit` tool to this existing project directory.
+    pub edit: Option<PathBuf>,
 }
 
-const MCP_USAGE: &str = "Usage: ba mcp [--session NAME] [--runtime-dir PATH] [--no-output-schema]";
+const MCP_USAGE: &str =
+    "Usage: ba mcp [--session NAME] [--runtime-dir PATH] [--edit DIR] [--no-output-schema]";
 
 fn parse_mcp_args(rest: &[String]) -> Result<McpArgs, CliError> {
     let mut args = McpArgs::default();
-    for arg in rest {
+    let mut i = 0;
+    while let Some(arg) = rest.get(i) {
         match arg.as_str() {
-            "--no-output-schema" => args.no_output_schema = true,
-            _ => {
-                return Err(
-                    CliError::parse(format!("unexpected argument '{arg}' for mcp"))
-                        .with_hint(MCP_USAGE),
-                );
+            "--no-output-schema" => {
+                args.no_output_schema = true;
+                i += 1;
+            }
+            "--edit" => {
+                let value = rest.get(i + 1).ok_or_else(|| {
+                    CliError::parse("--edit needs a project directory").with_hint(MCP_USAGE)
+                })?;
+                set_edit(&mut args, value)?;
+                i += 2;
+            }
+            other => {
+                let Some(value) = other.strip_prefix("--edit=") else {
+                    return Err(
+                        CliError::parse(format!("unexpected argument '{arg}' for mcp"))
+                            .with_hint(MCP_USAGE),
+                    );
+                };
+                set_edit(&mut args, value)?;
+                i += 1;
             }
         }
     }
     Ok(args)
+}
+
+/// One `--edit` binding: `~` expanded and made absolute (existence is checked where the
+/// process binds it), and never a flag's own spelling in the value's place.
+fn set_edit(args: &mut McpArgs, value: &str) -> Result<(), CliError> {
+    let value = value.trim();
+    if value.is_empty() || value.starts_with('-') {
+        return Err(
+            CliError::parse("--edit needs a project directory, not a flag").with_hint(MCP_USAGE),
+        );
+    }
+    let path = absolute(value);
+    if let Some(previous) = &args.edit
+        && previous != &path
+    {
+        return Err(CliError::parse(format!(
+            "conflicting --edit values: '{}' vs '{value}'",
+            previous.display()
+        ))
+        .with_hint("Bind one project directory: pass --edit once."));
+    }
+    args.edit = Some(path);
+    Ok(())
 }
 
 #[derive(Debug, Clone)]
@@ -322,14 +363,17 @@ pub fn subcommand_help(command: &str, first: Option<&String>) -> Option<&'static
     let bare = first.is_none_or(|arg| arg.starts_with('-'));
     Some(match command {
         "mcp" => concat!(
-            "Usage: ba mcp [--session NAME] [--no-output-schema]\n\n",
+            "Usage: ba mcp [--session NAME] [--edit DIR] [--no-output-schema]\n\n",
             "Serve the command registry as MCP tools over stdio (scene.inspect -> scene_inspect,\n",
             "plus ba_describe). Stateless MCP: session_open/session_reset without a session\n",
             "returns a new id. Pass session on subsequent calls; session_list lists ids.\n",
             "Legacy MCP: --session selects the initial session, ba_session_use switches it.\n",
             "The session's daemon starts on first use, with the GPU when the machine has one\n",
             "(BAKU_GPU=1/0 forces it). Keep the outputSchemas for code mode;\n",
-            "--no-output-schema omits result schemas from tools/list.\n"
+            "--no-output-schema omits result schemas from tools/list.\n",
+            "--edit DIR adds one local, session-less edit tool bound to the canonical existing\n",
+            "project directory (the catalog is unchanged without it); ba_describe edit shows\n",
+            "its project, transaction, history, build and review actions.\n"
         ),
         "daemon" => concat!(
             "Usage: ba daemon <start|stop|status|restart|list> [NAME] [--session NAME] [--all]\n\n",
@@ -685,6 +729,51 @@ mod tests {
         assert!(parse_mcp_args(&["--no-output-schema=1".to_string()]).is_err());
         assert!(parse_mcp_args(&["--listen".to_string()]).is_err());
         assert!(parse_mcp_args(&["--bogus".to_string()]).is_err());
+
+        // --edit binds one existing project directory; without it the default is unchanged.
+        assert_eq!(parse_mcp_args(&[]).unwrap(), McpArgs::default());
+        assert_eq_edit(&parse_mcp_args(&["--edit".to_string(), "/p".to_string()]));
+        assert_eq_edit(&parse_mcp_args(&["--edit=/p".to_string()]));
+        assert!(
+            parse_mcp_args(&[
+                "--edit".to_string(),
+                "/p".to_string(),
+                "--edit".to_string(),
+                "/p".to_string()
+            ])
+            .is_ok(),
+            "an identical duplicate is allowed"
+        );
+        for bad in [
+            vec!["--edit".to_string()],
+            vec!["--edit=".to_string()],
+            vec!["--edit".to_string(), "--no-output-schema".to_string()],
+            vec![
+                "--edit".to_string(),
+                "/p".to_string(),
+                "--edit".to_string(),
+                "/q".to_string(),
+            ],
+        ] {
+            assert!(parse_mcp_args(&bad).is_err(), "{bad:?}");
+        }
+        let pm = parsed_for(&["mcp", "--edit", "/p"]);
+        assert!(pm.globals.session.is_none());
+        match pm.invocation {
+            Invocation::Mcp(args) => {
+                let path = args.edit.as_deref().expect("--edit");
+                // Component-wise: Windows normalises the leading '/' to the current drive.
+                assert!(path.is_absolute() && path.ends_with("p"), "{path:?}");
+                assert!(!args.no_output_schema);
+            }
+            other => panic!("unexpected: {other:?}"),
+        }
+    }
+
+    /// The parsed `--edit` value is the absolute form of /p.
+    fn assert_eq_edit(parsed: &Result<McpArgs, CliError>) {
+        let path = parsed.as_ref().unwrap().edit.as_deref().expect("--edit");
+        assert!(path.is_absolute() && path.ends_with("p"), "{path:?}");
     }
 
     #[test]
