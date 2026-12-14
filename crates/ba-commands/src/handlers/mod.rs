@@ -12,6 +12,7 @@ pub mod mesh;
 pub mod render;
 pub mod render_console;
 pub mod scene;
+mod scene_targets;
 pub mod schema;
 pub mod script;
 #[cfg(feature = "script")]
