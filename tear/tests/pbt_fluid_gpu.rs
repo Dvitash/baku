@@ -2141,3 +2141,196 @@ fn p_fluid_gpu_physics_invariants() {
         "every GPU case must have completed"
     );
 }
+/// Hard V2 mathematical fail-before-fix regression suite (GPU + CPU ergonomics):
+/// 1. 4-cell wave MAC pressure residual divergence < 1e-3 (fails at 50% on 9a34899b)
+/// 2. Reconstructed liquid volume drift < 10% across impact (fails at +71% on 9a34899b)
+/// 3. 0 open boundary loops on closed Marching Cubes output (fails at 28 loops on 9a34899b)
+/// 4. 2D thin-film conservative mass conservation & downward rivulet flow
+/// 5. Fail-closed validation rejecting emitters inside colliders & stacked overlapping spheres
+#[test]
+fn p_fluid_v2_physics_and_ergonomics_regressions() {
+    use ba_fluid_gpu::bench_scene::{ScenarioPreset, build_scenario};
+    use ba_fluid_gpu::gpu_context::GpuContext;
+    use ba_fluid_gpu::thin_film::{ThinFilmConfig, ThinFilmSolver};
+
+    // --- CPU-only fail-closed ergonomics invariants (no GPU needed) ---
+    // 1. All 6 high-level scenarios must validate strictly clean on Turn 1!
+    for &scenario in &ScenarioPreset::ALL {
+        let bundle = build_scenario(scenario, [48, 48, 48], 40_000);
+        let mut s = FluidSession::new();
+        s.init_domain(bundle.domain).unwrap();
+        for e in bundle.liquid_emitters {
+            s.add_emitter(e).unwrap();
+        }
+        for e in bundle.gas_emitters {
+            s.add_gas_emitter(e).unwrap();
+        }
+        for c in bundle.colliders {
+            s.add_obstacle(c).unwrap();
+        }
+        if let Some(tf) = bundle.thin_film {
+            s.attach_thin_film(tf).unwrap();
+        }
+        if let Some(sw) = bundle.shallow_water {
+            s.attach_shallow_water(sw).unwrap();
+        }
+        s.validate_scene_strict().unwrap_or_else(|e| {
+            panic!("scenario {} failed strict validation: {e}", scenario.name())
+        });
+    }
+
+    // 2. Emitter spawned inside a solid wall (Shot 5 bug) MUST fail closed with fix_hint!
+    {
+        let mut s = FluidSession::new();
+        s.init_domain(valid_domain(32, SolverMode::Liquid)).unwrap();
+        s.add_emitter(LiquidEmitter {
+            id: "inside_wall_core".into(),
+            shape: LiquidEmitterShape::Sphere {
+                center: [0.35, 0.0, 0.5],
+                radius: 0.20,
+            },
+            initial_velocity: [4.0, 0.0, 0.0],
+            continuous: false,
+            particles_per_cell: 2,
+            start_frame: 0,
+            end_frame: Some(0),
+            jitter: 0.25,
+            enabled: true,
+        })
+        .unwrap();
+        s.add_obstacle(Collider {
+            id: "vertical_wall".into(),
+            shape: ColliderShape::Box {
+                center: [0.35, 0.0, 0.5],
+                half_extents: [0.15, 0.45, 0.5],
+            },
+            linear_velocity: [0.0; 3],
+            angular_velocity: [0.0; 3],
+            sticky: true,
+            friction_override: None,
+            adhesion_override: None,
+            enabled: true,
+        })
+        .unwrap();
+        let err = s
+            .validate_scene_strict()
+            .expect_err("emitter inside solid wall must fail closed");
+        let msg = err.to_string();
+        assert!(msg.contains("EMITTER_INSIDE_COLLIDER"), "got: {msg}");
+        assert!(msg.contains("Fix:"), "missing fix_hint: {msg}");
+    }
+
+    // 3. Stacking overlapping sphere emitters MUST fail closed with fix_hint!
+    {
+        let mut s = FluidSession::new();
+        s.init_domain(valid_domain(32, SolverMode::Liquid)).unwrap();
+        for i in 0..8 {
+            s.add_emitter(LiquidEmitter {
+                id: format!("overlap_{i}"),
+                shape: LiquidEmitterShape::Sphere {
+                    center: [0.02 * i as f32, 0.0, 0.5],
+                    radius: 0.15,
+                },
+                initial_velocity: [0.0, 0.0, -1.0],
+                continuous: false,
+                particles_per_cell: 2,
+                start_frame: 0,
+                end_frame: Some(0),
+                jitter: 0.2,
+                enabled: true,
+            })
+            .unwrap();
+        }
+        let err = s
+            .validate_scene_strict()
+            .expect_err("stacked overlapping emitters must fail closed");
+        let msg = err.to_string();
+        assert!(
+            msg.contains("TOO_MANY_SIMULTANEOUS_EMITTERS") || msg.contains("OVERLAPPING_EMITTERS"),
+            "got: {msg}"
+        );
+    }
+
+    // --- Real-GPU hard mathematical invariants ---
+    if !gpu_available() {
+        return;
+    }
+    let ctx = GpuContext::acquire().expect("GPU must be available");
+
+    // Gate 1: 4-cell longitudinal wave pressure projection residual < 1e-3 (was 50% on 9a34899b!)
+    let (init_l2, res_l2) = ba_fluid_gpu::liquid_solver::measure_mac_pressure_wave_residual(
+        ctx.clone(),
+        [16, 16, 16],
+        4,
+        80,
+    )
+    .expect("MAC pressure wave test must run");
+    let ratio = res_l2 / init_l2.max(1e-12);
+    assert!(
+        ratio < 1e-3,
+        "P-FLUID-V2-PRESSURE: 4-cell wave residual ratio {ratio:.6e} >= 1e-3"
+    );
+
+    // Gate 2 & 3: 0 open boundary loops + reconstructed volume drift < 10% across impact
+    let bundle = build_scenario(ScenarioPreset::WallSplatRivulets, [64, 64, 64], 60_000);
+    let mut sess = FluidSession::new();
+    sess.init_domain(bundle.domain).unwrap();
+    for e in bundle.liquid_emitters {
+        sess.add_emitter(e).unwrap();
+    }
+    for c in bundle.colliders {
+        sess.add_obstacle(c).unwrap();
+    }
+    sess.step_frame().unwrap();
+    let m0 = sess.extract_mesh().unwrap();
+    assert_eq!(
+        m0.open_boundary_stats(),
+        (0, 0),
+        "P-FLUID-V2-WATERTIGHT: pre-impact mesh has open loops"
+    );
+    let v0 = m0.signed_volume().abs();
+    for _ in 0..5 {
+        sess.step_frame().unwrap();
+    }
+    let m1 = sess.extract_mesh().unwrap();
+    assert_eq!(
+        m1.open_boundary_stats(),
+        (0, 0),
+        "P-FLUID-V2-WATERTIGHT: post-impact mesh has open loops"
+    );
+    let v1 = m1.signed_volume().abs();
+    let drift = ((v1 - v0) / v0.max(1e-9)).abs();
+    assert!(
+        drift < 0.10,
+        "P-FLUID-V2-VOLUME: reconstructed volume drift {:.2}% >= 10%",
+        drift * 100.0
+    );
+
+    // Gate 4: 2D Thin-film mass conservation & downward rivulet flow on vertical wall
+    let mut tf_cfg = ThinFilmConfig::arterial_blood_wall();
+    tf_cfg.resolution = [96, 96];
+    tf_cfg.open_bottom = false;
+    tf_cfg.absorption_rate = 0.0;
+    tf_cfg.yield_stress = 0.4;
+    tf_cfg.hysteresis_pa = 0.8;
+    let mut film = ThinFilmSolver::new(ctx, tf_cfg).unwrap();
+    let seed_vol = 0.0010f32;
+    film.deposit_splat(0.95, 1.40, 0.20, seed_vol).unwrap();
+    let st0 = film.step_frame(1.0 / 24.0, None).unwrap();
+    let mut st_end = st0;
+    for _ in 0..18 {
+        st_end = film.step_frame(1.0 / 24.0, None).unwrap();
+    }
+    let film_drift = ((st_end.total_volume_m3 - f64::from(seed_vol)) / f64::from(seed_vol)).abs();
+    assert!(
+        film_drift < 0.005,
+        "P-FLUID-V2-THINFILM: mass drift {:.3}% >= 0.5%",
+        film_drift * 100.0
+    );
+    assert!(
+        st_end.center_of_mass_v < st0.center_of_mass_v - 0.005,
+        "P-FLUID-V2-THINFILM: vertical film must flow downward ({:.4} -> {:.4})",
+        st0.center_of_mass_v,
+        st_end.center_of_mass_v
+    );
+}

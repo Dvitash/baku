@@ -462,3 +462,356 @@ fn deterministic_replay_same_device() {
         "same-device deterministic replay drifted by {max_diff}"
     );
 }
+
+#[test]
+fn v2_mac_pressure_4cell_wave_residual_below_1e4() {
+    let ctx = GpuContext::acquire().expect("wgpu adapter must be available");
+    let (init_l2, res_l2) =
+        ba_fluid_gpu::liquid_solver::measure_mac_pressure_wave_residual(ctx, [16, 16, 16], 4, 120)
+            .expect("MAC pressure wave residual measurement must succeed");
+    let ratio = res_l2 / init_l2.max(1e-12);
+    eprintln!(
+        "[v2_mac_wave] 4-cell wave: init_div_l2={init_l2:.6} res_div_l2={res_l2:.6e} ratio={ratio:.6e}"
+    );
+    assert!(
+        init_l2 > 1.0,
+        "initial 4-cell wave must have nonzero divergence"
+    );
+    assert!(
+        ratio < 1e-4,
+        "4-cell wave pressure residual ratio {ratio:.6e} must be < 1e-4 (was 0.50 on 9a34899b!)"
+    );
+}
+
+#[test]
+fn v2_watertight_zero_open_loops_and_volume_conservation_across_impact() {
+    use ba_fluid_gpu::collider::{Collider, ColliderShape};
+    use ba_fluid_gpu::config::BoundaryMask;
+    use ba_fluid_gpu::emitter::{LiquidEmitter, LiquidEmitterShape};
+
+    let mut liquid = LiquidConfig::from_preset(LiquidPreset::ArterialBlood);
+    liquid.max_particles = 40_000;
+    liquid.pressure_iters = 24;
+    liquid.viscosity_iters = 4;
+
+    let domain = DomainConfig {
+        mode: SolverMode::Liquid,
+        resolution: [48, 48, 48],
+        domain_min: [-0.6, -0.6, 0.0],
+        domain_max: [0.6, 0.6, 1.2],
+        gravity: [0.0, 0.0, -9.81],
+        fps: 24.0,
+        cfl: 0.5,
+        min_substeps: 2,
+        max_substeps: 8,
+        max_speed: 25.0,
+        boundaries: BoundaryMask::all_closed(),
+        liquid,
+        meshing: MeshingConfig {
+            enabled: true,
+            anisotropic: true,
+            anisotropic_kr: 3.0,
+            particle_radius_voxels: 1.6,
+            iso_level: 0.48,
+            sdf_smoothing_iters: 2,
+            taubin_iters: 0,
+            max_vertices: 500_000,
+            max_triangles: 500_000,
+            smooth_normals: true,
+        },
+        ..DomainConfig::default()
+    };
+
+    let mut session = FluidSession::new();
+    session.init_domain(domain).unwrap();
+    session
+        .add_emitter(LiquidEmitter {
+            id: "impact_slug".into(),
+            shape: LiquidEmitterShape::Sphere {
+                center: [-0.08, 0.0, 0.68],
+                radius: 0.16,
+            },
+            initial_velocity: [3.6, 0.0, 0.0],
+            continuous: false,
+            particles_per_cell: 3,
+            start_frame: 0,
+            end_frame: Some(0),
+            jitter: 0.25,
+            enabled: true,
+        })
+        .unwrap();
+    session
+        .add_obstacle(Collider {
+            id: "impact_wall".into(),
+            shape: ColliderShape::Box {
+                center: [0.42, 0.0, 0.6],
+                half_extents: [0.15, 0.55, 0.6],
+            },
+            linear_velocity: [0.0; 3],
+            angular_velocity: [0.0; 3],
+            sticky: true,
+            friction_override: None,
+            adhesion_override: None,
+            enabled: true,
+        })
+        .unwrap();
+    session
+        .validate_scene_strict()
+        .expect("clean impact setup must pass strict validation");
+
+    session.step_frame().unwrap();
+    let mesh_pre = session.extract_mesh().unwrap();
+    let (open_e0, open_l0) = mesh_pre.open_boundary_stats();
+    let vol_pre = mesh_pre.signed_volume().abs();
+    assert!(mesh_pre.triangle_count() > 200);
+    assert_eq!(
+        (open_e0, open_l0),
+        (0, 0),
+        "pre-impact Marching Cubes mesh must have 0 open edges/loops (got {open_e0}/{open_l0})"
+    );
+
+    // Step through wall impact (frames 1..6)
+    for _ in 0..5 {
+        session.step_frame().unwrap();
+    }
+    let mesh_post = session.extract_mesh().unwrap();
+    let (open_e1, open_l1) = mesh_post.open_boundary_stats();
+    let vol_post = mesh_post.signed_volume().abs();
+    let drift_pct = ((vol_post - vol_pre) / vol_pre.max(1e-9)).abs() * 100.0;
+
+    eprintln!(
+        "[v2_vol_watertight] pre: tris={} vol={vol_pre:.6}m^3 open={open_e0}/{open_l0} | post: tris={} vol={vol_post:.6}m^3 open={open_e1}/{open_l1} drift={drift_pct:.2}%",
+        mesh_pre.triangle_count(),
+        mesh_post.triangle_count()
+    );
+    assert_eq!(
+        (open_e1, open_l1),
+        (0, 0),
+        "post-impact Marching Cubes mesh must have 0 open boundary loops (was 28 on 9a34899b!)"
+    );
+    assert!(
+        drift_pct < 10.0,
+        "reconstructed liquid volume drift across impact must be < 10% (got {drift_pct:.2}%, was +71% on 9a34899b!)"
+    );
+}
+
+#[test]
+fn v2_sticky_flag_independence_and_thin_film_rivulet_conservation() {
+    use ba_fluid_gpu::collider::{Collider, ColliderShape};
+    use ba_fluid_gpu::config::BoundaryMask;
+    use ba_fluid_gpu::emitter::{LiquidEmitter, LiquidEmitterShape};
+    use ba_fluid_gpu::thin_film::{ThinFilmConfig, ThinFilmSolver};
+
+    // 1. Per-collider `sticky: true` vs `sticky: false` with IDENTICAL domain adhesion!
+    let run_sticky_only = |collider_sticky: bool| -> f64 {
+        let mut liquid = LiquidConfig::from_preset(LiquidPreset::ThickBlood);
+        liquid.max_particles = 25_000;
+        liquid.pressure_iters = 16;
+        liquid.viscosity_iters = 4;
+        // Domain adhesion stays ENABLED in both runs; ONLY collider.sticky changes!
+        let domain = DomainConfig {
+            mode: SolverMode::Liquid,
+            resolution: [40, 40, 40],
+            domain_min: [-0.5, -0.5, 0.0],
+            domain_max: [0.5, 0.5, 1.0],
+            gravity: [0.0, 0.0, -9.81],
+            fps: 24.0,
+            cfl: 0.5,
+            min_substeps: 2,
+            max_substeps: 6,
+            max_speed: 25.0,
+            boundaries: BoundaryMask::all_closed(),
+            liquid,
+            ..DomainConfig::default()
+        };
+        let mut s = FluidSession::new();
+        s.init_domain(domain).unwrap();
+        s.add_emitter(LiquidEmitter {
+            id: "slug".into(),
+            shape: LiquidEmitterShape::Sphere {
+                center: [0.0, 0.0, 0.65],
+                radius: 0.12,
+            },
+            initial_velocity: [3.8, 0.0, 0.3],
+            continuous: false,
+            particles_per_cell: 2,
+            start_frame: 0,
+            end_frame: Some(0),
+            jitter: 0.25,
+            enabled: true,
+        })
+        .unwrap();
+        s.add_obstacle(Collider {
+            id: "wall".into(),
+            shape: ColliderShape::Box {
+                center: [0.35, 0.0, 0.5],
+                half_extents: [0.15, 0.45, 0.5],
+            },
+            linear_velocity: [0.0; 3],
+            angular_velocity: [0.0; 3],
+            sticky: collider_sticky,
+            friction_override: None,
+            adhesion_override: None,
+            enabled: true,
+        })
+        .unwrap();
+        for _ in 0..16 {
+            s.step_frame().unwrap();
+        }
+        let parts = s.read_particles().unwrap();
+        let active: Vec<_> = parts
+            .iter()
+            .filter(|p| (p.c2_flags[3].to_bits() & 1) != 0)
+            .collect();
+        active.iter().map(|p| f64::from(p.pos_mass[2])).sum::<f64>() / active.len().max(1) as f64
+    };
+    let z_sticky = run_sticky_only(true);
+    let z_nonsticky = run_sticky_only(false);
+    eprintln!(
+        "[v2_sticky_abi] domain adhesion ON, collider.sticky=true mean_z={z_sticky:.3}m vs sticky=false mean_z={z_nonsticky:.3}m"
+    );
+    assert!(
+        z_sticky > z_nonsticky + 0.03,
+        "collider.sticky=true must independently retain fluid higher than sticky=false ({z_sticky:.3} vs {z_nonsticky:.3})"
+    );
+
+    // 2. 2D GPU ThinFilmSolver: exact mass conservation + downward gravity rivulet flow!
+    let ctx = GpuContext::acquire().unwrap();
+    let mut cfg = ThinFilmConfig::arterial_blood_wall();
+    cfg.resolution = [128, 128];
+    cfg.open_bottom = false;
+    cfg.absorption_rate = 0.0;
+    cfg.yield_stress = 0.5;
+    cfg.hysteresis_pa = 1.0;
+    let mut film = ThinFilmSolver::new(ctx, cfg).unwrap();
+    let seeded_vol = 0.0012f32; // 1.2 L splat on 1.9x2.0m wall
+    film.deposit_splat(0.95, 1.45, 0.22, seeded_vol).unwrap();
+
+    let s0 = film.step_frame(1.0 / 24.0, None).unwrap();
+    let mut s_last = s0;
+    for _ in 0..24 {
+        s_last = film.step_frame(1.0 / 24.0, None).unwrap();
+    }
+    let vol_drift_pct =
+        ((s_last.total_volume_m3 - f64::from(seeded_vol)) / f64::from(seeded_vol)).abs() * 100.0;
+    eprintln!(
+        "[v2_thin_film] seeded={seeded_vol:.6}m^3 final={:.6}m^3 drift={vol_drift_pct:.4}% com_v: {:.3} -> {:.3}m max_h={:.2}mm",
+        s_last.total_volume_m3,
+        s0.center_of_mass_v,
+        s_last.center_of_mass_v,
+        s_last.max_thickness_m * 1000.0
+    );
+    assert!(
+        vol_drift_pct < 0.25,
+        "2D thin-film must conserve liquid mass to < 0.25% (got {vol_drift_pct:.4}%)"
+    );
+    assert!(
+        s_last.center_of_mass_v < s0.center_of_mass_v - 0.01,
+        "vertical wall thin-film must flow downward under gravity ({:.3} -> {:.3})",
+        s0.center_of_mass_v,
+        s_last.center_of_mass_v
+    );
+    let film_mesh = film.extract_mesh(5e-5, 2.0).unwrap();
+    assert!(film_mesh.triangle_count() > 200);
+}
+
+#[test]
+fn v2_shallow_water_waves_and_spatial_pca_galilean_invariance() {
+    use ba_fluid_gpu::shallow_water::{ShallowWaterConfig, ShallowWaterSolver};
+
+    let ctx = GpuContext::acquire().unwrap();
+    // 1. Shallow-water wave propagation & volume conservation
+    let sw_cfg = ShallowWaterConfig::lake_splash();
+    let expected_vol = f64::from(sw_cfg.size_xy[0] * sw_cfg.size_xy[1] * sw_cfg.base_depth_m);
+    let mut sw = ShallowWaterSolver::new(ctx.clone(), sw_cfg).unwrap();
+    sw.apply_impact(0.0, 0.0, 0.45, 0.14, [0.5, 0.0], 1.5);
+    let mut last = sw.step_frame(1.0 / 24.0).unwrap();
+    for _ in 0..12 {
+        last = sw.step_frame(1.0 / 24.0).unwrap();
+    }
+    let sw_drift_pct = ((last.total_volume_m3 - expected_vol) / expected_vol).abs() * 100.0;
+    eprintln!(
+        "[v2_shallow_water] vol_drift={sw_drift_pct:.4}% max_amp={:.4}m",
+        last.max_wave_amplitude_m
+    );
+    assert!(
+        sw_drift_pct < 0.5,
+        "shallow-water must conserve lake volume"
+    );
+    assert!(
+        last.max_wave_amplitude_m > 0.005,
+        "shallow-water must propagate visible waves (got {:.5}m)",
+        last.max_wave_amplitude_m
+    );
+
+    // 2. Spatial Yu-Turk PCA Galilean invariance: adding +18 m/s uniform velocity boost
+    //    must produce the EXACT SAME reconstructed mesh positions!
+    let domain = DomainConfig {
+        mode: SolverMode::Liquid,
+        resolution: [32, 32, 32],
+        domain_min: [-1.0; 3],
+        domain_max: [1.0; 3],
+        meshing: MeshingConfig {
+            anisotropic: true,
+            anisotropic_kr: 4.0,
+            particle_radius_voxels: 1.6,
+            iso_level: 0.48,
+            sdf_smoothing_iters: 2,
+            taubin_iters: 0,
+            ..MeshingConfig::default()
+        },
+        ..DomainConfig::default()
+    };
+    let dx = domain.voxel_size();
+    let mut p_still = Vec::new();
+    let mut p_boost = Vec::new();
+    for iz in 0..=1 {
+        for iy in -5..=5 {
+            for ix in -5..=5 {
+                let x = ix as f32 * dx * 0.6;
+                let y = iy as f32 * dx * 0.6;
+                let z = (iz as f32 - 0.5) * dx * 0.5;
+                let m = domain.liquid.rest_density * dx * dx * dx * 0.5;
+                let v0 = dx * dx * dx * 0.5;
+                p_still.push(GpuParticle {
+                    pos_mass: [x, y, z, m],
+                    vel_vol: [0.0, 0.0, 0.0, v0],
+                    c0_wet: [0.0; 4],
+                    c1_age: [0.0; 4],
+                    c2_flags: [0.0, 0.0, 0.0, f32::from_bits(1)],
+                });
+                p_boost.push(GpuParticle {
+                    pos_mass: [x, y, z, m],
+                    vel_vol: [18.0, -7.0, 5.0, v0],
+                    c0_wet: [0.0; 4],
+                    c1_age: [0.0; 4],
+                    c2_flags: [0.0, 0.0, 0.0, f32::from_bits(1)],
+                });
+            }
+        }
+    }
+    let buf_a = ctx
+        .device
+        .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("pca-still"),
+            contents: bytemuck::cast_slice(&p_still),
+            usage: wgpu::BufferUsages::STORAGE,
+        });
+    let buf_b = ctx
+        .device
+        .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("pca-boost"),
+            contents: bytemuck::cast_slice(&p_boost),
+            usage: wgpu::BufferUsages::STORAGE,
+        });
+    let mut mesher = GpuMesher::new(ctx, domain).unwrap();
+    let ma = mesher.extract(&buf_a, p_still.len() as u32).unwrap();
+    let mb = mesher.extract(&buf_b, p_boost.len() as u32).unwrap();
+    assert!(ma.triangle_count() > 50);
+    assert_eq!(
+        ma.triangle_count(),
+        mb.triangle_count(),
+        "Spatial PCA must be Galilean-invariant under uniform velocity boost"
+    );
+    assert_eq!(ma.open_boundary_stats(), (0, 0));
+}

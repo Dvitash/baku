@@ -50,7 +50,7 @@ pub fn specs() -> Vec<CommandSpec> {
             name: "bake.physics".into(),
             category: "bake".into(),
             summary: "Bakes rigid-body, cloth, fluid, particle, point-cache and geometry-nodes simulations over a frame range. → bake.clear: free them.".into(),
-            description: "The rigid-body world is one scene-level cache shared by every body in it: baked once, with its owners listed in the row's objects.\nInspect baked results with scene.object_inspect (objects/frames).".into(),
+            description: "The rigid-body world is one scene-level cache shared by every body in it: baked once, with its owners listed in the row's objects.\nInspect baked results with scene.object_inspect (objects/frames).\nFor kind=FLUID with solver=\"GPU\", prefer a high-level gpu_fluid.scenario (\"wall_splat_rivulets\", \"lake_splash\", \"swamp_plunge\", \"blood_spray\", \"fireball\", \"smoke_plume\") which automatically couples 3D MAC liquid + 2D thin-film rivulets / 2D shallow-water waves / sparse gas. For custom setups use 1 clean emitter strictly OUTSIDE all solid colliders (never stack overlapping spheres; overlap fails closed with a fix_hint).".into(),
             side_effects: "Writes point-cache files next to the .blend or under the Blender cache directory, may clear prior caches, evaluates the dependency graph and marks the scene dirty.".into(),
             cost_hint: "Expensive; grows with frame count, substeps and simulation complexity, and blocks the session until the bake finishes.".into(),
             params_schema: json!({

@@ -113,9 +113,9 @@ pub struct GpuColliderPrim {
     pub p0: [f32; 4],
     /// `xyz` = half-extents or capsule endpoint B, `w` = height/radius2.
     pub p1: [f32; 4],
-    /// `xyz` = linear velocity (m/s), `w` = friction override (<0 uses domain default).
+    /// `xyz` = linear velocity (m/s), `w` = adhesion override (<0 uses domain default).
     pub vel_lin: [f32; 4],
-    /// `xyz` = angular velocity (rad/s), `w` = adhesion override (<0 uses domain default).
+    /// `xyz` = angular velocity (rad/s), `w` = friction override (<0 uses domain default).
     pub vel_ang_adh: [f32; 4],
 }
 

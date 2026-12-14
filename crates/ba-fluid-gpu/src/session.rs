@@ -17,12 +17,15 @@ use serde::{Deserialize, Serialize};
 
 use crate::collider::Collider;
 use crate::config::{DomainConfig, SolverMode};
+use crate::emitter::LiquidEmitterShape;
 use crate::emitter::{GasEmitter, LiquidEmitter};
 use crate::error::{FluidError, FluidResult};
 use crate::gas_solver::{GasVolumeFrame, GpuGasSolver};
 use crate::gpu_context::{GpuAdapterSummary, GpuContext};
 use crate::liquid_solver::GpuLiquidSolver;
 use crate::mesher::{FluidMesh, GpuMesher};
+use crate::shallow_water::{ShallowWaterConfig, ShallowWaterSolver, ShallowWaterStats};
+use crate::thin_film::{ThinFilmConfig, ThinFilmSolver, ThinFilmStats};
 use crate::types::{GpuParticle, GpuWhitewater};
 use crate::vdb_writer;
 
@@ -61,6 +64,31 @@ pub struct FrameTelemetry {
     pub time_s: f32,
     pub liquid: Option<LiquidTelemetry>,
     pub gas: Option<GasTelemetry>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thin_film: Option<ThinFilmStats>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shallow_water: Option<ShallowWaterStats>,
+}
+
+/// Structured fail-closed validation finding for emitter/collider misuse.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SceneValidationIssue {
+    pub code: String,
+    pub message: String,
+    pub fix_hint: String,
+}
+
+/// Result of [`FluidSession::validate_scene`] (zero GPU work).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct SceneValidationReport {
+    pub issues: Vec<SceneValidationIssue>,
+}
+
+impl SceneValidationReport {
+    #[must_use]
+    pub fn is_clean(&self) -> bool {
+        self.issues.is_empty()
+    }
 }
 
 /// Stateful, lazily-initialized 3D GPU fluid simulation session.
@@ -77,6 +105,10 @@ pub struct FluidSession {
     liquid: Option<GpuLiquidSolver>,
     gas: Option<GpuGasSolver>,
     mesher: Option<GpuMesher>,
+    thin_film_cfg: Option<ThinFilmConfig>,
+    thin_film: Option<ThinFilmSolver>,
+    shallow_water_cfg: Option<ShallowWaterConfig>,
+    shallow_water: Option<ShallowWaterSolver>,
     last_telemetry: Option<FrameTelemetry>,
 }
 
@@ -102,6 +134,10 @@ impl FluidSession {
             liquid: None,
             gas: None,
             mesher: None,
+            thin_film_cfg: None,
+            thin_film: None,
+            shallow_water_cfg: None,
+            shallow_water: None,
             last_telemetry: None,
         }
     }
@@ -117,8 +153,155 @@ impl FluidSession {
         self.liquid = None;
         self.gas = None;
         self.mesher = None;
+        self.thin_film = None;
+        self.shallow_water = None;
         self.colliders_dirty = true;
         self.last_telemetry = None;
+        Ok(())
+    }
+
+    /// Attach a lazy 2D GPU conservative thin-film rivulet patch (vertical wall/glass/skin).
+    pub fn attach_thin_film(&mut self, config: ThinFilmConfig) -> FluidResult<()> {
+        config.validate()?;
+        self.thin_film_cfg = Some(config);
+        self.thin_film = None;
+        Ok(())
+    }
+
+    /// Attach a lazy 2D GPU shallow-water wave/wake heightfield patch (lakes/swamps/pools).
+    pub fn attach_shallow_water(&mut self, config: ShallowWaterConfig) -> FluidResult<()> {
+        config.validate()?;
+        self.shallow_water_cfg = Some(config);
+        self.shallow_water = None;
+        Ok(())
+    }
+
+    /// Validate emitters against colliders & each other (CPU-only, zero GPU work).
+    ///
+    /// Detects:
+    /// * `EMITTER_INSIDE_COLLIDER`: emitter center or >=15% of its volume lies inside a solid collider
+    /// * `OVERLAPPING_EMITTERS`: heavy pairwise overlap (>35%) or >6 simultaneous emitters on one frame
+    pub fn validate_scene(&self) -> FluidResult<SceneValidationReport> {
+        let mut issues = Vec::new();
+        let enabled_colliders: Vec<&Collider> =
+            self.colliders.iter().filter(|c| c.enabled).collect();
+        let enabled_emitters: Vec<&LiquidEmitter> =
+            self.liquid_emitters.iter().filter(|e| e.enabled).collect();
+
+        // 1. Check every liquid emitter against every solid collider
+        for emitter in &enabled_emitters {
+            let Some((center, radius, samples)) = emitter_probe_points(&emitter.shape) else {
+                continue;
+            };
+            for collider in &enabled_colliders {
+                let (n_center, d_center) = collider.evaluate_sdf(center);
+                let mut inside = 0usize;
+                let mut worst_pen = 0.0f32;
+                let mut worst_n = n_center;
+                for &pt in &samples {
+                    let (n, d) = collider.evaluate_sdf(pt);
+                    if d < 0.0 {
+                        inside += 1;
+                        if -d > worst_pen {
+                            worst_pen = -d;
+                            worst_n = n;
+                        }
+                    }
+                }
+                let frac = inside as f32 / samples.len().max(1) as f32;
+                if d_center < 0.0 || frac >= 0.15 {
+                    let offset = (worst_pen + 0.04).max(radius * 0.25);
+                    issues.push(SceneValidationIssue {
+                        code: "EMITTER_INSIDE_COLLIDER".into(),
+                        message: format!(
+                            "Liquid emitter '{}' overlaps solid collider '{}' ({:.0}% of emitter volume inside solid, max penetration {:.3} m).",
+                            emitter.id,
+                            collider.id,
+                            frac * 100.0,
+                            worst_pen
+                        ),
+                        fix_hint: format!(
+                            "Move emitter '{}' by +{:.3} m along collider outward normal [{:.2}, {:.2}, {:.2}] so it starts strictly outside '{}', or use a high-level scenario preset (wall_splat_rivulets, lake_splash, swamp_plunge, blood_spray, fireball, smoke_plume).",
+                            emitter.id,
+                            offset,
+                            worst_n[0],
+                            worst_n[1],
+                            worst_n[2],
+                            collider.id
+                        ),
+                    });
+                }
+            }
+        }
+
+        // 2. Check simultaneous emitter stacking & pairwise volume overlap
+        let mut by_start: std::collections::BTreeMap<u32, Vec<&LiquidEmitter>> =
+            std::collections::BTreeMap::new();
+        for &e in &enabled_emitters {
+            by_start.entry(e.start_frame).or_default().push(e);
+        }
+        for (start_frame, group) in by_start {
+            if group.len() > 6 {
+                issues.push(SceneValidationIssue {
+                    code: "TOO_MANY_SIMULTANEOUS_EMITTERS".into(),
+                    message: format!(
+                        "{} liquid emitters all launch on frame {} (stacking many spheres causes overlapping mass pile-ups and fake volume inflation).",
+                        group.len(),
+                        start_frame
+                    ),
+                    fix_hint: "Use 1 clean connected emitter (Sphere, Jet, CrownRing, or WallSplat) or a scenario preset (wall_splat_rivulets, lake_splash, swamp_plunge, blood_spray) instead of stacking many spheres.".into(),
+                });
+            }
+            for i in 0..group.len() {
+                let Some((c_a, r_a, _)) = emitter_probe_points(&group[i].shape) else {
+                    continue;
+                };
+                for j in (i + 1)..group.len() {
+                    let Some((c_b, r_b, _)) = emitter_probe_points(&group[j].shape) else {
+                        continue;
+                    };
+                    let dx = c_a[0] - c_b[0];
+                    let dy = c_a[1] - c_b[1];
+                    let dz = c_a[2] - c_b[2];
+                    let dist = (dx * dx + dy * dy + dz * dz).sqrt();
+                    let min_r = r_a.min(r_b).max(1e-4);
+                    // Overlap depth > 55% of smaller radius => heavy overlap (>~35% volume)
+                    if dist < r_a + r_b - 0.55 * min_r {
+                        issues.push(SceneValidationIssue {
+                            code: "OVERLAPPING_EMITTERS".into(),
+                            message: format!(
+                                "Emitters '{}' and '{}' heavily overlap at frame {} (center distance {:.3} m vs combined radii {:.3} m).",
+                                group[i].id,
+                                group[j].id,
+                                start_frame,
+                                dist,
+                                r_a + r_b
+                            ),
+                            fix_hint: format!(
+                                "Merge '{}' and '{}' into 1 clean connected emitter (or separate them by > {:.3} m, or use a scenario preset like wall_splat_rivulets / lake_splash).",
+                                group[i].id,
+                                group[j].id,
+                                r_a + r_b
+                            ),
+                        });
+                    }
+                }
+            }
+        }
+
+        Ok(SceneValidationReport { issues })
+    }
+
+    /// Fail-closed validation: returns [`FluidError::InvalidConfig`] with exact
+    /// `fix_hint` whenever any emitter starts inside a collider or heavily overlaps.
+    pub fn validate_scene_strict(&self) -> FluidResult<()> {
+        let report = self.validate_scene()?;
+        if let Some(first) = report.issues.first() {
+            return Err(FluidError::InvalidConfig(format!(
+                "[{}] {} Fix: {}",
+                first.code, first.message, first.fix_hint
+            )));
+        }
         Ok(())
     }
 
@@ -296,20 +479,35 @@ impl FluidSession {
             let current_count = solver.particle_count() as usize;
             let max_particles = domain.liquid.max_particles as usize;
             let mut remaining = max_particles.saturating_sub(current_count);
+            let dx = domain.voxel_size();
+            let skin = 0.15 * dx;
+            let active_colliders: Vec<&Collider> =
+                self.colliders.iter().filter(|c| c.enabled).collect();
             for (ei, emitter) in self.liquid_emitters.iter().enumerate() {
                 if remaining == 0 {
                     break;
                 }
+                // Mix frame_idx for continuous emitters so nozzles never repeat static bands
+                let frame_mix = if emitter.continuous {
+                    (u64::from(frame_idx)).wrapping_mul(0xBF58_476D_1CE4_E5B9)
+                } else {
+                    0
+                };
                 let seed = domain
                     .seed
-                    .wrapping_add((ei as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15));
-                let batch = emitter.emit_particles(&domain, frame_idx, seed, remaining)?;
+                    .wrapping_add((ei as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15))
+                    .wrapping_add(frame_mix);
+                let mut batch = emitter.emit_particles(&domain, frame_idx, seed, remaining)?;
+                // Never spawn liquid particles inside solid colliders!
+                if !active_colliders.is_empty() && !batch.is_empty() {
+                    batch.retain(|p| {
+                        let pos = [p.pos_mass[0], p.pos_mass[1], p.pos_mass[2]];
+                        active_colliders
+                            .iter()
+                            .all(|c| c.evaluate_sdf(pos).1 >= skin)
+                    });
+                }
                 if !batch.is_empty() {
-                    // `append_particles` returns the **new total** particle
-                    // count, not the number it appended. Subtracting that total
-                    // from the current remainder emptied the budget on the first
-                    // emitter of the second frame (0 particles left), which is
-                    // what silently dropped every later crown emitter.
                     let new_total = solver.append_particles(&batch)?;
                     remaining = max_particles.saturating_sub(new_total as usize);
                 }
@@ -348,6 +546,39 @@ impl FluidSession {
             });
         }
 
+        let mut thin_film_tel = None;
+        if let Some(cfg) = self.thin_film_cfg.clone() {
+            if self.thin_film.is_none() {
+                let ctx = self.ensure_gpu()?;
+                self.thin_film = Some(ThinFilmSolver::new(ctx, cfg)?);
+            }
+            let part_view = self
+                .liquid
+                .as_ref()
+                .map(|l| (l.particle_buffer(), l.particle_count()));
+            if let Some(film) = self.thin_film.as_mut() {
+                thin_film_tel = Some(film.step_frame(domain.frame_dt(), part_view)?);
+            }
+        }
+
+        let mut shallow_water_tel = None;
+        if let Some(cfg) = self.shallow_water_cfg.clone() {
+            if self.shallow_water.is_none() {
+                let ctx = self.ensure_gpu()?;
+                let mut sw = ShallowWaterSolver::new(ctx, cfg)?;
+                // Seed initial wave impulse on frame 0 from the first liquid emitter center
+                if let Some(first) = self.liquid_emitters.first()
+                    && let Some((c, r, _)) = emitter_probe_points(&first.shape)
+                {
+                    sw.apply_impact(c[0], c[1], r.max(0.25), 0.14, [0.0, 0.0], 1.6);
+                }
+                self.shallow_water = Some(sw);
+            }
+            if let Some(sw) = self.shallow_water.as_mut() {
+                shallow_water_tel = Some(sw.step_frame(domain.frame_dt())?);
+            }
+        }
+
         self.frame = self.frame.saturating_add(1);
         self.time_s += domain.frame_dt();
         let telemetry = FrameTelemetry {
@@ -355,9 +586,33 @@ impl FluidSession {
             time_s: self.time_s,
             liquid: liquid_tel,
             gas: gas_tel,
+            thin_film: thin_film_tel,
+            shallow_water: shallow_water_tel,
         };
         self.last_telemetry = Some(telemetry.clone());
         Ok(telemetry)
+    }
+
+    /// Extract the 2D GPU thin-film rivulet displaced mesh (if a thin film is attached).
+    pub fn extract_thin_film_mesh(
+        &self,
+        min_thickness_m: f32,
+        visual_thickness_scale: f32,
+    ) -> FluidResult<Option<FluidMesh>> {
+        match self.thin_film.as_ref() {
+            Some(film) => Ok(Some(
+                film.extract_mesh(min_thickness_m, visual_thickness_scale)?,
+            )),
+            None => Ok(None),
+        }
+    }
+
+    /// Extract the 2D GPU shallow-water wave/wake mesh (if shallow water is attached).
+    pub fn extract_shallow_water_mesh(&self) -> FluidResult<Option<FluidMesh>> {
+        match self.shallow_water.as_ref() {
+            Some(sw) => Ok(Some(sw.extract_mesh()?)),
+            None => Ok(None),
+        }
     }
 
     /// Extract a smooth liquid surface mesh via GPU anisotropic SDF + Marching Cubes.
@@ -460,6 +715,65 @@ impl FluidSession {
         self.colliders_dirty = true;
         Ok(())
     }
+}
+
+/// Returns `(center, bounding_radius, 7_sample_points)` for emitter/collider validation.
+fn emitter_probe_points(shape: &LiquidEmitterShape) -> Option<([f32; 3], f32, [[f32; 3]; 7])> {
+    let (c, r) = match shape {
+        LiquidEmitterShape::Sphere { center, radius } => (*center, *radius),
+        LiquidEmitterShape::Box { min, max } => {
+            let c = [
+                0.5 * (min[0] + max[0]),
+                0.5 * (min[1] + max[1]),
+                0.5 * (min[2] + max[2]),
+            ];
+            let hx = 0.5 * (max[0] - min[0]);
+            let hy = 0.5 * (max[1] - min[1]);
+            let hz = 0.5 * (max[2] - min[2]);
+            let r = (hx * hx + hy * hy + hz * hz).sqrt();
+            return Some((
+                c,
+                r,
+                [
+                    c,
+                    [min[0], c[1], c[2]],
+                    [max[0], c[1], c[2]],
+                    [c[0], min[1], c[2]],
+                    [c[0], max[1], c[2]],
+                    [c[0], c[1], min[2]],
+                    [c[0], c[1], max[2]],
+                ],
+            ));
+        }
+        LiquidEmitterShape::Cylinder {
+            center,
+            radius,
+            height,
+        } => (*center, radius.max(0.5 * height)),
+        LiquidEmitterShape::Jet { origin, radius, .. } => (*origin, *radius),
+        LiquidEmitterShape::CrownRing {
+            center,
+            major_radius,
+            tube_radius,
+            ..
+        } => (*center, major_radius + tube_radius),
+        LiquidEmitterShape::WallSplat { origin, radius, .. } => (*origin, *radius),
+        LiquidEmitterShape::MeshSurface { .. } => return None,
+    };
+    let s = r * 0.7;
+    Some((
+        c,
+        r,
+        [
+            c,
+            [c[0] + s, c[1], c[2]],
+            [c[0] - s, c[1], c[2]],
+            [c[0], c[1] + s, c[2]],
+            [c[0], c[1] - s, c[2]],
+            [c[0], c[1], c[2] + s],
+            [c[0], c[1], c[2] - s],
+        ],
+    ))
 }
 
 #[cfg(test)]

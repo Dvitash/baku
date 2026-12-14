@@ -48,7 +48,9 @@ pub mod materials;
 pub mod mc_tables;
 pub mod mesher;
 pub mod session;
+pub mod shallow_water;
 pub mod sparse_grid;
+pub mod thin_film;
 pub mod types;
 pub mod vdb_writer;
 
@@ -85,7 +87,7 @@ pub mod shaders {
     pub type ShaderEntryPoints = (&'static str, &'static [&'static str]);
 
     /// Number of standalone WGSL shaders shipped with the crate.
-    pub const SHADER_COUNT: usize = 11;
+    pub const SHADER_COUNT: usize = 13;
 
     /// Liquid MLS-MPM particle-to-grid: `clear_grid`, `p2g_scatter`.
     pub const LIQUID_P2G: &str = include_str!("../shaders/liquid_p2g.wgsl");
@@ -117,16 +119,18 @@ pub mod shaders {
     /// Anisotropic PCA particle splatting and narrow-band SDF smoothing:
     /// `clear_surface`, `splat_particles_sdf`, `finalize_sdf`, `smooth_sdf_narrow_band`.
     pub const SURFACE_SDF: &str = include_str!("../shaders/surface_sdf.wgsl");
-    /// GPU Marching Cubes extraction with smooth normals and motion-blur velocities:
-    /// `classify_active_cells`, `extract_triangles`.
+    /// GPU Marching Cubes extraction with canonical edge IDs, smooth normals and
+    /// motion-blur velocities: `classify_active_cells`, `extract_triangles`.
     pub const MARCHING_CUBES: &str = include_str!("../shaders/marching_cubes.wgsl");
+    /// 2D GPU conservative lubrication / thin-film rivulet solver for vertical walls:
+    /// `film_clear_deposit`, `film_deposit_particles`, `film_apply_deposit_and_pressure`,
+    /// `film_step_conservative`.
+    pub const THIN_FILM: &str = include_str!("../shaders/thin_film.wgsl");
+    /// 2D GPU conservative shallow-water wave/wake solver for lakes & swamps:
+    /// `sw_step_flux`, `sw_apply_impact`.
+    pub const SHALLOW_WATER: &str = include_str!("../shaders/shallow_water.wgsl");
 
-    /// Every standalone shader as `(name, WGSL source)`, in pipeline order:
-    /// liquid particle/grid/pressure/advection passes first, then gas,
-    /// collision, sparse acceleration, sorting and surface extraction.
-    ///
-    /// Names are the shader file stems (`"liquid_p2g"`, `"marching_cubes"`, ...)
-    /// and are stable identifiers for logging and pipeline-cache keys.
+    /// Every standalone shader as `(name, WGSL source)`, in pipeline order.
     pub static ALL_SHADERS: [ShaderSource; SHADER_COUNT] = [
         ("liquid_p2g", LIQUID_P2G),
         ("liquid_grid_update", LIQUID_GRID_UPDATE),
@@ -139,6 +143,8 @@ pub mod shaders {
         ("morton_sort", MORTON_SORT),
         ("surface_sdf", SURFACE_SDF),
         ("marching_cubes", MARCHING_CUBES),
+        ("thin_film", THIN_FILM),
+        ("shallow_water", SHALLOW_WATER),
     ];
 
     /// Compute entry point names of every standalone shader, in the same order
@@ -192,6 +198,8 @@ pub mod shaders {
             "surface_sdf",
             &[
                 "clear_surface",
+                "accumulate_moments",
+                "finalize_moments",
                 "splat_particles_sdf",
                 "finalize_sdf",
                 "smooth_sdf_narrow_band",
@@ -201,6 +209,16 @@ pub mod shaders {
             "marching_cubes",
             &["classify_active_cells", "extract_triangles"],
         ),
+        (
+            "thin_film",
+            &[
+                "film_clear_deposit",
+                "film_deposit_particles",
+                "film_apply_deposit_and_pressure",
+                "film_step_conservative",
+            ],
+        ),
+        ("shallow_water", &["sw_step_flux", "sw_apply_impact"]),
     ];
 
     /// All standalone shaders as `(name, WGSL source)` pairs, in pipeline
@@ -321,6 +339,11 @@ pub fn list_presets_json() -> serde_json::Value {
         "liquid_presets": liquid_presets,
         "gas_presets": gas_presets,
         "adhesion_presets": adhesion_presets,
+        "scenarios": bench_scene::scenario_presets_json(),
+        "usage_rules": [
+            "Prefer a high-level scenario preset (wall_splat_rivulets, lake_splash, swamp_plunge, blood_spray, fireball, smoke_plume) with 1 clean emitter instead of stacking many overlapping spheres.",
+            "Every emitter must start strictly OUTSIDE solid colliders; overlapping colliders or stacking overlapping emitters fails closed with a fix_hint."
+        ],
         "defaults": {
             "domain": value_or_null(&DomainConfig::default()),
             "meshing": value_or_null(&MeshingConfig::default()),
@@ -357,7 +380,7 @@ mod tests {
 
     #[test]
     fn shader_table_is_complete() {
-        assert_eq!(shaders::SHADER_COUNT, 11);
+        assert_eq!(shaders::SHADER_COUNT, 13);
         assert_eq!(shaders::all_shaders().len(), shaders::SHADER_COUNT);
         assert_eq!(shaders::SHADER_ENTRY_POINTS.len(), shaders::SHADER_COUNT);
         for &(name, source) in shaders::all_shaders() {

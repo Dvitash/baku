@@ -221,24 +221,25 @@ struct LiquidUniforms {
     collider: wgpu::Buffer,
 }
 
-/// Dense per-cell fields of the liquid grid.
+/// Dense per-cell & MAC face fields of the liquid grid.
 struct GridBuffers {
-    /// Fixed-point momentum + mass (`4 x atomic<i32>` per cell), P2G layout.
+    /// Fixed-point MAC face momentum + mass + cell mass (`8 x atomic<i32>` per face-cell).
     fixed: wgpu::Buffer,
-    /// Grid velocity `(v.xyz, mass)` per cell.
+    /// MAC staggered velocity `(u, v, w, cell_mass)` on `(nx+1, ny+1, nz+1)`.
     vel: wgpu::Buffer,
-    /// Velocity snapshot from `grid_normalize_and_forces` (FLIP + viscosity).
+    /// Strict pre-force velocity snapshot `(u0, v0, w0, valid_bits)` for FLIP.
     vel_prev: wgpu::Buffer,
+    /// Frozen post-force, pre-viscosity RHS `(u_rhs, v_rhs, w_rhs, cell_mass)` for backward-Euler viscosity.
+    vel_rhs: wgpu::Buffer,
     /// Pressure in pascals (`f32` per cell).
     pressure: wgpu::Buffer,
     /// Velocity divergence in 1/s (`f32` per cell).
     divergence: wgpu::Buffer,
-    /// Volumetric expansion source (`f32` per cell; unused by liquid, read by
-    /// the shared pressure kernel).
+    /// Volumetric expansion source (`f32` per cell; shared with pressure kernel).
     expansion: wgpu::Buffer,
     /// Obstacle field `(normal.xyz, signed_distance)` per cell.
     obs_sdf: wgpu::Buffer,
-    /// Obstacle surface velocity `(v.xyz, adhesion)` per cell.
+    /// Obstacle surface velocity `(v.xyz, packed_wall_material)` per cell.
     obs_vel: wgpu::Buffer,
 }
 
@@ -271,21 +272,26 @@ pub struct GpuLiquidSolver {
     ctx: Arc<GpuContext>,
     domain: DomainConfig,
     liquid: LiquidConfig,
-    /// Real (unpadded) grid resolution.
+    /// Real (unpadded) grid resolution (physical boundary == grid boundary!).
     real_dims: [u32; 3],
-    /// Internal resolution: X padded to a multiple of [`WORKGROUP_SIZE`].
+    /// Physical cell grid resolution `[nx, ny, nz]` (no phantom X padding).
     dims: [u32; 3],
-    /// Number of cells in the internal (padded) grid.
+    /// Staggered MAC face grid dimensions `[nx + 1, ny + 1, nz + 1]`.
+    face_dims: [u32; 3],
+    /// Number of cells in the cell grid.
     cells: u32,
     /// Uniform cell size in meters.
     dx: f32,
     /// `1 / dx`.
     inv_dx: f32,
-    /// Two-dimensional `(x, y)` dispatch size of every flat grid pass, in
-    /// [`GRID_WORKGROUP_SIZE`] workgroups.
+    /// Two-dimensional `(x, y)` dispatch size of cell-centered flat passes (`nx*ny*nz`).
     cell_groups: (u32, u32),
-    /// X workgroup count of the lattice (grid-update) passes.
+    /// Two-dimensional `(x, y)` dispatch size of MAC face flat passes (`(nx+1)*(ny+1)*(nz+1)`).
+    face_groups: (u32, u32),
+    /// X workgroup count of cell-centered lattice passes (collider voxelization).
     lattice_x_groups: u32,
+    /// X workgroup count of MAC face lattice passes (normalize/forces & viscosity).
+    face_lattice_x_groups: u32,
     /// Per-substep uniform slot stride (multiple of the device alignment).
     uniform_stride: u64,
     max_substeps: u32,
@@ -348,18 +354,25 @@ impl GpuLiquidSolver {
             )));
         }
 
-        // The lattice entry points of `liquid_grid_update.wgsl` run 64 threads
-        // along X and address voxels by `gid.x`, so X must be a whole number of
-        // workgroups. Padding adds mass-free ghost columns only.
-        let pad_x = real_dims[0]
-            .checked_next_multiple_of(WORKGROUP_SIZE)
-            .ok_or_else(|| FluidError::InvalidConfig("resolution[0] overflow".to_string()))?;
-        let dims = [pad_x, real_dims[1], real_dims[2]];
+        // Use exact physical dimensions (no phantom X-padding that shifts high-X boundaries).
+        // Every WGSL shader guards `gid.x >= dims.x` cleanly.
+        let dims = real_dims;
+        let face_dims = [
+            dims[0].saturating_add(1),
+            dims[1].saturating_add(1),
+            dims[2].saturating_add(1),
+        ];
 
         let cells_u64 = u64::from(dims[0])
             .checked_mul(u64::from(dims[1]))
             .and_then(|value| value.checked_mul(u64::from(dims[2])))
             .ok_or_else(|| FluidError::InvalidConfig("cell count overflows u64".to_string()))?;
+        let face_cells_u64 = u64::from(face_dims[0])
+            .checked_mul(u64::from(face_dims[1]))
+            .and_then(|value| value.checked_mul(u64::from(face_dims[2])))
+            .ok_or_else(|| {
+                FluidError::InvalidConfig("face cell count overflows u64".to_string())
+            })?;
         let cells = u32::try_from(cells_u64).map_err(|_| {
             FluidError::InvalidConfig(format!(
                 "grid of {cells_u64} cells does not fit a 32-bit cell index"
@@ -381,14 +394,23 @@ impl GpuLiquidSolver {
             max_workgroups,
             GRID_WORKGROUP_SIZE,
         )?;
+        let face_groups = check_workgroups_2d(
+            face_cells_u64,
+            "liquid MAC face grid",
+            max_workgroups,
+            GRID_WORKGROUP_SIZE,
+        )?;
 
         let lattice_x_groups = dims[0].div_ceil(WORKGROUP_SIZE).max(1);
-        if lattice_x_groups > max_workgroups || dims[1] > max_workgroups || dims[2] > max_workgroups
+        let face_lattice_x_groups = face_dims[0].div_ceil(WORKGROUP_SIZE).max(1);
+        if face_lattice_x_groups > max_workgroups
+            || face_dims[1] > max_workgroups
+            || face_dims[2] > max_workgroups
         {
             return Err(FluidError::InvalidConfig(format!(
-                "grid {dims:?} needs a {lattice_x_groups}x{}x{} lattice dispatch but the \
+                "grid {dims:?} needs a {face_lattice_x_groups}x{}x{} face lattice dispatch but the \
                  device allows {max_workgroups} workgroups per dimension",
-                dims[1], dims[2]
+                face_dims[1], face_dims[2]
             )));
         }
 
@@ -448,6 +470,8 @@ impl GpuLiquidSolver {
         let whitewater_bytes = u64::from(whitewater_elements) * WHITEWATER_STRIDE;
         let cell_vec_bytes = cells_u64 * 16;
         let cell_scalar_bytes = cells_u64 * 4;
+        let face_vec_bytes = face_cells_u64 * 16;
+        let face_fixed_bytes = face_cells_u64 * 32;
 
         let uniform_bytes = u64::from(max_substeps)
             .saturating_mul(3)
@@ -460,8 +484,10 @@ impl GpuLiquidSolver {
             .unwrap_or(u64::MAX)
             .saturating_mul(size_of::<GpuColliderPrim>() as u64);
 
-        // One `vec4<f32>` or `u32` field must fit a single storage binding.
-        let largest_binding = cell_vec_bytes
+        // One storage field must fit a single storage binding.
+        let largest_binding = face_fixed_bytes
+            .max(face_vec_bytes)
+            .max(cell_vec_bytes)
             .max(cell_scalar_bytes)
             .max(particle_bytes)
             .max(whitewater_bytes)
@@ -474,8 +500,9 @@ impl GpuLiquidSolver {
             )));
         }
 
-        let resident_bytes = cell_vec_bytes
-            .saturating_mul(5)
+        let resident_bytes = face_fixed_bytes
+            .saturating_add(face_vec_bytes.saturating_mul(3))
+            .saturating_add(cell_vec_bytes.saturating_mul(2))
             .saturating_add(cell_scalar_bytes.saturating_mul(3))
             .saturating_add(particle_bytes)
             .saturating_add(scratch_bytes)
@@ -507,9 +534,10 @@ impl GpuLiquidSolver {
             };
 
         let grid = GridBuffers {
-            fixed: make("ba-fluid liquid grid_fixed", cell_vec_bytes, storage)?,
-            vel: make("ba-fluid liquid grid_vel", cell_vec_bytes, storage)?,
-            vel_prev: make("ba-fluid liquid grid_vel_prev", cell_vec_bytes, storage)?,
+            fixed: make("ba-fluid liquid grid_fixed", face_fixed_bytes, storage)?,
+            vel: make("ba-fluid liquid grid_vel", face_vec_bytes, storage)?,
+            vel_prev: make("ba-fluid liquid grid_vel_prev", face_vec_bytes, storage)?,
+            vel_rhs: make("ba-fluid liquid grid_vel_rhs", face_vec_bytes, storage)?,
             pressure: make("ba-fluid liquid grid_pressure", cell_scalar_bytes, storage)?,
             divergence: make(
                 "ba-fluid liquid grid_divergence",
@@ -577,11 +605,14 @@ impl GpuLiquidSolver {
             domain,
             real_dims,
             dims,
+            face_dims,
             cells,
             dx,
             inv_dx: 1.0 / dx,
             cell_groups,
+            face_groups,
             lattice_x_groups,
+            face_lattice_x_groups,
             uniform_stride,
             max_substeps,
             max_particles,
@@ -844,6 +875,7 @@ impl GpuLiquidSolver {
             &self.grid.fixed,
             &self.grid.vel,
             &self.grid.vel_prev,
+            &self.grid.vel_rhs,
             &self.grid.pressure,
             &self.grid.divergence,
             &self.grid.expansion,
@@ -939,21 +971,25 @@ impl GpuLiquidSolver {
             .max(1)
     }
 
-    /// Writes the three `GpuSimParams` slots of every substep.
+    /// Writes the three `GpuSimParams` slots of every substep:
+    ///   slot 0: exact substep (with bit 16 set on the final substep for distinct stuck count)
+    ///   slot 1: Red-Black viscosity parity 0 (red)
+    ///   slot 2: Red-Black viscosity parity 1 (black)
     fn write_sim_uniforms(&self, substeps: u32, frame_index: u32, time_s: f32, dt: f32) {
         let queue = self.queue();
         for substep in 0..substeps {
             let substep_time = time_s + dt * substep as f32;
             let base = u64::from(substep) * 3 * self.uniform_stride;
-            let exact = self.sim_params(substep, frame_index, substep_time, dt);
+            let is_last = u32::from(substep + 1 == substeps);
+            let exact = self.sim_params(substep | (is_last << 16), frame_index, substep_time, dt);
             queue.write_buffer(&self.uniforms.sim, base, bytes_of(&exact));
-            let even = self.sim_params(substep & !1, frame_index, substep_time, dt);
+            let even = self.sim_params(0, frame_index, substep_time, dt);
             queue.write_buffer(
                 &self.uniforms.sim,
                 base + self.uniform_stride,
                 bytes_of(&even),
             );
-            let odd = self.sim_params(substep | 1, frame_index, substep_time, dt);
+            let odd = self.sim_params(1, frame_index, substep_time, dt);
             queue.write_buffer(
                 &self.uniforms.sim,
                 base + 2 * self.uniform_stride,
@@ -1069,12 +1105,12 @@ impl GpuLiquidSolver {
         }
     }
 
-    /// `GpuPressureParams` for one Red-Black parity (`mode = 0`: free surface).
+    /// `GpuPressureParams` for one Red-Black parity (`mode = 0`: liquid MAC free-surface).
     fn pressure_params(&self, dt: f32, parity: u32) -> GpuPressureParams {
         GpuPressureParams {
             grid_dims: [self.dims[0], self.dims[1], self.dims[2], 0],
             domain_dx: [self.dx, self.inv_dx, dt, self.liquid.rest_density],
-            solver: [self.liquid.sor_omega, self.domain.max_speed, 0.0, 0.0],
+            solver: [self.liquid.sor_omega, self.domain.max_speed, 0.12, 0.0],
             flags: [
                 self.open_mask,
                 parity,
@@ -1150,10 +1186,16 @@ impl GpuLiquidSolver {
         padded: u32,
     ) {
         let cells = (self.cell_groups.0, self.cell_groups.1, 1);
-        let lattice = (
+        let faces = (self.face_groups.0, self.face_groups.1, 1);
+        let collider_lattice = (
             self.lattice_x_groups,
             self.dims[1].max(1),
             self.dims[2].max(1),
+        );
+        let face_lattice = (
+            self.face_lattice_x_groups,
+            self.face_dims[1].max(1),
+            self.face_dims[2].max(1),
         );
         let particles = (
             self.particle_count.div_ceil(GRID_WORKGROUP_SIZE).max(1),
@@ -1170,9 +1212,6 @@ impl GpuLiquidSolver {
             && self.particle_count > 1
             && frame_index.is_multiple_of(SORT_INTERVAL_FRAMES);
 
-        // The emission cursor (`counters[3]`) restarts every frame so the
-        // whitewater pool is a rolling ring; long-lived particles in higher
-        // slots keep integrating until they are overwritten.
         encoder.clear_buffer(&self.counters, 0, Some(size_of::<GpuCounters>() as u64));
 
         let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
@@ -1181,14 +1220,14 @@ impl GpuLiquidSolver {
         });
 
         for substep in 0..substeps {
-            // Obstacles are voxelized once per frame, before the first P2G.
+            // Obstacles are voxelized once per frame on cell centers (nx, ny, nz).
             if substep == 0 && self.colliders_dirty {
                 dispatch(
                     &mut pass,
                     "liquid-collider-sdf",
                     &self.pipelines.collider_voxelize,
                     &self.binds.collider,
-                    lattice,
+                    collider_lattice,
                 );
             }
 
@@ -1200,7 +1239,7 @@ impl GpuLiquidSolver {
                 "liquid-clear-grid",
                 &self.pipelines.clear_grid,
                 &self.binds.p2g[sim_index],
-                cells,
+                faces,
             );
             dispatch(
                 &mut pass,
@@ -1209,7 +1248,6 @@ impl GpuLiquidSolver {
                 &self.binds.p2g[sim_index],
                 particles,
             );
-            // liquid_p2g and liquid_grid_update share the exact [mx, my, mz, mass] layout directly.
 
             let grid_index = sim_index
                 .saturating_mul(3)
@@ -1219,19 +1257,26 @@ impl GpuLiquidSolver {
                 "liquid-grid-normalize",
                 &self.pipelines.grid_normalize,
                 &self.binds.grid[grid_index],
-                lattice,
+                face_lattice,
             );
 
-            // Red-Black implicit viscosity: parity is `substep_index & 1` in the
-            // shader, so alternate the pre-written parity slots in-encoder.
-            for sweep in 0..self.liquid.viscosity_iters {
-                let slot = grid_index + 1 + usize::try_from(sweep & 1).unwrap_or(0);
+            // True Red-Black PAIRS for frozen-RHS backward-Euler implicit viscosity.
+            let red_slot = (grid_index + 1).min(self.binds.grid.len().saturating_sub(1));
+            let black_slot = (grid_index + 2).min(self.binds.grid.len().saturating_sub(1));
+            for _ in 0..self.liquid.viscosity_iters {
                 dispatch(
                     &mut pass,
-                    "liquid-grid-viscosity",
+                    "liquid-grid-viscosity-red",
                     &self.pipelines.grid_viscosity,
-                    &self.binds.grid[slot.min(self.binds.grid.len().saturating_sub(1))],
-                    lattice,
+                    &self.binds.grid[red_slot],
+                    face_lattice,
+                );
+                dispatch(
+                    &mut pass,
+                    "liquid-grid-viscosity-black",
+                    &self.pipelines.grid_viscosity,
+                    &self.binds.grid[black_slot],
+                    face_lattice,
                 );
             }
 
@@ -1264,7 +1309,7 @@ impl GpuLiquidSolver {
                     "liquid-pressure-gradient",
                     &self.pipelines.subtract_gradient,
                     &self.binds.pressure[0],
-                    cells,
+                    faces,
                 );
             }
 
@@ -1852,6 +1897,7 @@ fn create_layouts(device: &wgpu::Device) -> LiquidLayouts {
             storage_entry(4, true),
             storage_entry(5, true),
             storage_entry(6, false),
+            storage_entry(7, false),
         ],
     });
     let g2p = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -2136,6 +2182,7 @@ fn create_bindings(
                     storage_binding(4, &buffers.grid.obs_sdf),
                     storage_binding(5, &buffers.grid.obs_vel),
                     storage_binding(6, buffers.counters),
+                    storage_binding(7, &buffers.grid.vel_rhs),
                 ],
             });
             grid.push(grid_bind);
@@ -2241,6 +2288,162 @@ fn create_bindings(
         sort,
         collider,
     }
+}
+
+/// Measures exact MAC pressure-projection divergence convergence on the real GPU
+/// using the shipped `pressure_solve.wgsl` compute shader on a longitudinal
+/// sinusoidal velocity wave `u(x) = sin(2*pi * x / wave_period_cells)` in an
+/// all-fluid MAC domain (`mode = 2`, open `z_max` gauge anchor, closed X/Y/Z_min).
+///
+/// Returns `(initial_div_l2, residual_div_l2)`. With algebraically compatible
+/// `D_mac * G_mac == L_7pt`, a 4-cell wave (`k*dx = pi/2`) converges to
+/// `residual / initial < 1e-4` (whereas collocated central-diff stalls at 50%!).
+pub fn measure_mac_pressure_wave_residual(
+    ctx: Arc<GpuContext>,
+    res: [u32; 3],
+    wave_period_cells: u32,
+    sor_iters: u32,
+) -> FluidResult<(f64, f64)> {
+    let [nx, ny, nz] = res;
+    let dx = 1.0f32 / nx.max(1) as f32;
+    let inv_dx = 1.0 / dx;
+    let dt = 1.0f32 / 24.0;
+    let rho = 1000.0f32;
+    let fx = nx + 1;
+    let fy = ny + 1;
+    let fz = nz + 1;
+    let cells = (nx * ny * nz) as usize;
+    let face_cells = (fx * fy * fz) as usize;
+
+    let mut vel_init = vec![[0.0f32; 4]; face_cells];
+    let period = f32::from(u16::try_from(wave_period_cells.max(2)).unwrap_or(4));
+    for iz in 0..nz {
+        for iy in 0..ny {
+            for ix in 0..=nx {
+                let u = (std::f32::consts::TAU * ix as f32 / period).sin();
+                let fi = (ix + iy * fx + iz * fx * fy) as usize;
+                vel_init[fi][0] = u;
+                if ix < nx {
+                    vel_init[fi][3] = 1.0;
+                }
+            }
+        }
+    }
+
+    let obs_sdf = vec![[0.0f32, 0.0, 1.0, SDF_FAR]; cells];
+    let obs_vel = vec![[0.0f32; 4]; cells];
+    let expansion = vec![0.0f32; cells];
+    let zeros_f32 = vec![0.0f32; cells];
+
+    let device = &ctx.device;
+    let storage =
+        wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC | wgpu::BufferUsages::COPY_DST;
+    let uniform_usage = wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST;
+
+    let make_init = |label: &str, bytes: &[u8], usage: wgpu::BufferUsages| {
+        let buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some(label),
+            size: (bytes.len() as u64).max(4),
+            usage,
+            mapped_at_creation: false,
+        });
+        ctx.queue.write_buffer(&buf, 0, bytes);
+        buf
+    };
+
+    let vel_buf = make_init("wave-vel", cast_slice(&vel_init), storage);
+    let press_buf = make_init("wave-press", cast_slice(&zeros_f32), storage);
+    let div_buf = make_init("wave-div", cast_slice(&zeros_f32), storage);
+    let sdf_buf = make_init("wave-sdf", cast_slice(&obs_sdf), storage);
+    let obs_v_buf = make_init("wave-obsv", cast_slice(&obs_vel), storage);
+    let exp_buf = make_init("wave-exp", cast_slice(&expansion), storage);
+
+    // Open z_max (bit 5 = 32) as Dirichlet p=0 gauge anchor; X/Y/Z_min closed.
+    let params = GpuPressureParams {
+        grid_dims: [nx, ny, nz, 2], // mode 2 = all-fluid MAC
+        domain_dx: [dx, inv_dx, dt, rho],
+        solver: [1.72, 100.0, 0.0, 0.0],
+        flags: [32, 0, 0, 0],
+    };
+    let params_buf = make_init("wave-params", bytes_of(&params), uniform_usage);
+
+    let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+        label: Some("wave-pressure-layout"),
+        entries: &[
+            uniform_entry(0),
+            storage_entry(1, false),
+            storage_entry(2, false),
+            storage_entry(3, false),
+            storage_entry(4, true),
+            storage_entry(5, true),
+            storage_entry(6, true),
+        ],
+    });
+    let module = compile_module(&ctx, "pressure_solve", crate::shaders::PRESSURE_SOLVE)?;
+    let pl = pipeline_layout(device, "wave-pressure-pl", &layout);
+    let p_div = build_pipeline(device, "wave-div", &pl, &module, "compute_divergence")?;
+    let p_red = build_pipeline(device, "wave-red", &pl, &module, "pressure_sor_red")?;
+    let p_blk = build_pipeline(device, "wave-blk", &pl, &module, "pressure_sor_black")?;
+    let p_sub = build_pipeline(
+        device,
+        "wave-sub",
+        &pl,
+        &module,
+        "subtract_pressure_gradient",
+    )?;
+    let bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("wave-bind"),
+        layout: &layout,
+        entries: &[
+            uniform_binding(0, &params_buf, 0, size_of::<GpuPressureParams>() as u64),
+            storage_binding(1, &vel_buf),
+            storage_binding(2, &press_buf),
+            storage_binding(3, &div_buf),
+            storage_binding(4, &sdf_buf),
+            storage_binding(5, &obs_v_buf),
+            storage_binding(6, &exp_buf),
+        ],
+    });
+
+    let cell_wg = (cells as u32).div_ceil(GRID_WORKGROUP_SIZE).max(1);
+    let face_wg = (face_cells as u32).div_ceil(GRID_WORKGROUP_SIZE).max(1);
+
+    // 1. Measure initial divergence L2 norm
+    {
+        let mut enc = device.create_command_encoder(&Default::default());
+        let mut pass = enc.begin_compute_pass(&Default::default());
+        dispatch(&mut pass, "div0", &p_div, &bind, (cell_wg, 1, 1));
+        drop(pass);
+        ctx.queue.submit(Some(enc.finish()));
+    }
+    let div0 = ctx.read_buffer_typed::<f32>(&div_buf, cells)?;
+    let init_l2 = div0
+        .iter()
+        .map(|&v| f64::from(v) * f64::from(v))
+        .sum::<f64>()
+        .sqrt();
+
+    // 2. Run SOR pairs + subtract MAC gradient + re-evaluate divergence
+    {
+        let mut enc = device.create_command_encoder(&Default::default());
+        let mut pass = enc.begin_compute_pass(&Default::default());
+        for _ in 0..sor_iters {
+            dispatch(&mut pass, "red", &p_red, &bind, (cell_wg, 1, 1));
+            dispatch(&mut pass, "blk", &p_blk, &bind, (cell_wg, 1, 1));
+        }
+        dispatch(&mut pass, "sub", &p_sub, &bind, (face_wg, 1, 1));
+        dispatch(&mut pass, "div1", &p_div, &bind, (cell_wg, 1, 1));
+        drop(pass);
+        ctx.queue.submit(Some(enc.finish()));
+    }
+    let div1 = ctx.read_buffer_typed::<f32>(&div_buf, cells)?;
+    let res_l2 = div1
+        .iter()
+        .map(|&v| f64::from(v) * f64::from(v))
+        .sum::<f64>()
+        .sqrt();
+
+    Ok((init_l2, res_l2))
 }
 
 #[cfg(test)]

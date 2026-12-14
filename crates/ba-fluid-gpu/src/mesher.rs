@@ -200,17 +200,54 @@ impl FluidMesh {
     /// disables smoothing pays no adjacency or stencil cost at all.
     pub fn taubin_smooth(&mut self, iters: u32, lambda: f32, mu: f32) {
         self.weld();
+        self.finish_taubin_smooth(iters, lambda, mu, false);
+    }
 
+    /// Weld by exact canonical Marching Cubes grid edge IDs (guaranteeing 0 open
+    /// boundary loops) and preserve smooth GPU gradient normals when `taubin_iters == 0`
+    /// and `preserve_gpu_normals` is true.
+    fn weld_by_edge_ids_and_smooth(
+        &mut self,
+        edge_ids: &[u32],
+        iters: u32,
+        lambda: f32,
+        mu: f32,
+        preserve_gpu_normals: bool,
+    ) {
+        if edge_ids.len() == self.positions.len()
+            && !edge_ids.is_empty()
+            && edge_ids.iter().all(|&id| (id & 0x2000_0000) != 0)
+        {
+            self.weld_by_canonical_edges(edge_ids);
+        } else {
+            self.weld();
+        }
+        self.finish_taubin_smooth(iters, lambda, mu, preserve_gpu_normals);
+    }
+
+    fn finish_taubin_smooth(
+        &mut self,
+        iters: u32,
+        lambda: f32,
+        mu: f32,
+        preserve_gpu_normals: bool,
+    ) {
         if self.positions.is_empty() {
             self.normals.clear();
             return;
         }
 
         let iterations = iters.min(64);
-        // `iters == 0` is the common still-frame path: weld and rebuild normals,
-        // but never build the adjacency or touch the Laplacian loop.
         if iterations == 0 || self.indices.is_empty() {
-            self.recompute_normals();
+            let have_valid_normals = preserve_gpu_normals
+                && self.normals.len() == self.positions.len()
+                && self.normals.iter().any(|n| {
+                    let l2 = n[0] * n[0] + n[1] * n[1] + n[2] * n[2];
+                    l2 > 0.25 && l2.is_finite()
+                });
+            if !have_valid_normals {
+                self.recompute_normals();
+            }
             return;
         }
 
@@ -224,6 +261,210 @@ impl FluidMesh {
         }
 
         self.recompute_normals();
+    }
+
+    /// Exact topological weld by canonical Marching Cubes grid edge ID.
+    /// Adjacent cubes sharing any grid edge map to the exact same vertex slot,
+    /// eliminating floating-point quantization cracks (guaranteed 0 open loops!).
+    /// Smooth GPU SDF-gradient normals and velocities are averaged and preserved.
+    fn weld_by_canonical_edges(&mut self, edge_ids: &[u32]) {
+        let source_count = self.positions.len();
+        if source_count == 0 {
+            self.normals.clear();
+            self.velocities.clear();
+            self.indices.clear();
+            return;
+        }
+
+        let has_velocity = self.velocities.len() == source_count;
+        let has_normals = self.normals.len() == source_count;
+
+        // Open-addressing hash table keyed by canonical u32 grid edge ID (zero SipHash!).
+        // Every valid canonical edge_id has tag bit 29 set, so 0 is a free empty sentinel.
+        let cap = (source_count.saturating_mul(2)).next_power_of_two().max(64);
+        let mask = cap - 1;
+        let mut keys: Vec<u32> = vec![0; cap];
+        let mut vals: Vec<u32> = vec![0; cap];
+        let mut remap: Vec<u32> = vec![0; source_count];
+        let mut position_sums: Vec<[f64; 3]> = Vec::with_capacity(source_count / 3);
+        let mut normal_sums: Vec<[f64; 3]> = Vec::with_capacity(source_count / 3);
+        let mut velocity_sums: Vec<[f64; 3]> = Vec::with_capacity(source_count / 3);
+        let mut weights: Vec<u32> = Vec::with_capacity(source_count / 3);
+
+        for (i, &eid) in edge_ids.iter().enumerate() {
+            let mut h = (eid.wrapping_mul(0x9E37_79B1) as usize) & mask;
+            let slot = loop {
+                let k = keys[h];
+                if k == eid {
+                    break vals[h];
+                }
+                if k == 0 {
+                    let s = u32::try_from(position_sums.len()).unwrap_or(u32::MAX);
+                    keys[h] = eid;
+                    vals[h] = s;
+                    position_sums.push([0.0; 3]);
+                    normal_sums.push([0.0; 3]);
+                    velocity_sums.push([0.0; 3]);
+                    weights.push(0);
+                    break s;
+                }
+                h = (h + 1) & mask;
+            };
+            remap[i] = slot;
+            let target = slot as usize;
+            let p = self.positions[i];
+            position_sums[target][0] += f64::from(p[0]);
+            position_sums[target][1] += f64::from(p[1]);
+            position_sums[target][2] += f64::from(p[2]);
+            if has_normals {
+                let n = self.normals[i];
+                normal_sums[target][0] += f64::from(n[0]);
+                normal_sums[target][1] += f64::from(n[1]);
+                normal_sums[target][2] += f64::from(n[2]);
+            }
+            if has_velocity {
+                let v = self.velocities[i];
+                velocity_sums[target][0] += f64::from(v[0]);
+                velocity_sums[target][1] += f64::from(v[1]);
+                velocity_sums[target][2] += f64::from(v[2]);
+            }
+            weights[target] += 1;
+        }
+
+        let welded = position_sums.len();
+        let mut positions = Vec::with_capacity(welded);
+        let mut normals = Vec::with_capacity(welded);
+        let mut velocities = Vec::with_capacity(welded);
+
+        for i in 0..welded {
+            let w = f64::from(weights[i].max(1));
+            positions.push([
+                (position_sums[i][0] / w) as f32,
+                (position_sums[i][1] / w) as f32,
+                (position_sums[i][2] / w) as f32,
+            ]);
+            if has_normals {
+                let nx = normal_sums[i][0];
+                let ny = normal_sums[i][1];
+                let nz = normal_sums[i][2];
+                let len = (nx * nx + ny * ny + nz * nz).sqrt();
+                if len > 1e-12 {
+                    normals.push([(nx / len) as f32, (ny / len) as f32, (nz / len) as f32]);
+                } else {
+                    normals.push([0.0, 0.0, 1.0]);
+                }
+            }
+            velocities.push(if has_velocity {
+                [
+                    (velocity_sums[i][0] / w) as f32,
+                    (velocity_sums[i][1] / w) as f32,
+                    (velocity_sums[i][2] / w) as f32,
+                ]
+            } else {
+                [0.0; 3]
+            });
+        }
+
+        let mut indices = Vec::with_capacity(self.indices.len());
+        for triangle in self.indices.as_chunks::<3>().0 {
+            let (Some(&a), Some(&b), Some(&c)) = (
+                remap.get(triangle[0] as usize),
+                remap.get(triangle[1] as usize),
+                remap.get(triangle[2] as usize),
+            ) else {
+                continue;
+            };
+            if a != b && b != c && a != c {
+                indices.push(a);
+                indices.push(b);
+                indices.push(c);
+            }
+        }
+
+        self.positions = positions;
+        self.normals = normals;
+        self.velocities = velocities;
+        self.indices = indices;
+    }
+
+    /// Count open boundary edges (edges used by only 1 triangle) and disjoint
+    /// open boundary loops. A watertight closed mesh returns `(0, 0)`.
+    #[must_use]
+    pub fn open_boundary_stats(&self) -> (usize, usize) {
+        use std::collections::{HashMap, HashSet};
+
+        let mut edge_counts: HashMap<(u32, u32), u32> = HashMap::new();
+        for tri in self.indices.as_chunks::<3>().0 {
+            let [a, b, c] = *tri;
+            for (u, v) in [(a, b), (b, c), (c, a)] {
+                let key = if u < v { (u, v) } else { (v, u) };
+                *edge_counts.entry(key).or_insert(0) += 1;
+            }
+        }
+        let open_edges: Vec<(u32, u32)> = edge_counts
+            .into_iter()
+            .filter_map(|(k, count)| (count == 1).then_some(k))
+            .collect();
+        if open_edges.is_empty() {
+            return (0, 0);
+        }
+
+        let mut adj: HashMap<u32, Vec<u32>> = HashMap::new();
+        for &(u, v) in &open_edges {
+            adj.entry(u).or_default().push(v);
+            adj.entry(v).or_default().push(u);
+        }
+        let mut visited: HashSet<u32> = HashSet::new();
+        let mut loops = 0usize;
+        for &start in adj.keys() {
+            if visited.contains(&start) {
+                continue;
+            }
+            loops += 1;
+            let mut stack = vec![start];
+            while let Some(node) = stack.pop() {
+                if !visited.insert(node) {
+                    continue;
+                }
+                if let Some(nbs) = adj.get(&node) {
+                    for &nb in nbs {
+                        if !visited.contains(&nb) {
+                            stack.push(nb);
+                        }
+                    }
+                }
+            }
+        }
+        (open_edges.len(), loops)
+    }
+
+    /// Algebraic signed volume `sum dot(a, cross(b, c)) / 6.0` in cubic meters.
+    #[must_use]
+    pub fn signed_volume(&self) -> f64 {
+        let mut vol6 = 0.0f64;
+        for tri in self.indices.as_chunks::<3>().0 {
+            let (Some(a), Some(b), Some(c)) = (
+                self.positions.get(tri[0] as usize),
+                self.positions.get(tri[1] as usize),
+                self.positions.get(tri[2] as usize),
+            ) else {
+                continue;
+            };
+            let ax = f64::from(a[0]);
+            let ay = f64::from(a[1]);
+            let az = f64::from(a[2]);
+            let bx = f64::from(b[0]);
+            let by = f64::from(b[1]);
+            let bz = f64::from(b[2]);
+            let cx = f64::from(c[0]);
+            let cy = f64::from(c[1]);
+            let cz = f64::from(c[2]);
+            let crx = by * cz - bz * cy;
+            let cry = bz * cx - bx * cz;
+            let crz = bx * cy - by * cx;
+            vol6 += ax * crx + ay * cry + az * crz;
+        }
+        vol6 / 6.0
     }
 
     /// Merge vertices whose quantized positions collide, averaging position and
@@ -788,6 +1029,8 @@ pub struct GpuMesher {
     /// Marching Cubes group over `sdf_b` (odd smoothing iteration count).
     mc_field_b: Option<wgpu::BindGroup>,
     clear_pipeline: wgpu::ComputePipeline,
+    accumulate_moments_pipeline: wgpu::ComputePipeline,
+    finalize_moments_pipeline: wgpu::ComputePipeline,
     splat_pipeline: wgpu::ComputePipeline,
     finalize_pipeline: wgpu::ComputePipeline,
     smooth_pipeline: wgpu::ComputePipeline,
@@ -1058,6 +1301,18 @@ impl GpuMesher {
             &surface_module,
             "clear_surface",
         );
+        let accumulate_moments_pipeline = make_pipeline(
+            "fluid-mesher-accumulate-moments",
+            &surface_pipeline_layout,
+            &surface_module,
+            "accumulate_moments",
+        );
+        let finalize_moments_pipeline = make_pipeline(
+            "fluid-mesher-finalize-moments",
+            &surface_pipeline_layout,
+            &surface_module,
+            "finalize_moments",
+        );
         let splat_pipeline = make_pipeline(
             "fluid-mesher-splat-particles",
             &surface_pipeline_layout,
@@ -1139,6 +1394,8 @@ impl GpuMesher {
             mc_field_a: None,
             mc_field_b: None,
             clear_pipeline,
+            accumulate_moments_pipeline,
+            finalize_moments_pipeline,
             splat_pipeline,
             finalize_pipeline,
             smooth_pipeline,
@@ -1241,6 +1498,16 @@ impl GpuMesher {
             pass.set_pipeline(&self.clear_pipeline);
             pass.set_bind_group(0, &surface_groups.forward, &[]);
             pass.dispatch_workgroups(cell_groups.0, cell_groups.1, 1);
+
+            if self.config.meshing.anisotropic {
+                pass.set_pipeline(&self.accumulate_moments_pipeline);
+                pass.set_bind_group(0, &surface_groups.forward, &[]);
+                pass.dispatch_workgroups(splat_groups.0, splat_groups.1, 1);
+
+                pass.set_pipeline(&self.finalize_moments_pipeline);
+                pass.set_bind_group(0, &surface_groups.forward, &[]);
+                pass.dispatch_workgroups(cell_groups.0, cell_groups.1, 1);
+            }
 
             pass.set_pipeline(&self.splat_pipeline);
             pass.set_bind_group(0, &surface_groups.forward, &[]);
@@ -1363,12 +1630,14 @@ impl GpuMesher {
         let mut positions: Vec<[f32; 3]> = Vec::with_capacity(vertices.len());
         let mut normals: Vec<[f32; 3]> = Vec::with_capacity(vertices.len());
         let mut velocities: Vec<[f32; 3]> = Vec::with_capacity(vertices.len());
+        let mut edge_ids: Vec<u32> = Vec::with_capacity(vertices.len());
         for vertex in vertices {
             positions.push([
                 finite_or_zero(vertex.pos[0]),
                 finite_or_zero(vertex.pos[1]),
                 finite_or_zero(vertex.pos[2]),
             ]);
+            edge_ids.push(vertex.pos[3].to_bits());
             normals.push([
                 finite_or_zero(vertex.normal[0]),
                 finite_or_zero(vertex.normal[1]),
@@ -1409,7 +1678,13 @@ impl GpuMesher {
             triangle_overflow,
             extract_ms: 0.0,
         };
-        mesh.taubin_smooth(self.config.meshing.taubin_iters, 0.5, -0.53);
+        mesh.weld_by_edge_ids_and_smooth(
+            &edge_ids,
+            self.config.meshing.taubin_iters,
+            0.5,
+            -0.53,
+            self.config.meshing.smooth_normals,
+        );
         mesh.extract_ms = started.elapsed().as_secs_f64() * 1000.0;
         Ok(mesh)
     }
@@ -1434,7 +1709,9 @@ impl GpuMesher {
                 u32::try_from(self.max_vertices).unwrap_or(u32::MAX),
                 u32::try_from(self.max_triangles).unwrap_or(u32::MAX),
                 u32::from(self.config.meshing.anisotropic),
-                0,
+                (self.config.liquid.rest_density * 100.0)
+                    .round()
+                    .clamp(100.0, 1.0e8) as u32,
             ],
         }
     }
