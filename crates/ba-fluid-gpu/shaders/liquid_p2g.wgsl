@@ -4,8 +4,8 @@
 // Standalone WGSL 1.0 compute shader: MLS-MPM liquid particle-to-grid (P2G).
 //
 // Entry points:
-//   clear_grid    @workgroup_size(64) - zeroes the fixed-point grid (4 lanes/cell).
-//   p2g_scatter   @workgroup_size(64) - scatters active particles into 3x3x3 nodes.
+//   clear_grid    @workgroup_size(128) - zeroes the fixed-point grid (4 lanes/cell).
+//   p2g_scatter   @workgroup_size(128) - scatters active particles into 3x3x3 nodes.
 //
 // Portability contract (100% portable WGSL 1.0):
 //   - No vendor extensions, no 64-bit integers, no float atomics, no includes.
@@ -101,9 +101,9 @@ fn dwq(o: i32, f: f32) -> f32 {
 
 // -----------------------------------------------------------------------------
 // clear_grid: zero every fixed-point lane of every cell.
-// Dispatch: ceil_div(nx * ny * nz, 64) workgroups in X (1D).
+// Dispatch: ceil_div(nx * ny * nz, 128) workgroups in X (1D).
 // -----------------------------------------------------------------------------
-@compute @workgroup_size(64)
+@compute @workgroup_size(128)
 fn clear_grid(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>) {
   let nx = params.grid_dims.x;
   let ny = params.grid_dims.y;
@@ -122,7 +122,7 @@ fn clear_grid(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workgr
   }
   let cells = nxy * nz;
 
-  let idx = gid.x + gid.y * (nwg.x * 64u);
+  let idx = gid.x + gid.y * (nwg.x * 128u);
   if (idx >= cells) {
     return;
   }
@@ -152,7 +152,7 @@ fn clear_grid(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workgr
 //
 // All fixed-point lanes are clamped so momentum can never explode.
 // -----------------------------------------------------------------------------
-@compute @workgroup_size(64)
+@compute @workgroup_size(128)
 fn p2g_scatter(@builtin(global_invocation_id) gid: vec3<u32>) {
   let pid = gid.x;
   let declared_count = params.grid_dims.w;

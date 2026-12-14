@@ -3,7 +3,7 @@
 // Standalone WGSL 1.0 compute shader shared by Liquids AND Gas/Smoke/Fire.
 //
 // Pressure projection on a collocated cell-centered velocity grid.
-// Four entry points, all @workgroup_size(64):
+// Four entry points, all @workgroup_size(128):
 //   1) compute_divergence
 //   2) pressure_sor_red
 //   3) pressure_sor_black
@@ -201,10 +201,10 @@ fn sample_face_vel(
 // ---------------------------------------------------------------------------
 // 1) compute_divergence
 // ---------------------------------------------------------------------------
-@compute @workgroup_size(64)
+@compute @workgroup_size(128)
 fn compute_divergence(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>) {
   let d = get_dims();
-  let idx = gid.x + gid.y * (nwg.x * 64u);
+  let idx = gid.x + gid.y * (nwg.x * 128u);
   if (idx >= d.count) {
     return;
   }
@@ -317,10 +317,10 @@ fn sor_update(idx: u32, ix: i32, iy: i32, iz: i32, d: Dims) {
   grid_pressure[idx] = p_mixed;
 }
 
-@compute @workgroup_size(64)
+@compute @workgroup_size(128)
 fn pressure_sor_red(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>) {
   let d = get_dims();
-  let idx = gid.x + gid.y * (nwg.x * 64u);
+  let idx = gid.x + gid.y * (nwg.x * 128u);
   if (idx >= d.count) {
     return;
   }
@@ -333,10 +333,10 @@ fn pressure_sor_red(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_
   sor_update(idx, ix, iy, iz, d);
 }
 
-@compute @workgroup_size(64)
+@compute @workgroup_size(128)
 fn pressure_sor_black(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>) {
   let d = get_dims();
-  let idx = gid.x + gid.y * (nwg.x * 64u);
+  let idx = gid.x + gid.y * (nwg.x * 128u);
   if (idx >= d.count) {
     return;
   }
@@ -457,10 +457,10 @@ fn enforce_face_bc(
   return v;
 }
 
-@compute @workgroup_size(64)
+@compute @workgroup_size(128)
 fn subtract_pressure_gradient(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>) {
   let d = get_dims();
-  let idx = gid.x + gid.y * (nwg.x * 64u);
+  let idx = gid.x + gid.y * (nwg.x * 128u);
   if (idx >= d.count) {
     return;
   }

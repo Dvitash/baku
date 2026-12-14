@@ -14,7 +14,7 @@
 //   * closed / open domain face handling, NaN/Inf guards
 //   * deterministic secondary whitewater (spray + foam) emission
 //
-// Entry point: g2p_advect   (workgroup_size 64)
+// Entry point: g2p_advect   (workgroup_size 128)
 // Grid index : cell_idx(x, y, z) = x + y * nx + z * nx * ny
 // =============================================================================
 
@@ -231,7 +231,7 @@ fn sdf_normal_world(pos: vec3<f32>) -> vec3<f32> {
 // -----------------------------------------------------------------------------
 // main kernel
 // -----------------------------------------------------------------------------
-@compute @workgroup_size(64)
+@compute @workgroup_size(128)
 fn g2p_advect(@builtin(global_invocation_id) gid: vec3<u32>) {
   let pid = gid.x;
 

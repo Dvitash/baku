@@ -1,7 +1,7 @@
 // gas_advect.wgsl — EmberGen-class 3D GPU smoke / fire / explosion advection & forcing.
 // Standalone WGSL 1.0. No extensions, no 64-bit ints, no float atomics, no includes.
 //
-// Entry points (all @compute @workgroup_size(64)):
+// Entry points (all @compute @workgroup_size(128)):
 //   gas_emit_and_forces   — obstacle masking, emitter injection, combustion,
 //                           radiative cooling, dissipation, buoyancy, wind, damping.
 //   gas_vorticity         — curl, |omega| gradient, vorticity confinement.
@@ -38,7 +38,7 @@ struct GpuGasEmitter {
 @group(0) @binding(6) var<storage, read> grid_obs_sdf: array<vec4<f32>>;    // xyz = SDF gradient, w = SDF value
 @group(0) @binding(7) var<storage, read_write> grid_expansion: array<f32>;
 
-const WG_SIZE: u32 = 64u;
+const WG_SIZE: u32 = 128u;
 const MAX_TEMP_K: f32 = 8000.0;
 const MIN_FUEL_IGN: f32 = 1e-4;
 const EPS: f32 = 1e-8;
@@ -287,7 +287,7 @@ fn resolve_obstacle(p: vec3<f32>, nx: u32, ny: u32, nz: u32) -> vec3<f32> {
 // ---------------------------------------------------------------------------
 // 1) gas_emit_and_forces
 // ---------------------------------------------------------------------------
-@compute @workgroup_size(64)
+@compute @workgroup_size(128)
 fn gas_emit_and_forces(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>) {
   let nx = params.grid_dims.x;
   let ny = params.grid_dims.y;
@@ -484,7 +484,7 @@ fn gas_emit_and_forces(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(n
 // ---------------------------------------------------------------------------
 // 2) gas_vorticity — curl, |omega| gradient, vorticity confinement.
 // ---------------------------------------------------------------------------
-@compute @workgroup_size(64)
+@compute @workgroup_size(128)
 fn gas_vorticity(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>) {
   let nx = params.grid_dims.x;
   let ny = params.grid_dims.y;
@@ -565,7 +565,7 @@ fn gas_vorticity(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_wor
 // ---------------------------------------------------------------------------
 // 3) gas_advect_forward — 1st-order trilinear semi-Lagrangian.
 // ---------------------------------------------------------------------------
-@compute @workgroup_size(64)
+@compute @workgroup_size(128)
 fn gas_advect_forward(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>) {
   let nx = params.grid_dims.x;
   let ny = params.grid_dims.y;
@@ -610,7 +610,7 @@ fn gas_advect_forward(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(nu
 // 4) gas_advect_maccormack — 2nd-order BFECC predictor-corrector, single pass.
 //    phi_n lives in *_in, the predictor/corrector result goes to *_out.
 // ---------------------------------------------------------------------------
-@compute @workgroup_size(64)
+@compute @workgroup_size(128)
 fn gas_advect_maccormack(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>) {
   let nx = params.grid_dims.x;
   let ny = params.grid_dims.y;

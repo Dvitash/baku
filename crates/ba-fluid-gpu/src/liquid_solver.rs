@@ -104,8 +104,21 @@ use crate::types::{
     GpuPressureParams, GpuSimParams, GpuSortParams, GpuWhitewater,
 };
 
-/// Compute workgroup size declared by every entry point this solver dispatches.
+/// Compute workgroup size of the lattice, whitewater, collider and Morton
+/// entry points this solver dispatches.
 const WORKGROUP_SIZE: u32 = 64;
+
+/// Compute workgroup size of the flat grid and particle entry points:
+/// liquid_p2g.wgsl (clear_grid, p2g_scatter), pressure_solve.wgsl (all four
+/// entry points) and liquid_g2p.wgsl (g2p_advect).
+///
+/// 128 threads per group halves the dispatch count of the cell-heavy passes
+/// while still fitting every supported adapter (256 threads per group min).
+const GRID_WORKGROUP_SIZE: u32 = 128;
+
+/// Frames between two Morton re-sorts. The particle order is amortized across
+/// frames instead of being rebuilt after every substep.
+const SORT_INTERVAL_FRAMES: u32 = 4;
 
 /// Upper bound on analytic collider primitives packed into one upload.
 const MAX_LIQUID_COLLIDERS: usize = 4_096;
@@ -123,6 +136,7 @@ const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
 const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
 
 const _: () = assert!(WORKGROUP_SIZE == 64);
+const _: () = assert!(GRID_WORKGROUP_SIZE == 128);
 const _: () = assert!(PARTICLE_STRIDE == 80);
 const _: () = assert!(WHITEWATER_STRIDE == 48);
 
@@ -258,7 +272,8 @@ pub struct GpuLiquidSolver {
     dx: f32,
     /// `1 / dx`.
     inv_dx: f32,
-    /// Two-dimensional `(x, y)` dispatch size of every flat grid pass.
+    /// Two-dimensional `(x, y)` dispatch size of every flat grid pass, in
+    /// [`GRID_WORKGROUP_SIZE`] workgroups.
     cell_groups: (u32, u32),
     /// X workgroup count of the lattice (grid-update) passes.
     lattice_x_groups: u32,
@@ -346,7 +361,12 @@ impl GpuLiquidSolver {
 
         let limits = ctx.device.limits();
         let max_workgroups = limits.max_compute_workgroups_per_dimension.max(1);
-        let cell_groups = check_workgroups_2d(cells_u64, "liquid grid", max_workgroups)?;
+        let cell_groups = check_workgroups_2d(
+            cells_u64,
+            "liquid grid",
+            max_workgroups,
+            GRID_WORKGROUP_SIZE,
+        )?;
 
         let lattice_x_groups = dims[0].div_ceil(WORKGROUP_SIZE).max(1);
         if lattice_x_groups > max_workgroups || dims[1] > max_workgroups || dims[2] > max_workgroups
@@ -724,7 +744,11 @@ impl GpuLiquidSolver {
         // slot is fully specified for every pass of every substep.
         self.write_sim_uniforms(substeps, frame_index, time_s, dt);
         self.write_pressure_uniforms(dt);
-        self.write_sort_uniforms(self.particle_count, padded);
+        // The Morton order is rebuilt only on re-sort frames, so those are the
+        // only frames whose bitonic uniform slots have to be rewritten.
+        if frame_index.is_multiple_of(SORT_INTERVAL_FRAMES) {
+            self.write_sort_uniforms(self.particle_count, padded);
+        }
         if self.colliders_dirty {
             self.write_collider_uniform();
         }
@@ -735,7 +759,7 @@ impl GpuLiquidSolver {
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
                 label: Some("ba-fluid-gpu liquid frame"),
             });
-        self.encode_frame(&mut encoder, substeps, padded);
+        self.encode_frame(&mut encoder, frame_index, substeps, padded);
         self.queue().submit(Some(encoder.finish()));
 
         self.colliders_dirty = false;
@@ -1072,30 +1096,55 @@ impl GpuLiquidSolver {
     }
 
     /// Encodes every pass of every substep into one command encoder.
-    fn encode_frame(&self, encoder: &mut wgpu::CommandEncoder, substeps: u32, padded: u32) {
+    ///
+    /// The whole substep loop runs inside a single compute pass; only the
+    /// Morton sort closes it, because the copy that back-propagates the sorted
+    /// order has to be recorded on the encoder itself. The order is rebuilt at
+    /// `substep == 0` of every [`SORT_INTERVAL_FRAMES`]-th frame instead of
+    /// after every substep.
+    fn encode_frame(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        frame_index: u32,
+        substeps: u32,
+        padded: u32,
+    ) {
         let cells = (self.cell_groups.0, self.cell_groups.1, 1);
         let lattice = (
             self.lattice_x_groups,
             self.dims[1].max(1),
             self.dims[2].max(1),
         );
-        let particles = (self.particle_count.div_ceil(WORKGROUP_SIZE).max(1), 1, 1);
+        let particles = (
+            self.particle_count.div_ceil(GRID_WORKGROUP_SIZE).max(1),
+            1,
+            1,
+        );
         let whitewater = (
             self.whitewater_capacity.div_ceil(WORKGROUP_SIZE).max(1),
             1,
             1,
         );
 
+        let sort_now = self.liquid.enable_morton_sort
+            && self.particle_count > 1
+            && frame_index.is_multiple_of(SORT_INTERVAL_FRAMES);
+
         // The emission cursor (`counters[3]`) restarts every frame so the
         // whitewater pool is a rolling ring; long-lived particles in higher
         // slots keep integrating until they are overwritten.
         encoder.clear_buffer(&self.counters, 0, Some(size_of::<GpuCounters>() as u64));
 
+        let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+            label: Some("ba-fluid-gpu liquid substeps"),
+            timestamp_writes: None,
+        });
+
         for substep in 0..substeps {
             // Obstacles are voxelized once per frame, before the first P2G.
             if substep == 0 && self.colliders_dirty {
                 dispatch(
-                    encoder,
+                    &mut pass,
                     "liquid-collider-sdf",
                     &self.pipelines.collider_voxelize,
                     &self.binds.collider,
@@ -1107,14 +1156,14 @@ impl GpuLiquidSolver {
                 .unwrap_or(usize::MAX)
                 .min(self.binds.p2g.len().saturating_sub(1));
             dispatch(
-                encoder,
+                &mut pass,
                 "liquid-clear-grid",
                 &self.pipelines.clear_grid,
                 &self.binds.p2g[sim_index],
                 cells,
             );
             dispatch(
-                encoder,
+                &mut pass,
                 "liquid-p2g",
                 &self.pipelines.p2g_scatter,
                 &self.binds.p2g[sim_index],
@@ -1126,7 +1175,7 @@ impl GpuLiquidSolver {
                 .saturating_mul(3)
                 .min(self.binds.grid.len().saturating_sub(3));
             dispatch(
-                encoder,
+                &mut pass,
                 "liquid-grid-normalize",
                 &self.pipelines.grid_normalize,
                 &self.binds.grid[grid_index],
@@ -1138,7 +1187,7 @@ impl GpuLiquidSolver {
             for sweep in 0..self.liquid.viscosity_iters {
                 let slot = grid_index + 1 + usize::try_from(sweep & 1).unwrap_or(0);
                 dispatch(
-                    encoder,
+                    &mut pass,
                     "liquid-grid-viscosity",
                     &self.pipelines.grid_viscosity,
                     &self.binds.grid[slot.min(self.binds.grid.len().saturating_sub(1))],
@@ -1148,7 +1197,7 @@ impl GpuLiquidSolver {
 
             if self.liquid.pressure_iters > 0 {
                 dispatch(
-                    encoder,
+                    &mut pass,
                     "liquid-divergence",
                     &self.pipelines.divergence,
                     &self.binds.pressure[0],
@@ -1156,14 +1205,14 @@ impl GpuLiquidSolver {
                 );
                 for _ in 0..self.liquid.pressure_iters {
                     dispatch(
-                        encoder,
+                        &mut pass,
                         "liquid-sor-red",
                         &self.pipelines.sor_red,
                         &self.binds.pressure[0],
                         cells,
                     );
                     dispatch(
-                        encoder,
+                        &mut pass,
                         "liquid-sor-black",
                         &self.pipelines.sor_black,
                         &self.binds.pressure[1],
@@ -1171,7 +1220,7 @@ impl GpuLiquidSolver {
                     );
                 }
                 dispatch(
-                    encoder,
+                    &mut pass,
                     "liquid-pressure-gradient",
                     &self.pipelines.subtract_gradient,
                     &self.binds.pressure[0],
@@ -1180,7 +1229,7 @@ impl GpuLiquidSolver {
             }
 
             dispatch(
-                encoder,
+                &mut pass,
                 "liquid-g2p",
                 &self.pipelines.g2p_advect,
                 &self.binds.g2p[sim_index],
@@ -1189,7 +1238,7 @@ impl GpuLiquidSolver {
 
             if self.whitewater_capacity > 0 {
                 dispatch(
-                    encoder,
+                    &mut pass,
                     "liquid-whitewater",
                     &self.pipelines.whitewater,
                     &self.binds.whitewater[sim_index],
@@ -1197,44 +1246,61 @@ impl GpuLiquidSolver {
                 );
             }
 
-            if self.liquid.enable_morton_sort && self.particle_count > 1 {
+            if sort_now && substep == 0 {
+                // The sort ends in a buffer copy, so the fused pass has to be
+                // closed and reopened around it.
+                drop(pass);
                 self.encode_sort(encoder, padded);
+                pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                    label: Some("ba-fluid-gpu liquid substeps (post-sort)"),
+                    timestamp_writes: None,
+                });
             }
         }
+
+        drop(pass);
     }
 
     /// Encodes `compute_morton_keys -> bitonic steps -> reorder -> copy back`.
+    ///
+    /// Keys, every bitonic step and the reorder share one compute pass, so the
+    /// only encoder-level command between them is the single copy back into
+    /// the particle buffer.
     fn encode_sort(&self, encoder: &mut wgpu::CommandEncoder, padded: u32) {
-        let padded_groups = padded.div_ceil(WORKGROUP_SIZE).max(1);
-        let groups = (padded_groups, 1, 1);
-        dispatch(
-            encoder,
-            "liquid-morton-keys",
-            &self.pipelines.morton_keys,
-            &self.binds.sort[0],
-            groups,
-        );
-        let steps = bitonic_steps(padded);
-        for index in 0..steps.len() {
-            let binding = index + 1;
-            if let Some(bind) = self.binds.sort.get(binding) {
-                dispatch(
-                    encoder,
-                    "liquid-morton-step",
-                    &self.pipelines.morton_step,
-                    bind,
-                    groups,
-                );
-            }
-        }
+        let groups = (padded.div_ceil(WORKGROUP_SIZE).max(1), 1, 1);
         let reorder_groups = (self.particle_count.div_ceil(WORKGROUP_SIZE).max(1), 1, 1);
-        dispatch(
-            encoder,
-            "liquid-morton-reorder",
-            &self.pipelines.morton_reorder,
-            &self.binds.sort[0],
-            reorder_groups,
-        );
+        {
+            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("ba-fluid-gpu liquid morton sort"),
+                timestamp_writes: None,
+            });
+            dispatch(
+                &mut pass,
+                "liquid-morton-keys",
+                &self.pipelines.morton_keys,
+                &self.binds.sort[0],
+                groups,
+            );
+            for index in 0..bitonic_steps(padded).len() {
+                let binding = index + 1;
+                if let Some(bind) = self.binds.sort.get(binding) {
+                    dispatch(
+                        &mut pass,
+                        "liquid-morton-step",
+                        &self.pipelines.morton_step,
+                        bind,
+                        groups,
+                    );
+                }
+            }
+            dispatch(
+                &mut pass,
+                "liquid-morton-reorder",
+                &self.pipelines.morton_reorder,
+                &self.binds.sort[0],
+                reorder_groups,
+            );
+        }
         let bytes = u64::from(self.particle_count).saturating_mul(PARTICLE_STRIDE);
         if bytes > 0 {
             encoder.copy_buffer_to_buffer(&self.sort_scratch, 0, &self.particles, 0, bytes);
@@ -1433,8 +1499,13 @@ fn check_workgroups(items: u64, what: &str, max_workgroups: u32) -> FluidResult<
 /// One dispatch dimension tops out at the adapter's workgroup limit, so a large
 /// grid is split over Y and then packed tight along X. The caller dispatches
 /// the pair as `(x, y, 1)`.
-fn check_workgroups_2d(items: u64, what: &str, max_workgroups: u32) -> FluidResult<(u32, u32)> {
-    let groups = items.div_ceil(u64::from(WORKGROUP_SIZE)).max(1);
+fn check_workgroups_2d(
+    items: u64,
+    what: &str,
+    max_workgroups: u32,
+    workgroup: u32,
+) -> FluidResult<(u32, u32)> {
+    let groups = items.div_ceil(u64::from(workgroup)).max(1);
     let limit = u64::from(max_workgroups.max(1));
     if groups <= limit {
         return Ok((u32::try_from(groups).unwrap_or(max_workgroups), 1));
@@ -1634,21 +1705,23 @@ fn normalize_particle(mut particle: GpuParticle, default_volume: f32) -> GpuPart
     particle
 }
 
-/// Encodes one compute pass: pipeline, bind group and dispatch.
+/// Records one dispatch (pipeline, bind group, workgroup counts) into the
+/// long-lived compute pass of the frame.
+///
+/// The label becomes a debug group instead of a pass label, so a capture still
+/// shows one named scope per dispatch.
 fn dispatch(
-    encoder: &mut wgpu::CommandEncoder,
+    pass: &mut wgpu::ComputePass<'_>,
     label: &str,
     pipeline: &wgpu::ComputePipeline,
     bind_group: &wgpu::BindGroup,
     groups: (u32, u32, u32),
 ) {
-    let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-        label: Some(label),
-        timestamp_writes: None,
-    });
+    pass.push_debug_group(label);
     pass.set_pipeline(pipeline);
     pass.set_bind_group(0, bind_group, &[]);
     pass.dispatch_workgroups(groups.0, groups.1, groups.2);
+    pass.pop_debug_group();
 }
 
 /// Bind-group layouts of every pass, matching the shader binding lists exactly.
@@ -2098,19 +2171,22 @@ mod tests {
     #[test]
     fn workgroup_splitting_covers_large_grids() {
         // One dimension is enough while the cell count fits the device limit.
-        assert_eq!(check_workgroups_2d(64, "grid", 65_535).unwrap(), (1, 1));
         assert_eq!(
-            check_workgroups_2d(3_000_000, "grid", 65_535).unwrap(),
-            (46_875, 1)
+            check_workgroups_2d(64, "grid", 65_535, GRID_WORKGROUP_SIZE).unwrap(),
+            (1, 1)
+        );
+        assert_eq!(
+            check_workgroups_2d(3_000_000, "grid", 65_535, GRID_WORKGROUP_SIZE).unwrap(),
+            (23_438, 1)
         );
 
         // 192^3 and 512^3 cells exceed one dimension and spread over Y.
         for cells in [192u64.pow(3), 256u64.pow(3), 512u64.pow(3)] {
-            let (x, y) = check_workgroups_2d(cells, "grid", 65_535).unwrap();
+            let (x, y) = check_workgroups_2d(cells, "grid", 65_535, GRID_WORKGROUP_SIZE).unwrap();
             assert!(x <= 65_535 && y <= 65_535);
-            let covered = u64::from(x) * u64::from(y) * u64::from(WORKGROUP_SIZE);
+            let covered = u64::from(x) * u64::from(y) * u64::from(GRID_WORKGROUP_SIZE);
             assert!(covered >= cells);
-            assert!(covered - u64::from(y) * u64::from(WORKGROUP_SIZE) < cells);
+            assert!(covered - u64::from(y) * u64::from(GRID_WORKGROUP_SIZE) < cells);
         }
     }
     #[test]

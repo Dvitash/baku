@@ -42,8 +42,10 @@
 //!   - `@binding(5)` storage read-write `array<atomic<u32>>` counters
 //!   - `@binding(6)` storage read-write `array<u32>` dispatch arguments
 //!
-//! One substep is encoded into a single [`wgpu::CommandEncoder`] and submitted
-//! once:
+//! A whole frame is encoded into a single [`wgpu::CommandEncoder`] and
+//! submitted once, however many substeps the CFL clamp asks for, and each
+//! substep keeps exactly one [`wgpu::ComputePass`] open for every one of its
+//! dispatches:
 //!
 //! ```text
 //! (collider SDF, only when colliders changed)
@@ -61,12 +63,14 @@
 //! stay untouched and standalone.
 //!
 //! Every pass uses the shaders' flat dispatch convention
-//! (`idx = global_invocation_id.x + global_invocation_id.y * 64`), which caps a
-//! single pass at `64 * (2 * max_compute_workgroups_per_dimension - 1)` items.
-//! [`GpuGasSolver::new`] rejects a domain that does not fit, so no pass can be
-//! silently truncated.
+//! (`idx = global_invocation_id.x + global_invocation_id.y * WG_SIZE`), which caps
+//! a single pass at `WG_SIZE * (2 * max_compute_workgroups_per_dimension - 1)`
+//! items. `gas_advect.wgsl` and `pressure_solve.wgsl` tile 128 invocations per
+//! workgroup, the remaining kernels 64, and [`GpuGasSolver::new`] checks both
+//! sizes, so no pass can be silently truncated.
 
 use std::mem::size_of;
+use std::num::NonZeroU64;
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -83,8 +87,19 @@ use crate::types::{
     GpuPressureParams, GpuSparseParams,
 };
 
-/// Compute workgroup size declared by every entry point the solver dispatches.
-const WORKGROUP_SIZE: u32 = 64;
+/// Compute workgroup size of `gas_advect.wgsl` and `pressure_solve.wgsl`.
+///
+/// 128 invocations per workgroup is the shared sweet spot of every backend the
+/// crate targets: it is a whole 128-lane wave on Apple and AMD, two full 64-lane
+/// waves on NVIDIA, stays under the 256-invocation default of WebGPU's
+/// `maxComputeInvocationsPerWorkgroup`, and halves the workgroup count — hence
+/// the dispatch and scheduling overhead — of the flat passes relative to 64.
+const GAS_WORKGROUP_SIZE: u32 = 128;
+/// Compute workgroup size of `collider_sdf.wgsl`, `sparse_bricks.wgsl` and the
+/// two private kernels of this module (`GATHER_WGSL`, `STATS_WGSL`).
+///
+/// Those passes were not retiled, so their dispatch sizes stay on 64.
+const GRID_WORKGROUP_SIZE: u32 = 64;
 /// Voxels per sparse brick edge (matches `BRICK_AXIS` in `sparse_bricks.wgsl`).
 const BRICK_AXIS: u32 = BRICK_DIM;
 
@@ -399,7 +414,12 @@ struct GasPipelines {
     gather_bricks: wgpu::ComputePipeline,
 }
 
-/// Uniform buffers rewritten once per substep.
+/// Uniform blocks of every pass.
+///
+/// `gas` and the three pressure slabs hold one slot per substep (stride
+/// `uniform_stride`, aligned to the device requirement), so a frame's uniform
+/// writes never overwrite a block an already-encoded dispatch still reads. The
+/// remaining blocks are identical for every substep and own a single slot.
 struct GasUniforms {
     gas: wgpu::Buffer,
     pressure_divergence: wgpu::Buffer,
@@ -448,10 +468,222 @@ struct SubstepDesc {
     time_s: f32,
     /// Substeps time step, in seconds.
     dt: f32,
-    /// First substep of the frame (collider re-voxelization happens here).
-    first: bool,
-    /// Last substep of the frame (frame statistics are reduced here).
-    last: bool,
+}
+
+/// Every bind group the gas pipeline uses, created once.
+///
+/// Each entry binds a fixed buffer range — one exact uniform slot, or a whole
+/// storage buffer — so a frame never calls `create_bind_group`: the per-substep
+/// arrays are sized to `max_substeps` and indexed as
+/// `[substep][front velocity buffer]`.
+///
+/// Cached bind groups are dropped whenever a buffer they name is replaced (the
+/// emitter and collider pools grow on demand) and rebuilt on the next frame.
+struct GasBindings {
+    /// `gas_emit_and_forces`, read front / write back velocity.
+    emit: Vec<[wgpu::BindGroup; 2]>,
+    /// `gas_vorticity`, read back / write front velocity.
+    vorticity: Vec<[wgpu::BindGroup; 2]>,
+    /// `gas_advect_forward` / `gas_advect_maccormack`.
+    advect: Vec<[wgpu::BindGroup; 2]>,
+    /// `compute_divergence` and `subtract_pressure_gradient`.
+    divergence: Vec<[wgpu::BindGroup; 2]>,
+    /// `pressure_sor_red`.
+    sor_red: Vec<[wgpu::BindGroup; 2]>,
+    /// `pressure_sor_black`.
+    sor_black: Vec<[wgpu::BindGroup; 2]>,
+    /// The four sparse brick passes; one uniform block serves the whole frame.
+    sparse: wgpu::BindGroup,
+    /// Analytic collider voxelization.
+    collider: wgpu::BindGroup,
+    /// Max-temperature reduction of the last substep.
+    stats: wgpu::BindGroup,
+    /// Scalar ping-pong polarity these bind groups were built for.
+    scal_front: usize,
+}
+
+/// References needed to build the gas bind groups once.
+struct GasBindingContext<'a> {
+    /// The six bind-group layouts.
+    layouts: &'a GasLayouts,
+    /// The uniform slabs.
+    uniforms: &'a GasUniforms,
+    /// The dense per-cell fields.
+    grid: &'a GasGrid,
+    /// The sparse brick buffers.
+    sparse: &'a SparseBuffers,
+    /// Packed emitters (may be reallocated when the emitter set grows).
+    emitters: &'a wgpu::Buffer,
+    /// Packed analytic colliders (may be reallocated when the set grows).
+    collider_prims: &'a wgpu::Buffer,
+    /// Uniform slot stride in bytes.
+    stride: u64,
+    /// Substeps one submission can hold.
+    max_substeps: u32,
+    /// Current scalar ping-pong polarity.
+    scal_front: usize,
+}
+
+/// Builds every bind group of the gas pipeline for `buffers` exactly once.
+fn create_gas_bindings(device: &wgpu::Device, buffers: &GasBindingContext<'_>) -> GasBindings {
+    let layouts = buffers.layouts;
+    let uniforms = buffers.uniforms;
+    let grid = buffers.grid;
+    let scal_front = buffers.scal_front;
+    let scal_back = 1 - scal_front;
+    let gas_size = u64::try_from(size_of::<GpuGasParams>()).unwrap_or(160);
+    let pressure_size = u64::try_from(size_of::<GpuPressureParams>()).unwrap_or(64);
+    let slots = usize::try_from(buffers.max_substeps).unwrap_or(1).max(1);
+
+    let mut emit = Vec::with_capacity(slots);
+    let mut vorticity = Vec::with_capacity(slots);
+    let mut advect = Vec::with_capacity(slots);
+    let mut divergence = Vec::with_capacity(slots);
+    let mut sor_red = Vec::with_capacity(slots);
+    let mut sor_black = Vec::with_capacity(slots);
+
+    for slot in 0..slots {
+        let offset = u64::try_from(slot).unwrap_or(0) * buffers.stride;
+
+        // Emit, vorticity and advection share the 8-binding layout and differ
+        // only in which side of the velocity / scalar ping-pong they read.
+        emit.push(std::array::from_fn(|front| {
+            create_bind(
+                device,
+                "ba-fluid-gpu gas emit bind",
+                &layouts.gas,
+                &[
+                    uniform_binding(0, &uniforms.gas, offset, gas_size),
+                    buffer_binding(1, &grid.vel[front]),
+                    buffer_binding(2, &grid.vel[1 - front]),
+                    buffer_binding(3, &grid.scalars[scal_front]),
+                    buffer_binding(4, &grid.scalars[scal_back]),
+                    buffer_binding(5, buffers.emitters),
+                    buffer_binding(6, &grid.obs_sdf),
+                    buffer_binding(7, &grid.expansion),
+                ],
+            )
+        }));
+        vorticity.push(std::array::from_fn(|front| {
+            create_bind(
+                device,
+                "ba-fluid-gpu gas vorticity bind",
+                &layouts.gas,
+                &[
+                    uniform_binding(0, &uniforms.gas, offset, gas_size),
+                    buffer_binding(1, &grid.vel[1 - front]),
+                    buffer_binding(2, &grid.vel[front]),
+                    buffer_binding(3, &grid.scalars[scal_front]),
+                    buffer_binding(4, &grid.scalars[scal_back]),
+                    buffer_binding(5, buffers.emitters),
+                    buffer_binding(6, &grid.obs_sdf),
+                    buffer_binding(7, &grid.expansion),
+                ],
+            )
+        }));
+        advect.push(std::array::from_fn(|front| {
+            create_bind(
+                device,
+                "ba-fluid-gpu gas advect bind",
+                &layouts.gas,
+                &[
+                    uniform_binding(0, &uniforms.gas, offset, gas_size),
+                    buffer_binding(1, &grid.vel[front]),
+                    buffer_binding(2, &grid.vel[1 - front]),
+                    buffer_binding(3, &grid.scalars[scal_back]),
+                    buffer_binding(4, &grid.scalars[scal_front]),
+                    buffer_binding(5, buffers.emitters),
+                    buffer_binding(6, &grid.obs_sdf),
+                    buffer_binding(7, &grid.expansion),
+                ],
+            )
+        }));
+
+        // The three projection blocks each own a slab; only the uniform slot
+        // (and the front velocity buffer) moves between substeps.
+        let pressure_bind = |label: &str, uniform: &wgpu::Buffer, front: usize| {
+            create_bind(
+                device,
+                label,
+                &layouts.pressure,
+                &[
+                    uniform_binding(0, uniform, offset, pressure_size),
+                    buffer_binding(1, &grid.vel[front]),
+                    buffer_binding(2, &grid.pressure),
+                    buffer_binding(3, &grid.divergence),
+                    buffer_binding(4, &grid.obs_sdf),
+                    buffer_binding(5, &grid.obs_vel),
+                    buffer_binding(6, &grid.expansion),
+                ],
+            )
+        };
+        divergence.push(std::array::from_fn(|front| {
+            pressure_bind(
+                "ba-fluid-gpu gas divergence bind",
+                &uniforms.pressure_divergence,
+                front,
+            )
+        }));
+        sor_red.push(std::array::from_fn(|front| {
+            pressure_bind(
+                "ba-fluid-gpu gas sor red bind",
+                &uniforms.pressure_red,
+                front,
+            )
+        }));
+        sor_black.push(std::array::from_fn(|front| {
+            pressure_bind(
+                "ba-fluid-gpu gas sor black bind",
+                &uniforms.pressure_black,
+                front,
+            )
+        }));
+    }
+
+    GasBindings {
+        emit,
+        vorticity,
+        advect,
+        divergence,
+        sor_red,
+        sor_black,
+        sparse: create_bind(
+            device,
+            "ba-fluid-gpu gas sparse bind",
+            &layouts.sparse,
+            &[
+                uniform_binding(0, &uniforms.sparse, 0, buffers.stride),
+                buffer_binding(1, &grid.scalars[scal_front]),
+                buffer_binding(2, &buffers.sparse.brick_flags),
+                buffer_binding(3, &buffers.sparse.page_table),
+                buffer_binding(4, &buffers.sparse.active_bricks),
+                buffer_binding(5, &buffers.sparse.counters),
+                buffer_binding(6, &buffers.sparse.dispatch_args),
+            ],
+        ),
+        collider: create_bind(
+            device,
+            "ba-fluid-gpu gas collider bind",
+            &layouts.collider,
+            &[
+                uniform_binding(0, &uniforms.collider, 0, buffers.stride),
+                buffer_binding(1, buffers.collider_prims),
+                buffer_binding(2, &grid.obs_sdf),
+                buffer_binding(3, &grid.obs_vel),
+            ],
+        ),
+        stats: create_bind(
+            device,
+            "ba-fluid-gpu gas statistics bind",
+            &layouts.stats,
+            &[
+                uniform_binding(0, &uniforms.stats, 0, buffers.stride),
+                buffer_binding(1, &grid.scalars[scal_front]),
+                buffer_binding(2, &buffers.sparse.counters),
+            ],
+        ),
+        scal_front,
+    }
 }
 
 /// EmberGen-class GPU gas / smoke / fire / explosion solver.
@@ -474,7 +706,11 @@ pub struct GpuGasSolver {
     max_active_bricks: u32,
     max_workgroups: u32,
     dispatch: (u32, u32),
+    aux_dispatch: (u32, u32),
     brick_dispatch: (u32, u32),
+    lattice_dispatch: (u32, u32, u32),
+    uniform_stride: u64,
+    max_substeps: u32,
     closed_mask: u32,
     open_mask: u32,
     layouts: GasLayouts,
@@ -490,6 +726,7 @@ pub struct GpuGasSolver {
     collider_count: u32,
     collider_signature: u64,
     colliders_dirty: bool,
+    binds: Option<GasBindings>,
     cpu_band: bool,
     vel_front: bool,
     scal_front: bool,
@@ -540,7 +777,10 @@ impl GpuGasSolver {
 
         let limits = ctx.device.limits();
         let max_workgroups = limits.max_compute_workgroups_per_dimension.max(1);
-        let dispatch = split_dispatch(cells_u64, max_workgroups)?;
+        let dispatch = split_dispatch(cells_u64, max_workgroups, GAS_WORKGROUP_SIZE)?;
+        let aux_dispatch = split_dispatch(cells_u64, max_workgroups, GRID_WORKGROUP_SIZE)?;
+        let uniform_stride = uniform_slot_stride(&limits);
+        let max_substeps = domain.max_substeps.max(1);
 
         let brick_dims = domain.brick_dims();
         let total_bricks_u64 = u64::from(brick_dims[0])
@@ -553,7 +793,12 @@ impl GpuGasSolver {
             )));
         }
         let total_bricks = total_bricks_u64 as u32;
-        let brick_dispatch = split_dispatch(total_bricks_u64, max_workgroups)?;
+        let brick_dispatch = split_dispatch(total_bricks_u64, max_workgroups, GRID_WORKGROUP_SIZE)?;
+        let lattice_dispatch = (
+            dims[0].div_ceil(GRID_WORKGROUP_SIZE).max(1),
+            dims[1].max(1),
+            dims[2].max(1),
+        );
 
         let max_active_bricks = {
             let requested = if domain.memory_budget.max_sparse_bricks > 0 {
@@ -581,14 +826,13 @@ impl GpuGasSolver {
 
         let emitter_bytes = u64::try_from(size_of::<GpuGasEmitter>()).unwrap_or(64);
         let collider_bytes = u64::try_from(size_of::<GpuColliderPrim>()).unwrap_or(80);
-        let uniform_bytes = u64::try_from(
-            size_of::<GpuGasParams>()
-                + 3 * size_of::<GpuPressureParams>()
-                + size_of::<GpuSparseParams>()
-                + size_of::<GpuColliderParams>()
-                + size_of::<GpuStatsParams>(),
-        )
-        .unwrap_or(0);
+        // Four slots per substep (`GpuGasParams` + the three pressure blocks)
+        // and one single slot each for the sparse, collider and statistics
+        // blocks, all rounded up to the device's uniform offset alignment.
+        let uniform_bytes = u64::from(max_substeps)
+            .saturating_mul(4)
+            .saturating_add(3)
+            .saturating_mul(uniform_stride);
         let resident_bytes = cell_vec4_bytes * 6
             + cells_u64 * 4 * 3
             + total_bricks_u64 * 8
@@ -666,42 +910,22 @@ impl GpuGasSolver {
         let collider_prims =
             make_buffer("ba-fluid-gpu gas collider prims", collider_bytes, storage);
 
+        // One contiguous slab per uniform block type: substep `i` always reads
+        // slot `i`, so a frame's uniform writes never clash with each other or
+        // with a later frame.
+        let slab_bytes = u64::from(max_substeps) * uniform_stride;
         let uniforms = GasUniforms {
-            gas: make_buffer(
-                "ba-fluid-gpu gas params",
-                u64::try_from(size_of::<GpuGasParams>()).unwrap_or(160),
-                uniform,
-            ),
+            gas: make_buffer("ba-fluid-gpu gas params", slab_bytes, uniform),
             pressure_divergence: make_buffer(
                 "ba-fluid-gpu gas pressure divergence",
-                u64::try_from(size_of::<GpuPressureParams>()).unwrap_or(64),
+                slab_bytes,
                 uniform,
             ),
-            pressure_red: make_buffer(
-                "ba-fluid-gpu gas pressure red",
-                u64::try_from(size_of::<GpuPressureParams>()).unwrap_or(64),
-                uniform,
-            ),
-            pressure_black: make_buffer(
-                "ba-fluid-gpu gas pressure black",
-                u64::try_from(size_of::<GpuPressureParams>()).unwrap_or(64),
-                uniform,
-            ),
-            sparse: make_buffer(
-                "ba-fluid-gpu gas sparse params",
-                u64::try_from(size_of::<GpuSparseParams>()).unwrap_or(64),
-                uniform,
-            ),
-            collider: make_buffer(
-                "ba-fluid-gpu gas collider params",
-                u64::try_from(size_of::<GpuColliderParams>()).unwrap_or(48),
-                uniform,
-            ),
-            stats: make_buffer(
-                "ba-fluid-gpu gas stats params",
-                u64::try_from(size_of::<GpuStatsParams>()).unwrap_or(16),
-                uniform,
-            ),
+            pressure_red: make_buffer("ba-fluid-gpu gas pressure red", slab_bytes, uniform),
+            pressure_black: make_buffer("ba-fluid-gpu gas pressure black", slab_bytes, uniform),
+            sparse: make_buffer("ba-fluid-gpu gas sparse params", uniform_stride, uniform),
+            collider: make_buffer("ba-fluid-gpu gas collider params", uniform_stride, uniform),
+            stats: make_buffer("ba-fluid-gpu gas stats params", uniform_stride, uniform),
         };
 
         let layouts = create_layouts(device);
@@ -721,7 +945,11 @@ impl GpuGasSolver {
             max_active_bricks,
             max_workgroups,
             dispatch,
+            aux_dispatch,
             brick_dispatch,
+            lattice_dispatch,
+            uniform_stride,
+            max_substeps,
             closed_mask,
             open_mask,
             layouts,
@@ -737,6 +965,7 @@ impl GpuGasSolver {
             collider_count: 0,
             collider_signature: FNV_OFFSET,
             colliders_dirty: false,
+            binds: None,
             cpu_band: false,
             vel_front: false,
             scal_front: false,
@@ -860,7 +1089,7 @@ impl GpuGasSolver {
             "gas obstacle far field",
             &self.pipelines.collider_voxelize,
             &bind_group,
-            self.dispatch,
+            self.lattice_dispatch,
         );
         self.queue().submit(Some(encoder.finish()));
 
@@ -907,6 +1136,8 @@ impl GpuGasSolver {
                 mapped_at_creation: false,
             });
             self.collider_capacity = capacity as u32;
+            // The cached bind groups still name the previous buffer.
+            self.binds = None;
         }
         if prims.is_empty() {
             self.queue().write_buffer(
@@ -938,10 +1169,11 @@ impl GpuGasSolver {
     /// Advances the simulation by one frame.
     ///
     /// The frame is split into `min_substeps..=max_substeps` CFL-clamped
-    /// substeps; each substep is encoded into exactly one
-    /// [`wgpu::CommandEncoder`] and submitted once, so every boundary condition
-    /// and page-table update is consistent with the velocity field it was
-    /// derived from.
+    /// substeps. **Every** substep of the frame is encoded into one single
+    /// [`wgpu::CommandEncoder`] and the queue is asked to submit once, so the
+    /// host pays one submission per frame instead of one per substep, and each
+    /// substep reads its own pre-aligned uniform slot rather than overwriting a
+    /// block a queued dispatch still needs.
     ///
     /// # Errors
     ///
@@ -986,24 +1218,36 @@ impl GpuGasSolver {
             &[0u8; 4],
         );
 
+        // Every uniform write below lands before the single submission, so each
+        // slot is fully specified for the one pass that reads it.
+        self.write_frame_uniforms();
         for substep in 0..substeps {
             let desc = SubstepDesc {
                 frame: frame_index,
                 substep,
                 time_s: time_s + dt * substep as f32,
                 dt,
-                first: substep == 0,
-                last: substep + 1 == substeps,
             };
-            self.write_uniforms(&desc);
-            let mut encoder =
-                self.ctx
-                    .device
-                    .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                        label: Some("ba-fluid-gpu gas substep"),
-                    });
-            self.encode_substep(&mut encoder, &desc);
-            self.queue().submit(Some(encoder.finish()));
+            self.write_substep_uniforms(&desc, usize::try_from(substep).unwrap_or(usize::MAX));
+        }
+
+        self.ensure_binds();
+        let mut encoder = self
+            .ctx
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("ba-fluid-gpu gas frame"),
+            });
+        let Some(binds) = self.binds.as_ref() else {
+            return Err(FluidError::GpuExecution(
+                "gas bind-group cache was not built".to_string(),
+            ));
+        };
+        self.encode_frame(&mut encoder, binds, substeps);
+        self.queue().submit(Some(encoder.finish()));
+
+        // The velocity ping-pong advanced once per encoded substep.
+        if substeps % 2 == 1 {
             self.vel_front = !self.vel_front;
         }
 
@@ -1056,32 +1300,6 @@ impl GpuGasSolver {
             })
     }
 
-    /// Bind group shared by the divergence, SOR and gradient passes.
-    ///
-    /// Only the uniform block differs between them: divergence and gradient
-    /// reuse the warm-start block because the gradient pass ignores `flags.z`,
-    /// while the two SOR colours need their own parity bit.
-    fn pressure_bind_group(
-        &self,
-        label: &str,
-        uniform: &wgpu::Buffer,
-        vel_index: usize,
-    ) -> wgpu::BindGroup {
-        self.bind_group(
-            label,
-            &self.layouts.pressure,
-            &[
-                buffer_binding(0, uniform),
-                buffer_binding(1, &self.grid.vel[vel_index]),
-                buffer_binding(2, &self.grid.pressure),
-                buffer_binding(3, &self.grid.divergence),
-                buffer_binding(4, &self.grid.obs_sdf),
-                buffer_binding(5, &self.grid.obs_vel),
-                buffer_binding(6, &self.grid.expansion),
-            ],
-        )
-    }
-
     /// Reads the 32-byte counter block back to the host.
     fn read_counters(&self) -> FluidResult<GpuCounters> {
         let values = self
@@ -1126,37 +1344,85 @@ impl GpuGasSolver {
             .max(1)
     }
 
-    /// Writes every uniform block one substep reads.
-    fn write_uniforms(&self, desc: &SubstepDesc) {
+    /// Writes the uniform blocks that are identical for every substep.
+    ///
+    /// Sparse brick activity, the statistics reduction and the obstacle pass do
+    /// not depend on the substep, so one block serves the whole frame.
+    fn write_frame_uniforms(&self) {
         let queue = self.queue();
-        queue.write_buffer(&self.uniforms.gas, 0, bytes_of(&self.gas_uniform(desc)));
-        if self.gas.pressure_iters > 0 {
-            let warm_start = u32::from(self.pressure_initialized);
-            queue.write_buffer(
-                &self.uniforms.pressure_divergence,
-                0,
-                bytes_of(&self.pressure_uniform(desc.dt, 0, warm_start)),
-            );
-            queue.write_buffer(
-                &self.uniforms.pressure_red,
-                0,
-                bytes_of(&self.pressure_uniform(desc.dt, 0, warm_start)),
-            );
-            queue.write_buffer(
-                &self.uniforms.pressure_black,
-                0,
-                bytes_of(&self.pressure_uniform(desc.dt, 1, warm_start)),
-            );
-        }
         queue.write_buffer(&self.uniforms.sparse, 0, bytes_of(&self.sparse_uniform()));
         queue.write_buffer(&self.uniforms.stats, 0, bytes_of(&self.stats_uniform()));
-        if desc.first && self.colliders_dirty {
+        if self.colliders_dirty {
             queue.write_buffer(
                 &self.uniforms.collider,
                 0,
                 bytes_of(&self.collider_uniform(self.collider_count)),
             );
         }
+    }
+
+    /// Writes the uniform blocks of one substep into its own slot.
+    ///
+    /// `slot` must be smaller than `max_substeps`; the bind-group cache is
+    /// sized to exactly that many slots.
+    fn write_substep_uniforms(&self, desc: &SubstepDesc, slot: usize) {
+        let queue = self.queue();
+        let last_slot = usize::try_from(self.max_substeps)
+            .unwrap_or(1)
+            .saturating_sub(1);
+        let offset = u64::try_from(slot.min(last_slot)).unwrap_or(0) * self.uniform_stride;
+        queue.write_buffer(
+            &self.uniforms.gas,
+            offset,
+            bytes_of(&self.gas_uniform(desc)),
+        );
+        if self.gas.pressure_iters > 0 {
+            let warm_start = u32::from(self.pressure_initialized);
+            queue.write_buffer(
+                &self.uniforms.pressure_divergence,
+                offset,
+                bytes_of(&self.pressure_uniform(desc.dt, 0, warm_start)),
+            );
+            queue.write_buffer(
+                &self.uniforms.pressure_red,
+                offset,
+                bytes_of(&self.pressure_uniform(desc.dt, 0, warm_start)),
+            );
+            queue.write_buffer(
+                &self.uniforms.pressure_black,
+                offset,
+                bytes_of(&self.pressure_uniform(desc.dt, 1, warm_start)),
+            );
+        }
+    }
+
+    /// Builds the bind-group cache once, after a reset or a pool reallocation.
+    fn ensure_binds(&mut self) {
+        let stale = match self.binds.as_ref() {
+            Some(binds) => binds.scal_front != usize::from(self.scal_front),
+            None => true,
+        };
+        if stale {
+            self.binds = Some(self.build_binds());
+        }
+    }
+
+    /// Creates every bind group of the gas pipeline for the current buffers.
+    fn build_binds(&self) -> GasBindings {
+        create_gas_bindings(
+            &self.ctx.device,
+            &GasBindingContext {
+                layouts: &self.layouts,
+                uniforms: &self.uniforms,
+                grid: &self.grid,
+                sparse: &self.sparse,
+                emitters: &self.emitters,
+                collider_prims: &self.collider_prims,
+                stride: self.uniform_stride,
+                max_substeps: self.max_substeps,
+                scal_front: usize::from(self.scal_front),
+            },
+        )
     }
 
     /// `GpuGasParams` for one substep (field order matches `gas_advect.wgsl`).
@@ -1289,6 +1555,8 @@ impl GpuGasSolver {
                 mapped_at_creation: false,
             });
             self.emitter_capacity = capacity as u32;
+            // The cached bind groups still name the previous buffer.
+            self.binds = None;
         }
         if packed.is_empty() {
             self.queue()
@@ -1301,227 +1569,134 @@ impl GpuGasSolver {
         Ok(())
     }
 
-    /// Encodes one full substep into `encoder`.
+    /// Encodes every substep of one frame into `encoder`.
     ///
     /// Pass order is the contract of this solver:
     /// `(colliders) -> emit/forces -> vorticity -> divergence -> red/black SOR ->
     /// subtract gradient -> advect -> sparse brick update -> (statistics)`.
-    fn encode_substep(&self, encoder: &mut wgpu::CommandEncoder, desc: &SubstepDesc) {
-        let vel_front = usize::from(self.vel_front);
-        let vel_back = 1 - vel_front;
-        let scal_front = usize::from(self.scal_front);
-        let scal_back = 1 - scal_front;
+    ///
+    /// Each substep keeps one single [`wgpu::ComputePass`] open for all of its
+    /// dispatches and reads only the bind groups cached for its own uniform slot
+    /// and velocity parity. wgpu emits the memory barriers between consecutive
+    /// dispatches of a pass (usage scopes are per dispatch), so the pipeline
+    /// stays strictly ordered while the host pays for one pass object per
+    /// substep instead of one per dispatch.
+    fn encode_frame(&self, encoder: &mut wgpu::CommandEncoder, binds: &GasBindings, substeps: u32) {
+        let cells = (self.dispatch.0, self.dispatch.1, 1);
+        let aux = (self.aux_dispatch.0, self.aux_dispatch.1, 1);
+        let bricks = (self.brick_dispatch.0, self.brick_dispatch.1, 1);
+        let slots = binds.emit.len();
+        let mut vel_front = usize::from(self.vel_front);
 
-        if desc.first && self.colliders_dirty {
-            let bind = self.bind_group(
-                "ba-fluid-gpu gas colliders",
-                &self.layouts.collider,
-                &[
-                    buffer_binding(0, &self.uniforms.collider),
-                    buffer_binding(1, &self.collider_prims),
-                    buffer_binding(2, &self.grid.obs_sdf),
-                    buffer_binding(3, &self.grid.obs_vel),
-                ],
-            );
+        for substep in 0..substeps {
+            // The frame never asks for more substeps than the bind cache holds.
+            let slot = usize::try_from(substep)
+                .unwrap_or(usize::MAX)
+                .min(slots.saturating_sub(1));
             let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                label: Some("gas voxelize colliders"),
+                label: Some("ba-fluid-gpu gas substep"),
                 timestamp_writes: None,
             });
-            pass.set_pipeline(&self.pipelines.collider_voxelize);
-            pass.set_bind_group(0, &bind, &[]);
-            pass.dispatch_workgroups(
-                self.dims[0].div_ceil(WORKGROUP_SIZE).max(1),
-                self.dims[1].max(1),
-                self.dims[2].max(1),
-            );
-        }
 
-        // 1) Emission, combustion, buoyancy, wind, damping, boundary clamps.
-        let emit = self.bind_group(
-            "ba-fluid-gpu gas emit and forces",
-            &self.layouts.gas,
-            &[
-                buffer_binding(0, &self.uniforms.gas),
-                buffer_binding(1, &self.grid.vel[vel_front]),
-                buffer_binding(2, &self.grid.vel[vel_back]),
-                buffer_binding(3, &self.grid.scalars[scal_front]),
-                buffer_binding(4, &self.grid.scalars[scal_back]),
-                buffer_binding(5, &self.emitters),
-                buffer_binding(6, &self.grid.obs_sdf),
-                buffer_binding(7, &self.grid.expansion),
-            ],
-        );
-        dispatch(
-            encoder,
-            "gas emit and forces",
-            &self.pipelines.emit,
-            &emit,
-            self.dispatch,
-        );
-
-        // 2) Vorticity confinement, back into the front velocity buffer.
-        let vorticity = self.bind_group(
-            "ba-fluid-gpu gas vorticity",
-            &self.layouts.gas,
-            &[
-                buffer_binding(0, &self.uniforms.gas),
-                buffer_binding(1, &self.grid.vel[vel_back]),
-                buffer_binding(2, &self.grid.vel[vel_front]),
-                buffer_binding(3, &self.grid.scalars[scal_front]),
-                buffer_binding(4, &self.grid.scalars[scal_back]),
-                buffer_binding(5, &self.emitters),
-                buffer_binding(6, &self.grid.obs_sdf),
-                buffer_binding(7, &self.grid.expansion),
-            ],
-        );
-        dispatch(
-            encoder,
-            "gas vorticity",
-            &self.pipelines.vorticity,
-            &vorticity,
-            self.dispatch,
-        );
-
-        // 3) Projection: divergence, Red-Black SOR, gradient subtraction.
-        if self.gas.pressure_iters > 0 {
-            let divergence = self.pressure_bind_group(
-                "ba-fluid-gpu gas divergence",
-                &self.uniforms.pressure_divergence,
-                vel_front,
-            );
-            let red = self.pressure_bind_group(
-                "ba-fluid-gpu gas sor red",
-                &self.uniforms.pressure_red,
-                vel_front,
-            );
-            let black = self.pressure_bind_group(
-                "ba-fluid-gpu gas sor black",
-                &self.uniforms.pressure_black,
-                vel_front,
-            );
-            dispatch(
-                encoder,
-                "gas compute divergence",
-                &self.pipelines.divergence,
-                &divergence,
-                self.dispatch,
-            );
-            for _ in 0..self.gas.pressure_iters {
-                dispatch(
-                    encoder,
-                    "gas pressure sor red",
-                    &self.pipelines.sor_red,
-                    &red,
-                    self.dispatch,
-                );
-                dispatch(
-                    encoder,
-                    "gas pressure sor black",
-                    &self.pipelines.sor_black,
-                    &black,
-                    self.dispatch,
+            // Obstacles are voxelized once per frame, before the first substep.
+            if substep == 0 && self.colliders_dirty {
+                pass_dispatch(
+                    &mut pass,
+                    &self.pipelines.collider_voxelize,
+                    &binds.collider,
+                    self.lattice_dispatch,
                 );
             }
-            // `subtract_pressure_gradient` ignores `flags.z` (the warm-start
-            // flag), so it reuses the divergence bind group unchanged.
-            dispatch(
-                encoder,
-                "gas subtract pressure gradient",
-                &self.pipelines.subtract_gradient,
-                &divergence,
-                self.dispatch,
-            );
-        }
 
-        // 4) MacCormack/BFECC (or first-order) advection of velocity + scalars.
-        let advect = self.bind_group(
-            "ba-fluid-gpu gas advect",
-            &self.layouts.gas,
-            &[
-                buffer_binding(0, &self.uniforms.gas),
-                buffer_binding(1, &self.grid.vel[vel_front]),
-                buffer_binding(2, &self.grid.vel[vel_back]),
-                buffer_binding(3, &self.grid.scalars[scal_back]),
-                buffer_binding(4, &self.grid.scalars[scal_front]),
-                buffer_binding(5, &self.emitters),
-                buffer_binding(6, &self.grid.obs_sdf),
-                buffer_binding(7, &self.grid.expansion),
-            ],
-        );
-        let advect_pipeline = if self.gas.maccormack {
-            &self.pipelines.advect_maccormack
-        } else {
-            &self.pipelines.advect_forward
-        };
-        dispatch(
-            encoder,
-            "gas advect",
-            advect_pipeline,
-            &advect,
-            self.dispatch,
-        );
-
-        // 5) Sparse brick activity: clear, mark, compact, dispatch arguments.
-        let sparse = self.bind_group(
-            "ba-fluid-gpu gas sparse bricks",
-            &self.layouts.sparse,
-            &[
-                buffer_binding(0, &self.uniforms.sparse),
-                buffer_binding(1, &self.grid.scalars[scal_front]),
-                buffer_binding(2, &self.sparse.brick_flags),
-                buffer_binding(3, &self.sparse.page_table),
-                buffer_binding(4, &self.sparse.active_bricks),
-                buffer_binding(5, &self.sparse.counters),
-                buffer_binding(6, &self.sparse.dispatch_args),
-            ],
-        );
-        dispatch(
-            encoder,
-            "gas clear bricks",
-            &self.pipelines.sparse_clear,
-            &sparse,
-            self.brick_dispatch,
-        );
-        dispatch(
-            encoder,
-            "gas mark bricks",
-            &self.pipelines.sparse_mark,
-            &sparse,
-            self.dispatch,
-        );
-        dispatch(
-            encoder,
-            "gas compact bricks",
-            &self.pipelines.sparse_compact,
-            &sparse,
-            self.brick_dispatch,
-        );
-        dispatch(
-            encoder,
-            "gas write dispatch args",
-            &self.pipelines.sparse_write_args,
-            &sparse,
-            (1, 1),
-        );
-
-        // 6) Frame statistics (last substep only).
-        if desc.last {
-            let stats = self.bind_group(
-                "ba-fluid-gpu gas statistics",
-                &self.layouts.stats,
-                &[
-                    buffer_binding(0, &self.uniforms.stats),
-                    buffer_binding(1, &self.grid.scalars[scal_front]),
-                    buffer_binding(2, &self.sparse.counters),
-                ],
+            // 1) Emission, combustion, buoyancy, wind, damping, boundary clamps.
+            pass_dispatch(
+                &mut pass,
+                &self.pipelines.emit,
+                &binds.emit[slot][vel_front],
+                cells,
             );
-            dispatch(
-                encoder,
-                "gas reduce max temperature",
-                &self.pipelines.reduce_stats,
-                &stats,
-                self.dispatch,
+
+            // 2) Vorticity confinement, back into the front velocity buffer.
+            pass_dispatch(
+                &mut pass,
+                &self.pipelines.vorticity,
+                &binds.vorticity[slot][vel_front],
+                cells,
             );
+
+            // 3) Projection: divergence, Red-Black SOR, gradient subtraction.
+            if self.gas.pressure_iters > 0 {
+                pass_dispatch(
+                    &mut pass,
+                    &self.pipelines.divergence,
+                    &binds.divergence[slot][vel_front],
+                    cells,
+                );
+                for _ in 0..self.gas.pressure_iters {
+                    pass_dispatch(
+                        &mut pass,
+                        &self.pipelines.sor_red,
+                        &binds.sor_red[slot][vel_front],
+                        cells,
+                    );
+                    pass_dispatch(
+                        &mut pass,
+                        &self.pipelines.sor_black,
+                        &binds.sor_black[slot][vel_front],
+                        cells,
+                    );
+                }
+                // `subtract_pressure_gradient` ignores `flags.z` (the warm-start
+                // flag), so it reuses the divergence bind group unchanged.
+                pass_dispatch(
+                    &mut pass,
+                    &self.pipelines.subtract_gradient,
+                    &binds.divergence[slot][vel_front],
+                    cells,
+                );
+            }
+
+            // 4) MacCormack/BFECC (or first-order) advection of velocity + scalars.
+            let advect_pipeline = if self.gas.maccormack {
+                &self.pipelines.advect_maccormack
+            } else {
+                &self.pipelines.advect_forward
+            };
+            pass_dispatch(
+                &mut pass,
+                advect_pipeline,
+                &binds.advect[slot][vel_front],
+                cells,
+            );
+
+            // 5) Sparse brick activity: clear, mark, compact, dispatch arguments.
+            pass_dispatch(
+                &mut pass,
+                &self.pipelines.sparse_clear,
+                &binds.sparse,
+                bricks,
+            );
+            pass_dispatch(&mut pass, &self.pipelines.sparse_mark, &binds.sparse, aux);
+            pass_dispatch(
+                &mut pass,
+                &self.pipelines.sparse_compact,
+                &binds.sparse,
+                bricks,
+            );
+            pass_dispatch(
+                &mut pass,
+                &self.pipelines.sparse_write_args,
+                &binds.sparse,
+                (1, 1, 1),
+            );
+
+            // 6) Frame statistics (last substep only).
+            if substep + 1 == substeps {
+                pass_dispatch(&mut pass, &self.pipelines.reduce_stats, &binds.stats, aux);
+            }
+
+            // A substep always writes the buffer it did not read.
+            vel_front ^= 1;
         }
     }
 
@@ -1617,6 +1792,7 @@ impl GpuGasSolver {
         let groups = split_dispatch(
             u64::try_from(voxels).unwrap_or(u64::MAX),
             self.max_workgroups,
+            GRID_WORKGROUP_SIZE,
         )?;
         let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
             label: Some("ba-fluid-gpu gas gather"),
@@ -1626,7 +1802,7 @@ impl GpuGasSolver {
             "gas gather bricks",
             &self.pipelines.gather_bricks,
             &bind,
-            groups,
+            (groups.0, groups.1, 1),
         );
         self.queue().submit(Some(encoder.finish()));
 
@@ -1680,15 +1856,18 @@ impl GpuGasSolver {
         Ok(volume)
     }
 }
-/// Splits `items` flat invocations into the `(x, y)` workgroup counts the
-/// shaders' `idx = gid.x + gid.y * 64` convention can address.
+/// Splits `items` flat invocations into the `(x, y)` workgroup counts a
+/// `WG_SIZE`-wide shader's `idx = gid.x + gid.y * (nwg.x * WG_SIZE)` convention
+/// can address.
 ///
-/// A dispatch of `(gx, gy)` reaches `64 * (gx + gy - 1)` consecutive items
-/// because consecutive `y` rows overlap by `64 * (gx - 1)` invocations. The
-/// helper picks the smallest `gx` that keeps `gy` legal, and rejects item counts
-/// the adapter cannot address instead of truncating the pass.
-fn split_dispatch(items: u64, max_workgroups: u32) -> FluidResult<(u32, u32)> {
-    let workgroup = u64::from(WORKGROUP_SIZE);
+/// A dispatch of `(gx, gy)` reaches `workgroup * (gx + gy - 1)` consecutive
+/// items because consecutive `y` rows overlap by `workgroup * (gx - 1)`
+/// invocations. The helper picks the smallest `gx` that keeps `gy` legal, and
+/// rejects item counts the adapter cannot address instead of truncating the
+/// pass. `workgroup` is [`GAS_WORKGROUP_SIZE`] for the advect / pressure passes
+/// and [`GRID_WORKGROUP_SIZE`] for every other kernel.
+fn split_dispatch(items: u64, max_workgroups: u32, workgroup: u32) -> FluidResult<(u32, u32)> {
+    let workgroup = u64::from(workgroup.max(1));
     let max = u64::from(max_workgroups.max(1));
     let groups = items.div_ceil(workgroup).max(1);
     if groups <= max {
@@ -1871,21 +2050,82 @@ fn buffer_binding(binding: u32, buffer: &wgpu::Buffer) -> wgpu::BindGroupEntry<'
     }
 }
 
-/// Encodes one compute pass: pipeline, bind group and dispatch.
+/// Bind-group entry for one exact-size uniform slot.
+fn uniform_binding(
+    binding: u32,
+    buffer: &wgpu::Buffer,
+    offset: u64,
+    size: u64,
+) -> wgpu::BindGroupEntry<'_> {
+    wgpu::BindGroupEntry {
+        binding,
+        resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+            buffer,
+            offset,
+            size: NonZeroU64::new(size),
+        }),
+    }
+}
+
+/// Creates one bind group; `entries` must match the shader's binding list.
+fn create_bind(
+    device: &wgpu::Device,
+    label: &str,
+    layout: &wgpu::BindGroupLayout,
+    entries: &[wgpu::BindGroupEntry<'_>],
+) -> wgpu::BindGroup {
+    device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some(label),
+        layout,
+        entries,
+    })
+}
+
+/// Byte stride between two uniform slots of one slab.
+///
+/// Uniform offsets bound to a bind group must be a multiple of the adapter's
+/// `min_uniform_buffer_offset_alignment` (256 bytes on every desktop backend),
+/// so the stride is at least 256 bytes and always a whole multiple of that
+/// alignment.
+fn uniform_slot_stride(limits: &wgpu::Limits) -> u64 {
+    let align = u64::from(limits.min_uniform_buffer_offset_alignment.max(1));
+    256u64.max(align).div_ceil(align) * align
+}
+
+/// Encodes one standalone compute pass: pipeline, bind group and dispatch.
+///
+/// Only the one-shot passes outside [`GpuGasSolver::step_frame`] (the reset far
+/// field and the brick gather) use this; a frame keeps one pass open per
+/// substep and calls [`pass_dispatch`] instead.
 fn dispatch(
     encoder: &mut wgpu::CommandEncoder,
     label: &str,
     pipeline: &wgpu::ComputePipeline,
     bind_group: &wgpu::BindGroup,
-    groups: (u32, u32),
+    groups: (u32, u32, u32),
 ) {
     let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
         label: Some(label),
         timestamp_writes: None,
     });
+    pass_dispatch(&mut pass, pipeline, bind_group, groups);
+}
+
+/// Dispatches one pass into an already open compute pass.
+///
+/// Keeping the pass open across a substep's dispatches lets the driver record
+/// one pass object per substep instead of one per dispatch; wgpu still inserts
+/// the memory barriers between them because compute usage scopes are per
+/// dispatch.
+fn pass_dispatch(
+    pass: &mut wgpu::ComputePass<'_>,
+    pipeline: &wgpu::ComputePipeline,
+    bind_group: &wgpu::BindGroup,
+    groups: (u32, u32, u32),
+) {
     pass.set_pipeline(pipeline);
     pass.set_bind_group(0, bind_group, &[]);
-    pass.dispatch_workgroups(groups.0, groups.1, 1);
+    pass.dispatch_workgroups(groups.0, groups.1, groups.2);
 }
 
 /// Single-group pipeline layout for one bind-group layout.
@@ -2211,24 +2451,32 @@ mod tests {
     fn dispatch_split_covers_every_item() {
         for max in [1u32, 3, 7, 65_535] {
             for items in [0u64, 1, 63, 64, 65, 4_096, 1 << 20] {
-                let Ok((x, y)) = split_dispatch(items, max) else {
-                    continue;
-                };
-                assert!(x >= 1 && y >= 1);
-                assert!(x <= max && y <= max, "dispatch {x}x{y} exceeds {max}");
-                let reached = u64::from(WORKGROUP_SIZE) * (u64::from(x) + u64::from(y) - 1);
-                assert!(reached >= items, "{items} items not covered by {x}x{y}");
+                for workgroup in [GAS_WORKGROUP_SIZE, GRID_WORKGROUP_SIZE] {
+                    let Ok((x, y)) = split_dispatch(items, max, workgroup) else {
+                        continue;
+                    };
+                    assert!(x >= 1 && y >= 1);
+                    assert!(x <= max && y <= max, "dispatch {x}x{y} exceeds {max}");
+                    let reached = u64::from(workgroup) * u64::from(x) * u64::from(y);
+                    assert!(reached >= items, "{items} items not covered by {x}x{y}");
+                }
             }
         }
     }
 
     #[test]
     fn dispatch_split_rejects_unaddressable_grids() {
-        let error = split_dispatch(1 << 40, 65_535).expect_err("must reject");
+        let error = split_dispatch(1 << 40, 65_535, GRID_WORKGROUP_SIZE).expect_err("must reject");
         assert!(matches!(error, FluidError::InvalidConfig(_)));
-        let (x, y) = split_dispatch(134_217_728, 65_535).expect("512^3 grid must fit 2D dispatch");
+        let (x, y) = split_dispatch(134_217_728, 65_535, GRID_WORKGROUP_SIZE)
+            .expect("512^3 grid must fit 2D dispatch");
         assert!(x <= 65_535 && y <= 65_535);
         assert!(u64::from(x) * u64::from(y) * 64 >= 134_217_728);
+        // The 128-wide gas passes need half the workgroups of the 64-wide ones.
+        let (gx, gy) = split_dispatch(134_217_728, 65_535, GAS_WORKGROUP_SIZE)
+            .expect("512^3 grid must fit 2D dispatch");
+        assert!(gx * gy * GAS_WORKGROUP_SIZE >= 134_217_728);
+        assert!(gx <= x && gy <= y);
     }
 
     #[test]
