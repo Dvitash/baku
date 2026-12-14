@@ -649,6 +649,7 @@ fn inherited() -> Result<Stream, String> {
     Ok(input)
 }
 pub fn serve() -> Result<(), String> {
+    crate::install_build_identity();
     let mut input = inherited()?;
     // No listener or user-facing command mode: the parent must own the inherited
     // duplex socket and reserve a lane before Blender is initialized.

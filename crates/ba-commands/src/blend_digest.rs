@@ -58,8 +58,13 @@ const UNCACHEABLE_STRUCTS: [(&str, &str); 3] = [
     ("NodesModifierBake", "geometry-node bakes"),
     ("Strip", "video sequencer strips"),
 ];
-/// Geometry-node types whose output depends on evaluation history or bake files.
-const UNCACHEABLE_NODES: [&str; 2] = ["GeometryNodeSimulationOutput", "GeometryNodeBake"];
+/// Geometry Nodes can depend on simulation history, bake files, or paths
+/// resolved at evaluation time. An Import socket can be linked or animated;
+/// even a packed .blend cannot seal the bytes it will read.
+fn unsealed_node(name: &[u8]) -> bool {
+    name.starts_with(b"GeometryNodeImport")
+        || matches!(name, b"GeometryNodeSimulationOutput" | b"GeometryNodeBake")
+}
 const ID_FLAG_EMBEDDED_DATA: u16 = 1 << 10;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -319,8 +324,32 @@ struct Layout {
 }
 
 impl Sdna {
-    /// Pointer members and C strings (`char` arrays: DNA's text type; bytes are uchar or
-    /// int8_t), flattened through nested structs.
+    /// SDNA has no string type. In particular bTransformConstraint.map[3]
+    /// stores axes, where zero means X, not an end marker. Ignore trailing
+    /// bytes only for fields known to hold one NUL-terminated string.
+    fn text_field(&self, si: usize, member: &str) -> bool {
+        let Some((field, _)) = member.split_once('[') else {
+            return false;
+        };
+        matches!(
+            (self.struct_name(si), field),
+            (
+                "ID" | "IDProperty"
+                    | "bConstraint"
+                    | "ModifierData"
+                    | "bPoseChannel"
+                    | "TimeMarker"
+                    | "ViewLayer",
+                "name"
+            ) | ("bNode" | "bNodeSocket", "name" | "label" | "idname")
+                | ("ChannelDriver", "expression")
+                | ("DriverVar", "name")
+                | ("RenderData", "pic" | "engine")
+                | ("Image" | "Library", "filepath")
+        )
+    }
+
+    /// Pointer members and proven text fields, flattened through nested structs.
     fn collect_members(&self, si: usize, base: usize, layout: &mut Layout, depth: u32) {
         let mut off = 0;
         for (t, name) in &self.structs[si].members {
@@ -329,7 +358,7 @@ impl Sdna {
                 layout
                     .pointers
                     .extend((0..size / 8).map(|k| base + off + 8 * k));
-            } else if name.contains('[') && self.types.get(*t).is_some_and(|n| n == "char") {
+            } else if self.types.get(*t).is_some_and(|n| n == "char") && self.text_field(si, name) {
                 layout.strings.push((base + off, size));
             } else if depth < 32
                 && let Some(&child) = self.types.get(*t).and_then(|n| self.struct_by_type.get(n))
@@ -955,7 +984,7 @@ fn uncacheable(blocks: &[Block<'_>], dna: &Sdna) -> Option<String> {
             && size > 0
             && let Some(node) = (0..b.nr).find_map(|k| {
                 let idname = c_str(b.data.get(k * size + off..k * size + off + len)?);
-                UNCACHEABLE_NODES.iter().find(|n| idname == n.as_bytes())
+                unsealed_node(idname).then(|| String::from_utf8_lossy(idname))
             })
         {
             return Some(format!("the scene uses {node} nodes"));
@@ -1194,7 +1223,7 @@ fn digest_scene(
 
 /// SHA-256 of one take's whole render-relevant content: every datablock that can reach a
 /// render (scene and render settings, colour management, worlds, lights, cameras, meshes,
-/// materials, node trees, actions, drivers), the scene's camera and marker routing, including
+/// materials, node trees, actions), the scene's camera and marker routing, including
 /// the timeline markers that switch cameras, and every camera, isolated or not. UI datablocks
 /// are left out, and so are the frame a request asks for and the render output path: both are
 /// the request's, not the take's.
@@ -1204,14 +1233,25 @@ fn digest_scene(
 /// hashes, and datablocks are hashed in name order, so this identity can be persisted and
 /// compared across saves, runs and machines rather than only within one process.
 ///
-/// A scene that depends on caches, bakes or strips outside the .blend, or on evaluation
-/// history, has no whole-take identity and is rejected. External files (textures, caches,
+/// A scene that depends on external nodes, bakes, strips, drivers or evaluation
+/// history has no whole-take identity and is rejected. Other external files (textures, caches,
 /// fonts) are not visible here: checking them is the caller's job.
 pub(crate) fn sequence_digest(bytes: &[u8]) -> Result<[u8; 32], String> {
     let save = ExactSave::from(bytes);
     let scene = parse_scene(&save)?;
     if let Some(why) = uncacheable(&scene.blocks, &scene.dna) {
         return Err(format!("Cannot identify a take: {why}"));
+    }
+    // ba_render_anim sets sfra, efra and frame_step to the chunk it
+    // actually evaluates. A driver's inputs can observe those, directly
+    // or transitively. Until independence is proven, replay the original
+    // chunk schedule rather than ever evaluating a sparse repair.
+    if scene
+        .blocks
+        .iter()
+        .any(|b| scene.dna.struct_name(b.sdna) == "ChannelDriver")
+    {
+        return Err("scene drivers can observe the render range or step".into());
     }
     Ok(strong_scene_hash(&scene))
 }
@@ -1262,7 +1302,9 @@ fn strong_scene_hash(scene: &Parsed<'_>) -> [u8; 32] {
         ))
     });
     let mut h = Strong::sink();
-    h.write(b"baku.take.v1");
+    // Invalidate all prior Blender source keys. Existing immutable reel
+    // deliveries still validate against their own pinned proof and bytes.
+    h.write(b"baku.take.v2");
     for gi in order {
         Strong::write_hash(&mut h, canon.hash_group::<Strong>(gi, false));
     }

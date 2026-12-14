@@ -17,11 +17,12 @@ use std::{
 
 /// Keep BAKU_FRAME_STORE local to a fresh test process. Tests in that process
 /// reuse a single CPU engine, never initialize graphics or race on set_var.
-pub fn isolated(run: impl FnOnce()) {
+pub fn isolated(run: impl FnOnce(&BlenderEngine)) {
     let thread = std::thread::current();
     let name = thread.name().unwrap();
     if std::env::var("BA_TEST_SCENE").as_deref() == Ok(name) {
-        run();
+        let engine = BlenderEngine::init_default(false).unwrap();
+        run(&engine);
         return;
     }
     let dir = tempfile::tempdir().unwrap();
@@ -162,86 +163,107 @@ impl<'a> Probe<'a> {
     }
 }
 
-pub fn constraint(distance: f64) {
-    blender_sys::shared_engine(move |eng| {
-        let mut p = Probe::new(eng);
-        p.fresh();
-        eng.op_call_json("OBJECT_OT_empty_add", "{}", None).unwrap();
-        rna::begin().unwrap();
-        let target = object("Empty");
-        for (f, x) in [(1., 0.), (2., 1.)] {
-            eng.rna_set_f32_array(r#"objects["Empty"].location"#, &[x, 0., 0.])
-                .unwrap();
-            rna::keyframe_insert(target, "location", 0, Some(f)).unwrap();
-        }
-        let c = new(
-            get(object("Cube"), "constraints"),
-            "new",
-            &[text(c"TRANSFORM")],
-        );
-        set(c, "target", handle(target));
-        for (name, v) in [
-            ("from_max_x", 1.),
-            ("from_max_y", 1.),
-            ("to_max_y", distance),
-        ] {
-            set(c, name, Arg::number(rna::NUMBER, v));
-        }
-        set(c, "map_to_y_from", text(c"Y"));
-        rna::end();
-        eng.scene_set_frame(1).unwrap();
-        let before = p.render(1);
-        rna::begin().unwrap();
-        set(
-            first(object("Cube"), "constraints"),
-            "map_to_y_from",
-            text(c"X"),
-        );
-        rna::end();
-        eng.depsgraph_update().unwrap();
-        let warm = p.render(1);
-        p.fresh();
-        let cold = p.render(1);
-        assert_ne!(before[1], cold[1], "constraint must affect frame 2");
-        assert_eq!(
-            warm, cold,
-            "binary transform mapping was hidden from the scene key"
-        );
-    });
+/// A build is process-local. Exercise the actual handler once on each
+/// side of installing an identity, keeping the Blender inputs identical.
+pub fn build_change(eng: &BlenderEngine) {
+    let mut p = Probe::new(eng);
+    p.fresh();
+    let mut render = || {
+        let pixels = p.render(1);
+        let read = |name| fs::read(p.root.path().join("plates").join(name)).unwrap();
+        let m: ba_frames::Manifest = serde_json::from_slice(&read("frames.json")).unwrap();
+        let r: ba_frames::Report = serde_json::from_slice(&read("frame-report.json")).unwrap();
+        (pixels, m.frozen, r.rendered)
+    };
+    let (pixels, old, count) = render();
+    assert_eq!(count, 3);
+    assert_eq!(render().2, 0, "unchanged inputs must hit");
+    ba_commands::BUILD
+        .set(("test", "next", "2026-12-14"))
+        .unwrap();
+    let (next, new, count) = render();
+    assert_eq!(old.scene, new.scene);
+    assert_ne!(old.renderer, new.renderer, "renderer omitted Baku build");
+    assert_eq!(count, 3, "a new build must start cold");
+    assert_eq!(next, pixels);
 }
 
-pub fn driver(scale: f64) {
-    blender_sys::shared_engine(move |eng| {
-        let mut p = Probe::new(eng);
-        p.fresh();
-        rna::begin().unwrap();
-        let curve = rna::driver_add(object("Cube"), "location", 0).unwrap().num;
-        let driver = get(curve, "driver");
-        let scene = get(rna::root(1).unwrap(), "scene");
-        for (name, path) in [(c"x", c"frame_end"), (c"y", c"frame_step")] {
-            let v = new(get(driver, "variables"), "new", &[]);
-            set(v, "name", text(name));
-            set(v, "type", text(c"SINGLE_PROP"));
-            let t = first(v, "targets");
-            set(t, "id_type", text(c"SCENE"));
-            set(t, "id", handle(scene));
-            set(t, "data_path", text(path));
-        }
-        let expr = CString::new(format!("{scale} * (x-y) + 0.0001 * frame")).unwrap();
-        set(driver, "expression", Arg::text_of(rna::STRING, &expr));
-        rna::end();
-        eng.scene_set_frame(1).unwrap();
-        eng.depsgraph_update().unwrap();
-        let before = p.render(1);
-        p.remove_first_blob();
-        let repaired = p.render(1);
-        let stepped = p.render(2);
-        p.fresh();
-        let cold = p.render(2);
-        assert_ne!(cold[0], before[0], "frame_step must change the driver");
-        assert_eq!(repaired, before, "a sparse repair changed frame_end");
-        assert_eq!(stepped, cold, "frame_step returned stale pixels");
-    });
+pub fn constraint(eng: &BlenderEngine, distance: f64) {
+    let mut p = Probe::new(eng);
+    p.fresh();
+    eng.op_call_json("OBJECT_OT_empty_add", "{}", None).unwrap();
+    rna::begin().unwrap();
+    let target = object("Empty");
+    for (f, x) in [(1., 0.), (2., 1.)] {
+        eng.rna_set_f32_array(r#"objects["Empty"].location"#, &[x, 0., 0.])
+            .unwrap();
+        rna::keyframe_insert(target, "location", 0, Some(f)).unwrap();
+    }
+    let c = new(
+        get(object("Cube"), "constraints"),
+        "new",
+        &[text(c"TRANSFORM")],
+    );
+    set(c, "target", handle(target));
+    for (name, v) in [
+        ("from_max_x", 1.),
+        ("from_max_y", 1.),
+        ("to_max_y", distance),
+    ] {
+        set(c, name, Arg::number(rna::NUMBER, v));
+    }
+    set(c, "map_to_y_from", text(c"Y"));
+    rna::end();
+    eng.scene_set_frame(1).unwrap();
+    let before = p.render(1);
+    rna::begin().unwrap();
+    set(
+        first(object("Cube"), "constraints"),
+        "map_to_y_from",
+        text(c"X"),
+    );
+    rna::end();
+    eng.depsgraph_update().unwrap();
+    let warm = p.render(1);
+    p.fresh();
+    let cold = p.render(1);
+    assert_ne!(before[1], cold[1], "constraint must affect frame 2");
+    assert_eq!(
+        warm, cold,
+        "binary transform mapping was hidden from the scene key"
+    );
+}
+
+pub fn driver(eng: &BlenderEngine, scale: f64) {
+    let mut p = Probe::new(eng);
+    p.fresh();
+    rna::begin().unwrap();
+    let curve = rna::driver_add(object("Cube"), "location", 0).unwrap().num;
+    let driver = get(curve, "driver");
+    let scene = get(rna::root(1).unwrap(), "scene");
+    for (name, path) in [(c"x", c"frame_end"), (c"y", c"frame_step")] {
+        let v = new(get(driver, "variables"), "new", &[]);
+        set(v, "name", text(name));
+        set(v, "type", text(c"SINGLE_PROP"));
+        let t = first(v, "targets");
+        set(t, "id_type", text(c"SCENE"));
+        set(t, "id", handle(scene));
+        set(t, "data_path", text(path));
+    }
+    let expr = CString::new(format!("{scale} * (x-y) + 0.0001 * frame")).unwrap();
+    set(driver, "expression", Arg::text_of(rna::STRING, &expr));
+    rna::end();
+    eng.scene_set_frame(1).unwrap();
+    eng.depsgraph_update().unwrap();
+    let before = p.render(1);
+    p.remove_first_blob();
+    let repaired = p.render(1);
+    let stepped = p.render(2);
+    p.fresh();
+    let cold = p.render(2);
+    assert_ne!(cold[0], before[0], "frame_step must change the driver");
+    assert_eq!(repaired, before, "a sparse repair changed frame_end");
+    assert_eq!(stepped, cold, "frame_step returned stale pixels");
 }
 
 fn ply(path: &Path, x: f64) {
@@ -255,76 +277,74 @@ fn ply(path: &Path, x: f64) {
     fs::write(path, body).unwrap();
 }
 
-pub fn geometry(x: f64) {
-    blender_sys::shared_engine(move |eng| {
-        let mut p = Probe::new(eng);
-        p.fresh();
-        let file = p.root.path().join("quad.ply");
-        let blend = p.root.path().join("source.blend");
-        ply(&file, -x);
-        rna::begin().unwrap();
-        let tree = new(
-            get(rna::root(0).unwrap(), "node_groups"),
-            "new",
-            &[text(c"Import"), text(c"GeometryNodeTree")],
-        );
-        new(
-            get(tree, "interface"),
-            "new_socket",
-            &[
-                text(c"Geometry"),
-                text(c""),
-                text(c"OUTPUT"),
-                text(c"NodeSocketGeometry"),
-            ],
-        );
-        let nodes = get(tree, "nodes");
-        let input = new(nodes, "new", &[text(c"GeometryNodeImportPLY")]);
-        let output = new(nodes, "new", &[text(c"NodeGroupOutput")]);
-        let path = CString::new(file.to_str().unwrap()).unwrap();
-        set(
-            first(input, "inputs"),
-            "default_value",
-            Arg::text_of(rna::STRING, &path),
-        );
-        new(
-            get(tree, "links"),
-            "new",
-            &[
-                handle(first(input, "outputs")),
-                handle(first(output, "inputs")),
-            ],
-        );
-        let modifier = new(
-            get(object("Cube"), "modifiers"),
-            "new",
-            &[text(c"Read"), text(c"NODES")],
-        );
-        set(modifier, "node_group", handle(tree));
-        rna::end();
-        eng.depsgraph_update().unwrap();
-        eng.file_save_exact(&blend).unwrap();
-        let reopen = |p: &mut Probe<'_>| {
-            eng.file_open(&blend).unwrap();
-            p.state.inputs.rebase(eng).unwrap();
-            p.render(1)
-        };
-        let before = reopen(&mut p);
-        ply(&file, x);
-        // Blender's import cache tracks modification time separately.
-        fs::File::options()
-            .write(true)
-            .open(&file)
-            .unwrap()
-            .set_modified(std::time::SystemTime::now() + std::time::Duration::from_secs(3))
-            .unwrap();
-        let warm = reopen(&mut p);
-        p.fresh();
-        let cold = reopen(&mut p);
-        assert_ne!(before[0], cold[0], "the PLY moved to the opposite half");
-        assert_eq!(
-            warm, cold,
-            "geometry imported by path was treated as sealed"
-        );
-    });
+pub fn geometry(eng: &BlenderEngine, x: f64) {
+    let mut p = Probe::new(eng);
+    p.fresh();
+    let file = p.root.path().join("quad.ply");
+    let blend = p.root.path().join("source.blend");
+    ply(&file, -x);
+    rna::begin().unwrap();
+    let tree = new(
+        get(rna::root(0).unwrap(), "node_groups"),
+        "new",
+        &[text(c"Import"), text(c"GeometryNodeTree")],
+    );
+    new(
+        get(tree, "interface"),
+        "new_socket",
+        &[
+            text(c"Geometry"),
+            text(c""),
+            text(c"OUTPUT"),
+            text(c"NodeSocketGeometry"),
+        ],
+    );
+    let nodes = get(tree, "nodes");
+    let input = new(nodes, "new", &[text(c"GeometryNodeImportPLY")]);
+    let output = new(nodes, "new", &[text(c"NodeGroupOutput")]);
+    let path = CString::new(file.to_str().unwrap()).unwrap();
+    set(
+        first(input, "inputs"),
+        "default_value",
+        Arg::text_of(rna::STRING, &path),
+    );
+    new(
+        get(tree, "links"),
+        "new",
+        &[
+            handle(first(input, "outputs")),
+            handle(first(output, "inputs")),
+        ],
+    );
+    let modifier = new(
+        get(object("Cube"), "modifiers"),
+        "new",
+        &[text(c"Read"), text(c"NODES")],
+    );
+    set(modifier, "node_group", handle(tree));
+    rna::end();
+    eng.depsgraph_update().unwrap();
+    eng.file_save_exact(&blend).unwrap();
+    let reopen = |p: &mut Probe<'_>| {
+        eng.file_open(&blend).unwrap();
+        p.state.inputs.rebase(eng).unwrap();
+        p.render(1)
+    };
+    let before = reopen(&mut p);
+    ply(&file, x);
+    // Blender's import cache tracks modification time separately.
+    fs::File::options()
+        .write(true)
+        .open(&file)
+        .unwrap()
+        .set_modified(std::time::SystemTime::now() + std::time::Duration::from_secs(3))
+        .unwrap();
+    let warm = reopen(&mut p);
+    p.fresh();
+    let cold = reopen(&mut p);
+    assert_ne!(before[0], cold[0], "the PLY moved to the opposite half");
+    assert_eq!(
+        warm, cold,
+        "geometry imported by path was treated as sealed"
+    );
 }
