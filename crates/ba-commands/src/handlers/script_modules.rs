@@ -1,11 +1,13 @@
 //! script.run's modules: psychoscript-std's module system (static and dynamic imports, live
 //! bindings, one instance of each module per run) over ba's [`Loader`]. The builtins "bpy",
-//! "mathutils" and "bpy_extras.object_utils" are answered first, compiled once per process; every other specifier names a file
-//! under the module paths, read through an [`FsLoader`] (read-only, confined to the paths, cached
-//! by path, size and modification time) with ba's resolution: a relative import from a module
-//! resolves next to it, one from the program against its file's directory or else each module
-//! path in order, and a bare `kit/rig.js` under each module path. Absolute specifiers, `..` and
-//! symlinks that leave the paths are refused.
+//! "mathutils" and "bpy_extras.object_utils" are answered first, compiled once per process;
+//! `ext:<32hex>` and `ext-file:<32hex>/<rel>` specifiers are answered next by the host-owned
+//! verified extension pin resolver (never falling back to `module_paths`, re-checking lock
+//! generation, BLAKE3 root, ABI and grants on every load, and keying compiled bytecode by
+//! `(pkg_root, rel_path, blob_b3, abi)`); every other specifier names a file under the module
+//! paths, read through an [`FsLoader`] (read-only, confined to the paths, cached by path, size
+//! and modification time). Absolute specifiers, `..` and symlinks that leave the paths are
+//! refused.
 
 use psychoscript::{CompiledModule, Limits};
 use psychoscript_std::modules::{FsLoader, LoadedModule, ModuleLoader, Modules};
@@ -40,6 +42,9 @@ impl Roots {
 
     /// A module's name relative to the root that holds it, for errors and stack traces.
     pub fn display(&self, name: &str) -> String {
+        if name.starts_with("ext:") || name.starts_with(ba_ext::EXT_FILE_PREFIX) {
+            return name.to_string();
+        }
         let path = Path::new(name);
         self.0
             .iter()
@@ -79,6 +84,10 @@ fn is_bare(spec: &str) -> bool {
         && !spec.starts_with('/')
         && !spec.starts_with('\\')
         && !Path::new(spec).is_absolute()
+}
+
+fn is_ext_id(s: &str) -> bool {
+    s.starts_with("ext:") || s.starts_with(ba_ext::EXT_FILE_PREFIX)
 }
 
 /// Resolve `spec` imported from the file `from` (None: the program without a file). `Ok(None)`:
@@ -150,9 +159,21 @@ struct RunStats {
     compile_ms: f64,
 }
 
-/// ba's module loader: the builtins, then files under the module paths.
+/// Digest-keyed cache for compiled extension ESM modules.
+/// Lock generation, canonical BLAKE3 root, ABI, and grants are STILL re-verified on every hit!
+#[derive(Default)]
+struct ExtCompileCache {
+    /// `(pkg_root, rel_path, blob_b3, abi)` -> `(CompiledModule, has_tla)`.
+    compiled: HashMap<String, (CompiledModule, bool)>,
+    /// Psychoscript module id (`ext:...` / `ext-file:...`) -> digest cache key currently compiling.
+    pending_keys: HashMap<String, String>,
+}
+
+/// ba's module loader: builtins, then verified extension pins (`ext:`), then files under `module_paths`.
 pub struct Loader {
     builtins: Vec<(String, CompiledModule)>,
+    ext_project: Option<PathBuf>,
+    ext_cache: Mutex<ExtCompileCache>,
     files: Option<FsLoader>,
     stats: Mutex<RunStats>,
 }
@@ -163,6 +184,16 @@ impl Loader {
         roots: &Roots,
         entry: Option<&Path>,
         builtins: Vec<(String, CompiledModule)>,
+    ) -> Self {
+        Self::with_extensions(roots, entry, builtins, None)
+    }
+
+    /// Loader with an optional bound extension project directory for `ext:<32hex>` pins.
+    pub fn with_extensions(
+        roots: &Roots,
+        entry: Option<&Path>,
+        builtins: Vec<(String, CompiledModule)>,
+        ext_project: Option<PathBuf>,
     ) -> Self {
         let files = (!roots.0.is_empty()).then(|| {
             let roots_for = roots.clone();
@@ -175,6 +206,8 @@ impl Loader {
         });
         Self {
             builtins,
+            ext_project,
+            ext_cache: Mutex::default(),
             files,
             stats: Mutex::default(),
         }
@@ -194,6 +227,108 @@ impl Loader {
             compile_ms: stats.compile_ms,
         }
     }
+
+    fn load_extension(
+        &self,
+        referrer: Option<&str>,
+        specifier: &str,
+    ) -> Result<Option<LoadedModule>, String> {
+        let project_dir = self.ext_project.as_deref().ok_or_else(|| {
+            format!(
+                "{}: cannot resolve '{specifier}': no extension project is bound to this session",
+                ba_ext::ExtErrorCode::ExtNotInstalled
+            )
+        })?;
+
+        // Case 1: `ext:<32hex>` facade import from program or `ba.extensions.use`.
+        if specifier.starts_with("ext:") {
+            let resolved = ba_ext::resolve_selector(project_dir, specifier)
+                .map_err(|e| format!("{}: {}", e.code, e.message))?;
+            let cache_key = resolved.facade_cache_key();
+            let mut cache = self.ext_cache.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some((module, has_tla)) = cache.compiled.get(&cache_key) {
+                return Ok(Some(LoadedModule::Compiled {
+                    id: specifier.to_string(),
+                    module: module.clone(),
+                    has_tla: *has_tla,
+                }));
+            }
+            cache.pending_keys.insert(specifier.to_string(), cache_key);
+            return Ok(Some(LoadedModule::Source {
+                id: specifier.to_string(),
+                code: resolved.facade_source(),
+                typescript: false,
+            }));
+        }
+
+        // Case 2: `ext-file:<32hex>/<rel>` imported ONLY by the host-owned `ext:<32hex>` facade.
+        if specifier.starts_with(ba_ext::EXT_FILE_PREFIX) {
+            let (selector, rel_path) = ba_ext::parse_ext_file_id(specifier)
+                .map_err(|e| format!("{}: {}", e.code, e.message))?;
+            if referrer != Some(selector.as_str()) {
+                return Err(format!(
+                    "{}: direct import of internal extension file '{specifier}' is refused; import '{selector}' instead",
+                    ba_ext::ExtErrorCode::UndeclaredImport
+                ));
+            }
+            return self.load_ext_closure_file(project_dir, &selector, &rel_path);
+        }
+
+        // Case 3: Package-local import from an already verified `ext-file:<32hex>/<rel>`.
+        if let Some(ref_id) = referrer
+            && ref_id.starts_with(ba_ext::EXT_FILE_PREFIX)
+        {
+            let (selector, target_rel) = ba_ext::resolve_ext_relative_import(ref_id, specifier)
+                .map_err(|e| format!("{}: {}", e.code, e.message))?;
+            return self.load_ext_closure_file(project_dir, &selector, &target_rel);
+        }
+
+        Err(format!(
+            "{}: import '{specifier}' is refused in extension context",
+            ba_ext::ExtErrorCode::UndeclaredImport
+        ))
+    }
+
+    fn load_ext_closure_file(
+        &self,
+        project_dir: &Path,
+        selector: &str,
+        rel_path: &str,
+    ) -> Result<Option<LoadedModule>, String> {
+        // Always re-verify lock generation, BLAKE3 root, ABI, and grants before reading or
+        // serving a compiled cache hit!
+        let resolved = ba_ext::resolve_selector(project_dir, selector)
+            .map_err(|e| format!("{}: {}", e.code, e.message))?;
+        let source = resolved
+            .read_closure_source(project_dir, rel_path)
+            .map_err(|e| format!("{}: {}", e.code, e.message))?;
+        let module_id = format!(
+            "{}{}/{}",
+            ba_ext::EXT_FILE_PREFIX,
+            resolved.selector_hex(),
+            rel_path
+        );
+        let cache_key = resolved.file_cache_key(rel_path).ok_or_else(|| {
+            format!(
+                "{}: missing integrity entry for '{rel_path}'",
+                ba_ext::ExtErrorCode::HashMismatch
+            )
+        })?;
+        let mut cache = self.ext_cache.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((module, has_tla)) = cache.compiled.get(&cache_key) {
+            return Ok(Some(LoadedModule::Compiled {
+                id: module_id,
+                module: module.clone(),
+                has_tla: *has_tla,
+            }));
+        }
+        cache.pending_keys.insert(module_id.clone(), cache_key);
+        Ok(Some(LoadedModule::Source {
+            id: module_id,
+            code: source,
+            typescript: false,
+        }))
+    }
 }
 
 impl ModuleLoader for Loader {
@@ -208,6 +343,23 @@ impl ModuleLoader for Loader {
                 module: module.clone(),
                 has_tla: false,
             }));
+        }
+        // Reserved `ext:` / `ext-file:` specifiers and imports originating inside an extension
+        // are ALWAYS handled by the verified pin resolver and NEVER fall back to `module_paths`.
+        if is_ext_id(specifier) || referrer.is_some_and(is_ext_id) {
+            let loaded = self.load_extension(referrer, specifier)?;
+            let mut stats = self.stats.lock().unwrap_or_else(|e| e.into_inner());
+            match &loaded {
+                Some(LoadedModule::Source { id, .. }) => {
+                    stats.seen.entry(id.clone()).or_insert(false);
+                    stats.compiling.insert(id.clone(), Instant::now());
+                }
+                Some(LoadedModule::Compiled { id, .. }) => {
+                    stats.seen.entry(id.clone()).or_insert(true);
+                }
+                _ => {}
+            }
+            return Ok(loaded);
         }
         let Some(files) = &self.files else {
             return if is_bare(specifier) {
@@ -232,7 +384,12 @@ impl ModuleLoader for Loader {
     }
 
     fn on_compiled(&self, id: &str, module: &CompiledModule, has_tla: bool) {
-        if let Some(files) = &self.files {
+        if is_ext_id(id) {
+            let mut cache = self.ext_cache.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(key) = cache.pending_keys.remove(id) {
+                cache.compiled.insert(key, (module.clone(), has_tla));
+            }
+        } else if let Some(files) = &self.files {
             files.on_compiled(id, module, has_tla);
         }
         let mut stats = self.stats.lock().unwrap_or_else(|e| e.into_inner());
@@ -242,21 +399,24 @@ impl ModuleLoader for Loader {
     }
 }
 
-/// The module system of runs with these module paths, program file, source limit and builtins:
-/// one per process for each, so compiled modules outlive the run.
+/// The module system of runs with these module paths, extension project, program file, source
+/// limit and builtins: one per process for each, so compiled modules outlive the run.
 pub fn modules(
     roots: &Roots,
     entry: Option<&Path>,
     max_source_bytes: usize,
     builtins: &'static [(&'static str, CompiledModule)],
+    ext_project: Option<&Path>,
 ) -> (Modules, Arc<Loader>) {
-    /// Module paths, the program file's directory, the source limit, the builtins' address.
-    type Key = (Vec<PathBuf>, Option<PathBuf>, usize, usize);
+    /// Module paths, extension project, program file's directory, source limit, builtins' address.
+    type Key = (Vec<PathBuf>, Option<PathBuf>, Option<PathBuf>, usize, usize);
     type Systems = HashMap<Key, (Modules, Arc<Loader>)>;
     static CACHE: OnceLock<Mutex<Systems>> = OnceLock::new();
     let entry_dir = entry.and_then(Path::parent).map(Path::to_path_buf);
+    let ext_dir = ext_project.map(Path::to_path_buf);
     let key: Key = (
         roots.0.clone(),
+        ext_dir.clone(),
         entry_dir,
         max_source_bytes,
         builtins.as_ptr() as usize,
@@ -272,7 +432,7 @@ pub fn modules(
                 .iter()
                 .map(|(id, module)| (id.to_string(), module.clone()))
                 .collect();
-            let loader = Arc::new(Loader::new(roots, entry, builtins));
+            let loader = Arc::new(Loader::with_extensions(roots, entry, builtins, ext_dir));
             let modules = Modules::from_arc(loader.clone()).with_limits(Limits {
                 max_source_bytes: Some(max_source_bytes),
                 ..Limits::default()

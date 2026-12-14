@@ -37,6 +37,8 @@ fn the_primer_keeps_every_turn_one_cue() {
         // Image-based camera refinement.
         "await ba.camera.fit({reference:target, render:lastPng, apply:true})",
         "rms_px",
+        // Domain-agnostic Turn-1 extension discovery cue.
+        r#"Turn 1: Search installed extensions before building from scratch; reuse matches. ba_describe {topic:"extensions",query} → ba.extensions.use"#,
     ] {
         assert!(text.contains(cue), "the MCP primer lost {cue:?}:\n{text}");
     }

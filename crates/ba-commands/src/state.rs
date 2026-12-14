@@ -63,6 +63,8 @@ pub struct SessionState {
     pub files: crate::file_rollback::FileJournal,
     /// The running atomic script.run's restore point for files.
     pub file_run: Option<u64>,
+    /// Optional bound project directory for verified Baku extensions (from BAKU_EXTENSIONS_PROJECT).
+    pub extensions_project: Option<PathBuf>,
 }
 
 /// This process's own dir for `session_id` in `scratch`: `<scratch>/<session>-<pid>`. It holds
@@ -114,6 +116,7 @@ impl SessionState {
             eval_pending: None,
             files: Default::default(),
             file_run: None,
+            extensions_project: ba_ext::env_extensions_project(),
         }
     }
 

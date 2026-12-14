@@ -24,7 +24,8 @@ pub fn help(globals: &Globals) -> i32 {
     } else {
         "    exited (up to 15 s; --kill then SIGTERMs/SIGKILLs the session's own processes)\n"
     });
-    text.push_str("  ba mcp [--no-output-schema]\n\n");
+    text.push_str("  ba extension <install|list|describe|verify|remove> [--project DIR]\n");
+    text.push_str("  ba mcp [--extensions DIR] [--no-output-schema]\n\n");
     text.push_str("Parameters:\n");
     text.push_str("  --NAME VALUE, --NAME=VALUE  one typed flag per parameter, read as its schema type: a bare\n");
     text.push_str("                              boolean flag is true, --a.b nests, null where allowed, a union\n");

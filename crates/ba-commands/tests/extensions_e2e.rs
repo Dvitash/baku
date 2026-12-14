@@ -1,0 +1,393 @@
+//! End-to-end Blender 5.3 + Psychoscript execution tests for Baku extensions:
+//! - Real 1-turn `search_project` (exact `ba_describe {topic:"extensions",query}` path) ->
+//!   immediate `script.run` using BOTH `import(params.module)` + `submit(params.input)` AND
+//!   `ba.extensions.use(params)` mutating a live Blender scene via `bpy` + `mathutils`.
+//! - In-VM `ba.extensions.list` and `ba.extensions.describe`.
+//! - Tamper rejection (`HASH_MISMATCH`), grant revocation (`CAPABILITY_MISSING` even after
+//!   compiled cache hit), stale selector (`INDEX_CHANGED`), lazy closure isolation, and
+//!   refusal to fall back to `module_paths` for `ext:` / `ext-file:`.
+#![cfg(feature = "script")]
+
+use ba_commands::{HandlerRegistry, SessionState};
+use ba_ext::{
+    blake3_hex, build_integrity_table, install_from_map, remove, search_project, set_grants,
+    write_blob,
+};
+use ba_protocol::{BaConfig, CommandError};
+use ba_spec::SpecRegistry;
+use blender_sys::{BlenderEngine, shared_engine};
+use serde_json::{Value, json};
+use std::collections::BTreeMap;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+static SEQ: AtomicU64 = AtomicU64::new(0);
+
+struct TempDir(PathBuf);
+
+impl TempDir {
+    fn new(tag: &str) -> Self {
+        let n = SEQ.fetch_add(1, Ordering::Relaxed);
+        let p = std::env::temp_dir().join(format!("ba-cmd-ext-{tag}-{}-{n}", std::process::id()));
+        let _ = fs::remove_dir_all(&p);
+        fs::create_dir_all(&p).unwrap();
+        Self(p)
+    }
+    fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+struct Session<'a> {
+    eng: &'a BlenderEngine,
+    handlers: HandlerRegistry,
+    specs: SpecRegistry,
+    state: SessionState,
+    cfg: BaConfig,
+}
+
+impl<'a> Session<'a> {
+    fn new(eng: &'a BlenderEngine, ext_project: PathBuf) -> Self {
+        let mut state = SessionState::new("ext-e2e");
+        state.extensions_project = Some(ext_project);
+        Self {
+            eng,
+            handlers: HandlerRegistry::new(),
+            specs: SpecRegistry::load_all(),
+            state,
+            cfg: BaConfig::default(),
+        }
+    }
+
+    fn call(&mut self, cmd: &str, params: Value) -> Result<Value, CommandError> {
+        self.handlers.dispatch(
+            cmd,
+            &params,
+            self.eng,
+            &mut self.state,
+            &mut self.cfg,
+            &self.specs,
+        )
+    }
+}
+
+fn sample_scene_extension(asset_b3: &str, asset_bytes: u64) -> BTreeMap<String, Vec<u8>> {
+    let mut files = BTreeMap::new();
+    files.insert(
+        "esm/math_helper.js".into(),
+        b"import { Vector } from 'mathutils';\nexport function offsetPos(pos, dz) {\n  const v = Vector(pos).add(Vector([0, 0, dz]));\n  return [v[0], v[1], v[2]];\n}\n".to_vec(),
+    );
+    files.insert(
+        "esm/place.js".into(),
+        b"import bpy from 'bpy';\nimport { offsetPos } from './math_helper.js';\nexport async function place(ctx) {\n  if (ctx.phase === 'plan') {\n    return { kind: 'place', name: ctx.input.name, effects: ['scene'] };\n  }\n  const mesh = bpy.data.meshes.new(ctx.input.name + '_Mesh');\n  const ob = bpy.data.objects.new(ctx.input.name, mesh);\n  bpy.context.scene.collection.objects.link(ob);\n  const loc = offsetPos(ctx.input.pos, ctx.input.dz || 0);\n  ob.location = loc;\n  bpy.context.view_layer.update();\n  return { object: ob.name, location: [ob.location[0], ob.location[1], ob.location[2]], asset: ctx.input.use_asset ? ctx.asset('ref.blob') : null };\n}\n".to_vec(),
+    );
+    files.insert(
+        "esm/inspect_only.js".into(),
+        b"import bpy from 'bpy';\nexport async function count(ctx) {\n  if (ctx.phase === 'plan') return { kind: 'count' };\n  return { objects: Array.from(bpy.data.objects).length };\n}\n".to_vec(),
+    );
+    files.insert(
+        "schemas/place.json".into(),
+        serde_json::to_vec(&json!({
+            "type": "object",
+            "required": ["name", "pos"],
+            "properties": {
+                "name": {"type": "string", "minLength": 1},
+                "pos": {"type": "array", "minItems": 3, "maxItems": 3, "items": {"type": "number"}},
+                "dz": {"type": "number"},
+                "use_asset": {"type": "boolean"}
+            },
+            "additionalProperties": false
+        }))
+        .unwrap(),
+    );
+    files.insert(
+        "schemas/count.json".into(),
+        serde_json::to_vec(&json!({
+            "type": "object",
+            "properties": {},
+            "additionalProperties": false
+        }))
+        .unwrap(),
+    );
+
+    let integrity = build_integrity_table(&files).unwrap();
+    files.insert(
+        "integrity.json".into(),
+        serde_json::to_vec(&integrity).unwrap(),
+    );
+
+    let manifest = json!({
+        "schema": "baku.extension/1",
+        "id": "acme.scene_kit",
+        "version": "1.0.0",
+        "summary": "Place and count verified scene objects.",
+        "keywords": ["place", "marker", "locator", "count"],
+        "tags": ["scene", "layout"],
+        "capabilities": ["scene.place", "scene.count"],
+        "cards": {
+            "marker.place": {
+                "cap": "scene.place",
+                "usage": "Create and place a named scene marker.",
+                "example": {"name": "PinA", "pos": [1, 2, 0]}
+            },
+            "scene.count": {
+                "cap": "scene.count",
+                "usage": "Count objects currently in the scene.",
+                "example": {}
+            }
+        },
+        "runtime": {"abi": "baku.ps-esm/1", "blender": "5.3"},
+        "quickstart": {
+            "marker.place": {"intents": ["place marker", "create locator"]},
+            "scene.count": {"intents": ["count objects"]}
+        },
+        "operations": {
+            "marker.place": {
+                "entry": "esm/place.js#place",
+                "schema": "schemas/place.json",
+                "needs": ["math"],
+                "effects": ["scene"]
+            },
+            "scene.count": {
+                "entry": "esm/inspect_only.js#count",
+                "schema": "schemas/count.json",
+                "effects": ["read"]
+            }
+        },
+        "modules": {
+            "math": "esm/math_helper.js"
+        },
+        "assets": {
+            "ref.blob": {
+                "type": "bin",
+                "bytes": asset_bytes,
+                "blake3": asset_b3
+            }
+        }
+    });
+    files.insert(
+        "extension.json".into(),
+        serde_json::to_vec(&manifest).unwrap(),
+    );
+    files
+}
+
+#[test]
+fn e2e_discover_import_use_tamper_grants_and_stale_selector_in_blender() {
+    shared_engine(|eng| {
+        let tmp = TempDir::new("e2e");
+        let proj = tmp.path().join("film");
+        fs::create_dir_all(&proj).unwrap();
+
+        let asset_bytes = b"verified-asset-payload-v1";
+        let (asset_len, asset_b3) = write_blob(&proj, asset_bytes).unwrap();
+        let pkg_files = sample_scene_extension(&asset_b3, asset_len);
+        install_from_map(&proj, &pkg_files, None).unwrap();
+
+        let mut s = Session::new(eng, proj.clone());
+        s.call("session.reset", json!({})).unwrap();
+
+        // 1. 1-turn search (same engine as ba_describe {topic:"extensions",query}).
+        let hits = search_project(&proj, "place marker tag:layout", 3).unwrap();
+        assert!(hits.unique);
+        assert_eq!(hits.items.len(), 1);
+        let hit = &hits.items[0];
+        assert_eq!(hit.op, "marker.place");
+
+        // 2. Immediate next turn: `import(params.module)` + `submit(params.input)`.
+        let r1 = s
+            .call(
+                "script.run",
+                json!({
+                    "code": "const {submit} = await import(params.module); return await submit(params.input);",
+                    "params": {
+                        "module": hit.module,
+                        "input": {"name": "Beacon1", "pos": [1.0, 2.0, 3.0], "dz": 0.5, "use_asset": true}
+                    },
+                    "detail": true
+                }),
+            )
+            .unwrap();
+        assert_eq!(r1["result"]["selected"]["id"], "acme.scene_kit");
+        assert_eq!(r1["result"]["selected"]["operation"], "marker.place");
+        assert_eq!(r1["result"]["output"]["object"], "Beacon1");
+        let loc1: Vec<f64> = r1["result"]["output"]["location"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_f64().unwrap())
+            .collect();
+        assert_eq!(loc1, vec![1.0, 2.0, 3.5]);
+        assert!(
+            r1["result"]["output"]["asset"]
+                .as_str()
+                .unwrap()
+                .contains(&asset_b3)
+        );
+
+        // 3. Same operation via `ba.extensions.use(params)` (hits compiled cache too!).
+        let r2 = s
+            .call(
+                "script.run",
+                json!({
+                    "code": "return await ba.extensions.use(params);",
+                    "params": {
+                        "module": hit.module,
+                        "input": {"name": "Beacon2", "pos": [4.0, 0.0, 1.0], "dz": 2.0}
+                    },
+                    "detail": true
+                }),
+            )
+            .unwrap();
+        assert_eq!(r2["result"]["output"]["object"], "Beacon2");
+        let loc2: Vec<f64> = r2["result"]["output"]["location"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_f64().unwrap())
+            .collect();
+        assert_eq!(loc2, vec![4.0, 0.0, 3.0]);
+        assert!(
+            r2["detail"]["modules"]["cache_hits"].as_u64().unwrap() >= 1,
+            "second run should reuse digest-keyed compiled bytecode: {r2}"
+        );
+
+        // 4. Verify live Blender scene actually has both placed objects!
+        let check = s
+            .call(
+                "script.run",
+                json!({
+                    "code": "return [D.objects.get('Beacon1') !== null, D.objects.get('Beacon2') !== null];"
+                }),
+            )
+            .unwrap();
+        assert_eq!(check["result"], json!([true, true]));
+
+        // 5. In-VM `ba.extensions.list` and `ba.extensions.describe` work identically.
+        let in_vm = s
+            .call(
+                "script.run",
+                json!({
+                    "code": "const res = ba.extensions.list({query: 'count objects', k: 3}); const d = ba.extensions.describe(res.items[0].module, {full: true}); const out = await ba.extensions.use({module: res.items[0].module, input: {}}); return {id: d.id, op: d.op, objects: out.output.objects};"
+                }),
+            )
+            .unwrap();
+        assert_eq!(in_vm["result"]["id"], "acme.scene_kit");
+        assert_eq!(in_vm["result"]["op"], "scene.count");
+        assert!(in_vm["result"]["objects"].as_u64().unwrap() >= 2);
+
+        // 6. Schema validation rejects bad input inside `submit(input)`.
+        let bad_in = s
+            .call(
+                "script.run",
+                json!({
+                    "code": "return await ba.extensions.use(params);",
+                    "params": {"module": hit.module, "input": {"name": "Bad", "pos": [1, 2]}}
+                }),
+            )
+            .unwrap_err();
+        assert!(
+            bad_in.message.contains("VALIDATION_ERROR") || bad_in.message.contains("minItems"),
+            "{bad_in:?}"
+        );
+
+        // 7. Direct import of internal `ext-file:` or unknown `ext:` is refused & NEVER falls back to module_paths.
+        let fake_mods = tmp.path().join("mods");
+        fs::create_dir_all(&fake_mods).unwrap();
+        let direct_err = s
+            .call(
+                "script.run",
+                json!({
+                    "code": format!("return await import('ext-file:{}/esm/place.js');", hit.module.strip_prefix("ext:").unwrap()),
+                    "module_paths": [fake_mods]
+                }),
+            )
+            .unwrap_err();
+        assert!(
+            direct_err.message.contains("UNDECLARED_IMPORT"),
+            "{direct_err:?}"
+        );
+
+        // 8. Tamper 1 byte in CAS blob -> fail closed HASH_MISMATCH even after compiled cache warm!
+        let helper_b3 = blake3_hex(&pkg_files["esm/math_helper.js"]);
+        let helper_blob = proj
+            .join(".baku/extensions/blobs")
+            .join(&helper_b3[..2])
+            .join(&helper_b3);
+        let orig_helper = fs::read(&helper_blob).unwrap();
+        let mut bad_helper = orig_helper.clone();
+        bad_helper[0] ^= 0xFF;
+        fs::write(&helper_blob, &bad_helper).unwrap();
+
+        let tamper_err = s
+            .call(
+                "script.run",
+                json!({
+                    "code": "return await ba.extensions.use(params);",
+                    "params": {"module": hit.module, "input": {"name": "Nope", "pos": [0, 0, 0]}}
+                }),
+            )
+            .unwrap_err();
+        assert!(
+            tamper_err.message.contains("HASH_MISMATCH"),
+            "tampered CAS blob must fail closed: {tamper_err:?}"
+        );
+        fs::write(&helper_blob, &orig_helper).unwrap();
+
+        // 9. Grant revocation: revoke `scene` grant -> old selector gives INDEX_CHANGED,
+        //    new selector gives CAPABILITY_MISSING even though compiled bytecode was cached!
+        set_grants(&proj, "acme.scene_kit", &["read".to_string()]).unwrap();
+        let stale_err = s
+            .call(
+                "script.run",
+                json!({
+                    "code": "return await ba.extensions.use(params);",
+                    "params": {"module": hit.module, "input": {"name": "Stale", "pos": [0, 0, 0]}}
+                }),
+            )
+            .unwrap_err();
+        assert!(
+            stale_err.message.contains("INDEX_CHANGED"),
+            "old selector must fail INDEX_CHANGED: {stale_err:?}"
+        );
+
+        let fresh_hits = search_project(&proj, "place marker tag:layout", 3).unwrap();
+        let revoked_err = s
+            .call(
+                "script.run",
+                json!({
+                    "code": "return await ba.extensions.use(params);",
+                    "params": {"module": fresh_hits.items[0].module, "input": {"name": "Revoked", "pos": [0, 0, 0]}}
+                }),
+            )
+            .unwrap_err();
+        assert!(
+            revoked_err.message.contains("CAPABILITY_MISSING"),
+            "revoked grant must fail CAPABILITY_MISSING: {revoked_err:?}"
+        );
+
+        // 10. Remove extension -> selector returns INDEX_CHANGED / EXT_NOT_INSTALLED.
+        remove(&proj, "acme.scene_kit").unwrap();
+        let removed_err = s
+            .call(
+                "script.run",
+                json!({
+                    "code": "return await ba.extensions.use(params);",
+                    "params": {"module": fresh_hits.items[0].module, "input": {"name": "Gone", "pos": [0, 0, 0]}}
+                }),
+            )
+            .unwrap_err();
+        assert!(
+            removed_err.message.contains("INDEX_CHANGED")
+                || removed_err.message.contains("EXT_NOT_INSTALLED"),
+            "{removed_err:?}"
+        );
+    });
+}

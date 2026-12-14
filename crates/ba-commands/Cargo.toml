@@ -6,6 +6,7 @@ license.workspace = true
 
 [dependencies]
 blender-sys = { path = "../blender-sys" }
+ba-ext = { path = "../ba-ext" }
 ba-protocol = { path = "../ba-protocol" }
 ba-spec = { path = "../ba-spec" }
 ba-imaging = { path = "../ba-imaging" }

@@ -8,6 +8,7 @@
 //!   * mcp stdio handoff
 
 mod client;
+mod extension_cmd;
 mod output;
 mod registry_cmds;
 mod session;
@@ -69,6 +70,7 @@ fn run() -> i32 {
         Invocation::Search(list) => registry_cmds::search(&globals, &list),
         Invocation::Daemon(list) => run_daemon(&globals, &list),
         Invocation::SessionList(list) => run_session_list(&globals, &list),
+        Invocation::Extension(list) => extension_cmd::run(&globals, &list),
         Invocation::Mcp(args) => run_mcp(&globals, args),
         // The task system's words exist only while config `tasks` is on; read for them alone.
         Invocation::Run { cmd, args } if tasks_cmd::is_tasks_word(&cmd) => {
@@ -512,6 +514,9 @@ fn run_mcp(globals: &Globals, args: McpArgs) -> i32 {
         std::env::set_var("BAKU_SESSION", &session);
         if let Some(runtime_dir) = &globals.runtime_dir {
             std::env::set_var("BAKU_RUNTIME_DIR", runtime_dir);
+        }
+        if let Some(ext_dir) = &args.extensions {
+            std::env::set_var(ba_ext::ENV_EXTENSIONS_PROJECT, ext_dir);
         }
     }
     ba_mcp::run_mcp_stdio(&session, !args.no_output_schema)
