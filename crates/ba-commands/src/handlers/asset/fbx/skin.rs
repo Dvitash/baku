@@ -54,7 +54,7 @@ pub(super) fn build_skeleton(ctx: &mut FbxCtx<'_>, ob: R, arm_node: Node) -> Res
         };
         ctx.set_node_trs(bone_node, local_pose);
 
-        if !bone.has_children {
+        if ctx.leaf_bones && !bone.has_children {
             let leaf_name = format!("{}_end", bone.name);
             let leaf_node = ctx.fbx.create_node(&leaf_name);
             let leaf_attr = ctx

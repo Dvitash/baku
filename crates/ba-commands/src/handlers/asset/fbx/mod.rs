@@ -108,6 +108,8 @@ struct FbxCtx<'a> {
     pub sidecars: Vec<material::Sidecar>,
     /// `use_custom_props`: export each object's ID properties as FBX properties.
     pub custom_props: bool,
+    /// `add_leaf_bones`: write a `<bone>_end` child under each bone without children.
+    pub leaf_bones: bool,
 }
 
 impl<'a> FbxCtx<'a> {
@@ -385,6 +387,7 @@ fn gather<'a>(
         used_texture_names: HashSet::new(),
         sidecars: Vec::new(),
         custom_props: request.use_custom_props,
+        leaf_bones: request.add_leaf_bones,
     };
 
     let mut objects = Vec::new();

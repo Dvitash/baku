@@ -142,6 +142,9 @@ struct ExportRequest {
     /// `use_custom_props`: export FBX object ID properties (off by default, as in stock).
     /// Other formats ignore it.
     use_custom_props: bool,
+    /// `add_leaf_bones`: FBX writes a `<bone>_end` child under each leaf bone (on by
+    /// default, as in stock). Other formats ignore it.
+    add_leaf_bones: bool,
 }
 
 /// The exporter's own option names for asset.export's generic parameters. Selection is
@@ -656,6 +659,7 @@ pub fn handle_export(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Val
     // A parameter type error is validation, not an export step: it must be refused before
     // any output directory is created.
     let use_custom_props = bool_param(params, "use_custom_props", false)?;
+    let add_leaf_bones = bool_param(params, "add_leaf_bones", true)?;
     let compression = match opt_string(params, "gltf_compression")?.as_deref() {
         None | Some("none") => Compression::None,
         Some("meshopt") => Compression::Meshopt,
@@ -698,6 +702,7 @@ pub fn handle_export(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Val
         frame_range,
         compression,
         use_custom_props,
+        add_leaf_bones,
     };
     let mut result = match format {
         AssetFormat::Glb | AssetFormat::Gltf => gltf::export(
@@ -915,6 +920,7 @@ pub fn export_gltf(engine: &BlenderEngine, options: &Value) -> Result<Value, Str
             Compression::None
         },
         use_custom_props: true,
+        add_leaf_bones: true,
     };
     gltf::export(engine, &request, options)
 }
@@ -1034,6 +1040,7 @@ mod tests {
             frame_range: None,
             compression: Compression::None,
             use_custom_props: true,
+            add_leaf_bones: true,
         }
     }
 

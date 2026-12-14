@@ -1684,13 +1684,57 @@ return 1;
             "import_scene.fbx imported no OpTri: {objects}"
         );
 
+        // add_leaf_bones: stock's default writes a `<bone>_end` under each leaf bone;
+        // false must write the skeleton without them.
+        {
+            let mut ctx = make_ctx(engine, &mut state, &mut cfg, &specs, &names);
+            script_json(
+                &mut ctx,
+                r#"
+const arm = D.armatures.new("LeafArm");
+const ob = D.objects.new("LeafRig", arm);
+C.scene.collection.objects.link(ob);
+C.view_layer.objects.active = ob;
+bpy.ops.object.mode_set({mode: "EDIT"});
+const b = arm.edit_bones.new("Tip");
+b.head = [0, 0, 0];
+b.tail = [0, 0, 1];
+bpy.ops.object.mode_set({mode: "OBJECT"});
+return 1;
+"#,
+            );
+        }
+        for (leaf, expect_end) in [(true, true), (false, false)] {
+            let path = dir.join(format!("leaf_{leaf}.fbx"));
+            {
+                let mut ctx = make_ctx(engine, &mut state, &mut cfg, &specs, &names);
+                script_json(
+                    &mut ctx,
+                    &format!(
+                        "return await bpy.ops.export_scene.fbx({{filepath: {:?}, add_leaf_bones: {leaf}}});",
+                        path
+                    ),
+                );
+            }
+            let loaded = load_ufbx(&path);
+            assert!(
+                loaded.nodes.iter().any(|n| n.element.name.as_ref() == "Tip"),
+                "add_leaf_bones {leaf}: the Tip bone is missing"
+            );
+            assert_eq!(
+                loaded.nodes.iter().any(|n| n.element.name.as_ref() == "Tip_end"),
+                expect_end,
+                "add_leaf_bones {leaf}: wrong Tip_end presence"
+            );
+        }
+
         // A stock keyword the writer cannot honour: refused by name, never silently ignored.
         let error = {
             let mut ctx = make_ctx(engine, &mut state, &mut cfg, &specs, &names);
             script_json(
                 &mut ctx,
                 &format!(
-                    "try {{ await bpy.ops.export_scene.fbx({{filepath: {:?}, add_leaf_bones: true}}); return null; }} catch (e) {{ return e.message; }}",
+                    "try {{ await bpy.ops.export_scene.fbx({{filepath: {:?}, use_tspace: true}}); return null; }} catch (e) {{ return e.message; }}",
                     dir.join("refused.fbx")
                 ),
             )
@@ -1698,7 +1742,7 @@ return 1;
         assert!(
             error
                 .as_str()
-                .is_some_and(|message| message.contains("add_leaf_bones")
+                .is_some_and(|message| message.contains("use_tspace")
                     && message.contains("not supported")),
             "an unsupported FBX export keyword was accepted: {error}"
         );

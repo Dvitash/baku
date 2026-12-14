@@ -505,7 +505,7 @@ static ITEMS_EXPORT_SCENE_FBX_AXIS_UP: &[EnumItem] = &[
 pub static EXPORT_SCENE_FBX: OpSpec = OpSpec {
     id: "export_scene.fbx",
     label: "Export FBX",
-    description: "Write a FBX file. Baku's native writer applies filepath, use_selection, use_mesh_modifiers, bake_anim/use_anim, axis_forward '-Z', axis_up 'Y', apply_scale_options 'FBX_SCALE_NONE', global_scale 1 and always writes custom properties: every other property declared here is refused by name, not silently ignored (use_custom_props false, visibility filters, ...).",
+    description: "Write a FBX file. Baku's native writer applies filepath, use_selection, use_mesh_modifiers, bake_anim/use_anim, axis_forward '-Z', axis_up 'Y', apply_scale_options 'FBX_SCALE_NONE', global_scale 1, add_leaf_bones and always writes custom properties: every other property declared here is refused by name, not silently ignored (use_custom_props false, visibility filters, ...).",
     options: &["PRESET", "UNDO"],
     props: &[
         str_prop!(

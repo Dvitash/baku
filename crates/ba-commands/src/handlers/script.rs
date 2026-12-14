@@ -5962,7 +5962,7 @@ export default Object.freeze({ data: __D, context: __C, ops: __ops, path: __path
         args: &Value,
     ) -> Result<Value, CommandError> {
         /// The options the native writer implements (stock names).
-        const SUPPORTED: &str = "filepath, use_selection, use_mesh_modifiers, bake_anim, use_anim, use_custom_props, axis_forward, axis_up, apply_scale_options, global_scale";
+        const SUPPORTED: &str = "filepath, use_selection, use_mesh_modifiers, bake_anim, use_anim, use_custom_props, add_leaf_bones, axis_forward, axis_up, apply_scale_options, global_scale";
         let mut params = serde_json::Map::new();
         for (key, value) in args.as_object().into_iter().flatten() {
             match key.as_str() {
@@ -6001,6 +6001,12 @@ export default Object.freeze({ data: __D, context: __C, ops: __ops, path: __path
                 "use_custom_props" => match value.as_bool() {
                     Some(use_custom_props) => {
                         params.insert("use_custom_props".into(), json!(use_custom_props));
+                    }
+                    None => return Err(unsupported_kwarg(op, key, SUPPORTED)),
+                },
+                "add_leaf_bones" => match value.as_bool() {
+                    Some(add_leaf_bones) => {
+                        params.insert("add_leaf_bones".into(), json!(add_leaf_bones));
                     }
                     None => return Err(unsupported_kwarg(op, key, SUPPORTED)),
                 },
