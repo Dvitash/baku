@@ -714,7 +714,11 @@ fn check_tree(
 /// Resolve a dependency name against its owner's base and require it inside
 /// the authorized root. Nothing is statted, canonicalized or opened; the
 /// lexical result is the check, and OS isolation remains the backstop.
-fn resolve_checked(raw: &str, base: &Path, root: Option<&Path>) -> Result<PathBuf, &'static str> {
+pub fn resolve_checked(
+    raw: &str,
+    base: &Path,
+    root: Option<&Path>,
+) -> Result<PathBuf, &'static str> {
     let Some(path) = crate::render_inputs::resolve_export_path(raw, base) else {
         return Err(MISSING_DATA);
     };
@@ -724,7 +728,7 @@ fn resolve_checked(raw: &str, base: &Path, root: Option<&Path>) -> Result<PathBu
     let Some(root) = root else {
         return Err(ASSET_OUTSIDE_ROOT);
     };
-    if path.starts_with(root) {
+    if narrow_root(root) && path.starts_with(root) {
         Ok(path)
     } else {
         Err(ASSET_OUTSIDE_ROOT)

@@ -37,10 +37,13 @@ tempfile = "3"
 hound = "3.5"
 crc32fast = "1"
 ba-ext = { path = "../crates/ba-ext" }
-ba-commands = { path = "../crates/ba-commands" }
-# The PBT suite drives the broker's real codecs/scheduler. farm is a default feature of
-# ba-cli/ba-daemon, so the host and this test build the same transport.
-ba-farm = { path = "../crates/ba-farm" }
+ba-commands = { path = "../crates/ba-commands", features = ["farm"] }
+# The deterministic broker model replaces only its transport and clock.
+# Keep all farm dependencies out of the tear-host binary.
+ba-farm = { path = "../crates/ba-farm", features = ["test-hooks"] }
+ba-supervisor = { path = "../crates/ba-supervisor", features = ["farm"] }
+blake3 = "1"
+tokio = { version = "1", features = ["rt-multi-thread", "sync", "io-util", "time", "macros"] }
 ba-daemon = { path = "../crates/ba-daemon" }
 ba-mcp = { path = "../crates/ba-mcp" }
 psychoscript-std = { version = "=0.7.0", default-features = false, features = ["modules"] }

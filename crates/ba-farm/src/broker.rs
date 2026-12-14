@@ -110,7 +110,7 @@ impl Run {
         lanes: usize,
         now: Instant,
     ) -> Result<Option<Lease>> {
-        if self.declined.contains(&owner.peer) || self.scheduler.pending() == 0 {
+        if self.declined.contains(&owner.peer) || !self.scheduler.can_delegate() {
             return Ok(None);
         }
         if calibrate {
@@ -137,7 +137,7 @@ impl Run {
                 Some(_) => {}
             }
         }
-        Ok(self.scheduler.pull(owner, lanes, now))
+        Ok(self.scheduler.pull_remote(owner, lanes, now))
     }
 
     pub(crate) fn probing(&self, owner: Owner) -> bool {
@@ -192,9 +192,43 @@ impl Run {
     }
 }
 
+/// A live connection provides path observations and an EOF/revocation
+/// fence. Only Tear can drive those events in a deterministic order.
+pub(crate) enum PeerLink {
+    Quic(Connection),
+    #[cfg(feature = "test-hooks")]
+    Controlled,
+}
+
+impl PeerLink {
+    pub fn path(&self) -> (&'static str, Option<Duration>) {
+        match self {
+            Self::Quic(conn) => crate::endpoint::path(conn),
+            #[cfg(feature = "test-hooks")]
+            Self::Controlled => ("direct", Some(Duration::ZERO)),
+        }
+    }
+
+    fn open(&self) -> bool {
+        match self {
+            Self::Quic(conn) => conn.close_reason().is_none(),
+            #[cfg(feature = "test-hooks")]
+            Self::Controlled => true,
+        }
+    }
+
+    pub fn close(&self, code: u32, reason: &[u8]) {
+        match self {
+            Self::Quic(conn) => conn.close(code.into(), reason),
+            #[cfg(feature = "test-hooks")]
+            Self::Controlled => (),
+        }
+    }
+}
+
 pub(crate) struct Peer {
     pub owner: Owner,
-    pub conn: Connection,
+    pub conn: PeerLink,
     pub cohort: Cohort,
     pub state: &'static str,
     pub reason: Option<&'static str>,
@@ -226,6 +260,8 @@ pub(crate) struct Shared {
     pub handshakes: Semaphore,
     pub check: Box<CheckGrant>,
     decode: Box<Decode>,
+    #[cfg(feature = "test-hooks")]
+    pub clock: Option<Mutex<Instant>>,
 }
 
 #[derive(Clone)]
@@ -254,7 +290,17 @@ impl Home {
             handshakes: Semaphore::new(MAX_PEERS),
             check: Box::new(|_, _| true),
             decode: Box::new(png::canonical),
+            #[cfg(feature = "test-hooks")]
+            clock: None,
         })))
+    }
+
+    pub(crate) fn now(&self) -> Instant {
+        #[cfg(feature = "test-hooks")]
+        if let Some(clock) = &self.0.clock {
+            return *clock.lock().unwrap();
+        }
+        Instant::now()
     }
 
     /// Heterogeneous preview rendering is an explicit local policy. It
@@ -358,9 +404,9 @@ impl Home {
         for id in removed {
             if let Some(p) = s.peers.remove(&id) {
                 for run in s.runs.values_mut() {
-                    run.scheduler.release(p.owner);
+                    run.authority_mut(p.owner).release(p.owner);
                 }
-                p.conn.close(2u32.into(), b"revoked");
+                p.conn.close(2, b"revoked");
             }
         }
         self.0.changed.notify_waiters();
@@ -393,7 +439,7 @@ impl Home {
             "leased":frames,"cycles":backend.map(Device::backend)}),
         ];
         for (id, p) in &s.peers {
-            let (path, rtt) = crate::endpoint::path(&p.conn);
+            let (path, rtt) = p.conn.path();
             workers.push(json!({
                 "id":id.to_string(), "state":p.state, "cycles":p.cohort.device.backend(),
                 "path":path,"rtt_ms":rtt.map(|d|d.as_millis()),"rtt_us":rtt.map(|d|d.as_micros()),
@@ -434,7 +480,7 @@ impl Home {
                     && self.matches(p.cohort, run.spec.recipe.device)
                     && (self.0.cohorts.contains(&p.cohort)
                         || run.spec.recipe.product == crate::Product::Sequence)
-                    && p.conn.close_reason().is_none()
+                    && p.conn.open()
             })
             && s.trust.allowed(id, run.generation)
             && (self.0.check)(&run.spec.session, run.generation)
@@ -451,7 +497,7 @@ impl Home {
                 && (sequence || self.0.cohorts.contains(&p.cohort))
                 && self.matches(p.cohort, device)
                 && s.trust.allowed(*id, generation)
-                && p.conn.close_reason().is_none()
+                && p.conn.open()
         })
     }
 
@@ -494,7 +540,7 @@ impl Home {
         );
         let ready = s.peers.len() + 1;
         let first = scheduler
-            .pull(LOCAL, ready, Instant::now())
+            .pull(LOCAL, ready, self.now())
             .context("empty run")?;
         let journal = Journal::create(&self.0.dir, id, generation, digest, manifest.recipe_hash())?;
         s.runs.insert(
@@ -523,7 +569,7 @@ impl Home {
                 probes: Default::default(),
                 mixed: None,
                 trace: Default::default(),
-                started: Instant::now(),
+                started: self.now(),
                 local_frame: None,
             },
         );
@@ -543,7 +589,7 @@ impl Home {
         if s.peers.get(&id).is_some_and(|p| p.owner == owner) {
             s.peers.remove(&id);
             for run in s.runs.values_mut() {
-                run.scheduler.release(owner);
+                run.authority_mut(owner).release(owner);
             }
         }
         self.0.changed.notify_waiters();
@@ -566,13 +612,13 @@ impl Home {
         );
         let this = self.clone();
         tokio::task::spawn_blocking(move || {
-            let received = Instant::now();
+            let received = this.now();
             let (dimensions, reference) = {
                 let s = this.lock();
                 let r = s.runs.get(&run).context("run closed")?;
                 ensure!(
                     r.authority(owner)
-                        .current(owner, attempt, unit.ordinal, Instant::now())
+                        .current(owner, attempt, unit.ordinal, received)
                         && unit == r.unit(unit.ordinal),
                     "stale result"
                 );
@@ -605,7 +651,7 @@ impl Home {
                 r.spec.recipe.device
             };
             let r = s.runs.get_mut(&run).context("run closed")?;
-            let now = Instant::now();
+            let now = this.now();
             ensure!(
                 !r.cancel.is_cancelled()
                     && (this.0.check)(&r.spec.session, r.generation)
@@ -735,7 +781,7 @@ impl RunHandle {
             .lock()
             .runs
             .get_mut(&self.id)
-            .is_some_and(|r| r.scheduler.renew(LOCAL, attempt, Instant::now()))
+            .is_some_and(|r| r.scheduler.renew(LOCAL, attempt, self.home.now()))
     }
 
     pub async fn rendered(
@@ -763,7 +809,7 @@ impl RunHandle {
                     (self.home.0.check)(&r.spec.session, r.generation),
                     "generation closed"
                 );
-                let now = Instant::now();
+                let now = self.home.now();
                 r.scheduler.expire(now);
                 if let Some((n, elapsed_ms)) = r.receipts.pop_front() {
                     let png = r.journal.read(n)?;
@@ -805,6 +851,9 @@ impl Home {
         if let Some(r) = self.lock().runs.get_mut(&id) {
             r.cancel.cancel();
             r.scheduler.cancel();
+            for probe in r.probes.values_mut() {
+                probe.scheduler.cancel();
+            }
         }
         self.0.changed.notify_waiters();
     }

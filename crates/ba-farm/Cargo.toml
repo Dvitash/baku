@@ -6,6 +6,11 @@ license.workspace = true
 authors.workspace = true
 rust-version = "1.91"
 
+[features]
+# The isolated Tear workspace drives the broker at the transport boundary.
+# No daemon, installer or production feature enables these hooks.
+test-hooks = []
+
 [dependencies]
 anyhow = "1"
 ba-protocol = { path = "../ba-protocol", features = ["farm"] }

@@ -77,7 +77,8 @@ admitted render child per worker. Foreground requests, queue priority and
 residency pressure take precedence. The home actor also takes leases, verifies
 every result and owns final publication, labels, image statistics and MP4/audio.
 Failed or lost attempts can be recomputed; only the first verified receipt
-for an ordinal counts. A broker or actor crash ends live run authority; retry
+for an ordinal counts. After two lost worker attempts, home keeps the final
+attempt for that frame. A broker or actor crash ends live run authority; retry
 the public render. A hash proves byte identity, not that an untrusted operator
 rendered honest pixels.
 
@@ -120,3 +121,17 @@ or user-scope DPAPI on Windows. The CAS and journals live under the local state
 directory's `farm` folder. The bounded status snapshot is stale after 10 s.
 `ba status` can display just the farm with tasks disabled. MCP status reports
 ID prefixes; there are no worker MCP tools.
+
+## Replaying the farm checks
+
+Run the generated properties and the seeded three-worker model from the
+repository root with the usual local Blender runtime available:
+
+```sh
+cargo test --manifest-path tear/Cargo.toml --locked --test pbt_farm --test mbt_farm
+```
+
+`PBT_SEED` overrides the fixed seeds. The tests use private stores, a
+logical lease clock and a process rendezvous for the mid-frame kill.
+See [the property catalogue](../../tear/PROPERTIES.md) for the invariants.
+`cargo test --locked -p ba-farm --test loopback` exercises the real QUIC path.

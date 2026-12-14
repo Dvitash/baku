@@ -2,7 +2,7 @@
 //! authenticated peer cannot enumerate or fetch the store by content hash.
 use crate::{
     CancellationToken, Hash, Id, Unit,
-    broker::{Bundle, Cohort, Home, Peer, State},
+    broker::{Bundle, Cohort, Home, Peer, PeerLink, State},
     endpoint::{ALPN, Network},
     leases::{Lease, Owner},
     link::{BEAT, HEARTBEAT_MS, HELLO, Hello, LEASE_MS, Link},
@@ -18,12 +18,12 @@ use iroh::{
     protocol::{AcceptError, ProtocolHandler, Router},
 };
 use iroh_tickets::{Ticket, endpoint::EndpointTicket};
-use std::{
-    collections::BTreeSet,
-    sync::Arc,
-    time::{Duration, Instant},
-};
+use std::{collections::BTreeSet, sync::Arc, time::Duration};
 use tokio::time::timeout;
+
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub mod testing;
 
 pub struct Server {
     router: Router,
@@ -143,25 +143,7 @@ impl Home {
             peer: *peer.as_bytes(),
             epoch,
         };
-        let reply = {
-            let mut s = self.lock();
-            match message {
-                Message::Pair { invite_id, token } => {
-                    s.trust.redeem(peer, invite_id, token)?;
-                    Message::Paired {
-                        heartbeat_ms: HEARTBEAT_MS,
-                        lease_ms: LEASE_MS,
-                        route_hints,
-                    }
-                }
-                Message::Resume { .. } if s.trust.admitted(peer) => Message::Welcome {
-                    heartbeat_ms: HEARTBEAT_MS,
-                    lease_ms: LEASE_MS,
-                    route_hints,
-                },
-                _ => bail!("no grant"),
-            }
-        };
+        let reply = self.authenticate(peer, message, route_hints)?;
         hello.writer.set_epoch(epoch);
         hello.writer.send(&mut hello.send, &reply).await?;
         let mut link = hello.finish(epoch);
@@ -180,40 +162,8 @@ impl Home {
             profile,
             device,
         };
-        {
-            let mut s = self.lock();
-            ensure!(s.trust.admitted(peer), "revoked");
-            if !cohort.valid()
-                || !self
-                    .0
-                    .cohorts
-                    .iter()
-                    .any(|ours| self.matches(cohort, ours.device))
-            {
-                s.reason = Some("abi_mismatch");
-            } else {
-                if let Some(old) = s.peers.remove(&peer) {
-                    old.conn.close(1u32.into(), b"replaced");
-                    for r in s.runs.values_mut() {
-                        r.scheduler.release(old.owner);
-                    }
-                }
-                s.peers.insert(
-                    peer,
-                    Peer {
-                        owner,
-                        conn,
-                        cohort,
-                        state: "warming",
-                        reason: None,
-                        leased: vec![],
-                        hits: 0,
-                        input: 0,
-                        last_scene: None,
-                    },
-                );
-                return Ok((link, owner, cohort));
-            }
+        if self.register(peer, owner, cohort, PeerLink::Quic(conn))? {
+            return Ok((link, owner, cohort));
         }
         link.send(Message::Error {
             reason: Reason::AbiMismatch,
@@ -222,19 +172,90 @@ impl Home {
         bail!("abi_mismatch")
     }
 
+    fn authenticate(
+        &self,
+        peer: EndpointId,
+        message: Message,
+        route_hints: Vec<u8>,
+    ) -> Result<Message> {
+        let mut s = self.lock();
+        Ok(match message {
+            Message::Pair { invite_id, token } => {
+                s.trust.redeem(peer, invite_id, token)?;
+                Message::Paired {
+                    heartbeat_ms: HEARTBEAT_MS,
+                    lease_ms: LEASE_MS,
+                    route_hints,
+                }
+            }
+            Message::Resume { .. } if s.trust.admitted(peer) => Message::Welcome {
+                heartbeat_ms: HEARTBEAT_MS,
+                lease_ms: LEASE_MS,
+                route_hints,
+            },
+            _ => bail!("no grant"),
+        })
+    }
+
+    fn register(
+        &self,
+        peer: EndpointId,
+        owner: Owner,
+        cohort: Cohort,
+        conn: PeerLink,
+    ) -> Result<bool> {
+        let mut s = self.lock();
+        ensure!(s.trust.admitted(peer), "revoked");
+        if !cohort.valid()
+            || !self
+                .0
+                .cohorts
+                .iter()
+                .any(|ours| self.matches(cohort, ours.device))
+        {
+            s.reason = Some("abi_mismatch");
+            return Ok(false);
+        }
+        if let Some(old) = s.peers.remove(&peer) {
+            old.conn.close(1, b"replaced");
+            for r in s.runs.values_mut() {
+                r.authority_mut(old.owner).release(old.owner);
+            }
+        }
+        s.peers.insert(
+            peer,
+            Peer {
+                owner,
+                conn,
+                cohort,
+                state: "warming",
+                reason: None,
+                leased: vec![],
+                hits: 0,
+                input: 0,
+                last_scene: None,
+            },
+        );
+        Ok(true)
+    }
+
     fn select(&self, peer: EndpointId, owner: Owner, cohort: Cohort) -> Result<Option<Offer>> {
         let mut s = self.lock();
+        let lane = s.peers.get(&peer).context("fenced connection")?;
         ensure!(
-            s.peers.get(&peer).is_some_and(|p| p.owner == owner),
+            lane.owner == owner && lane.cohort == cohort,
             "fenced connection"
         );
+        if lane.state != "idle" {
+            return Ok(None);
+        }
         // Advance past each selected logical session. Staging reserves no
         // units, so a cold or stalled worker never holds back the local lane.
         for _ in 0..s.order.len() {
             let id = s.order.pop_front().context("missing run")?;
             s.order.push_back(id);
             let r = &s.runs[&id];
-            if r.scheduler.pending() == 0
+            if !r.scheduler.can_delegate()
                 || r.declined.contains(&owner.peer)
                 || !self.allowed(&s, peer, owner, r)
             {
@@ -244,7 +265,7 @@ impl Home {
             // only a peer that proved the previous bundle prepared gets
             // a warm allowance. Keep relay overhead out of direct rates.
             let lane = &s.peers[&peer];
-            let (path, rtt) = crate::endpoint::path(&lane.conn);
+            let (path, rtt) = lane.conn.path();
             let relay = path != "direct";
             let missing = if lane.last_scene == Some(r.bundle.manifest.sha256) {
                 0
@@ -365,17 +386,22 @@ impl Home {
                 bail!("expected ready")
             };
             ready = Some(credit == 1);
-            let mut s = self.lock();
-            let p = s
-                .peers
-                .get_mut(&peer)
-                .filter(|p| p.owner == owner)
-                .context("fenced")?;
-            p.leased.clear();
-            p.state = if credit == 1 { "idle" } else { "yielded" };
-            p.reason = (credit == 0).then_some("local_priority");
-            self.0.changed.notify_waiters();
+            self.credit(peer, owner, credit == 1)?;
         }
+    }
+
+    fn credit(&self, peer: EndpointId, owner: Owner, ready: bool) -> Result<()> {
+        let mut s = self.lock();
+        let p = s
+            .peers
+            .get_mut(&peer)
+            .filter(|p| p.owner == owner)
+            .context("fenced")?;
+        p.leased.clear();
+        p.state = if ready { "idle" } else { "yielded" };
+        p.reason = (!ready).then_some("local_priority");
+        self.0.changed.notify_waiters();
+        Ok(())
     }
 
     fn authorize(&self, s: &State, o: &Offer) -> Result<()> {
@@ -494,7 +520,7 @@ impl Home {
             o.bundle.manifest.recipe.device,
             o.mixed,
             lanes,
-            Instant::now(),
+            self.now(),
         )?;
         let probing = r.probing(o.owner);
         if let Some(l) = &lease {
@@ -527,6 +553,36 @@ impl Home {
         self.0.changed.notify_waiters();
     }
 
+    /// Recheck authorization at each handoff, including a fetch queued
+    /// before a revoke or epoch change.
+    fn input<'a>(&self, o: &'a Offer, kind: Kind, index: u32) -> Result<&'a [u8]> {
+        self.authorize(&self.lock(), o)?;
+        match kind {
+            Kind::Manifest if index == 0 => Ok(&o.bundle.descriptor),
+            Kind::Input => o.bundle.manifest.chunk(index, &o.bundle.scene),
+            _ => bail!("invalid offer input"),
+        }
+    }
+
+    fn prepared(&self, o: &Offer, input: u64, misses: u64) -> Result<()> {
+        let mut s = self.lock();
+        self.authorize(&s, o)?;
+        let hits = o
+            .bundle
+            .manifest
+            .len
+            .checked_sub(misses)
+            .context("invalid inventory")?;
+        let r = s.runs.get_mut(&o.scope.run).context("run closed")?;
+        r.input += input;
+        r.hits += hits;
+        let p = s.peers.get_mut(&o.peer).context("peer gone")?;
+        p.input += input;
+        p.hits += hits;
+        p.last_scene = Some(o.bundle.manifest.sha256);
+        Ok(())
+    }
+
     async fn prepare(&self, link: &mut Link, o: &Offer, traffic: &mut Traffic) -> Result<bool> {
         let mut descriptor = false;
         let mut sent = BTreeSet::new();
@@ -541,19 +597,15 @@ impl Home {
                 } if offer == o.scope.offer => {
                     ensure!(indices.len() == 1, "one transfer credit");
                     let index = indices[0];
-                    let data = match kind {
-                        Kind::Manifest if !descriptor && index == 0 => {
-                            descriptor = true;
-                            o.bundle.descriptor.as_slice()
-                        }
-                        Kind::Input if descriptor && sent.insert(index) => {
-                            let data = o.bundle.manifest.chunk(index, &o.bundle.scene)?;
-                            misses += data.len() as u64;
-                            data
-                        }
+                    match kind {
+                        Kind::Manifest if !descriptor && index == 0 => descriptor = true,
+                        Kind::Input if descriptor && sent.insert(index) => (),
                         _ => bail!("unrequested input"),
-                    };
-                    self.authorize(&self.lock(), o)?;
+                    }
+                    let data = self.input(o, kind, index)?;
+                    if kind == Kind::Input {
+                        misses += data.len() as u64;
+                    }
                     traffic
                         .send(link, o.scope.at(kind, index, seq), data)
                         .await?;
@@ -567,21 +619,7 @@ impl Home {
                     && manifest_sha256 == o.bundle.digest
                     && observed_profile == o.profile =>
                 {
-                    let mut s = self.lock();
-                    self.authorize(&s, o)?;
-                    let hits = o
-                        .bundle
-                        .manifest
-                        .len
-                        .checked_sub(misses)
-                        .context("invalid inventory")?;
-                    let r = s.runs.get_mut(&o.scope.run).context("run closed")?;
-                    r.input += traffic.input;
-                    r.hits += hits;
-                    let p = s.peers.get_mut(&o.peer).context("peer gone")?;
-                    p.input += traffic.input;
-                    p.hits += hits;
-                    p.last_scene = Some(o.bundle.manifest.sha256);
+                    self.prepared(o, traffic.input, misses)?;
                     return Ok(true);
                 }
                 Message::Decline { offer, reason } if offer == o.scope.offer => {
@@ -591,6 +629,17 @@ impl Home {
                 _ => bail!("expected preparation"),
             }
         }
+    }
+
+    fn renew(&self, o: &Offer, attempt: Id) -> Result<()> {
+        let mut s = self.lock();
+        self.authorize(&s, o)?;
+        let r = s.runs.get_mut(&o.scope.run).context("closed")?;
+        ensure!(
+            r.authority_mut(o.owner).renew(o.owner, attempt, self.now()),
+            "stale lease"
+        );
+        Ok(())
     }
 
     async fn receive_frame(
@@ -607,12 +656,7 @@ impl Home {
             tokio::select! {
                 _=tokio::time::sleep_until(until)=>bail!("render timeout"),
                 _=beat.tick()=>{
-                    {
-                        let mut s=self.lock();
-                        self.authorize(&s,o)?;
-                        let r=s.runs.get_mut(&o.scope.run).context("closed")?;
-                        ensure!(r.authority_mut(o.owner).renew(o.owner,attempt,Instant::now()),"stale lease");
-                    }
+                    self.renew(o, attempt)?;
                     link.send(Message::Renew{attempt,ttl_ms:LEASE_MS}).await?;
                 }
                 msg=link.recv()=>match msg?.1 {
@@ -660,7 +704,7 @@ impl Home {
             ensure!(
                 s.runs[&run]
                     .authority(o.owner)
-                    .current(o.owner, attempt, ordinal, Instant::now()),
+                    .current(o.owner, attempt, ordinal, self.now()),
                 "stale result"
             );
         }
@@ -692,7 +736,7 @@ impl Home {
                 let mut s = self.lock();
                 self.authorize(&s, o)?;
                 let r = s.runs.get_mut(&run).context("closed")?;
-                let now = Instant::now();
+                let now = self.now();
                 ensure!(
                     r.authority(o.owner).current(o.owner, attempt, ordinal, now)
                         && r.authority_mut(o.owner).renew(o.owner, attempt, now),

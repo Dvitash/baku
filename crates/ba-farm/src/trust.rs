@@ -174,10 +174,26 @@ impl Trust {
     /// corrupt file, a key that does not match the store, or a store of the other role are all
     /// errors. Pending invitations from an earlier process are invalidated here.
     pub fn open(dir: &Path, role: Role) -> Result<Self> {
+        Self::open_with(dir, role, load_or_create_key)
+    }
+
+    /// Tear owns the fixture key, not the user's Keychain. The real store,
+    /// exclusive lock and identity/role checks still run on every reopen.
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn fixture(dir: &Path, role: Role, seed: Hash) -> Result<Self> {
+        Self::open_with(dir, role, |_| Ok(SecretKey::from_bytes(&seed)))
+    }
+
+    fn open_with(
+        dir: &Path,
+        role: Role,
+        identity: impl FnOnce(&Path) -> Result<SecretKey>,
+    ) -> Result<Self> {
         let dir = dir.to_path_buf();
         secure::prepare_dir(&dir)?;
         let lock = secure::lock(&dir)?;
-        let key = load_or_create_key(&dir)?;
+        let key = identity(&dir)?;
         let state = load_state(&dir, role, key.public())?;
         let mut trust = Self {
             dir,

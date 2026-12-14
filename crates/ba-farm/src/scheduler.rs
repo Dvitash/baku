@@ -197,6 +197,35 @@ impl Scheduler {
     /// caller only pulls; `expire` is still how the broker learns which owners
     /// lost a lease.
     pub fn pull(&mut self, owner: Owner, ready_lanes: usize, now: Instant) -> Option<Lease> {
+        self.issue(owner, ready_lanes, now, false)
+    }
+
+    /// A live home actor can always take the last attempt. Do not spend it
+    /// on a lane that may yield, disconnect or return damaged bytes again.
+    fn delegable(&self, ordinal: u32) -> bool {
+        self.slots[ordinal as usize].attempts < MAX_ATTEMPTS - 1
+    }
+
+    pub(crate) fn can_delegate(&self) -> bool {
+        self.queue.front().is_some_and(|&n| self.delegable(n))
+    }
+
+    pub(crate) fn pull_remote(
+        &mut self,
+        owner: Owner,
+        ready_lanes: usize,
+        now: Instant,
+    ) -> Option<Lease> {
+        self.issue(owner, ready_lanes, now, true)
+    }
+
+    fn issue(
+        &mut self,
+        owner: Owner,
+        ready_lanes: usize,
+        now: Instant,
+        remote: bool,
+    ) -> Option<Lease> {
         self.expire_inner(now);
         if self.cancelled {
             return None;
@@ -206,19 +235,20 @@ impl Scheduler {
             return None;
         }
         let head = *self.queue.front()?;
-        let mut contiguous = 1usize;
-        while contiguous < remaining {
-            let Some(next) = head.checked_add(contiguous as u32) else {
+        let limit = self.slice(owner, remaining, ready_lanes.max(1));
+        let mut wanted = 0;
+        while wanted < limit {
+            let Some(next) = head.checked_add(wanted) else {
                 break;
             };
-            if self.queue.get(contiguous) != Some(&next) {
+            if self.queue.get(wanted as usize) != Some(&next) || (remote && !self.delegable(next)) {
                 break;
             }
-            contiguous += 1;
+            wanted += 1;
         }
-        let wanted = self
-            .slice(owner, remaining, ready_lanes.max(1))
-            .min(u32::try_from(contiguous).unwrap_or(u32::MAX));
+        if wanted == 0 {
+            return None;
+        }
         let attempt = self.fresh_attempt();
         let deadline = now + LEASE_TTL;
         let mut units = Vec::with_capacity(wanted as usize);
@@ -814,6 +844,36 @@ mod tests {
         assert!(s.complete());
         assert!(s.pull(a, 1, later).is_none());
         assert!(s.expire(later + LEASE_TTL).is_empty());
+    }
+
+    #[test]
+    fn remote_slice_stops_before_a_frames_final_attempt() {
+        let now = Instant::now();
+        let mut s = sched(6, 4);
+        let fast = owner(1);
+        warm(&mut s, fast, 500, now);
+        // Hold ordinals 2..5 on four cold workers. Lose 3 once and
+        // reissue it, then return the four ordinals in contiguous order.
+        for n in 2..=5 {
+            let l = s.pull_remote(owner(n), 1, now).unwrap();
+            assert_eq!(l.units[0].ordinal, u32::from(n));
+        }
+        s.release(owner(3));
+        assert_eq!(s.pull_remote(owner(3), 1, now).unwrap().units[0].ordinal, 3);
+        for n in 2..=5 {
+            s.release(owner(n));
+        }
+        let prefix = s.pull_remote(fast, 1, now).unwrap();
+        assert_eq!(prefix.ordinals().collect::<Vec<_>>(), [2]);
+        commit_all(&mut s, fast, &prefix, 500, now);
+        assert!(s.pull_remote(fast, 1, now).is_none());
+        let last = s.pull(Owner::HOME, 1, now).unwrap();
+        assert_eq!(last.units[0].ordinal, 3);
+        commit_all(&mut s, Owner::HOME, &last, 500, now);
+        while let Some(l) = s.pull_remote(fast, 1, now) {
+            commit_all(&mut s, fast, &l, 500, now);
+        }
+        assert!(s.complete());
     }
 
     #[test]

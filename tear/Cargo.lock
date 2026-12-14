@@ -377,6 +377,7 @@ dependencies = [
  "ba-spec",
  "ba-supervisor",
  "ba-test-support",
+ "blake3",
  "blender-sys",
  "crc32fast",
  "hound",
@@ -389,6 +390,7 @@ dependencies = [
  "tear-host",
  "tear-pbt",
  "tempfile",
+ "tokio",
  "ufbx",
  "ufbx-write",
 ]

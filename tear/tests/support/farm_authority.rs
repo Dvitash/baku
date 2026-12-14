@@ -1,0 +1,223 @@
+//! P-FARM-4..5 use the real grant database, invitation codec and supervisor's
+//! park/wake transaction. The key source is a fixture, never a login store.
+//! No ticket, signature or token is part of a generated case or a diagnostic.
+use super::farm_fixture::{COHORT, address, peer, sequence};
+use ba_farm::{
+    Id,
+    home::testing::Driver,
+    invite::Invite,
+    iroh::EndpointId,
+    trust::{Role, Trust},
+};
+use ba_protocol::BaConfig;
+use ba_supervisor::{farm, parking};
+use std::{fs, path::Path};
+use tear_pbt::prelude::*;
+
+fn open(root: &Path) -> Trust {
+    Trust::fixture(&root.join("trust"), Role::Home, [17; 32]).unwrap()
+}
+
+fn invite(home: &mut Trust, worker: EndpointId, generation: Id) -> Invite {
+    home.host(worker, generation, address(home.id()))
+        .unwrap()
+        .expect("fresh invitation")
+}
+
+fn authorized(home: &Trust, root: &Path, name: &str, id: EndpointId) -> bool {
+    farm::generation(root, name)
+        .unwrap()
+        .is_some_and(|g| home.allowed(id, g))
+}
+
+#[tear_pbt::test(profile = "pr")]
+fn p_farm_4_signed_grants_generations_and_revocation() {
+    let cases = r#gen::tuple((
+        r#gen::alphanumeric().min_len(1).max_len(24),
+        r#gen::u8_range(1..=80),
+        r#gen::u8_range(1..=3),
+    ));
+    property(cases, |cx, (name, tag, extra)| {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let session = &format!("shot-{name}");
+        let mut home = open(root);
+        let mut worker =
+            Trust::fixture(&root.join("worker"), Role::Worker, [tag + 100; 32]).unwrap();
+        let id = worker.id();
+        let other = peer(tag + 1, COHORT).id;
+        let generation = farm::grant(root, session).unwrap();
+        assert_eq!(farm::grant(root, session).unwrap(), generation);
+        let ticket = invite(&mut home, id, generation);
+        assert!(home.pending(id) && !home.admitted(id));
+        assert!(!authorized(&home, root, session, id));
+        assert_eq!(ticket.addr.id, home.id());
+        let received = Invite::decode(&ticket.encode(), id).unwrap();
+        worker.pin(received.addr.clone()).unwrap();
+        assert!(home.redeem(other, received.id, received.token).is_err());
+        let mut changed = received.id;
+        changed[usize::from(tag) % 16] ^= 1;
+        assert!(home.redeem(id, changed, received.token).is_err());
+        let mut bad = received.token;
+        bad[usize::from(tag) % 32] ^= 1;
+        assert!(home.redeem(id, received.id, bad).is_err());
+        home.redeem(id, received.id, received.token).unwrap();
+        worker.paired(home.id()).unwrap();
+        assert_eq!(worker.home().unwrap().id, home.id());
+        assert!(home.redeem(id, received.id, received.token).is_err());
+        assert!(authorized(&home, root, session, id));
+        assert!(!authorized(&home, root, session, other));
+
+        let mut grants = vec![generation];
+        for n in 0..extra {
+            let g = farm::grant(root, &format!("other-{n}")).unwrap();
+            assert!(!home.allowed(id, g), "P-FARM-4: implicit session grant");
+            assert!(home.host(id, g, address(home.id())).unwrap().is_none());
+            grants.push(g);
+        }
+        // The checkpoint's own version is not a new logical document.
+        // Exercise publication, verified restoration and consumption.
+        let data = generation.to_vec();
+        parking::commit(root, session, &BaConfig::default(), true, |staging| {
+            fs::write(staging.join("document"), &data).map_err(|e| e.to_string())?;
+            Ok(serde_json::json!({"session":session}))
+        })
+        .unwrap();
+        assert!(parking::is_parked(root, session).unwrap());
+        assert!(authorized(&home, root, session, id));
+        drop(home);
+        let mut home = open(root);
+        let (checkpoint, _) = parking::parked(root, session).unwrap().unwrap();
+        assert_eq!(fs::read(checkpoint.join("document")).unwrap(), data);
+        parking::resumed(root, session).unwrap();
+        assert!(!parking::is_parked(root, session).unwrap());
+        assert_eq!(farm::generation(root, session).unwrap(), Some(generation));
+        assert!(grants.iter().all(|g| home.allowed(id, *g)));
+        assert!(home.redeem(id, received.id, received.token).is_err());
+
+        // Keep an authenticated offer open across destruction. Neither
+        // the next fetch nor the next claim may use the old generation,
+        // even though the durable peer grant still names it.
+        let mut driver = Driver::new(home, root.join("journal"), COHORT).unwrap();
+        let runtime = root.to_owned();
+        driver.home = driver.home.with_generation_check(move |name, g| {
+            matches!(farm::generation(&runtime,name), Ok(Some(current)) if current == g)
+        });
+        let mut lane = peer(tag, COHORT);
+        assert_eq!(lane.id, id);
+        assert!(driver.connect(&mut lane, None).unwrap());
+        let mut spec = sequence(vec![-2, 0, 2, 4]);
+        spec.session = session.clone();
+        let run = driver
+            .home
+            .start(spec.clone(), generation, data.clone())
+            .unwrap()
+            .unwrap();
+        let offer = driver.offer(lane).unwrap().unwrap();
+        assert_eq!(driver.fetch(&offer).unwrap(), data);
+        farm::rotate(root, session).unwrap();
+        assert!(driver.fetch(&offer).is_err());
+        assert!(driver.take(&offer).is_err());
+        let fresh = farm::grant(root, session).unwrap();
+        assert!(driver.fetch(&offer).is_err() && driver.take(&offer).is_err());
+        driver.credit(lane, true).unwrap();
+        assert!(driver.home.start(spec, fresh, data).unwrap().is_none());
+        drop(run);
+        drop(driver);
+        let mut home = open(root);
+        assert!(!grants.contains(&fresh));
+        assert!(
+            !authorized(&home, root, session, id),
+            "P-FARM-4: name reuse leaked a grant"
+        );
+        assert!(home.host(id, fresh, address(home.id())).unwrap().is_none());
+        assert!(authorized(&home, root, session, id));
+        let key = id.to_string();
+        assert!(home.revoke(&key).unwrap());
+        assert!(!home.admitted(id) && !home.pending(id));
+        assert!(!home.allowed(id, fresh) && grants.iter().all(|g| !home.allowed(id, *g)));
+        let epoch = home.epoch();
+        assert!(!home.revoke(&key).unwrap());
+        assert_eq!(home.epoch(), epoch);
+        assert!(worker.revoke(&home.id().to_string()).unwrap());
+        assert!(worker.home().is_none());
+        drop(home);
+        let mut home = open(root);
+        assert!(!home.admitted(id) && !home.allowed(id, fresh));
+        let pending = invite(&mut home, id, fresh);
+        assert!(home.revoke(&key).unwrap() && !home.revoke(&key).unwrap());
+        assert!(home.redeem(id, pending.id, pending.token).is_err());
+        let replacement = invite(&mut home, id, fresh);
+        home.redeem(id, replacement.id, replacement.token).unwrap();
+        assert!(home.allowed(id, fresh));
+        assert!(grants.iter().all(|g| !home.allowed(id, *g)));
+        cx.collect(if extra == 1 {
+            "two grants"
+        } else {
+            "many grants"
+        });
+    })
+    .seed(0x4641_524d_0004)
+    .suppress_health_check(HealthCheck::TooSlow)
+    .property_id("P-FARM-4")
+    .title("park/wake preserves grants, recreate and revoke fence them durably")
+    .check();
+}
+
+#[tear_pbt::test(profile = "pr")]
+fn p_farm_5_ticket_legal_and_malformed_inputs() {
+    let cases = r#gen::tuple((
+        r#gen::u8_range(0..=80),
+        r#gen::usize_range(0..=8192),
+        r#gen::u8_range(0..=3),
+    ));
+    property(cases, |cx, (tag, index, damage)| {
+        let root = tempfile::tempdir().unwrap();
+        let mut home = open(root.path());
+        let id = peer(tag, COHORT).id;
+        let wrong = peer(tag + 1, COHORT).id;
+        let ticket = invite(&mut home, id, [tag; 16]);
+        let text = ticket.encode();
+        assert!(Invite::decode(&text, wrong).is_err());
+        assert!(Invite::decode(&text, home.id()).is_err());
+        let mut changed = text.clone();
+        let at = index % changed.len();
+        match damage {
+            0 => {
+                cx.collect("truncated");
+                changed.truncate(at);
+            }
+            1 => {
+                cx.collect("changed");
+                let replacement = if changed.as_bytes()[at] == b'a' {
+                    "b"
+                } else {
+                    "a"
+                };
+                changed.replace_range(at..=at, replacement);
+            }
+            2 => {
+                cx.collect("extra suffix");
+                changed.push('!');
+            }
+            _ => {
+                cx.collect("extra prefix");
+                changed.insert(0, '!');
+            }
+        }
+        assert!(
+            Invite::decode(&changed, id).is_err(),
+            "P-FARM-5: malformed ticket"
+        );
+        let decoded = Invite::decode(&format!(" \n{text}\t "), id).unwrap();
+        assert!(decoded == ticket);
+        assert!(home.redeem(wrong, decoded.id, decoded.token).is_err());
+        home.redeem(id, decoded.id, decoded.token).unwrap();
+        assert!(home.redeem(id, decoded.id, decoded.token).is_err());
+    })
+    .seed(0x4641_524d_0005)
+    .suppress_health_check(HealthCheck::TooSlow)
+    .property_id("P-FARM-5")
+    .title("a signed invitation admits exactly the named identity once")
+    .check();
+}

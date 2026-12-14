@@ -45,6 +45,13 @@ pub fn available(session: &str) -> bool {
     with_client(|client| client.available(session)).unwrap_or(false)
 }
 
+/// The activation bit is the first check, before even accessing the
+/// thread-local client, cloning the session name or preparing a scene.
+#[inline]
+pub fn active(config: &ba_protocol::BaConfig, session: &str) -> bool {
+    config.farm && available(session)
+}
+
 /// Record that a unit of `session` stayed on the ordinary local path for `reason` (a closed,
 /// filename-free reason code the client owns).
 pub fn local_only(session: &str, reason: &'static str) {

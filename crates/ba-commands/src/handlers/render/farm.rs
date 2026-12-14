@@ -551,14 +551,11 @@ pub(crate) fn run_sequence(
     audio: Option<&Path>,
     warnings: &mut Vec<String>,
 ) -> Result<Option<SequenceFarm>, CommandError> {
-    if !ctx.config.farm {
+    if !render_plan::active(ctx.config, &ctx.state.session_id) {
         return Ok(None);
     }
     let eng = ctx.engine;
     let session = ctx.state.session_id.clone();
-    if !render_plan::available(&session) {
-        return Ok(None);
-    }
     // One frame is one unit: dispatch, transfer and staging cannot beat rendering it here.
     if frames.len() < 2 {
         stay_local(&session, "single_frame", warnings);
@@ -761,18 +758,12 @@ pub(crate) fn run_sheet(
     samples: i32,
     warnings: &mut Vec<String>,
 ) -> Result<Option<SheetFarm>, CommandError> {
-    if !ctx.config.farm {
+    // A sheet with only cache hits never probes the broker.
+    if frames.is_empty() || !render_plan::active(ctx.config, &ctx.state.session_id) {
         return Ok(None);
     }
     let eng = ctx.engine;
     let session = ctx.state.session_id.clone();
-    if frames.is_empty() {
-        // Every tile came from the cache: nothing renders, locally or otherwise.
-        return Ok(None);
-    }
-    if !render_plan::available(&session) {
-        return Ok(None);
-    }
     let unsupported = if mode != "scene" {
         Some("preview")
     } else if warmup {

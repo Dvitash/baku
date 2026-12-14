@@ -15,8 +15,21 @@
 //!   ordinal, deadline): another peer, epoch, attempt or ordinal cannot use it, and renewal
 //!   extends only a still-live matching grant.
 //!
-//! No daemon, transport, GPU, Blender, Node, Bun or Python: the tests drive the broker's own
-//! types in memory.
+//! P-FARM-4..9 extend this to signed grants, the persistent CAS, preflight
+//! guards, status and inactive clients. No daemon, network, GPU or Blender
+//! session. All storage belongs to a temporary trial.
+//! These six properties perform real durable writes. Their budget is
+//! cases rather than milliseconds: disk scheduling is not an invariant.
+//! All other health checks, shrinking and replay stay enabled.
+
+#[path = "support/farm_authority.rs"]
+mod farm_authority;
+#[path = "support/farm_cas.rs"]
+mod farm_cas;
+#[path = "support/farm_fixture.rs"]
+mod farm_fixture;
+#[path = "support/farm_guards.rs"]
+mod farm_guards;
 
 use ba_farm::{
     Device, Hash, Id, Product, Recipe, Unit,
@@ -380,6 +393,7 @@ fn p_farm_1_frames_and_manifests() {
             }
         },
     )
+    .seed(0x4641_524d_0101)
     .property_id("P-FARM-1")
     .title("control frames round-trip and reject damaged input")
     .check();
@@ -420,6 +434,7 @@ fn p_farm_1_frames_and_manifests() {
             );
         }
     })
+    .seed(0x4641_524d_0102)
     .property_id("P-FARM-1")
     .title("bulk headers round-trip and reject out-of-range fields")
     .check();
@@ -538,6 +553,7 @@ fn p_farm_1_frames_and_manifests() {
             }
         }
     })
+    .seed(0x4641_524d_0103)
     .property_id("P-FARM-1")
     .title("manifests are canonical and reject any changed payload")
     .check();
@@ -787,6 +803,7 @@ fn p_farm_2_lease_traces_and_fences() {
             "partial"
         });
     })
+    .seed(0x4641_524d_0203)
     .property_id("P-FARM-2..3")
     .title("scheduler traces keep verified work unique, grants fenced and counters exact")
     .check();
