@@ -1,0 +1,945 @@
+//! M-FLUID-GPU: a shrinkable state-machine test of `FluidSession` against a strict
+//! pure-Rust reference oracle.
+//!
+//! The oracle owns only six facts -- `initialized`, `mode`, `frame`, `cancelled`,
+//! `emitter_count`, `gas_emitter_count` and `obstacle_count` -- and every transition
+//! returns the exact public error kind the session must produce (`InvalidState`,
+//! `InvalidConfig`, `InvalidGeometry`, `Cancelled`). Two runs share the same model:
+//!
+//! * `m_fluid_lifecycle_gpu_free` executes 100 random programs of cheap lifecycle
+//!   actions. A valid `step_frame`/`extract_gas_frame` would need a device, so the
+//!   oracle marks it `GpuRequired` and the executor proves the session has **no**
+//!   adapter before and after it: lazy initialisation holds right up to the point of
+//!   the first GPU solve. A clean-subprocess probe proves the whole process stays
+//!   GPU-free.
+//! * `m_fluid_gpu_state_machine` executes the same action set on a real GPU (16^3)
+//!   whenever an adapter exists, running real steps, mesh and gas extraction, resets
+//!   and cancellations, and verifying finite telemetry, monotonic frames and a clean
+//!   reset.
+//!
+//! GPU uploads are lazy: `init_domain`, `add_emitter`, `add_gas_emitter`,
+//! `add_obstacle`, `clear_*`, `cancel`, `reset` and `extract_mesh` before the first
+//! step never create a device, so both suites exercise the same public API.
+
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+use ba_fluid_gpu::collider::{Collider, ColliderShape};
+use ba_fluid_gpu::config::{DomainConfig, LiquidConfig, LiquidPreset, MeshingConfig, SolverMode};
+use ba_fluid_gpu::emitter::{GasEmitter, GasEmitterShape, LiquidEmitter, LiquidEmitterShape};
+use ba_fluid_gpu::error::FluidError;
+use ba_fluid_gpu::gpu_context::{gpu_available, is_gpu_initialized};
+use ba_fluid_gpu::session::{FluidSession, FrameTelemetry};
+use tear_pbt::prelude::*;
+
+const MAX_PROGRAM: u32 = 18;
+
+// ---------------------------------------------------------------------------
+// Action generator
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Debug)]
+enum Action {
+    InitDomain { valid: bool, mode: u8 },
+    AddEmitter(bool),
+    AddGasEmitter(bool),
+    AddObstacle(bool),
+    ClearEmitters,
+    ClearObstacles,
+    StepFrame,
+    ExtractMesh,
+    ExtractGas,
+    Reset,
+    Cancel,
+}
+
+impl Action {
+    fn label(&self) -> &'static str {
+        match self {
+            Self::InitDomain { .. } => "InitDomain",
+            Self::AddEmitter(_) => "AddEmitter",
+            Self::AddGasEmitter(_) => "AddGasEmitter",
+            Self::AddObstacle(_) => "AddObstacle",
+            Self::ClearEmitters => "ClearEmitters",
+            Self::ClearObstacles => "ClearObstacles",
+            Self::StepFrame => "StepFrame",
+            Self::ExtractMesh => "ExtractMesh",
+            Self::ExtractGas => "ExtractGas",
+            Self::Reset => "Reset",
+            Self::Cancel => "Cancel",
+        }
+    }
+}
+
+fn action_gen() -> Gen<Action> {
+    r#gen::tuple((
+        r#gen::u8_range(0..=10),
+        r#gen::bool(),
+        r#gen::u8_range(0..=2),
+    ))
+    .map(|(kind, valid, mode)| match kind {
+        0 => Action::InitDomain { valid, mode },
+        1 => Action::AddEmitter(valid),
+        2 => Action::AddGasEmitter(valid),
+        3 => Action::AddObstacle(valid),
+        4 => Action::ClearEmitters,
+        5 => Action::ClearObstacles,
+        6 => Action::StepFrame,
+        7 => Action::ExtractMesh,
+        8 => Action::ExtractGas,
+        9 => Action::Reset,
+        _ => Action::Cancel,
+    })
+}
+
+fn solver_mode(index: u8) -> SolverMode {
+    match index % 3 {
+        0 => SolverMode::Liquid,
+        1 => SolverMode::Gas,
+        _ => SolverMode::Coupled,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Strict pure-Rust reference model
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Expect {
+    Ok,
+    InvalidState,
+    InvalidConfig,
+    InvalidGeometry,
+    Cancelled,
+    /// A transition that is correct but would create a `wgpu` device.
+    GpuRequired,
+}
+
+#[derive(Clone, Debug, Default)]
+struct Model {
+    initialized: bool,
+    mode: Option<SolverMode>,
+    frame: u32,
+    cancelled: bool,
+    emitter_count: usize,
+    gas_emitter_count: usize,
+    obstacle_count: usize,
+}
+
+impl Model {
+    /// Reference transition. Returns the exact expected result and the successor
+    /// state only for a successful, executed transition.
+    fn transition(&self, action: &Action, gpu: bool) -> (Expect, Option<Model>) {
+        let mut next = self.clone();
+        let expect = match action {
+            Action::InitDomain { valid, mode } => {
+                if *valid {
+                    next.initialized = true;
+                    next.mode = Some(solver_mode(*mode));
+                    next.frame = 0;
+                    next.cancelled = false;
+                    Expect::Ok
+                } else {
+                    Expect::InvalidConfig
+                }
+            }
+            Action::AddEmitter(valid) => {
+                if *valid {
+                    next.emitter_count += 1;
+                    Expect::Ok
+                } else {
+                    Expect::InvalidConfig
+                }
+            }
+            Action::AddGasEmitter(valid) => {
+                if *valid {
+                    next.gas_emitter_count += 1;
+                    Expect::Ok
+                } else {
+                    Expect::InvalidConfig
+                }
+            }
+            Action::AddObstacle(valid) => {
+                if *valid {
+                    next.obstacle_count += 1;
+                    Expect::Ok
+                } else {
+                    Expect::InvalidGeometry
+                }
+            }
+            Action::ClearEmitters => {
+                next.emitter_count = 0;
+                next.gas_emitter_count = 0;
+                Expect::Ok
+            }
+            Action::ClearObstacles => {
+                next.obstacle_count = 0;
+                Expect::Ok
+            }
+            // Cancellation is checked before the domain guard.
+            Action::StepFrame if self.cancelled => Expect::Cancelled,
+            Action::StepFrame if !self.initialized => Expect::InvalidState,
+            Action::StepFrame => {
+                if gpu {
+                    next.frame += 1;
+                    Expect::Ok
+                } else {
+                    Expect::GpuRequired
+                }
+            }
+            Action::ExtractMesh if self.cancelled => Expect::Cancelled,
+            Action::ExtractMesh if !self.initialized => Expect::InvalidState,
+            Action::ExtractMesh if self.mode == Some(SolverMode::Gas) => Expect::InvalidState,
+            Action::ExtractMesh => {
+                // Before the first step the liquid solver does not exist, so this
+                // returns an empty mesh without any device.
+                Expect::Ok
+            }
+            Action::ExtractGas if self.cancelled => Expect::Cancelled,
+            Action::ExtractGas if !self.initialized => Expect::InvalidState,
+            Action::ExtractGas if self.mode == Some(SolverMode::Liquid) => Expect::InvalidState,
+            Action::ExtractGas => {
+                if gpu {
+                    Expect::Ok
+                } else {
+                    Expect::GpuRequired
+                }
+            }
+            Action::Reset if !self.initialized => Expect::InvalidState,
+            Action::Reset => {
+                next.frame = 0;
+                next.cancelled = false;
+                Expect::Ok
+            }
+            Action::Cancel => {
+                next.cancelled = true;
+                Expect::Ok
+            }
+        };
+        let successor = (expect == Expect::Ok).then_some(next);
+        (expect, successor)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Fixtures: valid and deliberately malformed public inputs
+// ---------------------------------------------------------------------------
+
+fn valid_domain(mode: SolverMode) -> DomainConfig {
+    let liquid = LiquidConfig {
+        max_particles: 20_000,
+        pressure_iters: 10,
+        viscosity_iters: 3,
+        ..LiquidConfig::from_preset(LiquidPreset::Water)
+    };
+    let meshing = MeshingConfig {
+        max_vertices: 200_000,
+        max_triangles: 200_000,
+        ..MeshingConfig::default()
+    };
+    DomainConfig {
+        mode,
+        resolution: [16, 16, 16],
+        domain_min: [-0.5, -0.5, -0.5],
+        domain_max: [0.5, 0.5, 0.5],
+        liquid,
+        meshing,
+        ..DomainConfig::default()
+    }
+}
+
+fn invalid_domain() -> DomainConfig {
+    DomainConfig {
+        resolution: [7, 16, 16],
+        ..valid_domain(SolverMode::Liquid)
+    }
+}
+
+fn valid_liquid_emitter() -> LiquidEmitter {
+    LiquidEmitter {
+        id: "drop".into(),
+        shape: LiquidEmitterShape::Sphere {
+            center: [0.0, 0.0, 0.0],
+            radius: 0.15,
+        },
+        initial_velocity: [0.0, 0.0, -1.0],
+        continuous: false,
+        particles_per_cell: 1,
+        start_frame: 0,
+        end_frame: Some(0),
+        jitter: 0.2,
+        enabled: true,
+    }
+}
+
+fn invalid_liquid_emitter() -> LiquidEmitter {
+    LiquidEmitter {
+        shape: LiquidEmitterShape::Sphere {
+            center: [f32::NAN, 0.0, 0.0],
+            radius: 0.15,
+        },
+        ..valid_liquid_emitter()
+    }
+}
+
+fn valid_gas_emitter() -> GasEmitter {
+    GasEmitter {
+        id: "fire".into(),
+        shape: GasEmitterShape::Sphere {
+            center: [0.0, 0.0, 0.0],
+            radius: 0.15,
+        },
+        density: 1.0,
+        temperature_k: 1400.0,
+        fuel: 1.0,
+        speed: 1.0,
+        emission_rate: 2.0,
+        start_frame: 0,
+        end_frame: None,
+        enabled: true,
+    }
+}
+
+fn invalid_gas_emitter() -> GasEmitter {
+    GasEmitter {
+        temperature_k: 0.0,
+        ..valid_gas_emitter()
+    }
+}
+
+fn valid_obstacle() -> Collider {
+    Collider {
+        id: "floor".into(),
+        shape: ColliderShape::Plane {
+            normal: [0.0, 1.0, 0.0],
+            offset: -0.45,
+        },
+        linear_velocity: [0.0; 3],
+        angular_velocity: [0.0; 3],
+        sticky: true,
+        friction_override: None,
+        adhesion_override: None,
+        enabled: true,
+    }
+}
+
+fn invalid_obstacle() -> Collider {
+    Collider {
+        linear_velocity: [f32::NAN, 0.0, 0.0],
+        ..valid_obstacle()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Executor and oracle comparison
+// ---------------------------------------------------------------------------
+
+fn error_kind(error: &FluidError) -> Option<Expect> {
+    match error {
+        FluidError::InvalidState(_) => Some(Expect::InvalidState),
+        FluidError::InvalidConfig(_) => Some(Expect::InvalidConfig),
+        FluidError::InvalidGeometry(_) => Some(Expect::InvalidGeometry),
+        FluidError::Cancelled => Some(Expect::Cancelled),
+        _ => None,
+    }
+}
+
+fn expect_result<T>(
+    result: Result<T, FluidError>,
+    expect: Expect,
+    action: &Action,
+) -> Result<(), String> {
+    match result {
+        Ok(_) => {
+            if expect == Expect::Ok {
+                Ok(())
+            } else {
+                Err(format!("{action:?}: expected {expect:?}, got Ok"))
+            }
+        }
+        Err(error) => match error_kind(&error) {
+            Some(actual) if actual == expect => Ok(()),
+            Some(actual) => Err(format!(
+                "{action:?}: expected {expect:?}, got {actual:?} ({error})"
+            )),
+            None => Err(format!("{action:?}: unexpected error kind: {error}")),
+        },
+    }
+}
+
+fn check_state(session: &FluidSession, model: &Model) -> Result<(), String> {
+    if session.is_initialized() != model.initialized {
+        return Err(format!(
+            "initialized={} but model says {}",
+            session.is_initialized(),
+            model.initialized
+        ));
+    }
+    if session.domain().map(|domain| domain.mode) != model.mode {
+        return Err(format!(
+            "mode={:?} but model says {:?}",
+            session.domain().map(|domain| domain.mode),
+            model.mode
+        ));
+    }
+    if session.current_frame() != model.frame {
+        return Err(format!(
+            "frame={} but model says {}",
+            session.current_frame(),
+            model.frame
+        ));
+    }
+    if session.is_cancelled() != model.cancelled {
+        return Err(format!(
+            "cancelled={} but model says {}",
+            session.is_cancelled(),
+            model.cancelled
+        ));
+    }
+    if session.liquid_emitters().len() != model.emitter_count {
+        return Err(format!(
+            "liquid emitters={} but model says {}",
+            session.liquid_emitters().len(),
+            model.emitter_count
+        ));
+    }
+    if session.gas_emitters().len() != model.gas_emitter_count {
+        return Err(format!(
+            "gas emitters={} but model says {}",
+            session.gas_emitters().len(),
+            model.gas_emitter_count
+        ));
+    }
+    if session.obstacles().len() != model.obstacle_count {
+        return Err(format!(
+            "obstacles={} but model says {}",
+            session.obstacles().len(),
+            model.obstacle_count
+        ));
+    }
+    Ok(())
+}
+
+fn verify_telemetry(telemetry: &FrameTelemetry, domain: &DomainConfig) -> Result<(), String> {
+    if telemetry.frame == 0 {
+        return Err("a successful step must advance the frame".into());
+    }
+    if !telemetry.time_s.is_finite() || telemetry.time_s < 0.0 {
+        return Err(format!("non-finite time {}", telemetry.time_s));
+    }
+    if matches!(domain.mode, SolverMode::Liquid | SolverMode::Coupled) {
+        let liquid = telemetry
+            .liquid
+            .as_ref()
+            .ok_or("liquid telemetry missing")?;
+        if !liquid.max_speed.is_finite() || !liquid.step_ms.is_finite() {
+            return Err("non-finite liquid telemetry".into());
+        }
+        if liquid.particle_count > domain.liquid.max_particles {
+            return Err(format!(
+                "particle count {} exceeds {}",
+                liquid.particle_count, domain.liquid.max_particles
+            ));
+        }
+    }
+    if matches!(domain.mode, SolverMode::Gas | SolverMode::Coupled) {
+        let gas = telemetry.gas.as_ref().ok_or("gas telemetry missing")?;
+        if !gas.max_temp_k.is_finite() || !gas.step_ms.is_finite() {
+            return Err("non-finite gas telemetry".into());
+        }
+    }
+    Ok(())
+}
+
+fn verify_mesh(mesh: &ba_fluid_gpu::mesher::FluidMesh) -> Result<(), String> {
+    if mesh.normals.len() != mesh.positions.len() || mesh.velocities.len() != mesh.positions.len() {
+        return Err("mesh parallel arrays disagree".into());
+    }
+    if !mesh.indices.len().is_multiple_of(3) {
+        return Err("mesh indices are not a triangle list".into());
+    }
+    for position in &mesh.positions {
+        if !position.iter().all(|lane| lane.is_finite()) {
+            return Err(format!("non-finite mesh position {position:?}"));
+        }
+    }
+    for normal in &mesh.normals {
+        if !normal.iter().all(|lane| lane.is_finite()) {
+            return Err(format!("non-finite mesh normal {normal:?}"));
+        }
+    }
+    for velocity in &mesh.velocities {
+        if !velocity.iter().all(|lane| lane.is_finite()) {
+            return Err(format!("non-finite mesh velocity {velocity:?}"));
+        }
+    }
+    for index in &mesh.indices {
+        if *index as usize >= mesh.positions.len() {
+            return Err(format!("mesh index {index} out of bounds"));
+        }
+    }
+    Ok(())
+}
+
+fn verify_volume(frame: &ba_fluid_gpu::gas_solver::GasVolumeFrame) -> Result<(), String> {
+    if !frame.voxel_size.is_finite() || frame.voxel_size <= 0.0 {
+        return Err("non-finite voxel size".into());
+    }
+    if !frame.domain_min.iter().all(|lane| lane.is_finite()) {
+        return Err("non-finite volume origin".into());
+    }
+    if !frame.max_temp_k.is_finite() || !frame.total_density.is_finite() {
+        return Err("non-finite volume totals".into());
+    }
+    for brick in &frame.active_bricks {
+        for value in brick
+            .density
+            .iter()
+            .chain(&brick.temperature)
+            .chain(&brick.flame)
+        {
+            if !value.is_finite() {
+                return Err(format!(
+                    "non-finite gas sample in brick {:?}",
+                    brick.brick_coord
+                ));
+            }
+        }
+        for velocity in &brick.velocity {
+            if !velocity.iter().all(|lane| lane.is_finite()) {
+                return Err(format!(
+                    "non-finite gas velocity in brick {:?}",
+                    brick.brick_coord
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn execute(session: &mut FluidSession, action: &Action, expect: Expect) -> Result<(), String> {
+    match action {
+        Action::InitDomain { valid, mode } => {
+            let config = if *valid {
+                valid_domain(solver_mode(*mode))
+            } else {
+                invalid_domain()
+            };
+            expect_result(session.init_domain(config), expect, action)
+        }
+        Action::AddEmitter(valid) => {
+            let emitter = if *valid {
+                valid_liquid_emitter()
+            } else {
+                invalid_liquid_emitter()
+            };
+            expect_result(session.add_emitter(emitter), expect, action)
+        }
+        Action::AddGasEmitter(valid) => {
+            let emitter = if *valid {
+                valid_gas_emitter()
+            } else {
+                invalid_gas_emitter()
+            };
+            expect_result(session.add_gas_emitter(emitter), expect, action)
+        }
+        Action::AddObstacle(valid) => {
+            let collider = if *valid {
+                valid_obstacle()
+            } else {
+                invalid_obstacle()
+            };
+            expect_result(session.add_obstacle(collider), expect, action)
+        }
+        Action::ClearEmitters => {
+            session.clear_emitters();
+            if expect == Expect::Ok {
+                Ok(())
+            } else {
+                Err(format!("{action:?}: expected {expect:?}"))
+            }
+        }
+        Action::ClearObstacles => {
+            session.clear_obstacles();
+            if expect == Expect::Ok {
+                Ok(())
+            } else {
+                Err(format!("{action:?}: expected {expect:?}"))
+            }
+        }
+        Action::StepFrame => {
+            if expect == Expect::GpuRequired {
+                return match session.adapter_summary() {
+                    None => Ok(()),
+                    Some(summary) => Err(format!(
+                        "StepFrame was expected to stay lazy but acquired {} ({})",
+                        summary.name, summary.backend
+                    )),
+                };
+            }
+            let result = session.step_frame();
+            if let Ok(telemetry) = &result {
+                let domain = session
+                    .domain()
+                    .ok_or("step succeeded without a domain")?
+                    .clone();
+                verify_telemetry(telemetry, &domain)?;
+                if telemetry.frame != session.current_frame() {
+                    return Err(format!(
+                        "telemetry frame {} disagrees with session frame {}",
+                        telemetry.frame,
+                        session.current_frame()
+                    ));
+                }
+            }
+            expect_result(result.map(|_| ()), expect, action)
+        }
+        Action::ExtractMesh => {
+            let result = session.extract_mesh();
+            if let Ok(mesh) = &result
+                && expect == Expect::Ok
+            {
+                verify_mesh(mesh)?;
+            }
+            expect_result(result.map(|_| ()), expect, action)
+        }
+        Action::ExtractGas => {
+            if expect == Expect::GpuRequired {
+                return match session.adapter_summary() {
+                    None => Ok(()),
+                    Some(summary) => Err(format!(
+                        "ExtractGas was expected to stay lazy but acquired {} ({})",
+                        summary.name, summary.backend
+                    )),
+                };
+            }
+            let result = session.extract_gas_frame(1.0e-3);
+            if let Ok(volume) = &result
+                && expect == Expect::Ok
+            {
+                verify_volume(volume)?;
+            }
+            expect_result(result.map(|_| ()), expect, action)
+        }
+        Action::Reset => expect_result(session.reset(), expect, action),
+        Action::Cancel => {
+            session.cancel();
+            if expect == Expect::Ok {
+                Ok(())
+            } else {
+                Err(format!("{action:?}: expected {expect:?}"))
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Clean-subprocess lazy-initialisation probe
+// ---------------------------------------------------------------------------
+
+fn mix(state: &mut u64) -> u64 {
+    *state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+    let mut z = *state;
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    z ^ (z >> 31)
+}
+
+fn synthetic_program(seed: u64) -> Vec<Action> {
+    let mut state = seed;
+    let mut program = vec![
+        Action::StepFrame,
+        Action::ExtractGas,
+        Action::Reset,
+        Action::InitDomain {
+            valid: true,
+            mode: (seed % 3) as u8,
+        },
+    ];
+    for _ in 0..(MAX_PROGRAM - 4) {
+        let draw = mix(&mut state);
+        let action = match draw % 11 {
+            0 => Action::InitDomain {
+                valid: draw & 0x100 == 0,
+                mode: (draw >> 9) as u8 % 3,
+            },
+            1 => Action::AddEmitter(draw & 0x200 == 0),
+            2 => Action::AddGasEmitter(draw & 0x400 == 0),
+            3 => Action::AddObstacle(draw & 0x800 == 0),
+            4 => Action::ClearEmitters,
+            5 => Action::ClearObstacles,
+            6 => Action::StepFrame,
+            7 => Action::ExtractMesh,
+            8 => Action::ExtractGas,
+            9 => Action::Reset,
+            _ => Action::Cancel,
+        };
+        program.push(action);
+    }
+    program
+}
+
+#[test]
+#[ignore = "run in a clean subprocess by m_fluid_lifecycle_gpu_free"]
+fn zero_gpu_lifecycle_probe() {
+    assert!(
+        !is_gpu_initialized(),
+        "probe process already initialised a wgpu device"
+    );
+    for seed in 0..32u64 {
+        let mut session = FluidSession::new();
+        let mut model = Model::default();
+        for (index, action) in synthetic_program(seed).iter().enumerate() {
+            let (expect, successor) = model.transition(action, false);
+            if expect != Expect::GpuRequired {
+                execute(&mut session, action, expect).unwrap_or_else(|error| {
+                    panic!("probe seed {seed} step {index} {action:?}: {error}")
+                });
+                if let Some(next) = successor {
+                    model = next;
+                }
+                check_state(&session, &model)
+                    .unwrap_or_else(|error| panic!("probe seed {seed} step {index}: {error}"));
+            }
+            assert!(
+                session.adapter_summary().is_none(),
+                "probe seed {seed} step {index} acquired a device"
+            );
+            assert!(!is_gpu_initialized(), "probe process touched the GPU");
+        }
+    }
+    assert!(!is_gpu_initialized());
+}
+
+fn assert_clean_process_probe() {
+    let exe = std::env::current_exe().expect("integration test binary path");
+    let status = std::process::Command::new(exe)
+        .args([
+            "--exact",
+            "zero_gpu_lifecycle_probe",
+            "--ignored",
+            "--test-threads=1",
+            "--nocapture",
+        ])
+        .status()
+        .expect("spawn zero-GPU lifecycle probe");
+    assert!(
+        status.success(),
+        "zero-GPU lifecycle probe failed with {status}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// M-FLUID-GPU-1: 100 GPU-free random programs against the reference oracle
+// ---------------------------------------------------------------------------
+
+#[tear_pbt::test(profile = "pr")]
+fn m_fluid_lifecycle_gpu_free() {
+    assert_clean_process_probe();
+    let pending_steps = AtomicUsize::new(0);
+    let executed_actions = AtomicUsize::new(0);
+    property(
+        r#gen::vec(action_gen(), 6..=MAX_PROGRAM as usize),
+        |cx, program| {
+            let mut session = FluidSession::new();
+            let mut model = Model::default();
+            for (index, action) in program.iter().enumerate() {
+                cx.collect(action.label());
+                let (expect, successor) = model.transition(action, false);
+                if expect == Expect::GpuRequired {
+                    pending_steps.fetch_add(1, Ordering::Relaxed);
+                } else {
+                    execute(&mut session, action, expect).unwrap_or_else(|error| {
+                        panic!("M-FLUID-GPU-1 step {index} {action:?}: {error}")
+                    });
+                    executed_actions.fetch_add(1, Ordering::Relaxed);
+                    if let Some(next) = successor {
+                        model = next;
+                    }
+                }
+                check_state(&session, &model).unwrap_or_else(|error| {
+                    panic!("M-FLUID-GPU-1 step {index} {action:?}: {error}")
+                });
+                assert!(
+                    session.adapter_summary().is_none(),
+                    "the GPU-free lifecycle must never create a device (step {index} {action:?})"
+                );
+            }
+        },
+    )
+    .suppress_health_check(HealthCheck::TooSlow)
+    .property_id("M-FLUID-GPU-1")
+    .title("100 GPU-free lifecycle programs match the pure-Rust reference state machine")
+    .seed(0xBAF1_00E1)
+    .runs(100)
+    .example(vec![
+        Action::StepFrame,
+        Action::ExtractGas,
+        Action::Reset,
+        Action::InitDomain {
+            valid: false,
+            mode: 2,
+        },
+        Action::InitDomain {
+            valid: true,
+            mode: 0,
+        },
+        Action::AddEmitter(true),
+        Action::AddGasEmitter(false),
+        Action::AddObstacle(true),
+        Action::StepFrame,
+        Action::ExtractMesh,
+        Action::ClearEmitters,
+        Action::ClearObstacles,
+        Action::Cancel,
+        Action::StepFrame,
+        Action::Reset,
+        Action::ExtractMesh,
+        Action::InitDomain {
+            valid: false,
+            mode: 1,
+        },
+        Action::Cancel,
+        Action::InitDomain {
+            valid: true,
+            mode: 1,
+        },
+        Action::ExtractMesh,
+        Action::StepFrame,
+    ])
+    .example(vec![
+        Action::InitDomain {
+            valid: true,
+            mode: 2,
+        },
+        Action::InitDomain {
+            valid: true,
+            mode: 1,
+        },
+        Action::ExtractGas,
+        Action::Cancel,
+        Action::ExtractGas,
+        Action::ExtractMesh,
+        Action::Reset,
+        Action::ExtractMesh,
+        Action::AddEmitter(true),
+        Action::Cancel,
+        Action::InitDomain {
+            valid: true,
+            mode: 0,
+        },
+        Action::Cancel,
+        Action::StepFrame,
+        Action::Reset,
+        Action::StepFrame,
+        Action::ExtractMesh,
+        Action::ClearEmitters,
+        Action::ClearEmitters,
+    ])
+    .check();
+    assert!(
+        pending_steps.load(Ordering::Relaxed) > 0,
+        "the lifecycle programs never reached a lazily deferred GPU step"
+    );
+    assert!(executed_actions.load(Ordering::Relaxed) > 0);
+}
+
+// ---------------------------------------------------------------------------
+// M-FLUID-GPU-2: the same state machine on a real GPU
+// ---------------------------------------------------------------------------
+
+#[tear_pbt::test(profile = "pr")]
+fn m_fluid_gpu_state_machine() {
+    if !gpu_available() {
+        eprintln!("[M-FLUID-GPU-2] no wgpu adapter; skipping the real-GPU state machine");
+        return;
+    }
+    let steps = AtomicUsize::new(0);
+    property(r#gen::vec(action_gen(), 6..=12), |cx, program| {
+        let mut session = FluidSession::new();
+        let mut model = Model::default();
+        for (index, action) in program.iter().enumerate() {
+            cx.collect(action.label());
+            let (expect, successor) = model.transition(action, true);
+            assert!(
+                expect != Expect::GpuRequired,
+                "a GPU oracle never defers a transition"
+            );
+            execute(&mut session, action, expect)
+                .unwrap_or_else(|error| panic!("M-FLUID-GPU-2 step {index} {action:?}: {error}"));
+            if let Some(next) = successor {
+                model = next;
+            }
+            check_state(&session, &model)
+                .unwrap_or_else(|error| panic!("M-FLUID-GPU-2 step {index} {action:?}: {error}"));
+            if matches!(action, Action::StepFrame) && expect == Expect::Ok {
+                steps.fetch_add(1, Ordering::Relaxed);
+                assert!(session.adapter_summary().is_some());
+                let telemetry = session
+                    .last_telemetry()
+                    .expect("a successful step stores telemetry");
+                assert!(telemetry.time_s.is_finite());
+                assert_eq!(telemetry.frame, session.current_frame());
+            }
+            if matches!(action, Action::Reset) && expect == Expect::Ok {
+                assert_eq!(session.current_frame(), 0);
+                assert!(!session.is_cancelled());
+            }
+        }
+    })
+    .suppress_health_check(HealthCheck::TooSlow)
+    .property_id("M-FLUID-GPU-2")
+    .title("Real-GPU lifecycle programs match the reference oracle at 16^3")
+    .seed(0xBAF1_00E2)
+    .runs(6)
+    .example(vec![
+        Action::InitDomain {
+            valid: true,
+            mode: 0,
+        },
+        Action::AddEmitter(true),
+        Action::AddGasEmitter(true),
+        Action::AddObstacle(true),
+        Action::StepFrame,
+        Action::ExtractMesh,
+        Action::StepFrame,
+        Action::ExtractMesh,
+        Action::Cancel,
+        Action::StepFrame,
+        Action::ExtractMesh,
+        Action::Reset,
+        Action::StepFrame,
+        Action::ExtractMesh,
+        Action::ClearEmitters,
+        Action::ClearObstacles,
+        Action::StepFrame,
+        Action::ExtractMesh,
+    ])
+    .example(vec![
+        Action::InitDomain {
+            valid: true,
+            mode: 1,
+        },
+        Action::AddGasEmitter(true),
+        Action::StepFrame,
+        Action::ExtractGas,
+        Action::StepFrame,
+        Action::ExtractGas,
+        Action::Reset,
+        Action::ExtractGas,
+        Action::InitDomain {
+            valid: true,
+            mode: 2,
+        },
+        Action::StepFrame,
+        Action::ExtractMesh,
+        Action::ExtractGas,
+        Action::StepFrame,
+        Action::ExtractMesh,
+        Action::StepFrame,
+        Action::ExtractGas,
+        Action::Reset,
+        Action::ExtractMesh,
+    ])
+    .check();
+    assert!(steps.load(Ordering::Relaxed) > 0, "no real GPU step ran");
+}

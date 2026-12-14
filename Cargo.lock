@@ -165,6 +165,7 @@ version = "0.4.30"
 dependencies = [
  "ba-edit",
  "ba-ext",
+ "ba-fluid-gpu",
  "ba-mcp",
  "ba-protocol",
  "ba-spec",
@@ -186,6 +187,7 @@ dependencies = [
  "ba-edit",
  "ba-ext",
  "ba-fluid",
+ "ba-fluid-gpu",
  "ba-frames",
  "ba-freestyle",
  "ba-imaging",

@@ -74,6 +74,16 @@ pub fn specs() -> Vec<CommandSpec> {
                         "type": "boolean",
                         "default": false,
                         "description": "kind=RIGIDBODY only: after baking, write the ACTIVE bodies' motion as LINEAR location/rotation keys, one per sampled frame in each object's rotation mode and parent space, and remove those rigid bodies. PASSIVE bodies keep their own animation. VALIDATION_ERROR with another kind, INVALID_STATE without an ACTIVE body."
+                    },
+                    "solver": {
+                        "type": "string",
+                        "enum": ["MANTAFLOW", "GPU"],
+                        "default": "MANTAFLOW",
+                        "description": "Fluid backend for kind=FLUID. MANTAFLOW: Blender Mantaflow. GPU: Baku pure-Rust + standalone WGSL 3D GPU liquid/smoke/fire solver (real wall adhesion, surface tension, viscosity, anisotropic Marching Cubes, OpenVDB .vdb)."
+                    },
+                    "gpu_fluid": {
+                        "type": "object",
+                        "description": "Optional ba-fluid-gpu configuration when solver=GPU (mode, preset, resolution, domain_min, domain_max, emitters, gas_emitters, colliders, output_object, vdb_dir, include_velocity)."
                     }
                 },
                 "additionalProperties": false
@@ -105,6 +115,8 @@ pub fn specs() -> Vec<CommandSpec> {
                     "elapsed_ms": {"type": "number", "minimum": 0},
                     "types": {"type": "array", "items": {"type": "string"}, "description": "Simulation families kind selected, as lowercase internal names."},
                     "requested_objects": {"type": "array", "items": {"type": "string"}, "description": "Object filter from the request; empty means every object."},
+                    "solver": {"type": "string", "enum": ["MANTAFLOW", "GPU"]},
+                    "gpu_fluid": {"type": "object"},
                     "keys_inserted": {"type": "integer", "minimum": 0, "description": "Keys written by to_keyframes."},
                     "keyed_frames": {"type": "integer", "minimum": 0, "description": "Frames sampled by to_keyframes."},
                     "keyed": {

@@ -10,6 +10,7 @@
 mod client;
 mod edit;
 mod extension_cmd;
+mod fluid_cmd;
 mod output;
 mod registry_cmds;
 mod session;
@@ -88,6 +89,7 @@ fn dispatch(argv: &[String]) -> i32 {
         Invocation::Daemon(list) => run_daemon(&globals, &list),
         Invocation::SessionList(list) => run_session_list(&globals, &list),
         Invocation::Extension(list) => extension_cmd::run(&globals, &list),
+        Invocation::Fluid(list) => fluid_cmd::run(&globals, &list),
         #[cfg(feature = "farm")]
         Invocation::Worker(list) => worker::run(&globals, &list),
         Invocation::Mcp(args) => run_mcp(&globals, args),

@@ -5,6 +5,8 @@
 //! Rust; the bakes themselves run in C through `ba_bake_op_json`, which walks
 //! BKE_ptcache_* / BKE_fluid_* / simulation caches directly
 //! (`bake_physics_via_blender`, `bake_clear_via_blender`).
+//! kind=FLUID with solver="GPU" skips Mantaflow and runs the pure-Rust ba-fluid-gpu
+//! solver instead (see `super::fluid_gpu`).
 //!
 //! Parameter contract (ba-spec bake.physics / bake.clear):
 //!   bake.physics: {kind: AUTO|POINT_CACHE|RIGIDBODY|CLOTH|FLUID|PARTICLE|GEONODES,
@@ -1510,6 +1512,29 @@ fn bake_clear_via_blender(
     }))
 }
 
+/// The `solver` parameter of a bake: MANTAFLOW (Blender's Mantaflow, the default) or GPU
+/// (the pure-Rust ba-fluid-gpu solver). Any other value is a VALIDATION_ERROR.
+fn fluid_solver(params: &Value) -> Result<String, CommandError> {
+    match params.get("solver") {
+        None | Some(Value::Null) => Ok("MANTAFLOW".to_string()),
+        Some(Value::String(raw)) => {
+            let solver = raw.trim().to_ascii_uppercase();
+            match solver.as_str() {
+                "MANTAFLOW" | "GPU" => Ok(solver),
+                other => Err(invalid(
+                    format!("Unknown fluid solver '{other}'"),
+                    "Use solver: \"MANTAFLOW\" for Blender's Mantaflow, or \"GPU\" for the ba-fluid-gpu solver.",
+                )
+                .with_details(json!({"fix": {"param": "solver", "accepted": ["MANTAFLOW", "GPU"]}}))),
+            }
+        }
+        Some(other) => Err(invalid(
+            format!("'solver' must be a string, got {other}"),
+            "Use solver: \"MANTAFLOW\" (default) or \"GPU\".",
+        )),
+    }
+}
+
 /// bake.physics - bake simulation caches for a frame range.
 pub fn handle_physics(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Value, CommandError> {
     let started = Instant::now();
@@ -1535,6 +1560,28 @@ pub fn handle_physics(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Va
             "Pass kind: \"RIGIDBODY\" with to_keyframes, or drop to_keyframes to bake caches.",
         )
         .with_details(json!({"fix": {"param": "kind", "accepted": ["RIGIDBODY"]}})));
+    }
+    // solver picks the FLUID backend: MANTAFLOW (Blender's default) or GPU (ba-fluid-gpu).
+    let solver = fluid_solver(params)?;
+    if solver == "GPU" {
+        if !types.contains(&"fluid") {
+            return Err(invalid(
+                "solver=GPU bakes fluid simulations only: this request selects no fluid",
+                "Pass kind: \"FLUID\" (or AUTO) with solver: \"GPU\", or drop solver to bake with Mantaflow.",
+            )
+            .with_details(json!({"fix": {"param": "kind", "accepted": ["FLUID", "AUTO"]}})));
+        }
+        let gpu_fluid = params
+            .get("gpu_fluid")
+            .cloned()
+            .unwrap_or_else(|| json!({}));
+        return super::fluid_gpu::run_gpu_fluid_bake(
+            ctx.engine,
+            &objects,
+            frame_start,
+            frame_end,
+            &gpu_fluid,
+        );
     }
     let keyed_objects = if to_keyframes {
         let found = active_rigid_bodies(ctx.engine, &objects);

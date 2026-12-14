@@ -6,6 +6,7 @@ license.workspace = true
 
 [dependencies]
 ba-frames = { path = "../ba-frames" }
+ba-fluid-gpu = { path = "../ba-fluid-gpu" }
 sha2.workspace = true
 anyhow.workspace = true
 blender-sys = { path = "../blender-sys" }
