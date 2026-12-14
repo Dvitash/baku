@@ -40,7 +40,8 @@ case $os in
     for sym in "${symbols[@]}"; do flags+=("-Wl,--require-defined=$sym"); done
     name=libba_media.so
     "${CC:-cc}" -shared -o "$tmp/$name" -Wl,-z,defs,-Bsymbolic -Wl,--version-script="$tmp/api" \
-      "${flags[@]}" -Wl,--start-group "${libs[@]}" -Wl,--end-group -lz -lstdc++ -lm -lpthread -ldl
+      "${flags[@]}" -Wl,--start-group "${libs[@]}" -Wl,--end-group \
+      "$root/../zlib/lib/libz_pic.a" -lstdc++ -lm -lpthread -ldl
     ;;
   Darwin)
     printf '_%s\n' "${symbols[@]}" >"$tmp/api"

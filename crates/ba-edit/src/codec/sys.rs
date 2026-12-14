@@ -253,10 +253,14 @@ pub fn get() -> Result<&'static Av> {
     }
     let base = match std::env::var_os("BAKU_EDIT_LIB_DIR") {
         Some(dir) => PathBuf::from(dir),
+        // On macOS current_exe can name the installer's symlink.
         None => std::env::current_exe()?
+            .canonicalize()
+            .context("resolve installed executable")?
             .parent()
-            .context("missing executable directory")?
-            .join("../lib/edit"),
+            .and_then(|bin| bin.parent())
+            .context("missing installation prefix")?
+            .join("lib/edit"),
     };
     ensure!(base.is_absolute(), "BAKU_EDIT_LIB_DIR must be absolute");
     let av = Av::open(base.join(libloading::library_filename("ba_media")))?;
