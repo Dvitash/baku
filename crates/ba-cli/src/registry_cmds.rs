@@ -12,6 +12,19 @@ pub fn help(globals: &Globals) -> i32 {
         "Baku CLI (ba {}) - agent-first control of an in-process Blender 5.3 daemon.\n\n",
         env!("BA_BUILD_VERSION")
     ));
+    text.push_str(
+        "Beyond one scene (each has --help; guide topics edit, farm, extensions below):\n",
+    );
+    text.push_str(
+        "  ba edit       native timeline cuts, take and end-card splicing, 48 kHz audio mix and\n",
+    );
+    text.push_str("                verified MP4 export, instead of ffmpeg: init, apply, build, verify, sheet\n");
+    #[cfg(feature = "farm")]
+    text.push_str("  ba worker     cross-machine GPU render pool: join (render machine), host <worker-id>\n                (home), revoke <id>; ba status shows the lanes\n");
+    text.push_str(
+        "  ba extension  searchable domain packs: list --query <q> [--limit 1..3], install <dir>\n",
+    );
+    text.push_str("  previews      render.frame --preset workbench|wireframe, or render.contact_sheet, before\n                an expensive Cycles render\n\n");
     text.push_str(&ba_spec::guide::guide());
     text.push_str("\nUsage:\n");
     text.push_str("  ba [GLOBAL FLAGS] <command> [--param value ...]\n");

@@ -189,6 +189,24 @@ extensions
   Optional deep help (selected hit only): ba_describe {command: hit.module, full: true}.
   CLI: ba extension install <dir|archive>, list --query <q> --limit 3, verify, remove <id>.
 
+edit
+  ba edit: native multi-shot cut projects (project.json), no ffmpeg. Takes are rendered
+  sequences, .blend scenes or title/end cards (source kind "card"); clips cut, slip, roll and
+  beat-cut; 48 kHz stereo stems mix with gain, fades and ducking; grade and mastering.
+  build publishes verified masters (faststart MP4, H.264 or HEVC with 48 kHz AAC); verify
+  rechecks the movie, audio and beats; sheet makes a 16-frame review sheet.
+  ba edit init --project reel --rate 24/1 --size 1920x1080, then ba edit apply --project reel
+  --rev N --id KEY --ops '[...]' (atomic, replayed by id), then ba edit build --project reel.
+  ba edit help <op> prints one operation's example. MCP: ba mcp --edit DIR adds the edit tool.
+
+farm
+  ba worker pools other machines for render.sequence frames and missing contact-sheet tiles.
+  On the render machine: ba worker join (prints its public id, then a hidden ticket prompt).
+  At home: ba --session NAME worker host <worker-id>; paste the printed ticket into that
+  prompt. The grant shares the session's whole scene. ba status shows the lanes (idle: ready);
+  renders then use them with no extra parameters. ba worker revoke <id> removes access.
+  Pack external assets; stills, previews and bakes stay local.
+
 CLI
 ```js
 // @input: js <<'END'
@@ -251,6 +269,7 @@ MCP primer
   stats.clipped_pct and detail8 [render,target]. Check samples vs texture.
   Trials: await ba.render.frame({reference:params.target,attach:"none"}); attach:"full" shows the diff.
   Before Cycles, check geometry/motion with preset:"workbench" or render_contact_sheet; render_sequence for animation.
+  Cuts/audio/MP4: ba edit; GPU pool: ba worker (topics edit, farm).
   Pose: camera_fit points. Refine a close view before edits:
   await ba.camera.fit({reference:target, render:lastPng, apply:true}); verify the render, not just rms_px.
   Reuse: root=dir, module_paths=[dir], fs.write('h.js',src) once, then import {f} from './h.js'.
