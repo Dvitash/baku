@@ -866,6 +866,63 @@ fn m_farm_interleavings() {
     .check();
 }
 
+/// M-FARM-4: an exhausted calibration must stop at offer selection, not
+/// after another manifest transfer and a fresh renderer warm-up.
+#[test]
+fn exhausted_calibration_stops_offers_for_this_run() {
+    use Step::*;
+    runtime().block_on(async {
+        let mut t = Trial::new();
+        t.driver.home = t.driver.home.with_mixed_profiles(true);
+        let worker = peer(
+            0,
+            ba_farm::broker::Cohort {
+                profile: [23; 32],
+                ..COHORT
+            },
+        );
+        t.clients[0].lane = worker;
+        t.apply(Host(0, 0)).await;
+        t.apply(Join(0)).await;
+        t.apply(SubmitSequence(0, 37)).await;
+        let reference = t.runs[0].as_ref().unwrap().local.unwrap().1;
+        t.apply(LeaseComplete(Lane::Home(0))).await;
+        let lane = t.clients[0].lane;
+        for _ in 0..MAX_ATTEMPTS {
+            let offer = t.driver.offer(lane).unwrap().expect("calibration retry");
+            let scene = t.driver.fetch(&offer).unwrap();
+            let job = t.model.jobs[0].as_mut().unwrap();
+            assert_eq!(scene, job.scene);
+            job.input += scene.len() + offer.descriptor_len();
+            let lease = t.driver.take(&offer).unwrap().unwrap();
+            assert_eq!(lease.units, [reference], "expected the shared sentinel");
+            t.driver.yield_to_local(&offer);
+            assert!(t.driver.held(offer.run(), lane.owner).unwrap().is_empty());
+            t.driver.credit(lane, true).unwrap();
+            t.audit();
+        }
+        assert!(
+            t.driver.offer(lane).unwrap().is_none(),
+            "exhausted probe re-offered the scene"
+        );
+        t.apply(Reconnect(0)).await;
+        assert!(
+            t.driver.offer(t.clients[0].lane).unwrap().is_none(),
+            "reconnect reset the failed probe"
+        );
+        t.drain().await;
+        let status = t.driver.home.snapshot();
+        let job = &status["jobs"][0];
+        assert_eq!(job["home_frames"], job["total"]);
+        assert_eq!(job["retries"], 0);
+        t.apply(SubmitSequence(0, 38)).await;
+        assert!(
+            t.driver.offer(t.clients[0].lane).unwrap().is_some(),
+            "decline leaked into the next run"
+        );
+    });
+}
+
 /// M-FARM-4: a different worker can finish the lost ordinal while home
 /// is still occupied. Reconnecting the old worker does not revive it.
 #[test]

@@ -242,8 +242,10 @@ The test-only hooks are a dev dependency of this workspace. Real QUIC runs separ
   lease period while the other lanes renew; no late heartbeat or new epoch can revive it.
 - **M-FARM-4** After faults stop, surviving lanes including home finish in a bounded number
   of transitions. A surviving worker can retry a lost frame, and repeated foreground yields
-  leave the last attempt for home. A pipe rendezvous kills a real test renderer mid-lease (SIGKILL
-  on Unix, TerminateProcess on Windows) and checks that only unfinished work is retried.
+  leave the last attempt for home. Exhausting a mixed-profile calibration stops new offers
+  to that peer for this run, even after reconnect. A pipe rendezvous kills a real test renderer
+  mid-lease (SIGKILL on Unix, TerminateProcess on Windows) and checks that only unfinished
+  work is retried.
 
 Run both with `cargo test --manifest-path tear/Cargo.toml --locked --test pbt_farm --test mbt_farm`.
 The farm properties have fixed default seeds; `PBT_SEED` and Tear's printed replay token

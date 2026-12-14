@@ -143,6 +143,19 @@ impl Run {
     pub(crate) fn probing(&self, owner: Owner) -> bool {
         self.probes.get(&owner).is_some_and(|p| p.metrics.is_none())
     }
+
+    /// A yielded probe can retry until its own budget is spent. Fence
+    /// the peer for this run before it advertises credit again, even on
+    /// a new connection. The main frame queue still belongs to all lanes.
+    pub(crate) fn release(&mut self, owner: Owner) {
+        let probing = self.probing(owner);
+        let scheduler = self.authority_mut(owner);
+        scheduler.release(owner);
+        if probing && scheduler.failed() {
+            self.declined.insert(owner.peer);
+        }
+    }
+
     pub(crate) fn authority(&self, owner: Owner) -> &Scheduler {
         match self.probes.get(&owner) {
             Some(p) if p.metrics.is_none() => &p.scheduler,
@@ -404,7 +417,7 @@ impl Home {
         for id in removed {
             if let Some(p) = s.peers.remove(&id) {
                 for run in s.runs.values_mut() {
-                    run.authority_mut(p.owner).release(p.owner);
+                    run.release(p.owner);
                 }
                 p.conn.close(2, b"revoked");
             }
@@ -589,7 +602,7 @@ impl Home {
         if s.peers.get(&id).is_some_and(|p| p.owner == owner) {
             s.peers.remove(&id);
             for run in s.runs.values_mut() {
-                run.authority_mut(owner).release(owner);
+                run.release(owner);
             }
         }
         self.0.changed.notify_waiters();

@@ -219,7 +219,7 @@ impl Home {
         if let Some(old) = s.peers.remove(&peer) {
             old.conn.close(1, b"replaced");
             for r in s.runs.values_mut() {
-                r.authority_mut(old.owner).release(old.owner);
+                r.release(old.owner);
             }
         }
         s.peers.insert(
@@ -534,7 +534,7 @@ impl Home {
     fn release(&self, o: &Offer, reason: Reason) {
         let mut s = self.lock();
         if let Some(r) = s.runs.get_mut(&o.scope.run) {
-            r.authority_mut(o.owner).release(o.owner);
+            r.release(o.owner);
             if !matches!(reason, Reason::LocalPriority) {
                 r.declined.insert(o.owner.peer);
             }
