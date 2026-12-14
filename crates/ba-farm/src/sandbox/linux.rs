@@ -651,6 +651,7 @@ const BPF_W: u16 = 0x00;
 const BPF_ABS: u16 = 0x20;
 const BPF_JMP: u16 = 0x05;
 const BPF_JEQ: u16 = 0x10;
+const BPF_JSET: u16 = 0x40;
 const BPF_K: u16 = 0x00;
 const BPF_RET: u16 = 0x06;
 
@@ -662,6 +663,15 @@ const SECCOMP_RET_ALLOW: u32 = 0x7fff_0000;
 const AUDIT_ARCH: u32 = 0xc000_003e;
 #[cfg(target_arch = "aarch64")]
 const AUDIT_ARCH: u32 = 0xc000_00b7;
+
+const NAMESPACE_FLAGS: u32 = (libc::CLONE_NEWCGROUP
+    | libc::CLONE_NEWIPC
+    | libc::CLONE_NEWNET
+    | libc::CLONE_NEWNS
+    | libc::CLONE_NEWPID
+    | libc::CLONE_NEWTIME
+    | libc::CLONE_NEWUSER
+    | libc::CLONE_NEWUTS) as u32;
 
 fn statement(code: u16, k: u32) -> libc::sock_filter {
     libc::sock_filter {
@@ -680,18 +690,49 @@ fn deny() -> libc::sock_filter {
     statement(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | libc::EPERM as u32)
 }
 
-/// Builds the seccomp program: verify the architecture, refuse the deny list
-/// with `EPERM`, refuse `socket` for non-UNIX families, allow the rest.
+/// Only the native ABI may reach the syscall and argument checks.
 fn seccomp_program() -> Vec<libc::sock_filter> {
     let mut program = Vec::with_capacity(160);
     program.push(statement(BPF_LD | BPF_W | BPF_ABS, 4));
     program.push(branch(BPF_JMP | BPF_JEQ | BPF_K, AUDIT_ARCH, 1, 0));
     program.push(statement(BPF_RET | BPF_K, SECCOMP_RET_KILL_PROCESS));
     program.push(statement(BPF_LD | BPF_W | BPF_ABS, 0));
+    #[cfg(target_arch = "x86_64")]
+    {
+        // x32 shares AUDIT_ARCH_X86_64 but has a distinct syscall table.
+        const X32_SYSCALL_BIT: u32 = 0x4000_0000;
+        program.push(branch(BPF_JMP | BPF_JSET | BPF_K, X32_SYSCALL_BIT, 0, 1));
+        program.push(deny());
+    }
+    // Classic BPF cannot inspect clone3's pointed-to flags. ENOSYS lets
+    // libc use the inspectable clone ABI for normal renderer threads.
+    program.push(branch(
+        BPF_JMP | BPF_JEQ | BPF_K,
+        libc::SYS_clone3 as u32,
+        0,
+        1,
+    ));
+    program.push(statement(
+        BPF_RET | BPF_K,
+        SECCOMP_RET_ERRNO | libc::ENOSYS as u32,
+    ));
     for number in denied_syscalls() {
         program.push(branch(BPF_JMP | BPF_JEQ | BPF_K, number, 0, 1));
         program.push(deny());
     }
+    // Both supported ABIs put clone flags in the low word of args[0].
+    // Finish both clone paths here: the next check needs the syscall number.
+    program.push(branch(
+        BPF_JMP | BPF_JEQ | BPF_K,
+        libc::SYS_clone as u32,
+        0,
+        4,
+    ));
+    program.push(statement(BPF_LD | BPF_W | BPF_ABS, 16));
+    program.push(branch(BPF_JMP | BPF_JSET | BPF_K, NAMESPACE_FLAGS, 0, 1));
+    program.push(deny());
+    program.push(statement(BPF_RET | BPF_K, SECCOMP_RET_ALLOW));
+
     // socket(2): args[0] is the family in the low word at offset 16.
     // Allow local sockets in the private namespaces only; new address
     // families added by future kernels are not automatically permitted.
@@ -1014,6 +1055,36 @@ mod tests {
         value == -1 && errno() == libc::EPERM
     }
 
+    // This only runs in the disposable, already-filtered sentinel. On a
+    // regression the child must exit immediately, without running Rust
+    // teardown or continuing the test in a second process.
+    fn user_namespace_clone_denied() -> bool {
+        // SAFETY: fork-style clone, no shared VM or output pointers. Both
+        // supported Linux ABIs take the flags in the first argument.
+        let pid = unsafe {
+            libc::syscall(
+                libc::SYS_clone,
+                (libc::CLONE_NEWUSER | libc::SIGCHLD) as libc::c_ulong,
+                0usize,
+                0usize,
+                0usize,
+                0usize,
+            )
+        };
+        if pid == 0 {
+            // SAFETY: async-signal-safe, only in the unexpected child.
+            unsafe { libc::_exit(0) };
+        }
+        if pid > 0 {
+            // SAFETY: reap only our own child, with no status buffer.
+            while unsafe { libc::waitpid(pid as libc::pid_t, std::ptr::null_mut(), 0) } < 0
+                && errno() == libc::EINTR
+            {}
+            return false;
+        }
+        denied_long(pid)
+    }
+
     fn limit(resource: i32) -> u64 {
         let mut value: libc::rlimit = unsafe { std::mem::zeroed() };
         // SAFETY: getrlimit writes into a valid structure.
@@ -1168,6 +1239,20 @@ mod tests {
         check!(
             "unshare_denied",
             denied_int(unsafe { libc::unshare(libc::CLONE_NEWUSER) })
+        );
+        check!("clone_newuser_eperm", user_namespace_clone_denied());
+        // SAFETY: null, zero-length clone3 arguments cannot create a child.
+        let clone3 = unsafe { libc::syscall(libc::SYS_clone3, 0usize, 0usize) };
+        check!("clone3_enosys", clone3 == -1 && errno() == libc::ENOSYS);
+        check!(
+            "thread_creation",
+            std::thread::spawn(|| 42).join().ok() == Some(42)
+        );
+        #[cfg(target_arch = "x86_64")]
+        check!(
+            "x32_denied",
+            // SAFETY: getpid has no arguments and cannot modify state.
+            denied_long(unsafe { libc::syscall(libc::SYS_getpid | 0x4000_0000) })
         );
         check!(
             "bpf_denied",
@@ -1364,6 +1449,11 @@ mod tests {
             "no_sys:ok",
             "env_scrubbed:ok",
             "ptrace_denied:ok",
+            "clone_newuser_eperm:ok",
+            "clone3_enosys:ok",
+            "thread_creation:ok",
+            #[cfg(target_arch = "x86_64")]
+            "x32_denied:ok",
         ] {
             assert!(
                 report.lines().any(|line| line == expected),
