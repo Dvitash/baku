@@ -24,6 +24,8 @@ pub mod snapshot;
 pub mod spatial;
 #[cfg(test)]
 mod spec_defaults;
+#[cfg(feature = "script")]
+pub(crate) mod texts;
 
 use crate::HandlerRegistry;
 use serde_json::Value;

@@ -493,6 +493,7 @@ fn render(
             ..Default::default()
         },
         frames,
+        freestyle_scripts_trusted: false,
     })
 }
 

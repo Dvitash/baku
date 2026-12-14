@@ -14,8 +14,8 @@ pub fn specs() -> Vec<CommandSpec> {
     vec![CommandSpec {
         name: "script.run".into(),
         category: "script".into(),
-        summary: "Run JavaScript with bpy (D, C), await ba commands, and use fs.read, fs.write, fs.list, fs.exists and fs.stat. Edit, save and preview in one call.".into(),
-        description: "Globals: ba, bulk, bpy, D, C, globalThis, fs, params and console.\nIn GPU-enabled sessions use await ba.render.frame or ba.render.sequence. Raw render.render and render.opengl are refused (INVALID_STATE). Isolated bakes require internal, non-tiled image textures.\nD and C are bpy.data and bpy.context, with RNA properties, collections, ops and ID properties as in bpy.\nCollection members win over item names: use .get(name) for clashing or computed names. RNA functions take positional args or one trailing {name: value}.\nbulk (also ba.bulk) takes typed arrays without JSON: bulk.mesh_upload, bulk.vertex_groups and bulk.vertex_group_weights, each described by ba describe bulk.<name>.\nfs works under root (read and write) and the module paths (read only), by a relative path or an absolute one inside the base: read and write are UTF-8 text, the others work for any file, a .blend included.\nPython is not available inside a script: the VM has no Python runtime. bpy.ops runs Blender's own operators, those Blender writes in Python included, and refuses any that can run code or Python files, enable add-ons or extensions, change preferences or auto-run, or start programs, as well as Python operators that are not Blender's own.\nThe program comes one way: code with the source, or path with its file, which the daemon reads (path is how MCP or the socket runs a file, and it needs no shell, so a program with quotes or $' stays intact).\npost is validated before execution. It runs after a successful commit. The summary describes the program alone.\nConfined VM (psychoscript) in the daemon; ba calls make no socket round trip. INVALID_STATE on a ba-daemon built with --no-default-features.".into(),
+        summary: "Run JavaScript with bpy (D, C), await ba commands, and use fs.read, fs.write, fs.list, fs.exists and fs.stat. Program comes as code, path or text; edit, save and preview in one call.".into(),
+        description: "Globals: ba, bulk, bpy, D, C, globalThis, fs, params and console.\nIn GPU-enabled sessions use await ba.render.frame or ba.render.sequence. Raw render.render and render.opengl are refused (INVALID_STATE). Isolated bakes require internal, non-tiled image textures.\nD and C are bpy.data and bpy.context, with RNA properties, collections, ops and ID properties as in bpy.\nCollection members win over item names: use .get(name) for clashing or computed names. RNA functions take positional args or one trailing {name: value}.\nbulk (also ba.bulk) takes typed arrays without JSON: bulk.mesh_upload, bulk.vertex_groups and bulk.vertex_group_weights, each described by ba describe bulk.<name>.\nfs works under root (read and write) and the module paths (read only), by a relative path or an absolute one inside the base: read and write are UTF-8 text, the others work for any file, a .blend included.\nBaku runs no Python: the lib has no interpreter. Headless-useful Blender operators are native here (bl_ops), so bpy.ops runs those; Python-running operators are refused.\nThe program comes one way: code, path, or text (name of a Text datablock in bpy.data.texts, compiled as Psychoscript JavaScript; Python syntax fails to compile).\nWhere the program comes from decides its authority. code and path are the caller's own program: it reaches the session's commands and the fs roots the request names. text, and session.open's run_scripts, are a program the file carries, under a closed in-memory scene-editing profile: its ba namespace holds exactly the scene-editing command roots (animation, bulk, camera, collection, inspect, light, material, mesh, modifier, node, object, rig, scene, schema), D and C edit the open scene, and bpy.ops runs the native scene operators; a text run has no fs root, so it touches no file. Every other command is refused by name with PERMISSION_DENIED (configuration and preferences, session lifecycle, assets and libraries, render and bake, snapshots, script, jobs), and a .blend's Freestyle style modules run only under the same opt-in.\npost is validated before execution and runs after a successful caller commit.\nThe run's time is reported whole: summary.elapsed_ms covers reading, lowering and compiling the entry and its imports as well as the program, and summary.prep_ms says how much of it that preparation was.\nConfined VM (psychoscript) in the daemon; ba calls make no socket round trip. INVALID_STATE on a ba-daemon built with --no-default-features.".into(),
         side_effects: "Whatever the called commands, the post steps and direct bpy writes change.".into(),
         cost_hint: "The called commands and post steps plus small per-call VM overhead.".into(),
         params_schema: json!({
@@ -25,7 +25,7 @@ pub fn specs() -> Vec<CommandSpec> {
                     "title": "JavaScript body of an async function: await, return",
                     "type": "string",
                     "minLength": 1,
-                    "description": "JavaScript source, run as the body of an async function: use await and return. Exactly one of code or path."
+                    "description": "JavaScript source, run as the body of an async function: use await and return. Exactly one of code, path or text."
                 },
                 "params": {
                     "title": "JSON the program reads as the global params",
@@ -87,9 +87,15 @@ pub fn specs() -> Vec<CommandSpec> {
                     "description": "Read-only directories module files are imported from, statically (import { f } from './mod.js') and dynamically (const { f } = await import('./mod.js')). Defaults to config.script_module_paths. \"bpy\", \"mathutils\" and \"bpy_extras.object_utils\" are builtin modules, imported from anywhere."
                 },
                 "path": {
-                    "title": "Program file, run instead of code",
+                    "title": "Program file, run instead of code or text",
                     "type": "string",
-                    "description": "The program's file, run instead of code (exactly one of the two): the daemon reads it, errors name it instead of <program>, and its directory is a module path, so its relative imports ('./lib/x.js') resolve next to it. With root it resolves under it as fs.read does, relative or absolute, and a path outside the root is refused; without one it must be an absolute path to a readable file. ba script FILE sends it."
+                    "description": "The program's file, run instead of code or text (exactly one of the three): the daemon reads it, errors name it instead of <program>, and its directory is a module path, so its relative imports ('./lib/x.js') resolve next to it. With root it resolves under it as fs.read does, relative or absolute, and a path outside the root is refused; without one it must be an absolute path to a readable file. ba script FILE sends it."
+                },
+                "text": {
+                    "title": "Name of a Text datablock holding the program",
+                    "type": "string",
+                    "minLength": 1,
+                    "description": "Name of a Text datablock in the open .blend (bpy.data.texts), whose body is the program: run instead of code or path (exactly one of the three). The body is compiled as Psychoscript JavaScript (Python syntax fails to compile; there is no CPython), and it runs under the closed in-memory scene-editing profile of a program a file carries: no configuration, session, asset, render, snapshot or filesystem authority. Errors and diagnostics name the text block. session.open with run_scripts: true runs the ones marked Register (use_module) in the same profile."
                 },
                 "root": {
                     "title": "Directory fs reads and writes text files in",
@@ -159,16 +165,17 @@ pub fn specs() -> Vec<CommandSpec> {
                         "calls": {"type": "integer", "minimum": 0, "description": "ba calls made."},
                         "errors": {"type": "integer", "minimum": 0, "description": "ba calls that failed, caught or not."},
                         "logs": {"type": "integer", "minimum": 0, "description": "console lines, in detail.logs."},
-                        "elapsed_ms": {"type": "number", "description": "Wall time of the whole program."},
+                        "elapsed_ms": {"type": "number", "description": "Wall time of the whole run: reading, lowering and compiling the entry and its imports, then the program."},
+                        "prep_ms": {"type": "number", "minimum": 0, "description": "Of elapsed_ms, the preparation before the program ran: reading the source, lowering it and compiling it and the modules it imported (detail.modules.compile_ms overlaps this)."},
                         "gpu_wait_ms": {"type": "number", "minimum": 0, "description": "Of elapsed_ms, the time its commands waited for GPU admission (slot and VRAM); not counted against timeout_ms."}
                     },
-                    "required": ["calls", "errors", "logs", "elapsed_ms", "gpu_wait_ms"]
+                    "required": ["calls", "errors", "logs", "elapsed_ms", "prep_ms", "gpu_wait_ms"]
                 },
                 "result": {"description": "The program's return value or last expression as JSON; null when it returns nothing; null past 32 KiB, when result_file holds it."},
                 "result_file": {"type": "string", "description": "The JSON file in the session's scratch dir holding a result past 32 KiB."},
                 "result_bytes": {"type": "integer", "description": "result_file's size."},
                 "truncated": {"type": "boolean", "description": "Whether max_output_bytes cut the logs."},
-                "warnings": {"type": "array", "items": {"type": "string"}, "description": "Up to 20 command warnings, plus one listing up to five omitted trial paths."},
+                "warnings": {"type": "array", "items": {"type": "string"}, "description": "Up to 20 distinct command/host-operator warnings (plus bl_ops.warnings() and any omitted trial paths)."},
                 "files": {"type": "array", "items": {"type": "string"}, "description": "Image, video and .blend paths (at most 20 from the program's commands), plus fs.write files and posted saves and renders."},
                 "previews": {"type": "array", "items": {"type": "string"}, "description": "All preview paths in call order. On post.save + preview, MCP attaches only the final view unless detail:true; trials_omitted counts earlier paths. Read trials before rendering to the same path again. The next posted view replaces the previous scratch preview; saved images persist. attach:none makes no preview."},
                 "post": {
@@ -296,6 +303,10 @@ pub fn specs() -> Vec<CommandSpec> {
             CommandExample {
                 params: json!({"code":"D.objects.get('Hero').location=[1,0,0];", "root":"//", "post":{"save":"//take01.blend","preview":{"reference":"//target.png"},"log":{"path":"takes.jsonl","entry":{"round":1,"rationale":"Shift right"}}}}),
                 note: "With a file open, save a new copy, render take01.png and append one record on success.".into(),
+            },
+            CommandExample {
+                params: json!({"text": "Build", "params": {"count": 3}}),
+                note: "Run the Build text block the open .blend carries, with caller data".into(),
             },
         ],
         mutating: true,

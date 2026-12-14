@@ -1629,6 +1629,7 @@ fn normalize(cmd: &str, mut value: Value) -> Value {
             "script.run" => {
                 if let Some(summary) = obj.get_mut("summary").and_then(Value::as_object_mut) {
                     summary.remove("elapsed_ms");
+                    summary.remove("prep_ms");
                 }
             }
             _ => {}

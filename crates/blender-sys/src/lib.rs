@@ -4,7 +4,10 @@
 
 #![allow(non_camel_case_types)]
 
+mod cycles;
 mod exact;
+pub mod freestyle;
+mod rna_reg;
 pub use exact::ExactSave;
 
 use libc::{c_char, c_double, c_float, c_int, c_void};
@@ -20,7 +23,8 @@ pub const BA_ERR_BLENDER: i32 = 5;
 pub const BA_ERR_DRIVER_UNSAFE: i32 = 6;
 pub const BA_ERR_IO: i32 = 7;
 pub const BA_ERR_INTERNAL: i32 = 8;
-/// The operator is refused: it can run code (see `ba_op_call_json` in ba_shim.h).
+/// The operator is refused: it runs Python, and this lib has no interpreter (see
+/// `ba_op_call_json` in ba_shim.h).
 pub const BA_ERR_OP_REFUSED: i32 = 9;
 
 #[repr(C)]
@@ -299,6 +303,55 @@ unsafe extern "C" {
         payload_json: *const c_char,
         out_json: *mut *mut c_char,
     ) -> c_int;
+
+    /* --- ABI manifest and file generation ------------------------------------------------ */
+    /// The ABI revision of the library, matching ba_shim.h's manifest.
+    pub fn ba_abi_version() -> u32;
+    /// The library's ABI manifest: {"abi_version", "struct_sizes", "features"} as JSON, freed with
+    /// ba_free_string.
+    pub fn ba_abi_manifest(out_json: *mut *mut c_char) -> c_int;
+    /// The process's current file generation: it changes whenever the main database is replaced
+    /// (file open, reset, undo step that reloads), so callers can tell a stale handle from a live
+    /// one. Never reset, only incremented.
+    pub fn ba_file_generation() -> u64;
+
+    /* --- Scoped library and edit-mesh work ----------------------------------------------- */
+    /// Write one action (and what it needs) to a .blend library, as the pose library does: only
+    /// the requested data-block, never the whole file.
+    pub fn ba_library_write_action(action_name: *const c_char, filepath: *const c_char) -> c_int;
+    /// The action names of a .blend library, as JSON, without appending anything to the session.
+    pub fn ba_library_read_action_names(
+        filepath: *const c_char,
+        out_json: *mut *mut c_char,
+    ) -> c_int;
+    /// Append a single action from a .blend library into the session and return its name (which
+    /// differs from the request when the name is already taken), freed with ba_free_string.
+    pub fn ba_library_append_single_action(
+        filepath: *const c_char,
+        action_name: *const c_char,
+        out_name: *mut *mut c_char,
+    ) -> c_int;
+    /// Step the edit-mesh selection history of an object (BKE's ordered history), as
+    /// mesh.select_next_item / select_prev_item do; *out_moved says whether a step happened.
+    pub fn ba_bmesh_select_history_step(
+        obj_name: *const c_char,
+        is_next: i32,
+        out_moved: *mut i32,
+    ) -> c_int;
+    /// Repair invalid UTF-8 in string fields of the file's data; *out_changed counts the fields
+    /// repaired and *out_json lists them.
+    pub fn ba_blend_strings_utf8_validate(
+        out_changed: *mut i32,
+        out_json: *mut *mut c_char,
+    ) -> c_int;
+    /// Set one ID property with an explicit type instead of a temporary half-value guess:
+    /// type_tag is one of "int", "float", "string", "bool", "int[]", "float[]".
+    pub fn ba_rna_idprop_set_typed(
+        handle: u64,
+        prop_name: *const c_char,
+        type_tag: *const c_char,
+        value_json: *const c_char,
+    ) -> c_int;
 }
 
 #[derive(Debug, Clone)]
@@ -397,6 +450,35 @@ fn check(rc: i32) -> Result<()> {
     }
 }
 
+/// A status as a plain message, for the accessors that report errors as text.
+fn check_msg(rc: i32) -> std::result::Result<(), String> {
+    if rc == BA_OK {
+        Ok(())
+    } else {
+        Err(last_error_msg())
+    }
+}
+
+/// A string as a C string, with a plain message error.
+fn cstr_msg(s: &str) -> std::result::Result<CString, String> {
+    CString::new(s).map_err(|err| err.to_string())
+}
+
+/// The result of a ba_ccl_* call that reports through char **out_err (freed with ba_free_string).
+fn ccl_result(rc: i32, err: *mut c_char) -> std::result::Result<(), String> {
+    if rc == 0 {
+        return Ok(());
+    }
+    if err.is_null() {
+        return Err("the Cycles call failed without a message".to_string());
+    }
+    let message = unsafe { CStr::from_ptr(err) }
+        .to_string_lossy()
+        .into_owned();
+    unsafe { ba_free_string(err) };
+    Err(message)
+}
+
 unsafe fn take_owned_string(ptr: *mut c_char) -> String {
     if ptr.is_null() {
         return String::new();
@@ -424,6 +506,205 @@ fn engine_life() -> std::sync::MutexGuard<'static, EngineLife> {
     ENGINE_LIFE
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// The ABI revision this crate is written against. The manifest of a differently numbered library
+/// is refused at startup rather than used with a layout this crate does not know.
+pub const ABI_VERSION: u32 = 1;
+
+/// Registers the Mantaflow driver for the lifetime of the engine and takes it back out if Blender
+/// does not come up: a failed init must not leave the process holding a half-installed driver.
+struct FluidDriverGuard {
+    registered: bool,
+}
+
+impl FluidDriverGuard {
+    fn register() -> Self {
+        ba_fluid::register();
+        Self { registered: true }
+    }
+
+    /// Keep the driver installed: the engine owns it from here on.
+    fn disarm(&mut self) {
+        self.registered = false;
+    }
+}
+
+impl Drop for FluidDriverGuard {
+    fn drop(&mut self) {
+        if self.registered {
+            ba_fluid::unregister();
+        }
+    }
+}
+
+/// The C layout this crate mirrors, struct by struct: the size and alignment `ba_shim.h` gives each
+/// one. Every entry is required from the library's manifest - a struct it does not report is one
+/// whose layout this crate cannot check, which is not the same thing as one that matches.
+fn expected_struct_layouts() -> [(&'static str, usize, usize); 6] {
+    use std::mem::{align_of, size_of};
+    [
+        (
+            "BaEnumItem",
+            size_of::<cycles::ffi::BaEnumItem>(),
+            align_of::<cycles::ffi::BaEnumItem>(),
+        ),
+        (
+            "BaRenderEngineDesc",
+            size_of::<cycles::ffi::BaRenderEngineDesc>(),
+            align_of::<cycles::ffi::BaRenderEngineDesc>(),
+        ),
+        (
+            "BaRnaPtr",
+            size_of::<cycles::ffi::BaRnaPtr>(),
+            align_of::<cycles::ffi::BaRnaPtr>(),
+        ),
+        (
+            "BaMantaVal",
+            size_of::<ba_fluid::ffi::BaMantaVal>(),
+            align_of::<ba_fluid::ffi::BaMantaVal>(),
+        ),
+        (
+            "BaFluidPointers",
+            size_of::<ba_fluid::ffi::BaFluidPointers>(),
+            align_of::<ba_fluid::ffi::BaFluidPointers>(),
+        ),
+        (
+            "BaFrsLineSetPod",
+            size_of::<freestyle::BaFrsLineSetPod>(),
+            align_of::<freestyle::BaFrsLineSetPod>(),
+        ),
+    ]
+}
+
+/// One dotted field of the manifest document, `None` when it is absent.
+fn manifest_field<'a>(
+    manifest: &'a serde_json::Value,
+    path: &str,
+) -> Option<&'a serde_json::Value> {
+    let mut current = manifest;
+    for key in path.split('.') {
+        current = current.get(key)?;
+    }
+    Some(current)
+}
+
+/// A manifest that does not report a required field: the library is older than this crate's ABI, or
+/// its build dropped the field, and neither is something to guess around.
+fn abi_incomplete(path: &str, what: &str) -> ShimError {
+    ShimError {
+        code: BA_ERR_INTERNAL,
+        message: format!(
+            "libbaku's ABI manifest does not report '{path}' ({what}); this crate requires the \
+             whole ABI {ABI_VERSION} manifest. Rebuild the library from the same source tree as \
+             the client."
+        ),
+    }
+}
+
+fn abi_u64(manifest: &serde_json::Value, path: &str) -> Result<u64> {
+    manifest_field(manifest, path)
+        .and_then(|value| value.as_u64())
+        .ok_or_else(|| abi_incomplete(path, "an integer"))
+}
+
+fn abi_bool(manifest: &serde_json::Value, path: &str) -> Result<bool> {
+    manifest_field(manifest, path)
+        .and_then(|value| value.as_bool())
+        .ok_or_else(|| abi_incomplete(path, "a boolean"))
+}
+
+/// Check the loaded library's ABI manifest against this crate before Blender is brought up.
+///
+/// The manifest is JSON: {"abi_version": 1, "blender_version": "5.3.0", "struct_sizes": {...},
+/// "struct_alignments": {...}, "features": {...}}. Every field of this ABI version is required and
+/// compared - a missing field is a hard error, never a skipped check: a library that omits a
+/// struct's size is exactly the library whose layout this crate cannot trust. Only additional
+/// fields are tolerated, so a newer library that still speaks this ABI works.
+fn check_abi_manifest() -> Result<()> {
+    let mismatch = |what: String| ShimError {
+        code: BA_ERR_INTERNAL,
+        message: format!(
+            "libbaku's ABI does not match this crate: {what}. Rebuild the library from the same \
+             source tree as the client."
+        ),
+    };
+
+    /* The version symbol itself, not only the document: the two must agree and both must be this
+     * crate's revision. */
+    let version = unsafe { ba_abi_version() };
+    if version != ABI_VERSION {
+        return Err(mismatch(format!(
+            "the library speaks ABI version {version}, this crate speaks {ABI_VERSION}"
+        )));
+    }
+
+    let mut out: *mut c_char = std::ptr::null_mut();
+    let rc = unsafe { ba_abi_manifest(&mut out) };
+    if rc != BA_OK {
+        return Err(ShimError {
+            code: rc,
+            message: format!(
+                "libbaku does not report an ABI manifest ({}): rebuild it from this source tree",
+                last_error_msg()
+            ),
+        });
+    }
+    let raw = unsafe { take_owned_string(out) };
+    let manifest: serde_json::Value = serde_json::from_str(&raw).map_err(|e| ShimError {
+        code: BA_ERR_INTERNAL,
+        message: format!("libbaku's ABI manifest is not JSON ({e}): {raw}"),
+    })?;
+
+    let reported = abi_u64(&manifest, "abi_version")?;
+    if reported != u64::from(ABI_VERSION) {
+        return Err(mismatch(format!(
+            "the manifest says ABI version {reported}, this crate speaks {ABI_VERSION}"
+        )));
+    }
+
+    /* The Blender version the library was built against: a string at the time the manifest is
+     * asked for, before ba_init, because the bridge composes it from its build macros. */
+    let blender_version = manifest_field(&manifest, "blender_version")
+        .and_then(|value| value.as_str())
+        .filter(|value| !value.is_empty())
+        .ok_or_else(|| abi_incomplete("blender_version", "a non-empty version string"))?;
+    if !blender_version.contains('.') {
+        return Err(mismatch(format!(
+            "it reports Blender version '{blender_version}', which is not a version"
+        )));
+    }
+
+    for (name, size, align) in expected_struct_layouts() {
+        let reported_size = abi_u64(&manifest, &format!("struct_sizes.{name}"))?;
+        if reported_size != size as u64 {
+            return Err(mismatch(format!(
+                "struct {name} is {reported_size} bytes there and {size} bytes here"
+            )));
+        }
+        let reported_align = abi_u64(&manifest, &format!("struct_alignments.{name}"))?;
+        if reported_align != align as u64 {
+            return Err(mismatch(format!(
+                "struct {name} is {reported_align}-byte aligned there and {align}-byte aligned here"
+            )));
+        }
+    }
+
+    /* The features this client is built for, by name: a library without KTX cannot answer the
+     * glTF KTX calls, and any library that reports an interpreter is not a no-python build. */
+    for (feature, expected) in [("python", false), ("ktx", true)] {
+        let reported = abi_bool(&manifest, &format!("features.{feature}"))?;
+        if reported != expected {
+            return Err(mismatch(format!(
+                "feature '{feature}' is {reported} there and must be {expected} for this client"
+            )));
+        }
+    }
+    /* The rest are required to be reported, so an incomplete feature table is visible. */
+    for feature in ["cycles", "fluid", "freestyle", "usd", "osl"] {
+        abi_bool(&manifest, &format!("features.{feature}"))?;
+    }
+    Ok(())
 }
 
 /// Safe RAII handle to the in-process Blender engine: one per process, used and dropped on
@@ -454,8 +735,24 @@ impl BlenderEngine {
             }
             EngineLife::Fresh => {}
         }
-        let c_prog = cstr(&program_path.as_ref().to_string_lossy())?;
-        check(unsafe { ba_init(c_prog.as_ptr(), if init_gpu { 1 } else { 0 }) })?;
+        /* Validate the program path before anything is registered: a path that cannot be a C
+         * string has to fail without the Mantaflow driver or the hooks installed. */
+        let program = program_path.as_ref().to_string_lossy().into_owned();
+        let c_prog = cstr(&program)?;
+        /* What this crate expects of the loaded library's ABI: a library built from another header
+         * revision must fail here, not corrupt memory later. */
+        check_abi_manifest()?;
+        let mut fluid = FluidDriverGuard::register();
+        cycles::install_hooks();
+        /* On failure the guard drops and takes the Mantaflow driver back out, and the hooks come
+         * back out here: a failed init must leave nothing of this crate installed, or the startup
+         * hook would register Cycles into a Blender that never came up. */
+        if let Err(error) = check(unsafe { ba_init(c_prog.as_ptr(), if init_gpu { 1 } else { 0 }) })
+        {
+            cycles::uninstall_hooks();
+            return Err(error);
+        }
+        fluid.disarm();
         *life = EngineLife::Live;
         // Asked for the GPU, a machine without a usable backend (no Vulkan driver or device) still
         // comes up, GPU-free.
@@ -522,8 +819,9 @@ impl BlenderEngine {
         Ok(count)
     }
 
-    /// Restore the scene from a copy [`Self::file_save_exact`] wrote: every path as it was, and
-    /// the file path the copy records (none for a scene that had no file).
+    /// Restore the scene from a copy [`Self::file_save_exact`] wrote: every path with native
+    /// separators, as Blender loads it, and the file path the copy records (none for a scene
+    /// that had no file).
     pub fn file_open_copy(&self, path: impl AsRef<Path>) -> Result<i32> {
         let c_path = cstr(&path.as_ref().to_string_lossy())?;
         let mut count: i32 = 0;
@@ -805,9 +1103,9 @@ impl BlenderEngine {
         Ok(unsafe { take_owned_string(out) })
     }
 
-    /// The operators the shim refuses, as JSON: {"blocked": the audited blocked set, "native":
-    /// registered native operators that run Python, "foreign": registered Python operators that
-    /// are not Blender's own}.
+    /// The lib's Python state and the operators the shim refuses, as JSON: {"interpreter": false
+    /// (this lib has no Python interpreter), "refused": the registered native operators whose work
+    /// is running Python}.
     pub fn op_refused_json(&self) -> Result<String> {
         let mut out: *mut c_char = std::ptr::null_mut();
         check(unsafe { ba_op_refused_json(&mut out) })?;
@@ -1165,14 +1463,213 @@ impl BlenderEngine {
         check(unsafe { ba_library_json(c_op.as_ptr(), c_p.as_ptr(), &mut out) })?;
         Ok(unsafe { take_owned_string(out) })
     }
+
+    /* --- ABI manifest and file generation -------------------------------------------- */
+
+    /// The library's ABI manifest as JSON (see ABI_VERSION). The same document is checked against
+    /// this crate at init; this accessor is for diagnostics.
+    pub fn abi_manifest(&self) -> std::result::Result<serde_json::Value, String> {
+        let mut out: *mut c_char = std::ptr::null_mut();
+        check_msg(unsafe { ba_abi_manifest(&mut out) })?;
+        let raw = unsafe { take_owned_string(out) };
+        serde_json::from_str(&raw).map_err(|err| format!("ABI manifest is not JSON: {err}: {raw}"))
+    }
+
+    /// The library's declared ABI revision.
+    pub fn abi_version(&self) -> u32 {
+        unsafe { ba_abi_version() }
+    }
+
+    /// The process's file generation: it changes whenever the main database is replaced (a file
+    /// open or reset), so a handle captured before an operation can be checked afterwards.
+    pub fn file_generation(&self) -> u64 {
+        unsafe { ba_file_generation() }
+    }
+
+    /* --- Scoped library and edit-mesh work ------------------------------------------- */
+
+    /// Write one action, and what it needs, to a .blend library, as the pose library does: a
+    /// scoped partial write, not a copy of the whole session.
+    pub fn library_write_action(
+        &self,
+        action_name: &str,
+        filepath: &str,
+    ) -> std::result::Result<(), String> {
+        let c_action = cstr_msg(action_name)?;
+        let c_path = cstr_msg(filepath)?;
+        check_msg(unsafe { ba_library_write_action(c_action.as_ptr(), c_path.as_ptr()) })
+    }
+
+    /// The action names of a .blend library as a JSON array, without appending anything.
+    pub fn library_read_action_names(
+        &self,
+        filepath: &str,
+    ) -> std::result::Result<serde_json::Value, String> {
+        let c_path = cstr_msg(filepath)?;
+        let mut out: *mut c_char = std::ptr::null_mut();
+        check_msg(unsafe { ba_library_read_action_names(c_path.as_ptr(), &mut out) })?;
+        let raw = unsafe { take_owned_string(out) };
+        serde_json::from_str(&raw).map_err(|err| format!("action names are not JSON: {err}: {raw}"))
+    }
+
+    /// Append one action of a .blend library to the session. Returns the name it got, which
+    /// differs from the request when that name is already taken.
+    pub fn library_append_single_action(
+        &self,
+        filepath: &str,
+        action_name: &str,
+    ) -> std::result::Result<String, String> {
+        let c_path = cstr_msg(filepath)?;
+        let c_action = cstr_msg(action_name)?;
+        let mut out: *mut c_char = std::ptr::null_mut();
+        check_msg(unsafe {
+            ba_library_append_single_action(c_path.as_ptr(), c_action.as_ptr(), &mut out)
+        })?;
+        Ok(unsafe { take_owned_string(out) })
+    }
+
+    /// Step an object's edit-mesh selection history (mesh.select_next_item and
+    /// mesh.select_prev_item). Returns whether a step happened: at the ends of the history it
+    /// does not move.
+    pub fn bmesh_select_history_step(
+        &self,
+        obj_name: &str,
+        is_next: bool,
+    ) -> std::result::Result<bool, String> {
+        let c_obj = cstr_msg(obj_name)?;
+        let mut moved = 0i32;
+        check_msg(unsafe {
+            ba_bmesh_select_history_step(c_obj.as_ptr(), i32::from(is_next), &mut moved)
+        })?;
+        Ok(moved != 0)
+    }
+
+    /// Repair invalid UTF-8 in string fields of the file's data. Returns how many fields changed
+    /// and the JSON report of them.
+    pub fn blend_strings_utf8_validate(
+        &self,
+    ) -> std::result::Result<(i32, serde_json::Value), String> {
+        let mut changed = 0i32;
+        let mut out: *mut c_char = std::ptr::null_mut();
+        check_msg(unsafe { ba_blend_strings_utf8_validate(&mut changed, &mut out) })?;
+        let raw = unsafe { take_owned_string(out) };
+        let report = serde_json::from_str(&raw)
+            .map_err(|err| format!("UTF-8 repair report is not JSON: {err}: {raw}"))?;
+        Ok((changed, report))
+    }
+
+    /// Set one ID property with an explicit type, instead of writing a temporary half-value to
+    /// make Blender guess it: type_tag is "int", "float", "string", "bool", "int[]" or "float[]",
+    /// and value_json holds the value.
+    pub fn rna_idprop_set_typed(
+        &self,
+        handle: u64,
+        prop_name: &str,
+        type_tag: &str,
+        value_json: &str,
+    ) -> std::result::Result<(), String> {
+        let c_name = cstr_msg(prop_name)?;
+        let c_tag = cstr_msg(type_tag)?;
+        let c_value = cstr_msg(value_json)?;
+        check_msg(unsafe {
+            ba_rna_idprop_set_typed(handle, c_name.as_ptr(), c_tag.as_ptr(), c_value.as_ptr())
+        })
+    }
+
+    /* --- Cycles offline denoise and merge -------------------------------------------- */
+
+    /// Denoise one rendered image, or a frame range of a sequence (a frame tag in the paths is
+    /// substituted, as render.frame_path does; pass the same frame for both to denoise the one
+    /// file). radius, strength, feature_strength and relative_pca must be neutral: this build's
+    /// denoisers take no such tuning, and anything else is an explicit error rather than a
+    /// silently ignored option.
+    #[allow(clippy::too_many_arguments)]
+    pub fn ccl_denoise(
+        &self,
+        input_filepath: &str,
+        output_filepath: &str,
+        frame_start: i32,
+        frame_end: i32,
+        radius: i32,
+        strength: f32,
+        feature_strength: f32,
+        relative_pca: bool,
+    ) -> std::result::Result<(), String> {
+        let c_in = cstr_msg(input_filepath)?;
+        let c_out = cstr_msg(output_filepath)?;
+        let mut err: *mut c_char = std::ptr::null_mut();
+        let rc = unsafe {
+            cycles::ffi::ba_ccl_denoise(
+                std::ptr::null_mut(),
+                c_in.as_ptr(),
+                c_out.as_ptr(),
+                frame_start,
+                frame_end,
+                radius,
+                strength,
+                feature_strength,
+                i32::from(relative_pca),
+                &mut err,
+            )
+        };
+        ccl_result(rc, err)
+    }
+
+    /// Merge multi-layer OpenEXR renders of different sample ranges into one image.
+    pub fn ccl_merge(
+        &self,
+        input_filepaths: &[String],
+        output_filepath: &str,
+    ) -> std::result::Result<(), String> {
+        if input_filepaths.is_empty() {
+            return Err("merge: no input images".to_string());
+        }
+        let inputs = input_filepaths
+            .iter()
+            .map(|path| cstr_msg(path))
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        let pointers = inputs.iter().map(|path| path.as_ptr()).collect::<Vec<_>>();
+        let c_out = cstr_msg(output_filepath)?;
+        let mut err: *mut c_char = std::ptr::null_mut();
+        let rc = unsafe {
+            cycles::ffi::ba_ccl_merge(
+                pointers.as_ptr(),
+                pointers.len() as i32,
+                c_out.as_ptr(),
+                &mut err,
+            )
+        };
+        ccl_result(rc, err)
+    }
+
+    /* --- Freestyle script permission -------------------------------------------------- */
+
+    /// Allow or refuse style scripts that come from the file being rendered (Freestyle style
+    /// modules). Off by default: a file's styles are untrusted code.
+    pub fn freestyle_set_allow_scripts(&self, allow: bool) {
+        unsafe { freestyle::ba_freestyle_set_allow_scripts(i32::from(allow)) };
+    }
+
+    /// Whether file-provided Freestyle style scripts may run.
+    pub fn freestyle_get_allow_scripts(&self) -> bool {
+        unsafe { freestyle::ba_freestyle_get_allow_scripts() != 0 }
+    }
 }
 
 impl Drop for BlenderEngine {
     fn drop(&mut self) {
         let mut life = engine_life();
         unsafe { ba_shutdown() };
+        ba_fluid::unregister();
         *life = EngineLife::ShutDown;
     }
+}
+
+/// Compile an OSL shader file to `.oso` bytecode via Cycles' OSL compiler.
+pub fn cycles_osl_compile(input: &Path, output: &Path) -> Result<bool> {
+    let c_in = cstr(&input.to_string_lossy())?;
+    let c_out = cstr(&output.to_string_lossy())?;
+    Ok(unsafe { cycles::ffi::ba_ccl_osl_compile(c_in.as_ptr(), c_out.as_ptr()) } != 0)
 }
 
 /// The background Cycles kernel warm-up ([`BlenderEngine::cycles_warm_kernels`]): "none" (no
@@ -1486,6 +1983,10 @@ pub mod rna {
             out_handle: *mut f64,
         ) -> c_int;
         fn ba_rna_coll_set_item(handle: u64, index: i32, value: *const Value) -> c_int;
+        fn ba_rna_coll_add(handle: u64, out_item: *mut f64) -> c_int;
+        fn ba_rna_coll_remove(handle: u64, index: i32) -> c_int;
+        fn ba_rna_coll_move(handle: u64, old_index: i32, new_index: i32) -> c_int;
+        fn ba_rna_coll_clear(handle: u64) -> c_int;
         fn ba_rna_coll_items(handle: u64, out_items: *mut *const f64, out_len: *mut i32) -> c_int;
         fn ba_rna_call(
             handle: u64,
@@ -1759,6 +2260,24 @@ pub mod rna {
     /// .objects and the like) is refused by the shim.
     pub fn coll_set_item(h: f64, index: i32, value: &Value) -> Result<()> {
         check(unsafe { ba_rna_coll_set_item(handle(h), index, value) })
+    }
+
+    pub fn coll_add(h: f64) -> Result<f64> {
+        let mut out = 0.0;
+        check(unsafe { ba_rna_coll_add(handle(h), &mut out) })?;
+        Ok(out)
+    }
+
+    pub fn coll_remove(h: f64, index: i32) -> Result<()> {
+        check(unsafe { ba_rna_coll_remove(handle(h), index) })
+    }
+
+    pub fn coll_move(h: f64, old_index: i32, new_index: i32) -> Result<()> {
+        check(unsafe { ba_rna_coll_move(handle(h), old_index, new_index) })
+    }
+
+    pub fn coll_clear(h: f64) -> Result<()> {
+        check(unsafe { ba_rna_coll_clear(handle(h)) })
     }
 
     /// Every item's encoded handle.

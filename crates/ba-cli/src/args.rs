@@ -414,14 +414,18 @@ pub fn subcommand_help(command: &str, first: Option<&String>) -> Option<&'static
             "session. 'ba daemon list' stays the physical view: pids, sockets and stale records.\n"
         ),
         "script" => concat!(
-            "Usage: ba script <FILE | -> [--params OBJ] [--module_paths DIRS] [--root DIR]\n",
+            "Usage: ba script <FILE | - | --text NAME> [--params OBJ] [--module_paths DIRS] [--root DIR]\n",
             "                 [--post JSON] [--timeout_ms N]\n\n",
-            "Run a JavaScript file (or stdin) with script.run in the session's daemon and\n",
-            "print its result; ba describe script.run --full shows the program's globals. FILE's\n",
-            "relative imports resolve next to it and errors name it. --module_paths takes a\n",
-            "path list separated by the platform's path separator (or a JSON array); relative\n",
-            "paths are made absolute. --post '{\"preview\": {\"path\": \"/tmp/p.png\"}}' renders one\n",
-            "preview after a successful program.\n"
+            "Run one JavaScript program with script.run in the session's daemon and print its\n",
+            "result: the FILE, stdin (\"-\"), or --text NAME, a Text datablock the open .blend\n",
+            "carries. Exactly one source. A program a .blend carries (--text) is compiled as\n",
+            "Psychoscript JavaScript and runs in the closed in-memory scene-editing profile, so\n",
+            "Python syntax does not compile and config, session, asset, render, snapshot and\n",
+            "filesystem commands are refused. ba describe script.run --full shows the program's\n",
+            "globals. FILE's relative imports resolve next to it and errors name it.\n",
+            "--module_paths takes a path list separated by the platform's path separator (or a\n",
+            "JSON array); relative paths are made absolute. --post '{\"preview\": {\"path\": \"/tmp/p.png\"}}'\n",
+            "renders one preview after a successful caller program.\n"
         ),
         "guide" => {
             "Usage: ba guide\n\nPrint the guide: what to use when, the workflow, errors, jobs and sessions.\n"
@@ -944,6 +948,14 @@ mod tests {
             Invocation::Run { cmd, args } => {
                 assert_eq!(cmd, "script.run");
                 assert_eq!(args, vec!["--code", "return 2"]);
+            }
+            other => panic!("expected script.run, got {other:?}"),
+        }
+        // A text block's name passes straight through: the daemon reads it from the open file.
+        match parsed_for(&["script", "--text", "Build"]).invocation {
+            Invocation::Run { cmd, args } => {
+                assert_eq!(cmd, "script.run");
+                assert_eq!(args, vec!["--text", "Build"]);
             }
             other => panic!("expected script.run, got {other:?}"),
         }

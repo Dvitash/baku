@@ -12,6 +12,7 @@ const GUIDE: &str = include_str!("guide.md");
 fn sections() -> (&'static str, &'static str) {
     GUIDE
         .split_once("\nMCP primer\n")
+        .or_else(|| GUIDE.split_once("\r\nMCP primer\r\n"))
         .expect("guide.md ends with the MCP primer")
 }
 

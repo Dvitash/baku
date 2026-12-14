@@ -10,7 +10,7 @@ use ba_commands::{HandlerRegistry, SessionState};
 use ba_protocol::{BaConfig, ErrorCode};
 use ba_spec::SpecRegistry;
 use blender_sys::BlenderEngine;
-use serde_json::Value;
+use serde_json::{Value, json};
 use std::fs;
 
 /// Commands whose examples need the GPU, external files, addon installation,
@@ -19,6 +19,7 @@ use std::fs;
 const SIDE_EFFECTING: &[&str] = &[
     "asset.catalog",
     "asset.export",
+    "asset.import",
     "asset.library",
     "asset.load",
     "bake.physics",
@@ -103,6 +104,86 @@ fn documented_examples_are_not_rejected_as_invalid_params() {
             }
         }
     }
+
+    // asset.import is listed as side-effecting because its documented example names an external
+    // file; a real glTF scene must still be accepted and answer with the full loaded contract,
+    // not just the schema. Build a triangle, export it to a temporary .glb, import it back.
+    let glb = dir.join("imported.glb");
+    handlers
+        .dispatch(
+            "script.run",
+            &json!({
+                "code": r#"
+const me = D.meshes.new("ImportTriMe");
+me.from_pydata([[0,0,0],[1,0,0],[0,1,0]], [], [[0,1,2]]);
+C.scene.collection.objects.link(D.objects.new("ImportTri", me));
+await ba.asset.export({path: params.path, objects: ["ImportTri"], apply_modifiers: false});
+return 1;
+"#,
+                "params": {"path": glb},
+            }),
+            &engine,
+            &mut state,
+            &mut cfg,
+            &specs,
+        )
+        .expect("export the import fixture");
+    engine.file_reset(160, 90, 2, 24).expect("file_reset");
+    let imported = handlers
+        .dispatch(
+            "asset.import",
+            &json!({"path": glb}),
+            &engine,
+            &mut state,
+            &mut cfg,
+            &specs,
+        )
+        .unwrap_or_else(|error| {
+            panic!(
+                "asset.import of {}: {} ({:?})",
+                glb.display(),
+                error.message,
+                error.code
+            )
+        });
+    let spec = specs.get("asset.import").expect("asset.import spec");
+    let errors = ba_spec::validate_params(&imported, &spec.result_schema);
+    assert!(
+        errors.is_empty(),
+        "asset.import result does not match its result_schema: {errors:?}\n{imported}"
+    );
+    assert_eq!(
+        imported["path"],
+        json!(glb.canonicalize().unwrap().to_string_lossy()),
+        "asset.import reports the absolute file it read"
+    );
+    assert!(
+        imported["loaded_count"].as_u64().unwrap_or(0) >= 1,
+        "asset.import loaded nothing: {imported}"
+    );
+    let objects = imported["datablocks"]["objects"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default();
+    assert!(
+        objects
+            .iter()
+            .any(|name| name.as_str() == Some("ImportTri")),
+        "asset.import datablocks must name the imported object: {imported}"
+    );
+    assert_eq!(
+        imported["libraries"],
+        json!([]),
+        "a .glb import links no .blend library: {imported}"
+    );
+    assert!(
+        imported["shadowed"].is_array(),
+        "asset.import reports shadowed names as an array: {imported}"
+    );
+    assert!(
+        imported["elapsed_ms"].as_f64().unwrap_or(-1.0) >= 0.0,
+        "asset.import times the import: {imported}"
+    );
 
     set_config_path_override(None);
     let _ = fs::remove_dir_all(&dir);

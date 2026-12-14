@@ -123,7 +123,7 @@ const CREATING_COMMANDS: [&str; 2] = ["session.open", "session.reset"];
 /// Commands that need an existing session ([ToolPolicy::Existing]): DESIGN.md §3's audit
 /// table, exhaustive for the registry. `asset.import` joins it when `origin/no-python` lands;
 /// until then an unlisted name already fails closed to this policy.
-const EXISTING_COMMANDS: [&str; 31] = [
+const EXISTING_COMMANDS: [&str; 32] = [
     "session.ping",
     "session.info",
     "session.save",
@@ -147,6 +147,7 @@ const EXISTING_COMMANDS: [&str; 31] = [
     "asset.catalog",
     "asset.library",
     "asset.load",
+    "asset.import",
     "asset.export",
     "image.save",
     "config.get",

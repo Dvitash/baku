@@ -394,7 +394,7 @@ fn e2e_discover_import_use_tamper_grants_and_stale_selector_in_blender() {
 
 #[test]
 fn regression_1_and_4_cached_facade_survives_generation_bump_and_blocks_cross_ext_import() {
-    use ba_commands::handlers::script_modules::{Loader, Roots};
+    use ba_commands::handlers::script_modules::{Loader, Roots, SourceLimits};
     use psychoscript_std::modules::ModuleLoader;
 
     shared_engine(|eng| {
@@ -496,8 +496,11 @@ fn regression_1_and_4_cached_facade_survives_generation_bump_and_blocks_cross_ex
         // Regression #4 runtime defense-in-depth: an extension file referrer CANNOT import another `ext:` selector!
         let beta_hit = search_project(&proj, "id:acme.beta", 3).unwrap();
         let beta_sel = beta_hit.items[0].module.clone();
-        let loader =
-            Loader::with_extensions(&Roots::default(), None, Vec::new(), Some(proj.clone()));
+        let limits = SourceLimits {
+            entry: 1 << 20,
+            module: 1 << 20,
+        };
+        let loader = Loader::with_extensions(&Roots::default(), None, limits, Some(proj.clone()));
         let ext_referrer = format!(
             "ext-file:{}/esm/place.js",
             sel3.strip_prefix("ext:").unwrap()

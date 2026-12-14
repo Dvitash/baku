@@ -39,6 +39,34 @@ pub struct CommandContext<'a> {
 
 pub type HandlerFn = fn(&mut CommandContext<'_>, &Value) -> Result<Value, CommandError>;
 
+thread_local! {
+    /// The dirty flag the command running on this thread leaves, when its handler says so: see
+    /// [`set_dirty_override`]. Cleared before every command and taken by its outcome.
+    static DIRTY_OVERRIDE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// Set the dirty flag this command leaves, over the pre-command snapshot and the spec's
+/// scene-write rule: for a handler whose partial outcome commits — `session.open run_scripts`
+/// rolls the whole open back and restores the flag it found, a plain `session.open` leaves the
+/// new file clean whatever the old session was — so the registry never reports a scene the
+/// handler did not leave.
+pub fn set_dirty_override(dirty: Option<bool>) {
+    DIRTY_OVERRIDE.with(|cell| cell.set(dirty));
+}
+
+/// The override [`set_dirty_override`] set, taken so a later command starts from none.
+fn take_dirty_override() -> Option<bool> {
+    DIRTY_OVERRIDE.with(|cell| cell.replace(None))
+}
+
+/// The Freestyle style-module failure recorded for the render in progress, if any. The render
+/// handlers fail before publishing; a GPU render lane reads it here too, so a failure that happened
+/// inside the worker's engine is reported to the author instead of its last frame counting as a
+/// successful render.
+pub fn freestyle_script_error() -> Option<String> {
+    ba_freestyle::last_script_error()
+}
+
 pub struct HandlerRegistry {
     handlers: BTreeMap<String, HandlerFn>,
     names: Vec<String>,
@@ -66,6 +94,7 @@ impl Admitted {
 
 impl HandlerRegistry {
     pub fn new() -> Self {
+        ba_freestyle::register_hooks();
         let mut reg = Self {
             handlers: BTreeMap::new(),
             names: Vec::new(),
@@ -154,6 +183,13 @@ impl HandlerRegistry {
         // A render's elapsed_ms is the whole call: the editor's sync and dispatch too.
         let started = std::time::Instant::now();
         let cmd = admitted.cmd();
+        // The scene decides whether its Freestyle style scripts may run, and the session state
+        // carries that bit: a fresh session's scene is the caller's own (trusted), a file's styles
+        // are trusted only when session.open's run_scripts opted in, and a checkpoint resumes the
+        // bit it recorded. Deriving the engine's bit from the state before every command means no
+        // path — a plain open, a failed open, a rollback, a snapshot or a parked session — can
+        // leave a grant behind that the current scene never had.
+        engine.freestyle_set_allow_scripts(state.freestyle_scripts_trusted);
         let spec = specs.get(cmd).expect("admitted commands have a spec");
         let handler = self.handlers[cmd];
         let mut clean_params = admitted.params.clone();
@@ -168,10 +204,13 @@ impl HandlerRegistry {
         // script.run marks the session dirty itself when the program writes (prepare before the
         // first change, rna::end for the binding's writes, bulk.mesh_upload and bulk.vertex_groups):
         // a program that only reads leaves the flag as it found it.
-        // session.save owns its dirty flag too, including Save Copy with autopack.
-        // The separate renderer guard below decides whether to keep the base.
+        // session.save, session.open and session.reset own their dirty flags too.
         let script = cmd == "script.run";
-        if spec.writes_scene(&clean_params) && !script && cmd != "session.save" {
+        let manages_dirty = matches!(
+            cmd,
+            "script.run" | "session.save" | "session.open" | "session.reset"
+        );
+        if spec.writes_scene(&clean_params) && !manages_dirty {
             state.dirty = true;
         }
         let simple_fit = cmd == "camera.fit"
@@ -209,6 +248,7 @@ impl HandlerRegistry {
             registry: specs,
             registered_commands: &self.names,
         };
+        set_dirty_override(None);
         let result = handlers::gpu::run_command(gpu, || handler(&mut ctx, &clean_params));
         if spec.writes_scene(&clean_params)
             && (!script || !result.as_ref().is_ok_and(|v| v.get("changed").is_none()))
@@ -217,6 +257,9 @@ impl HandlerRegistry {
         }
         match result {
             Ok(mut val) => {
+                if let Some(dirty) = take_dirty_override() {
+                    ctx.state.dirty = dirty;
+                }
                 if let Some(guard) = fit_guard
                     && guard != mirror::RenderState::capture(engine)
                 {
@@ -242,7 +285,7 @@ impl HandlerRegistry {
                         "session.open" | "session.reset" | "snapshot.restore" => {
                             sources.rebase(engine)
                         }
-                        "asset.load" => sources.imported(engine),
+                        "asset.load" | "asset.import" => sources.imported(engine),
                         "session.save" => sources.refresh(engine),
                         _ => Ok(()),
                     };
@@ -261,7 +304,10 @@ impl HandlerRegistry {
                 if simple_fit || keeps_base || cmd == "mesh.bmesh_ops" {
                     ctx.state.mirror.invalidate();
                 }
-                ctx.state.dirty = prev_dirty;
+                // A handler that committed a partial outcome says what the flag is now: restoring
+                // the pre-command one would report a scene it did not leave (a failed open's new
+                // file marked clean, or an unrelated file marked dirty).
+                ctx.state.dirty = take_dirty_override().unwrap_or(prev_dirty);
                 Err(e)
             }
         }
@@ -287,6 +333,7 @@ impl Default for HandlerRegistry {
 pub const PATH_PARAMS: &[(&str, &str)] = &[
     ("asset.catalog", "path"),
     ("asset.export", "path"),
+    ("asset.import", "path"),
     ("asset.library", "path"),
     ("asset.load", "path"),
     ("camera.fit", "reference"),
