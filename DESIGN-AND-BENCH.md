@@ -5,10 +5,10 @@ and play audio, load a filmstrip or review a delivery without a Blender
 process. `ba-frames` is the shared source-frame implementation. Neither
 imports a CLI, MCP server, GUI, Blender or FilmCraft.
 
-**Size.** The `ba-edit` library is 7,953 physical Rust lines across `src`,
-including inline tests; 7,328 lines before each file's `#[cfg(test)]`
-module (6,735 nonblank, non-comment). Its separate integration tests add
-1,141 lines. `ba-frames` is 606 library + 229 test lines. The standalone
+**Size.** The `ba-edit` library is 7,977 physical Rust lines across `src`,
+including inline tests; 7,352 lines before each file's `#[cfg(test)]`
+module (6,757 nonblank, non-comment). Its separate integration tests add
+1,141 lines. `ba-frames` is 916 library + 388 integration test lines. The standalone
 fast gate is 921 lines including its packet oracle and latency study.
 `cargo tree --edges normal -p ba-edit-fast` contains neither `blender-sys`
 nor a CLI, MCP, daemon, FilmCraft or GUI crate. Only the application and
@@ -16,9 +16,13 @@ test adapters depend on the command layer.
 
 ## Build and use
 
-Use the FFmpeg 8 archives already pinned by the Blender build. The Linux
-release build links a private media library under `lib/edit` **before**
-discarding the SDK. A standalone developer build can use:
+Prebuilt **movie codecs ship on Linux x86-64 only**. Project editing and
+history do not load them. For movie work on macOS or Windows, supply a
+matching `libba_media.dylib` or `ba_media.dll` through an absolute
+`BAKU_EDIT_LIB_DIR`, or build and verify the movie on Linux x86-64.
+The build script supports Linux and macOS, not Windows. Linux x86-64 CI
+links a private media library under `lib/edit` from the pinned FFmpeg 8
+archives before discarding the SDK. A standalone Linux build can use:
 
 ```sh
 export BAKU_EDIT_FFMPEG="$HOME/src/blender/lib/linux_x64/ffmpeg"
@@ -213,11 +217,24 @@ bytes. Old immutable pages stay reachable after restart. `at_revision` and
   the opt-in, sequences still use empty staging, strict CRC/IEND, raster and
   decode checks. Validate the entire IDAT zlib stream across chunks, including
   the scanline count and Adler trailer. A cold sequence retires old delivery
-  sidecars before replacing its first frame. One-off stills never consult a
-  frame store.
+  sidecars before replacing its first frame. On the default path, return the
+  GPU slot after the last native render, then check PNGs and compute stats
+  on up to four bounded CPU lanes. There is no receipt hashing on this path.
+  One-off stills never consult a frame store.
+* The actor reports stats for each verified frame, counts `cache_hit` frames
+  before native work and sends the exact pending frame numbers over the
+  private renderer link. This distinguishes a sparse repair from a regular
+  stride. MP4 encoding is bracketed by `encode`/`encoded` so the progress
+  deadline excludes it. Hidden `.ba-render-*` stages carry OS locks; a
+  failed worker's parent and the next render sweep abandoned stages without
+  removing live ones. Verification errors name the public frame.
 * The sequence adapter hashes a canonical SDNA save with full SHA-256
   references, effective settings, build, bundled color tables and renderer
   cohort once per sequence. Both author and worker install the build identity.
+  `sequence-machine:v1` includes CPU model and ISA, installed driver and
+  mapped runtimes (including Mesa) even for CPU jobs. GPU renderers also
+  identify the active backend and compute devices. Missing build or machine
+  identity forces cold evaluation; CPU probing does not initialize NVML.
   Binary `char[]` members (including constraint axes) are preserved; only
   known C strings are normalized. `baku.take.v3` invalidates earlier renders
   whose pixels could depend on the particular run used to produce them.
@@ -233,6 +250,15 @@ bytes. Old immutable pages stay reachable after restart. `at_revision` and
   Sparse runs split **before** the chunk cap; damaged newly written slots
   get one targeted retry. Separate file and interpreted-pixel hashes allow
   equal pixels to stop invalidation.
+* **Store maintenance:** choose a dedicated `BAKU_FRAME_STORE` directory.
+  When idle, cap its PNGs and receipts with `Store::prune(bytes)` or, for
+  example, `cargo run --locked -p ba-frames --example prune -- 10737418240`
+  for 10 GiB. Zero clears cached frames. This explicit operation keeps
+  newest receipts first, counts shared blobs once, and removes orphans and
+  unused leases. It refuses to race active renderers or editor builds;
+  independent clients holding returned paths should hold `Store::pin()`.
+  Project media and delivered outputs are separate. A bare scene take may
+  need to be rendered again after eviction.
 * Composition keys exclude revisions, notes and record positions. Independent
   clip-local GOPs (≤48 frames) start with an IDR; encoding has no open GOP
   or B frames. Cache hits require payload+recipe integrity. The muxer checks
@@ -310,6 +336,31 @@ path. Preserve imported images and native sequence bytes as delivered.
 
 ## Measured gates
 
+### Uncached 1080p sequence parity
+
+Release EEVEE, 1920×1080, one sample, `BAKU_FRAME_STORE` unset. Same
+`crates/ba-commands/examples/sequence_1080p.rs` built against `dev` at
+`b73dda8` and the candidate. Alternate order AB/BA over 15 pairs, one
+GPU owner at a time. Each invocation warms two frames then times the full
+`render.sequence` dispatch of eight frames (two chunks of four) into a fresh
+directory. Decode and compare all pixels outside the timer.
+
+| Median ms/frame | `dev` | PR |
+|---|---:|---:|
+| End-to-end | 98.57 | 95.61 |
+| Outside native chunks (wall minus reported chunk times) | 11.82 | 5.51 |
+
+All 240 measured rasters matched. The candidate was faster in 13/15
+pairs; median paired difference −2.95 ms/frame. This is an opt-in
+measurement with no wall-clock assertion.
+
+To reproduce, copy the same example into the baseline source tree, build
+each binary with `cargo build --release --locked -p ba-commands --features
+script --example sequence_1080p`, and pass each invocation its own empty
+output directory. Compare the `SEQUENCE_1080P` JSON records by pair.
+
+### CPU editing benchmark
+
 Linux x86-64, Rust 1.100.1, optimized binaries, `nice -n 19`, local NVMe
 (ext4). Builds capped at 5 Cargo jobs. Timers exclude compilation
 but include checks, file I/O and publication. Each fast run starts in a fresh
@@ -379,7 +430,9 @@ oracle follows `stco/stsc/stsz` into `mdat` and compares actual sample bytes:
 
 The 720p study uses two seconds of generated cards/slugs, not new 3D work.
 Nearest-rank percentiles. Each warm timer starts before the revision-checked
-write and ends after complete container decode and publication.
+write and ends after complete container decode and publication. The p95
+limits in `--latency` (audio <1 s, picture <2 s) apply only to this opt-in
+benchmark, never to `cargo test` or the edit properties.
 
 ### Independent checks
 
@@ -473,7 +526,7 @@ edit properties; the fast benchmark owns the performance gate.
   all seven. Imported Blender's real `.blend` exact save, deleted it and
   moved the original plates away. Editor→sequence and sequence→editor both
   gave 7/7 verified hits; a fresh store was refilled from the project.
-* Frame-list verification (CPU): 57 `ba-edit`/`ba-frames` tests including
+* Frame-list verification (CPU): 62 `ba-edit`/`ba-frames` tests including
   native codecs, five `sequence_influence` tests and all four CPU
   `verified_sequence` cases passed. Both the driver and driver-free View
   Layer material actually repaired one frame, hit two at stride 2, and
