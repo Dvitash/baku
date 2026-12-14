@@ -58,6 +58,12 @@ pub fn measure(pcm: &[f32]) -> Result<Meter> {
         .context("ebur128 analyser")?;
     analyser.add_frames_f32(pcm).context("ebur128 input")?;
     let gated = analyser.loudness_global().context("ebur128 loudness")?;
+    // End-of-edit silence drains the interpolation FIR. Sample count, RMS
+    // and integrated gating above describe only the presentation, never
+    // these extra detector samples or an AAC encoder's own padding.
+    analyser
+        .add_frames_f32(&[0.; 32 * CHANNELS])
+        .context("flush true-peak interpolator")?;
     let mut true_peak = 0.0f64;
     for index in 0..CHANNELS as u32 {
         true_peak = true_peak.max(analyser.true_peak(index).context("ebur128 true peak")?);
@@ -87,9 +93,9 @@ pub struct Alignment {
 }
 
 /// Align a decoded stereo buffer: the loudest 2048-frame window of each of up to
-/// four equal segments is correlated at every lag in `[-64, +64]` that fits the
-/// decoded buffer. A window is measured only when its correlation reaches 0.5
-/// and beats every rival 16+ samples away by 0.1, so silence, tones, loops and
+/// four equal segments is correlated at every lag in `[-64, +64]` using one
+/// common overlap. A window is measured only when its correlation reaches 0.5
+/// and beats every distinct rival peak 16+ samples away by 0.1, so silence, tones, loops and
 /// unrelated audio report `None` instead of a confident shift.
 pub fn alignment(reference: &[f32], decoded: &[f32]) -> Result<Vec<Alignment>> {
     for (name, pcm) in [("reference", reference), ("decoded", decoded)] {
@@ -97,17 +103,19 @@ pub fn alignment(reference: &[f32], decoded: &[f32]) -> Result<Vec<Alignment>> {
             bail!("{name} is not finite whole stereo frames");
         }
     }
-    let frames = reference.len() / CHANNELS;
+    let frames = reference.len().min(decoded.len()) / CHANNELS;
     if frames < 256 {
         return Ok(vec![unmeasured(0, frames)]);
     }
     let mut spans = Vec::new();
-    if frames <= WINDOW {
-        spans.push((0, frames));
+    let margin = MAX_LAG as usize;
+    let usable = frames - 2 * margin;
+    if usable <= WINDOW {
+        spans.push((margin, usable));
     } else {
-        let energy = hop_energy(reference, frames);
-        let count = (frames / WINDOW).min(WINDOWS);
-        let segment = frames / count / HOP;
+        let energy = hop_energy(&reference[margin * CHANNELS..], usable);
+        let count = (usable / WINDOW).min(WINDOWS);
+        let segment = usable / count / HOP;
         for index in 0..count {
             let first = index * segment;
             let last = (index + 1) * segment - WINDOW / HOP;
@@ -121,7 +129,7 @@ pub fn alignment(reference: &[f32], decoded: &[f32]) -> Result<Vec<Alignment>> {
                 }
             }
             if loudest >= MIN_RMS * MIN_RMS * WINDOW as f64 {
-                spans.push((best * HOP, WINDOW));
+                spans.push((margin + best * HOP, WINDOW));
             }
         }
     }
@@ -173,24 +181,32 @@ fn correlation(reference: &[f32], decoded: &[f32], at: usize, shift: usize, fram
 }
 
 fn analyse(reference: &[f32], decoded: &[f32], at: usize, frames: usize) -> Alignment {
-    let decoded_frames = decoded.len() / CHANNELS;
-    let values: Vec<(i64, f64)> = (-MAX_LAG..=MAX_LAG)
-        .filter_map(|lag| {
-            let shift = usize::try_from(at as i64 + lag).ok()?;
-            (shift + frames <= decoded_frames)
-                .then(|| (lag, correlation(reference, decoded, at, shift, frames)))
-        })
-        .collect();
-    let Some((lag, best)) = values.iter().copied().max_by(|a, b| a.1.total_cmp(&b.1)) else {
-        return unmeasured(at, frames);
-    };
+    let values: [f64; 2 * MAX_LAG as usize + 1] = std::array::from_fn(|i| {
+        correlation(reference, decoded, at, at - MAX_LAG as usize + i, frames)
+    });
+    let (peak, &best) = values
+        .iter()
+        .enumerate()
+        .max_by(|a, b| a.1.total_cmp(b.1))
+        .unwrap();
+    // Broad transients have a broad correlation lobe. Its shoulders are
+    // not separate matches; compare other maxima and the search boundaries.
     let rival = values
         .iter()
-        .filter(|(other, _)| (other - lag).abs() >= SEPARATION)
-        .map(|(_, value)| *value)
+        .enumerate()
+        .filter(|(i, v)| {
+            i.abs_diff(peak) >= SEPARATION as usize
+                && (*i == 0
+                    || *i + 1 == values.len()
+                    || (**v >= values[*i - 1] && **v >= values[*i + 1]))
+        })
+        .map(|(_, v)| *v)
         .fold(f64::NEG_INFINITY, f64::max);
-    let margin = if rival.is_finite() { best - rival } else { 1.0 };
-    let measured = best >= MIN_CORRELATION && margin >= MIN_MARGIN;
+    let lag = peak as i64 - MAX_LAG;
+    let measured = best >= MIN_CORRELATION
+        && rival.is_finite()
+        && best - rival >= MIN_MARGIN
+        && values.iter().filter(|&&v| v == best).count() == 1;
     Alignment {
         at,
         frames,

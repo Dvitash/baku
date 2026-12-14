@@ -210,16 +210,28 @@ struct DuckState<'a> {
     release: f64,
     gain: f64,
 }
+/// Source-time interpolation belongs before the split into audible signal
+/// and pre-gain detector: both hear the same event at the same record sample.
+fn source_sample(buf: &[f32], s: &Stem, t: u64) -> (f64, f64) {
+    let local = t as i128 - s.at as i128;
+    let frames = buf.len() / 2;
+    if local < 0 || local >= s.samples as i128 {
+        return (0., 0.);
+    }
+    if s.doppler.is_some() {
+        return read_linear(buf, frames, source_frame_at(s, t));
+    }
+    let idx = s.source_in as i128 + local;
+    if idx >= frames as i128 {
+        return (0., 0.);
+    }
+    let i = idx as usize * 2;
+    (buf[i] as f64, buf[i + 1] as f64)
+}
 fn detector_hot(det: Option<(&[f32], &Stem)>, t: u64, threshold: f64) -> bool {
     let Some((buf, key)) = det else { return false };
-    let local = t as i128 - key.at as i128;
-    let idx = key.source_in as i128 + local;
-    let frames = buf.len() / 2;
-    if local < 0 || local >= key.samples as i128 || idx < 0 || idx >= frames as i128 {
-        return false;
-    }
-    let i = idx as usize;
-    (buf[2 * i].abs().max(buf[2 * i + 1].abs()) as f64) > threshold
+    let (l, r) = source_sample(buf, key, t);
+    l.abs().max(r.abs()) > threshold
 }
 pub fn mix_block(
     stems: &[Stem],
@@ -241,7 +253,6 @@ pub fn mix_block(
             .get(&s.id)
             .ok_or_else(|| anyhow!("missing media for {:?}", s.id))?;
         ensure!(buf.len() % 2 == 0, "stem {:?}: media", s.id);
-        let frames = buf.len() / 2;
         let lo = (start as i128).max(s.at as i128).max(0);
         let hi = (start as i128 + len as i128).min(s.at as i128 + s.samples as i128);
         let (from, to) = if hi <= lo {
@@ -277,18 +288,9 @@ pub fn mix_block(
         }
         let auto_gain = !s.automation.gain.is_empty();
         let auto_pan = !s.automation.pan.is_empty();
-        let doppler = s.doppler.is_some();
         for t in from..to {
-            let idx = s.source_in as i128 + t as i128 - s.at as i128;
             let local = (t as i128 - s.at as i128) as u64;
-            let (l, r) = if doppler {
-                read_linear(buf, frames, source_frame_at(s, t))
-            } else if idx >= 0 && idx < frames as i128 {
-                let i = idx as usize;
-                (buf[2 * i] as f64, buf[2 * i + 1] as f64)
-            } else {
-                (0.0, 0.0)
-            };
+            let (l, r) = source_sample(buf, s, t);
             let gain =
                 base * if auto_gain {
                     curve(&s.automation.gain, local as f64, 1.0)

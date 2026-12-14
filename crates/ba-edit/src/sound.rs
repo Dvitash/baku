@@ -164,7 +164,7 @@ pub(crate) fn render(project: &Project, t: &Timeline) -> Result<Sound> {
             .duck
             .retain(|id, _| active.iter().any(|s| s.duck.is_some() && &s.id == id));
         let id = key(
-            "pcm48.stereo:v1",
+            "pcm48.stereo:v2",
             &(start, len, &active, checkpoint(&state)),
         )?;
         let block = cache::cached(&project.state, &id, || {

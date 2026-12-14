@@ -10,7 +10,9 @@ use std::collections::BTreeMap;
 fn true_peak_includes_the_last_intersample_crest() -> Result<()> {
     let mut pcm = vec![0.0; 48000 * 2];
     for (pair, sample) in pcm[47996 * 2..]
-        .chunks_exact_mut(2)
+        .as_chunks_mut::<2>()
+        .0
+        .iter_mut()
         .zip([-0.8, 0.8, 0.8, -0.8])
     {
         pair.fill(sample);
