@@ -40,6 +40,9 @@ use tokio::{
     time::{Instant, interval, sleep_until},
 };
 
+pub(crate) const WAIT_STAGE: &str = "farm_wait";
+pub(crate) const RESUME_STAGE: &str = "farm_resume";
+
 fn timestamp_us() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)

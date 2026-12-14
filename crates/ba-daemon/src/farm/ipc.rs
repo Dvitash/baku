@@ -307,6 +307,18 @@ fn failed(_: impl std::fmt::Display) -> CommandError {
     }
 }
 
+/// The broker owns its own lease and connection deadlines. Bound only the
+/// blocking exchange by these events; a local Blender call stays timed.
+fn broker_wait<T>(exchange: impl FnOnce() -> T) -> T {
+    let Some(scope) = jobs::current_scope() else {
+        return exchange();
+    };
+    scope.emit_stage(super::WAIT_STAGE);
+    let result = exchange();
+    scope.emit_stage(super::RESUME_STAGE);
+    result
+}
+
 impl FarmClient for Client {
     fn available(&self, _: &str) -> bool {
         farm::generation(&self.root, &self.session)
@@ -359,7 +371,10 @@ impl FarmClient for Client {
             bytes: scene.len() as u64,
         };
         write(&mut socket, &open).map_err(failed)?;
-        if !matches!(read::<Reply>(&mut socket).map_err(failed)?, Reply::Upload) {
+        if !matches!(
+            broker_wait(|| read::<Reply>(&mut socket)).map_err(failed)?,
+            Reply::Upload
+        ) {
             return Ok(Outcome::Local("local_only"));
         }
         socket.set_read_timeout(Some(RENDER)).map_err(failed)?;
@@ -379,13 +394,13 @@ impl FarmClient for Client {
             }
         });
         let result = (|| {
-            socket.write_all(scene).map_err(failed)?;
+            broker_wait(|| socket.write_all(scene)).map_err(failed)?;
             let mut delivered = 0;
             loop {
                 if jobs::is_cancelled() {
                     return Err(failed("cancelled"));
                 }
-                match read(&mut socket).map_err(failed)? {
+                match broker_wait(|| read(&mut socket)).map_err(failed)? {
                     Reply::Local if delivered == 0 => return Ok(Outcome::Local("local_only")),
                     Reply::Render { attempt, unit } => {
                         let start = Instant::now();
@@ -400,7 +415,7 @@ impl FarmClient for Client {
                             elapsed_ms: start.elapsed().as_millis() as u64,
                         };
                         write(&mut socket, &frame).map_err(failed)?;
-                        socket.write_all(&data).map_err(failed)?;
+                        broker_wait(|| socket.write_all(&data)).map_err(failed)?;
                     }
                     Reply::Verified {
                         unit,
@@ -408,17 +423,10 @@ impl FarmClient for Client {
                         elapsed_ms,
                         done,
                     } if done == delivered + 1 && done <= total as u32 => {
-                        let png = body(&mut socket, bytes, MAX_IMAGE).map_err(failed)?;
+                        let png =
+                            broker_wait(|| body(&mut socket, bytes, MAX_IMAGE)).map_err(failed)?;
                         lane.verified(unit, &png, elapsed_ms)?;
                         delivered = done;
-                        if let Some(scope) = jobs::current_scope() {
-                            scope.record_frame(
-                                unit.frame,
-                                done as i32,
-                                total,
-                                0.95 * done as f32 / total as f32,
-                            );
-                        }
                     }
                     Reply::Complete(other) if delivered == total as u32 => {
                         return Ok(other.map_or(Outcome::Complete, Outcome::Mixed));

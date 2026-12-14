@@ -11,16 +11,15 @@
 
 use super::super::{gpu, jobs};
 use super::{
-    PNG_COMPRESSION, RgbaImage, SceneFormatGuard, TempDir, cancelled_render, chunk_ranges,
-    find_anim_file, frame_png_path, invalid, io_err, render_anim_raw_cb, render_tiles_cb, rna_bool,
-    rna_i32, rna_str, round2, set_use_file_extension, unique_path, write_bytes,
+    RgbaImage, TempDir, cancelled_render, find_anim_file, frame_png_path, invalid, io_err,
+    render_sequence_run, render_tiles_cb, rna_bool, rna_i32, rna_str, unique_path, write_bytes,
 };
 use crate::CommandContext;
 use crate::render_plan;
 use ba_protocol::farm::{Device, Outcome, Product, Recipe, RenderLane, RunSpec, Unit};
 use ba_protocol::{CommandError, ErrorCode};
 use blender_sys::BlenderEngine;
-use serde_json::{Value, json};
+use serde_json::json;
 use std::ffi::c_void;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
@@ -82,7 +81,7 @@ fn unsupported_scene(eng: &BlenderEngine) -> Option<&'static str> {
 /// Render one indivisible farm unit and return its PNG bytes.
 ///
 /// A [`Product::Sequence`] frame is written by Blender's own native writer through
-/// `ba_render_anim` into the fresh, private `dir` (never a user path) and read back as the exact
+/// `ba_render_frames` into the fresh, private `dir` (never a user path) and read back as the exact
 /// PNG the local sequence path would write, so `frame_####` names, colour modes, frame-dependent
 /// settings and negative frames need no re-encoding. A [`Product::Tile`] renders through the
 /// pixel path and is encoded as a lossless RGBA PNG.
@@ -180,39 +179,30 @@ fn render_sequence_unit(
     frame: i32,
     dir: &Path,
 ) -> Result<Vec<u8>, CommandError> {
-    let guard = SceneFormatGuard::capture(eng);
-    let written = (|| -> Result<PathBuf, CommandError> {
-        set_use_file_extension(eng, true)?;
-        let pattern = dir.join(format!("{FRAME_STEM}####"));
-        render_anim_raw_cb(
-            eng,
-            None,
-            frame,
-            frame,
-            1,
+    render_sequence_run(
+        eng,
+        &[frame],
+        1,
+        [
             recipe.width as i32,
             recipe.height as i32,
             recipe.percentage as i32,
             recipe.samples as i32,
-            -1,
-            PNG_COMPRESSION,
-            &pattern,
-            on_farm_frame,
-        )?;
-        let expected = frame_png_path(dir, frame);
-        if expected.is_file() {
-            return Ok(expected);
-        }
+        ],
+        dir,
+        on_farm_frame,
+    )?;
+    let path = frame_png_path(dir, frame);
+    let path = if path.is_file() {
+        path
+    } else {
         find_anim_file(dir, FRAME_STEM, frame).ok_or_else(|| {
             CommandError::new(
                 ErrorCode::BlenderError,
                 format!("The farm render wrote no frame file for frame {frame}"),
             )
-            .with_hint("Blender reported success but wrote no PNG; retry the unit.")
-        })
-    })();
-    let path = written?;
-    drop(guard);
+        })?
+    };
     std::fs::read(&path).map_err(|e| {
         io_err(
             format!(
@@ -295,6 +285,7 @@ pub(crate) struct FarmLane<'a> {
     dir: PathBuf,
     elapsed_ms: Vec<u64>,
     staged: Vec<bool>,
+    committed: i32,
     /// Whether this actor's lane rendered at least one unit here (the home GPU is only "warm"
     /// if it did).
     rendered_here: bool,
@@ -332,6 +323,7 @@ impl<'a> FarmLane<'a> {
             dir,
             elapsed_ms: vec![0; count],
             staged: vec![false; count],
+            committed: 0,
             rendered_here: false,
         })
     }
@@ -464,6 +456,23 @@ impl RenderLane for FarmLane<'_> {
             ));
         }
         self.stage(ordinal, png)?;
+        self.committed += 1;
+        if let Some(scope) = jobs::current_scope() {
+            // The span includes verified cache hits and earlier repair passes.
+            let (base, total) = super::PROGRESS_SPAN.get();
+            if self.recipe.product == Product::Sequence && total > 0 {
+                let done = (base + self.committed).min(total);
+                scope.record_frame(unit.frame, done, total, done as f32 / total as f32);
+            } else {
+                let total = self.frames.len() as i32;
+                scope.record_frame(
+                    unit.frame,
+                    self.committed,
+                    total,
+                    0.95 * self.committed as f32 / total as f32,
+                );
+            }
+        }
         if elapsed_ms > 0 {
             self.elapsed_ms[ordinal] = elapsed_ms;
         }
@@ -482,25 +491,32 @@ fn stay_local(session: &str, reason: &'static str, warnings: &mut Vec<String>) {
 // render.sequence
 // --------------------------------------------------------------------------- //
 
-/// What a completed sequence farm run produced, in requested frame order.
-pub(crate) struct SequenceFarm {
-    pub mixed: bool,
+/// A single checked export for a take. ba_frames still owns cache lookup,
+/// run splitting, repair and verification. The broker sees the entire pending
+/// list once per attempt, even if the public chunk cap is one.
+pub(super) struct SequenceFarm {
+    pub scene: Vec<u8>,
+    recipe: Recipe,
+    session: String,
     stage: TempDir,
-    audio: Option<PathBuf>,
+    pub audio: Option<PathBuf>,
+    batch: Option<Batch>,
+    pub mixed: bool,
+    pub rendered_here: bool,
+}
+
+struct Batch {
+    stage: TempDir,
+    frames: Vec<i32>,
     elapsed_ms: Vec<u64>,
-    rendered_here: bool,
 }
 
 impl SequenceFarm {
-    pub(crate) fn directory(&self) -> &Path {
+    pub fn directory(&self) -> &Path {
         self.stage.path()
     }
 
-    pub(crate) fn audio(&self) -> Option<&Path> {
-        self.audio.as_deref()
-    }
-
-    pub(crate) fn publish(
+    pub fn publish(
         &self,
         frames: &[i32],
         dir: &Path,
@@ -515,6 +531,12 @@ impl SequenceFarm {
                 )
             })
             .collect();
+        let cached = self.directory().join("frames.json").is_file();
+        if cached {
+            for name in ["frame-report.json", "frames.json"] {
+                files.push((self.directory().join(name), dir.join(name)));
+            }
+        }
         if let Some(video) = video {
             files.push((self.directory().join("video.mp4"), PathBuf::from(video)));
         }
@@ -532,97 +554,153 @@ impl SequenceFarm {
                     "Check output permissions and free space, then retry.",
                 )
             }
-        })
+        })?;
+        if !cached {
+            ba_frames::retire_delivery(dir).map_err(super::sequence_error)?;
+        }
+        Ok(())
     }
 
-    /// Whether this actor's lane rendered at least one frame (it is not "warm" otherwise).
-    pub(crate) fn rendered_here(&self) -> bool {
-        self.rendered_here
+    pub fn dispatch(
+        &mut self,
+        eng: &BlenderEngine,
+        missing: Vec<i32>,
+        chunk_size: usize,
+        warnings: &mut Vec<String>,
+    ) -> Result<(), CommandError> {
+        self.batch = None;
+        if missing.len() < 2 {
+            self.rendered_here = true;
+            return Ok(());
+        }
+        let stage = TempDir(unique_path(self.directory(), "pending"));
+        let mut lane = FarmLane::new(eng, self.recipe, missing, stage.path().to_owned())?;
+        let spec = RunSpec {
+            session: self.session.clone(),
+            job: jobs::current_job_id(),
+            recipe: self.recipe,
+            frames: lane.frames.clone(),
+            chunk_size: chunk_size as u32,
+        };
+        match render_plan::run(&spec, &self.scene, &mut lane)? {
+            Outcome::Local(reason) => {
+                render_plan::local_only(&self.session, reason);
+                warnings.push(render_plan::local_warning(reason));
+                self.rendered_here = true;
+                return Ok(());
+            }
+            Outcome::Complete => {}
+            Outcome::Mixed(other) if self.recipe.device == other => {
+                warnings.push(format!(
+                    "Mixed Cycles preview: different {} profiles passed a common frame comparison. Pixels can vary across machines.",
+                    other.backend()
+                ));
+            }
+            Outcome::Mixed(other) => {
+                warnings.push(format!(
+                    "Mixed Cycles preview: {} and {} passed a common frame comparison. Pixels can vary across devices.",
+                    self.recipe.device.backend(),other.backend()));
+                self.mixed = true;
+            }
+        }
+        lane.verify_all()?;
+        if jobs::is_cancelled() {
+            return Err(cancelled_render());
+        }
+        self.rendered_here |= lane.rendered_here;
+        self.batch = Some(Batch {
+            stage,
+            frames: lane.frames,
+            elapsed_ms: lane.elapsed_ms,
+        });
+        Ok(())
+    }
+
+    /// Transfer only the requested run into ba_frames' fresh stage. It
+    /// can be on a different filesystem from the actor's scratch.
+    pub fn supply(&self, run: &[i32], stage: &Path) -> anyhow::Result<Option<Vec<f64>>> {
+        let Some(batch) = &self.batch else {
+            return Ok(None);
+        };
+        let mut times = Vec::with_capacity(run.len());
+        for &frame in run {
+            let index = batch
+                .frames
+                .binary_search(&frame)
+                .map_err(|_| anyhow::anyhow!("frame {frame} outside the pending farm plan"))?;
+            std::fs::copy(
+                batch.stage.path().join(format!("{index:010}.png")),
+                frame_png_path(stage, frame),
+            )?;
+            times.push(batch.elapsed_ms[index] as f64);
+        }
+        Ok(Some(times))
     }
 }
 
-/// Try the farm for `render.sequence`'s frames. `None` means the ordinary local path runs;
-/// `Some` owns a private generation of verified frames, ready for home finishing.
-pub(crate) fn run_sequence(
-    ctx: &mut CommandContext<'_>,
-    frames: &[i32],
-    chunk_size: usize,
-    [width, height, percentage, samples]: [i32; 4],
+pub(super) fn prepare_sequence(
+    ctx: &CommandContext<'_>,
+    count: usize,
+    [width, height, percentage]: [i32; 3],
+    samples: Option<i32>,
     audio: Option<&Path>,
     warnings: &mut Vec<String>,
 ) -> Result<Option<SequenceFarm>, CommandError> {
-    if !render_plan::active(ctx.config, &ctx.state.session_id) {
+    let session = &ctx.state.session_id;
+    if !render_plan::active(ctx.config, session) {
         return Ok(None);
     }
     let eng = ctx.engine;
-    let session = ctx.state.session_id.clone();
-    // One frame is one unit: dispatch, transfer and staging cannot beat rendering it here.
-    if frames.len() < 2 {
-        stay_local(&session, "single_frame", warnings);
-        return Ok(None);
-    }
-    let engine = rna_str(eng, "scene.render.engine").unwrap_or_default();
-    if engine != "CYCLES" {
-        stay_local(&session, "not_cycles", warnings);
-        return Ok(None);
-    }
-    if let Some(reason) = unsupported_scene(eng) {
-        stay_local(&session, reason, warnings);
-        return Ok(None);
-    }
-    let width = if width != 0 {
-        width
-    } else {
-        rna_i32(eng, "scene.render.resolution_x").unwrap_or(1920)
+    let recipe = (|| {
+        if count < 2 {
+            return Err("single_frame");
+        }
+        if rna_str(eng, "scene.render.engine").as_deref() != Some("CYCLES") {
+            return Err("not_cycles");
+        }
+        if let Some(reason) = unsupported_scene(eng) {
+            return Err(reason);
+        }
+        let device = effective_device(eng).ok_or("unknown_device")?;
+        let recipe = render_plan::recipe(
+            Product::Sequence,
+            device,
+            width,
+            height,
+            percentage,
+            samples.unwrap_or(0),
+        )
+        .ok_or("settings")?;
+        let [w, h] = recipe.dimensions().ok_or("settings")?;
+        if u64::from(w) * u64::from(h) < MIN_FARM_UNIT_PIXELS {
+            return Err("small");
+        }
+        Ok(recipe)
+    })();
+    let recipe = match recipe {
+        Ok(recipe) => recipe,
+        Err(reason) => {
+            stay_local(session, reason, warnings);
+            return Ok(None);
+        }
     };
-    let height = if height != 0 {
-        height
-    } else {
-        rna_i32(eng, "scene.render.resolution_y").unwrap_or(1080)
-    };
-    let percentage = if percentage != 0 {
-        percentage
-    } else {
-        rna_i32(eng, "scene.render.resolution_percentage").unwrap_or(100)
-    };
-    let samples = if samples != 0 {
-        samples
-    } else {
-        rna_i32(eng, "scene.cycles.samples").unwrap_or(0)
-    };
-    let Some(device) = effective_device(eng) else {
-        stay_local(&session, "unknown_device", warnings);
-        return Ok(None);
-    };
-    let Some(recipe) = render_plan::recipe(
-        Product::Sequence,
-        device,
-        width,
-        height,
-        percentage,
-        samples,
-    ) else {
-        stay_local(&session, "settings", warnings);
-        return Ok(None);
-    };
-    let Some([w, h]) = recipe.dimensions() else {
-        return Ok(None);
-    };
-    if u64::from(w) * u64::from(h) < MIN_FARM_UNIT_PIXELS {
-        stay_local(&session, "small", warnings);
-        return Ok(None);
-    }
+    crate::render_flush::prepare(eng)?;
     let scene = match seal(eng, &ctx.state.scratch_dir) {
         Ok(bytes) => bytes,
         Err(reason) => {
-            render_plan::local_only(&session, reason);
+            render_plan::local_only(session, reason);
             warnings.push(render_plan::export_warning(reason));
             return Ok(None);
         }
     };
     let stage = TempDir(unique_path(&ctx.state.scratch_dir, "ba-farm-seq"));
-    let mut lane = FarmLane::new(eng, recipe, frames.to_vec(), stage.path().to_path_buf())?;
-    // Mux audio is local-only. Freeze it before any lease is dispatched.
+    std::fs::create_dir_all(stage.path()).map_err(|e| {
+        io_err(
+            format!("Cannot stage farm sequence: {e}"),
+            "Check the session scratch directory.",
+        )
+    })?;
+    // Mux audio stays at home; freeze it before dispatch.
     let audio = audio
         .map(|source| {
             let file = stage.path().join("soundtrack");
@@ -635,92 +713,16 @@ pub(crate) fn run_sequence(
             Ok::<_, CommandError>(file)
         })
         .transpose()?;
-    let spec = RunSpec {
-        session: session.clone(),
-        job: jobs::current_job_id(),
-        recipe,
-        frames: frames.to_vec(),
-        chunk_size: u32::try_from(chunk_size).unwrap_or(u32::MAX),
-    };
-    let mixed = match render_plan::run(&spec, &scene, &mut lane)? {
-        Outcome::Local(reason) => {
-            render_plan::local_only(&session, reason);
-            warnings.push(render_plan::local_warning(reason));
-            return Ok(None);
-        }
-        Outcome::Complete => false,
-        Outcome::Mixed(other) if device == other => {
-            warnings.push(format!(
-                "Mixed Cycles preview: different {} profiles passed a common frame comparison. Pixels can vary across machines.",
-                device.backend()
-            ));
-            false
-        }
-        Outcome::Mixed(other) => {
-            warnings.push(format!(
-                "Mixed Cycles preview: {} and {} passed a common frame comparison. Pixels can vary across devices.",
-                device.backend(),other.backend()));
-            true
-        }
-    };
-    lane.verify_all()?;
-    if jobs::is_cancelled() {
-        return Err(cancelled_render());
-    }
-    for (ordinal, frame) in frames.iter().enumerate() {
-        std::fs::rename(
-            stage.path().join(format!("{ordinal:010}.png")),
-            frame_png_path(stage.path(), *frame),
-        )
-        .map_err(|e| {
-            io_err(
-                format!("Cannot stage frame {frame}: {e}"),
-                "Check free scratch space.",
-            )
-        })?;
-    }
     Ok(Some(SequenceFarm {
-        mixed,
+        scene,
+        recipe,
+        session: session.clone(),
         stage,
         audio,
-        elapsed_ms: lane.elapsed().to_vec(),
-        rendered_here: lane.rendered_here,
+        batch: None,
+        mixed: false,
+        rendered_here: false,
     }))
-}
-
-/// Per-chunk report and frame intervals of a completed farm run, shaped like `render_chunks`'s
-/// so the result keeps its columns and timing fields.
-pub(crate) fn sequence_chunks(
-    frames: &[i32],
-    chunk_size: usize,
-    run: &SequenceFarm,
-) -> (Vec<Value>, Vec<Vec<f64>>) {
-    let mut chunks = Vec::new();
-    let mut intervals = Vec::new();
-    let mut offset = 0usize;
-    for (chunk, (chunk_start, chunk_end)) in frames
-        .chunks(chunk_size.max(1))
-        .zip(chunk_ranges(frames, chunk_size))
-    {
-        let times: Vec<f64> = run
-            .elapsed_ms
-            .iter()
-            .skip(offset)
-            .take(chunk.len())
-            .map(|ms| *ms as f64)
-            .collect();
-        let total: f64 = times.iter().sum();
-        chunks.push(json!({
-            "frame_start": chunk_start,
-            "frame_end": chunk_end,
-            "frame_count": chunk.len() as i32,
-            "elapsed_ms": round2(total),
-            "first_frame_ms": times.first().map(|ms| round2(*ms)),
-        }));
-        intervals.push(times);
-        offset += chunk.len();
-    }
-    (chunks, intervals)
 }
 
 // --------------------------------------------------------------------------- //

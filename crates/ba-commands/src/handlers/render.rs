@@ -1252,6 +1252,7 @@ fn render_sequence_run(
     step: i32,
     [width, height, percentage, samples]: [i32; 4],
     stage: &Path,
+    frame_cb: FrameCb,
 ) -> Result<(BaAnimResult, Vec<f64>), CommandError> {
     ensure_render_device(eng, None)?;
     let _guard = SceneFormatGuard::capture(eng);
@@ -1280,7 +1281,7 @@ fn render_sequence_run(
             &opts,
             frames.as_ptr(),
             frames.len() as u32,
-            Some(on_timed_frame),
+            Some(frame_cb),
             std::ptr::null_mut(),
             &mut res,
         )
@@ -4393,6 +4394,7 @@ fn freeze_sequence(
     resolution: [i32; 3],
     samples: Option<i32>,
     device: &str,
+    sealed: Option<&[u8]>,
 ) -> anyhow::Result<ba_frames::Frozen> {
     #[cfg(feature = "test-hooks")]
     SEQUENCE_FREEZES.fetch_add(1, Ordering::Relaxed);
@@ -4405,7 +4407,9 @@ fn freeze_sequence(
         })
         .ok_or_else(|| anyhow::anyhow!("missing Baku build identity"))?;
     let eng = ctx.engine;
-    crate::render_flush::prepare(eng)?;
+    if sealed.is_none() {
+        crate::render_flush::prepare(eng)?;
+    }
     ctx.state.inputs.refresh(eng)?;
     ctx.state.inputs.verify_render()?;
     anyhow::ensure!(
@@ -4422,10 +4426,19 @@ fn freeze_sequence(
         "render stamp may include wall time"
     );
     let active = rna_str(eng, "scene.name").ok_or_else(|| anyhow::anyhow!("no active scene"))?;
-    let snapshot = eng
-        .file_save_exact_bytes(ctx.state.scratch_dir.join("sequence.blend"))
-        .map_err(map_err)?;
-    let scene = crate::blend_digest::sequence_digest(&snapshot).map_err(anyhow::Error::msg)?;
+    // A farm take already has a bounded, inspected exact copy. Derive
+    // the same Frozen identity from precisely the bytes workers receive.
+    let local;
+    let snapshot = match sealed {
+        Some(bytes) => bytes,
+        None => {
+            local = eng
+                .file_save_exact_bytes(ctx.state.scratch_dir.join("sequence.blend"))
+                .map_err(map_err)?;
+            &local
+        }
+    };
+    let scene = crate::blend_digest::sequence_digest(snapshot).map_err(anyhow::Error::msg)?;
     // Software graphics and CPU renders need a machine identity too. Never
     // initialize a graphics context or NVML just to fingerprint a CPU job.
     let cpu = ba_supervisor::cpu::identity().map_err(anyhow::Error::msg)?;
@@ -4676,10 +4689,23 @@ pub fn handle_sequence(
     let crop = rna_bool(eng, "scene.render.use_border") == Some(true)
         && rna_bool(eng, "scene.render.use_crop_to_border") == Some(true);
     let size = (!crop).then(|| [scale(resolution[0]), scale(resolution[1])]);
+    #[cfg(feature = "farm")]
+    let mut farm = farm::prepare_sequence(
+        ctx,
+        frames.len(),
+        resolution,
+        effective_samples,
+        audio.as_deref(),
+        &mut warnings,
+    )?;
+    #[cfg(feature = "farm")]
+    let sealed = farm.as_ref().map(|f| f.scene.as_slice());
+    #[cfg(not(feature = "farm"))]
+    let sealed = None;
     let cache = ba_frames::Store::from_env()
         .zip(size)
         .and_then(|(store, size)| {
-            match freeze_sequence(ctx, size, resolution, effective_samples, &device) {
+            match freeze_sequence(ctx, size, resolution, effective_samples, &device, sealed) {
                 Ok(proof) => Some((store, proof)),
                 Err(e) => {
                     warnings.push(format!("No frame reuse: {e:#}"));
@@ -4688,6 +4714,16 @@ pub fn handle_sequence(
             }
         });
 
+    // Both sources go through ba_frames. On a distributed take keep the
+    // verified files private until the actor can publish the whole result.
+    #[cfg(feature = "farm")]
+    let delivery = farm.as_ref().map(|f| f.directory().to_owned());
+    #[cfg(feature = "farm")]
+    let source = delivery.as_deref().unwrap_or(&out_dir);
+    #[cfg(not(feature = "farm"))]
+    let source = out_dir.as_path();
+    #[cfg(feature = "farm")]
+    let pending = std::cell::Cell::new((farm.is_some() && cache.is_none()).then(|| frames.clone()));
     let mut chunks = Vec::new();
     let mut chunk_intervals = Vec::new();
     let mut total_frames = 0;
@@ -4696,18 +4732,41 @@ pub fn handle_sequence(
         if super::jobs::is_cancelled() {
             return Err(cancelled_render().into());
         }
+        #[cfg(feature = "farm")]
+        if let Some(farm) = &mut farm {
+            if let Some(missing) = pending.take() {
+                farm.dispatch(eng, missing, chunk_size, &mut warnings)?;
+            }
+            if let Some(intervals) = farm.supply(run, stage)? {
+                chunks.push(json!({
+                    "frame_start": run[0], "frame_end": run[run.len()-1],
+                    "frame_count":run.len(), "elapsed_ms":round2(intervals.iter().sum()),
+                    "first_frame_ms": intervals.first().map(|v|round2(*v)),
+                }));
+                chunk_intervals.push(intervals);
+                span.advance(run.len() as i32);
+                total_frames += run.len() as i32;
+                return Ok(());
+            }
+        }
         let t0 = Instant::now();
-        let (res, intervals) =
-            render_sequence_run(eng, run, step, [width, height, percentage, samples], stage)
-                .map_err(|mut error| {
-                    // Native write failures should identify the public frame, not a
-                    // transient staging file which has already been cleaned up.
-                    error.message = error.message.replace(
-                        stage.to_string_lossy().as_ref(),
-                        out_dir.to_string_lossy().as_ref(),
-                    );
-                    error
-                })?;
+        let (res, intervals) = render_sequence_run(
+            eng,
+            run,
+            step,
+            [width, height, percentage, samples],
+            stage,
+            on_timed_frame,
+        )
+        .map_err(|mut error| {
+            // Native write failures should identify the public frame, not a
+            // transient staging file which has already been cleaned up.
+            error.message = error.message.replace(
+                stage.to_string_lossy().as_ref(),
+                out_dir.to_string_lossy().as_ref(),
+            );
+            error
+        })?;
         check_freestyle_script_error()?;
         chunks.push(json!({
             "frame_start": res.frame_start,
@@ -4749,6 +4808,10 @@ pub fn handle_sequence(
                 jobs::stage("stats");
             }
             Event::Pending(missing) => {
+                #[cfg(feature = "farm")]
+                if delivery.is_some() {
+                    pending.set(Some(missing.to_vec()));
+                }
                 if let Some(job) = jobs::current_scope() {
                     job.pending_frames(missing);
                 }
@@ -4768,7 +4831,7 @@ pub fn handle_sequence(
                 &frames,
                 step,
                 chunk_size,
-                Some(&out_dir),
+                Some(source),
                 render,
                 progress,
             )
@@ -4779,14 +4842,21 @@ pub fn handle_sequence(
             .map(|r| r.stats)
             .collect(),
         None => ba_frames::render_once_with_progress(
-            &out_dir, size, &frames, step, chunk_size, render, progress,
+            source, size, &frames, step, chunk_size, render, progress,
         )
         .map_err(sequence_error)?,
     };
     drop(span);
     super::gpu::release_slot();
-    let first_render_in_session = total_frames > 0 && note_engine_render(&engine_name);
-    note_gpu_backend(eng);
+    #[cfg(feature = "farm")]
+    let rendered_here = farm.as_ref().is_none_or(|f| f.rendered_here);
+    #[cfg(not(feature = "farm"))]
+    let rendered_here = true;
+    let first_render_in_session =
+        total_frames > 0 && rendered_here && note_engine_render(&engine_name);
+    if rendered_here {
+        note_gpu_backend(eng);
+    }
     let (first_frame_ms, steady_frame_ms, warmup_ms) =
         timing_fields(frame_timing(&chunk_intervals));
     let frame_rows: Vec<_> = frames
@@ -4818,13 +4888,31 @@ pub fn handle_sequence(
                     resolution[1] * resolution[2] / 100,
                 ];
                 // Nothing inside the encode reports progress: it is not timed (stall clock off).
+                #[cfg(feature = "farm")]
+                let (target, soundtrack) = if let Some(f) = &farm {
+                    ensure_parent(&video)?;
+                    (source.join("video.mp4"), f.audio.as_deref())
+                } else {
+                    (video.clone(), audio.as_deref())
+                };
+                #[cfg(not(feature = "farm"))]
+                let (target, soundtrack) = (video.clone(), audio.as_deref());
                 super::jobs::stage(ENCODE_STAGE);
-                let encoded = encode_mp4(&out_dir, &frames, size, rate, audio.as_deref(), &video);
+                let encoded = encode_mp4(source, &frames, size, rate, soundtrack, &target);
                 super::jobs::stage(ENCODED_STAGE);
                 encoded?;
                 json!(video.to_string_lossy())
             }
         }
+    };
+
+    #[cfg(feature = "farm")]
+    let device = match farm {
+        Some(f) => {
+            f.publish(&frames, &out_dir, video_path.as_str())?;
+            if f.mixed { "MIXED".to_owned() } else { device }
+        }
+        None => device,
     };
 
     Ok(json!({
