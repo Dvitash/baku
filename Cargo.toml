@@ -4,6 +4,7 @@ members = [
     "crates/ba-farm",
     "crates/ba-bl-ops",
     "crates/ba-fluid",
+    "crates/ba-fluid-gpu",
     "crates/blender-sys",
     "crates/ba-freestyle",
     "crates/ufbx-write",
@@ -29,6 +30,7 @@ exclude = ["third_party"]
 default-members = [
     "crates/ba-bl-ops",
     "crates/ba-fluid",
+    "crates/ba-fluid-gpu",
     "crates/blender-sys",
     "crates/ba-freestyle",
     "crates/ufbx-write",
