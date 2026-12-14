@@ -42,10 +42,51 @@ const CHUNK_BIN: u32 = 0x004E_4942;
 const TOP: usize = 3;
 
 /// The staging directory an export is written into, removed when dropped: after publication it
-/// is empty, and on a refusal or an error it takes the whole export with it.
+/// holds only the previous export's files it replaced, and on a refusal or an error it takes the
+/// whole new export with it. Kept only when a failed publication could not put the previous
+/// export back, which then still has files in it (named in the error).
 pub(crate) struct Staging {
     dir: PathBuf,
     file: PathBuf,
+    keep: bool,
+}
+
+#[cfg(feature = "test-hooks")]
+thread_local! {
+    static FAIL_RENAME: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+}
+
+/// For this crate's tests (feature test-hooks): the next publication's rename of its `index`th new
+/// file into place (0-based, the main file last) fails, as a file held open on Windows does.
+#[cfg(feature = "test-hooks")]
+pub fn fail_publish_rename_at(index: usize) {
+    FAIL_RENAME.set(Some(index));
+}
+
+/// Renames the `index`th new file into place.
+fn rename_in(from: &Path, to: &Path, index: usize) -> std::io::Result<()> {
+    #[cfg(feature = "test-hooks")]
+    if FAIL_RENAME.get() == Some(index) {
+        FAIL_RENAME.set(None);
+        return Err(std::io::Error::other("the rename failed (injected)"));
+    }
+    let _ = index;
+    std::fs::rename(from, to)
+}
+
+/// The file a publication writes for `dest`: `dest` itself, or, for a symbolic link, the file at
+/// the end of its chain (written through, as the exporter writing in place does). A link to
+/// nothing is refused rather than creating directories wherever it points.
+fn publish_target(dest: &Path) -> Result<PathBuf, String> {
+    match std::fs::symlink_metadata(dest) {
+        Ok(meta) if meta.file_type().is_symlink() => std::fs::canonicalize(dest).map_err(|e| {
+            format!(
+                "'{}' is a symbolic link to nothing ({e}); export to its target or remove it",
+                dest.display()
+            )
+        }),
+        _ => Ok(dest.to_path_buf()),
+    }
 }
 
 impl Staging {
@@ -64,6 +105,7 @@ impl Staging {
                     return Ok(Self {
                         file: dir.join(name),
                         dir,
+                        keep: false,
                     });
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
@@ -80,41 +122,140 @@ impl Staging {
         &self.file
     }
 
-    /// Moves every staged file to its place beside `dest`, each by one rename (atomic per file),
-    /// the main file last so whoever reads it finds its sidecars. A `dest` that is a symbolic link
-    /// is written through, as the exporter writing in place does: its target is replaced.
-    pub(crate) fn publish(self, dest: &Path) -> Result<(), String> {
-        let parent = parent_of(dest);
-        let main = match std::fs::symlink_metadata(dest) {
-            Ok(meta) if meta.file_type().is_symlink() => {
-                let target = std::fs::read_link(dest).map_err(|e| e.to_string())?;
-                parent.join(target)
-            }
-            _ => dest.to_path_buf(),
-        };
+    /// Puts the staged export in place of `dest` as one change: either every new file is in place,
+    /// or the previous export is as it was.
+    ///
+    /// Every target must be a plain file or absent (checked before anything moves). The previous
+    /// files are moved aside into the staging directory, then the new files are renamed in, the
+    /// main file last, so whoever reads it finds its sidecars. A failure at any step removes what
+    /// was published and moves the previous files back; they are deleted only once the main file
+    /// is in place. When even that restore fails, the staging directory is kept and the error names
+    /// where every previous file is.
+    pub(crate) fn publish(mut self, dest: &Path) -> Result<(), String> {
+        let parent = parent_of(dest).to_path_buf();
+        let main = publish_target(dest)?;
         let mut files = Vec::new();
         staged_files(&self.dir, Path::new(""), &mut files)?;
         let name = Path::new(self.file.file_name().unwrap_or_default());
         files.sort_by_key(|rel| (rel.as_path() == name, rel.clone()));
-        for rel in files {
-            let target = if rel.as_path() == name {
-                main.clone()
-            } else {
-                parent.join(&rel)
-            };
-            if let Some(dir) = target.parent() {
-                std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+        let moves: Vec<(PathBuf, PathBuf)> = files
+            .iter()
+            .map(|rel| {
+                let target = if rel.as_path() == name {
+                    main.clone()
+                } else {
+                    parent.join(rel)
+                };
+                (self.dir.join(rel), target)
+            })
+            .collect();
+        for (_, target) in &moves {
+            match std::fs::symlink_metadata(target) {
+                Ok(meta) if meta.is_file() => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Ok(_) => {
+                    return Err(format!(
+                        "'{}' is in the way (a directory or a link where the export writes a file); nothing was changed",
+                        target.display()
+                    ));
+                }
+                Err(e) => return Err(format!("'{}': {e}; nothing was changed", target.display())),
             }
-            std::fs::rename(self.dir.join(&rel), &target)
-                .map_err(|e| format!("could not move the export to {}: {e}", target.display()))?;
+        }
+        let aside_dir = self.dir.join(".ba-previous");
+        std::fs::create_dir(&aside_dir).map_err(|e| e.to_string())?;
+        let mut undo = Undo::default();
+        let result = (|| -> Result<(), String> {
+            for (index, (_, target)) in moves.iter().enumerate() {
+                if std::fs::symlink_metadata(target).is_ok() {
+                    let aside = aside_dir.join(index.to_string());
+                    std::fs::rename(target, &aside)
+                        .map_err(|e| format!("could not move '{}' aside: {e}", target.display()))?;
+                    undo.set_aside.push((target.clone(), aside));
+                }
+            }
+            for (index, (staged, target)) in moves.iter().enumerate() {
+                if let Some(dir) = target.parent() {
+                    undo.create_dirs(dir)?;
+                }
+                rename_in(staged, target, index).map_err(|e| {
+                    format!("could not move the export to '{}': {e}", target.display())
+                })?;
+                undo.published.push(target.clone());
+            }
+            Ok(())
+        })();
+        let Err(error) = result else {
+            return Ok(());
+        };
+        match undo.restore() {
+            Ok(()) => Err(format!("{error}; the previous export is unchanged")),
+            Err(left) => {
+                self.keep = true;
+                Err(format!(
+                    "{error}; restoring the previous export failed too: {}",
+                    left.join("; ")
+                ))
+            }
+        }
+    }
+}
+
+/// What a publication changed so far, to take back.
+#[derive(Default)]
+struct Undo {
+    /// (target, where its previous file is now)
+    set_aside: Vec<(PathBuf, PathBuf)>,
+    /// New files in place.
+    published: Vec<PathBuf>,
+    /// Directories it created, outermost first.
+    created: Vec<PathBuf>,
+}
+
+impl Undo {
+    fn create_dirs(&mut self, dir: &Path) -> Result<(), String> {
+        let missing: Vec<&Path> = dir
+            .ancestors()
+            .take_while(|d| !d.as_os_str().is_empty() && std::fs::symlink_metadata(d).is_err())
+            .collect();
+        for d in missing.into_iter().rev() {
+            std::fs::create_dir(d)
+                .map_err(|e| format!("could not create '{}': {e}", d.display()))?;
+            self.created.push(d.to_path_buf());
         }
         Ok(())
+    }
+
+    /// Removes the new files and directories and moves the previous files back; what it could
+    /// not undo, each saying where things are.
+    fn restore(self) -> Result<(), Vec<String>> {
+        let mut left = Vec::new();
+        for file in self.published.iter().rev() {
+            if let Err(e) = std::fs::remove_file(file) {
+                left.push(format!("the new '{}' stays ({e})", file.display()));
+            }
+        }
+        for (target, aside) in self.set_aside.iter().rev() {
+            if let Err(e) = std::fs::rename(aside, target) {
+                left.push(format!(
+                    "the previous '{}' is at '{}' ({e})",
+                    target.display(),
+                    aside.display()
+                ));
+            }
+        }
+        for dir in self.created.iter().rev() {
+            let _ = std::fs::remove_dir(dir);
+        }
+        if left.is_empty() { Ok(()) } else { Err(left) }
     }
 }
 
 impl Drop for Staging {
     fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.dir);
+        if !self.keep {
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
     }
 }
 
@@ -237,7 +378,77 @@ fn image_size(bytes: &[u8]) -> Result<(u32, u32, bool), String> {
     Ok((width, height, false))
 }
 
+/// How a texture's texels take GPU memory.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Texels {
+    /// Uncompressed, bytes a texel.
+    Plain(u64),
+    /// Block-compressed, bytes a 4x4 block.
+    Blocks(u64),
+}
+
+/// A KTX2 texture's GPU layout by its vkFormat: 0 is Basis Universal (supercompressed),
+/// transcoded to BC7 or ASTC 4x4 (16 bytes a block); block formats by their block size; the common
+/// uncompressed ones by their texel size; anything else as RGBA8, the field description says so.
+fn ktx2_texels(vk_format: u32) -> Texels {
+    match vk_format {
+        0 => Texels::Blocks(16),
+        // BC1, BC4, ETC2 RGB8 and RGB8A1, EAC R11.
+        131..=134 | 139 | 140 | 147..=150 | 153 | 154 => Texels::Blocks(8),
+        // BC2, BC3, BC5, BC6H, BC7, ETC2 RGBA8, EAC RG11, ASTC 4x4.
+        135..=138 | 141..=146 | 151 | 152 | 155..=158 => Texels::Blocks(16),
+        9..=15 => Texels::Plain(1),
+        16..=22 | 70..=76 => Texels::Plain(2),
+        23..=36 => Texels::Plain(3),
+        77..=90 => Texels::Plain(6),
+        91..=97 | 103..=105 => Texels::Plain(8),
+        106..=108 => Texels::Plain(12),
+        109 => Texels::Plain(16),
+        _ => Texels::Plain(4),
+    }
+}
+
+/// GPU bytes of `levels` mip levels from `width` x `height` down (0 or more than the chain has:
+/// the full chain to 1x1).
+fn level_bytes(width: u32, height: u32, levels: u32, texels: Texels) -> u64 {
+    let (mut w, mut h, mut total) = (width.max(1) as u64, height.max(1) as u64, 0u64);
+    let mut level = 0;
+    loop {
+        total += match texels {
+            Texels::Plain(bytes) => w * h * bytes,
+            Texels::Blocks(bytes) => w.div_ceil(4) * h.div_ceil(4) * bytes,
+        };
+        level += 1;
+        if (w == 1 && h == 1) || (levels > 0 && level >= levels) {
+            return total;
+        }
+        w = (w / 2).max(1);
+        h = (h / 2).max(1);
+    }
+}
+
+/// An encoded texture's width, height and estimated resident GPU bytes: PNG, JPEG and WebP as
+/// RGBA8 with a full mip chain (what a browser decodes them to); KTX2 by its format, level count,
+/// layers and faces.
+fn resident(bytes: &[u8]) -> Result<(u32, u32, u64), String> {
+    if bytes.starts_with(KTX2_ID) {
+        let field = |at| le32(bytes, at).ok_or("truncated KTX2 header");
+        let (format, width, height) = (field(12)?, field(20)?.max(1), field(24)?.max(1));
+        let copies = field(32)?.max(1) as u64 * field(36)?.max(1) as u64;
+        let levels = field(40)?;
+        let total = level_bytes(width, height, levels, ktx2_texels(format)) * copies;
+        return Ok((width, height, total));
+    }
+    let (width, height) = ba_imaging::texture_cap::encoded_dimensions(bytes)?;
+    Ok((
+        width,
+        height,
+        level_bytes(width, height, 0, Texels::Plain(4)),
+    ))
+}
+
 /// Texels in a full mip chain down to 1x1.
+#[cfg(test)]
 fn mip_texels(width: u32, height: u32) -> u64 {
     let (mut w, mut h, mut total) = (width.max(1) as u64, height.max(1) as u64, 0u64);
     loop {
@@ -529,8 +740,7 @@ impl GltfFile {
             })?;
             let bytes = self.image_bytes(index)?;
             let name = name_of(image, "image", index);
-            let (w, h, ktx2) = image_size(&bytes).map_err(|e| format!("image '{name}': {e}"))?;
-            let resident = mip_texels(w, h) * if ktx2 { 1 } else { 4 };
+            let (w, h, resident) = resident(&bytes).map_err(|e| format!("image '{name}': {e}"))?;
             texture_bytes += resident;
             max_edge = max_edge.max(w.max(h));
             by_bytes.push((name.clone(), resident));
@@ -555,7 +765,16 @@ impl GltfFile {
                     Some(_) => uri.len() as u64,
                     None => {
                         let file = parent_of(&self.path).join(uri_path(uri));
-                        let len = std::fs::metadata(&file).map(|m| m.len()).unwrap_or(0);
+                        // A file the export names but did not write: the file is broken, and no
+                        // number for it would be true.
+                        let len = std::fs::metadata(&file)
+                            .map_err(|e| {
+                                format!(
+                                    "the export references '{}', which is not there ({e})",
+                                    file.display()
+                                )
+                            })?
+                            .len();
                         if !self.glb && files.insert(file) {
                             total += len;
                         }
@@ -808,13 +1027,19 @@ mod tests {
         .unwrap()
     }
 
-    fn ktx2(w: u32, h: u32) -> Vec<u8> {
+    /// A KTX2 header: vkFormat, size, layers, faces and levels.
+    fn ktx2_with(format: u32, w: u32, h: u32, layers: u32, faces: u32, levels: u32) -> Vec<u8> {
         let mut out = KTX2_ID.to_vec();
-        out.extend_from_slice(&[0; 8]);
-        out.extend_from_slice(&w.to_le_bytes());
-        out.extend_from_slice(&h.to_le_bytes());
+        for word in [format, 1, w, h, 0, layers, faces, levels, 0] {
+            out.extend_from_slice(&word.to_le_bytes());
+        }
         out.resize(80, 0);
         out
+    }
+
+    /// A Basis Universal KTX2 with a full chain (levelCount 0: generated at load).
+    fn ktx2(w: u32, h: u32) -> Vec<u8> {
+        ktx2_with(0, w, h, 0, 1, 0)
     }
 
     #[test]
@@ -888,7 +1113,7 @@ mod tests {
         assert_eq!(receipt.value["max_texture_edge"], 256);
         assert_eq!(
             receipt.value["texture_bytes"],
-            mip_texels(64, 32) * 4 + mip_texels(256, 128)
+            mip_texels(64, 32) * 4 + level_bytes(256, 128, 0, Texels::Blocks(16))
         );
         assert_eq!(mip_texels(64, 32), 2048 + 512 + 128 + 32 + 8 + 2 + 1);
         assert_eq!(
@@ -907,9 +1132,45 @@ mod tests {
                 json!({"limit": "triangles", "max": 39, "actual": 40,
                        "top": [{"name": "Tris", "value": 24}, {"name": "Strip", "value": 16}]}),
                 json!({"limit": "texture_bytes", "max": 1, "actual": receipt.value["texture_bytes"],
-                       "top": [{"name": "Bumps", "value": mip_texels(256, 128)},
+                       "top": [{"name": "Bumps", "value": level_bytes(256, 128, 0, Texels::Blocks(16))},
                                {"name": "Paint", "value": mip_texels(64, 32) * 4}]}),
             ]
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ktx2_counts_by_its_format_levels_layers_and_faces() {
+        let bytes = |b: Vec<u8>| resident(&b).unwrap().2;
+        // Basis: BC7/ASTC 4x4 blocks, each level rounded up to whole blocks.
+        assert_eq!(bytes(ktx2(8, 8)), 4 * 16 + 16 + 16 + 16);
+        // RGBA16F, one level, 8 bytes a texel.
+        assert_eq!(bytes(ktx2_with(97, 256, 128, 0, 1, 1)), 256 * 128 * 8);
+        // RGBA8 cubemap, 2 levels: six faces.
+        assert_eq!(bytes(ktx2_with(37, 16, 16, 0, 6, 2)), (256 + 64) * 4 * 6);
+        // RGBA32F array of 3 layers, one level.
+        assert_eq!(bytes(ktx2_with(109, 4, 4, 3, 1, 1)), 16 * 16 * 3);
+        // BC1, 8 bytes a block.
+        assert_eq!(bytes(ktx2_with(131, 8, 8, 0, 1, 1)), 4 * 8);
+        // An unrecognised format counts as RGBA8.
+        assert_eq!(bytes(ktx2_with(1000, 4, 4, 0, 1, 1)), 16 * 4);
+    }
+
+    #[test]
+    fn a_missing_sidecar_is_an_error_not_zero_bytes() {
+        let dir = std::env::temp_dir().join(format!("ba-gltf-missing-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("a.gltf");
+        let json = json!({
+            "asset": {"version": "2.0"},
+            "images": [{"uri": "gone.png"}],
+            "buffers": [],
+        });
+        std::fs::write(&path, serde_json::to_vec(&json).unwrap()).unwrap();
+        let error = GltfFile::read(&path).unwrap().measure().err().unwrap();
+        assert!(
+            error.contains("gone.png") && error.contains("not there"),
+            "{error}"
         );
         let _ = std::fs::remove_dir_all(&dir);
     }

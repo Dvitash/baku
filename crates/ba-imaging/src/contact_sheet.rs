@@ -7,6 +7,41 @@ use image::{GrayImage, Luma, Rgb, RgbImage};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
+/// The work composing did, for this crate's tests (feature test-hooks): a pathology (a tile
+/// decoded twice, an opaque sheet building alpha) shows here, where a timing would only be noise.
+#[cfg(feature = "test-hooks")]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct SheetWork {
+    /// Tile files decoded.
+    pub decodes: usize,
+    /// Tile alpha planes built (only for an alpha sheet).
+    pub alpha_planes: usize,
+}
+
+#[cfg(feature = "test-hooks")]
+thread_local! {
+    static WORK: std::cell::Cell<SheetWork> = const {
+        std::cell::Cell::new(SheetWork { decodes: 0, alpha_planes: 0 })
+    };
+}
+
+/// The work done on this thread since the last call, and starts counting again.
+#[cfg(feature = "test-hooks")]
+pub fn take_sheet_work() -> SheetWork {
+    WORK.replace(SheetWork::default())
+}
+
+fn count_work(decodes: usize, alpha_planes: usize) {
+    #[cfg(feature = "test-hooks")]
+    WORK.set({
+        let mut work = WORK.get();
+        work.decodes += decodes;
+        work.alpha_planes += alpha_planes;
+        work
+    });
+    let _ = (decodes, alpha_planes);
+}
+
 /// Default background/border colour (dark neutral plate).
 pub const DEFAULT_BACKGROUND: [u8; 3] = [12, 12, 14];
 /// Default label glyph colour (warm off-white).
@@ -262,6 +297,7 @@ pub fn compose_contact_sheet_with(
         if img.width() == 0 || img.height() == 0 {
             return Err(format!("tile {} has an empty size", tile.path.display()));
         }
+        count_work(1, usize::from(options.alpha));
         alphas.push(options.alpha.then(|| alpha_plane(&img.to_rgba8())));
         frames.push(img.to_rgb8());
     }

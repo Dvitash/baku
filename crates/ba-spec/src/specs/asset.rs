@@ -315,7 +315,7 @@ pub fn specs() -> Vec<CommandSpec> {
                     },
                     "frame_start": {"type": "integer", "description": "First frame of the exported animation; implies export_animations. Defaults to the scene range. Rejected for STL."},
                     "frame_end": {"type": "integer", "description": "Last frame of the exported animation; implies export_animations. Defaults to the scene range. Rejected for STL."},
-                    "max_texture_edge": {"type": "integer", "minimum": 1, "maximum": 16384, "description": "glTF only: textures longer than this are scaled down to it, aspect kept (colour in linear light with its alpha, normal maps renormalised); the scene's images are untouched."},
+                    "max_texture_edge": {"type": "integer", "minimum": 1, "maximum": 16384, "description": "glTF only: textures longer than this are scaled down to it, aspect kept (colour in linear light with its alpha, normal maps renormalised; a lossy WebP is re-encoded losslessly and may grow); the scene's images are untouched."},
                     "budget": {
                         "type": "object",
                         "properties": {
@@ -347,9 +347,9 @@ pub fn specs() -> Vec<CommandSpec> {
                             "materials": {"type": "integer"},
                             "textures": {"type": "integer", "description": "Distinct images materials sample (an extension's image, e.g. KTX2, over its fallback)."},
                             "max_texture_edge": {"type": "integer", "description": "Longest side of those images, in pixels."},
-                            "texture_bytes": {"type": "integer", "description": "Estimated resident GPU bytes of those images with full mip chains: PNG, JPEG and WebP as RGBA8 (4 bytes a texel), KTX2 as BC7/ASTC 4x4 (1 byte a texel)."},
+                            "texture_bytes": {"type": "integer", "description": "Estimated resident GPU bytes of those images: PNG, JPEG and WebP as RGBA8 (4 bytes a texel) with full mip chains; KTX2 by its format and level count (Basis as BC7/ASTC 4x4, an unrecognised format as RGBA8)."},
                             "extensions_required": {"type": "array", "items": {"type": "string"}},
-                            "total_bytes": {"type": "integer", "description": "What a loader fetches: the .glb, or the .gltf with every buffer and image file it references."}
+                            "total_bytes": {"type": "integer", "description": "What a loader fetches: the .glb, or the .gltf with every buffer and image file it references (a missing one fails the export)."}
                         },
                         "required": ["triangles", "unique_triangles", "primitives", "materials", "textures", "max_texture_edge", "texture_bytes", "extensions_required", "total_bytes"],
                         "additionalProperties": false
