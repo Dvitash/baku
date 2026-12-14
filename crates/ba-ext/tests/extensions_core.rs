@@ -522,3 +522,355 @@ fn rejects_path_escape_undeclared_imports_cycles_and_oversized_cards() {
         ExtErrorCode::AbiMismatch
     );
 }
+
+#[test]
+fn regression_2_concurrent_installs_preserve_all_extensions_and_index() {
+    for trial in 0..5 {
+        let dir = TempDir::new(&format!("conc-{trial}"));
+        let proj = dir.path().join("project");
+        fs::create_dir_all(&proj).unwrap();
+
+        let mut handles = Vec::new();
+        for i in 0..8 {
+            let proj_c = proj.clone();
+            handles.push(std::thread::spawn(move || {
+                let files = make_pkg_files(
+                    &format!("conc.ext{i}"),
+                    "1.0.0",
+                    &format!("Concurrent extension {i}."),
+                    &["conc"],
+                    &[&format!("k{i}")],
+                    "op.run",
+                    &format!("conc.op{i}"),
+                    &format!("Run concurrent {i}."),
+                    &["concurrent"],
+                );
+                install_from_map(&proj_c, &files, None).unwrap()
+            }));
+        }
+        for h in handles {
+            h.join().unwrap();
+        }
+        let lock = load_lockfile(&proj).unwrap().unwrap();
+        assert_eq!(lock.generation, 8, "trial {trial}: lost generation updates");
+        assert_eq!(
+            lock.extensions.len(),
+            8,
+            "trial {trial}: lost installed extensions"
+        );
+        let ver = verify_project(&proj).unwrap();
+        assert!(ver.ok);
+        assert_eq!(ver.extensions_verified, 8);
+    }
+}
+
+#[test]
+fn regression_3_rejects_non_lowercase_js_mjs_entry_and_modules() {
+    let dir = TempDir::new("reg3");
+    let proj = dir.path().join("project");
+
+    // 1. Uppercase `.JS` entry rejected.
+    let mut files = BTreeMap::new();
+    files.insert(
+        "esm/op.JS".into(),
+        b"export async function run(ctx) { return await import(ctx.input.t); }\n".to_vec(),
+    );
+    files.insert(
+        "schemas/op.json".into(),
+        serde_json::to_vec(&json!({"type":"object"})).unwrap(),
+    );
+    let integrity = build_integrity_table(&files).unwrap();
+    files.insert(
+        "integrity.json".into(),
+        serde_json::to_vec(&integrity).unwrap(),
+    );
+    files.insert(
+        "extension.json".into(),
+        serde_json::to_vec(&json!({
+            "schema": "baku.extension/1",
+            "id": "acme.upper",
+            "version": "1.0.0",
+            "summary": "Upper JS test.",
+            "runtime": {"abi": "baku.ps-esm/1", "blender": "5.3"},
+            "cards": {"op.a": {"usage": "Run.", "example": {}}},
+            "operations": {
+                "op.a": {"entry": "esm/op.JS#run", "schema": "schemas/op.json", "effects": ["read"]}
+            }
+        }))
+        .unwrap(),
+    );
+    assert_eq!(
+        install_from_map(&proj, &files, None).unwrap_err().code,
+        ExtErrorCode::InvalidManifest
+    );
+
+    // 2. Non-.js/.mjs `.esm` entry rejected.
+    let mut files2 = BTreeMap::new();
+    files2.insert(
+        "esm/op.esm".into(),
+        b"export async function run() { return {}; }\n".to_vec(),
+    );
+    files2.insert(
+        "schemas/op.json".into(),
+        serde_json::to_vec(&json!({"type":"object"})).unwrap(),
+    );
+    let integrity2 = build_integrity_table(&files2).unwrap();
+    files2.insert(
+        "integrity.json".into(),
+        serde_json::to_vec(&integrity2).unwrap(),
+    );
+    files2.insert(
+        "extension.json".into(),
+        serde_json::to_vec(&json!({
+            "schema": "baku.extension/1",
+            "id": "acme.esmext",
+            "version": "1.0.0",
+            "summary": "Non-js suffix test.",
+            "runtime": {"abi": "baku.ps-esm/1", "blender": "5.3"},
+            "cards": {"op.a": {"usage": "Run.", "example": {}}},
+            "operations": {
+                "op.a": {"entry": "esm/op.esm#run", "schema": "schemas/op.json", "effects": ["read"]}
+            }
+        }))
+        .unwrap(),
+    );
+    assert_eq!(
+        install_from_map(&proj, &files2, None).unwrap_err().code,
+        ExtErrorCode::InvalidManifest
+    );
+}
+
+#[test]
+fn regression_4_esm_scan_regex_templates_and_member_import() {
+    use ba_ext::esm_scan::scan_imports;
+
+    // (a) Regex-hidden non-literal dynamic import MUST be caught!
+    let exploit = "const _a = /'/; const victim = await import(ctx.input.target); const _b = /'/;";
+    assert_eq!(
+        scan_imports(exploit, "esm/evil.js").unwrap_err().code,
+        ExtErrorCode::UndeclaredImport
+    );
+
+    // (b) Malformed template literal MUST return Err, NEVER panic!
+    assert_eq!(
+        scan_imports("`${'\\", "esm/p.js").unwrap_err().code,
+        ExtErrorCode::InvalidManifest
+    );
+    assert_eq!(
+        scan_imports("`${unclosed", "esm/p2.js").unwrap_err().code,
+        ExtErrorCode::InvalidManifest
+    );
+
+    // (c) Valid JS regexes and member `.import(x)` calls MUST be accepted!
+    assert_eq!(
+        scan_imports(r#"export const q = /"[^"]*"/g;"#, "esm/ok1.js").unwrap(),
+        Vec::<String>::new()
+    );
+    assert_eq!(
+        scan_imports("export const q = /'/;", "esm/ok2.js").unwrap(),
+        Vec::<String>::new()
+    );
+    assert_eq!(
+        scan_imports(
+            "export function f(obj, x) { return obj.import(x) / 2; }",
+            "esm/ok3.js"
+        )
+        .unwrap(),
+        Vec::<String>::new()
+    );
+    assert_eq!(
+        scan_imports(
+            "import { a } from './a.js';\nconst re = /[/']/g;\nconst b = await import('./b.js');",
+            "esm/ok4.js"
+        )
+        .unwrap(),
+        vec!["./a.js".to_string(), "./b.js".to_string()]
+    );
+}
+
+fn make_raw_tar_entry(name: &str, typeflag: u8, data: &[u8]) -> Vec<u8> {
+    let mut header = [0u8; 512];
+    header[..name.len()].copy_from_slice(name.as_bytes());
+    header[100..107].copy_from_slice(b"0000644");
+    header[108..115].copy_from_slice(b"0000000");
+    header[116..123].copy_from_slice(b"0000000");
+    let size_oct = format!("{:011o}", data.len());
+    header[124..135].copy_from_slice(size_oct.as_bytes());
+    header[136..147].copy_from_slice(b"00000000000");
+    header[148..156].copy_from_slice(b"        ");
+    header[156] = typeflag;
+    header[257..263].copy_from_slice(b"ustar\0");
+    header[263..265].copy_from_slice(b"00");
+    let cksum: u64 = header.iter().map(|&b| b as u64).sum();
+    let cksum_oct = format!("{cksum:06o}\0 ");
+    header[148..156].copy_from_slice(cksum_oct.as_bytes());
+    let mut out = Vec::new();
+    out.extend_from_slice(&header);
+    out.extend_from_slice(data);
+    let rem = data.len() % 512;
+    if rem != 0 {
+        out.resize(out.len() + (512 - rem), 0);
+    }
+    out
+}
+
+#[test]
+fn regression_5_archive_pax_panics_drive_prefix_and_dir_traversal() {
+    use ba_ext::archive::read_archive_bytes;
+
+    // (a) PAX length underflow ("1 a\n") -> Err(ArchiveError), NO panic!
+    let mut tar_a = make_raw_tar_entry("pax", b'x', b"1 a\n");
+    tar_a.extend_from_slice(&make_raw_tar_entry("extension.json", b'0', b"{}"));
+    tar_a.resize(tar_a.len() + 1024, 0);
+    assert_eq!(
+        read_archive_bytes(&tar_a).unwrap_err().code,
+        ExtErrorCode::ArchiveError
+    );
+
+    // (b) PAX UTF-8 multi-byte boundary ("4 €\n") -> Err(ArchiveError), NO panic!
+    let mut tar_b = make_raw_tar_entry("pax", b'x', "4 €\n".as_bytes());
+    tar_b.extend_from_slice(&make_raw_tar_entry("extension.json", b'0', b"{}"));
+    tar_b.resize(tar_b.len() + 1024, 0);
+    assert_eq!(
+        read_archive_bytes(&tar_b).unwrap_err().code,
+        ExtErrorCode::ArchiveError
+    );
+
+    // (c) Windows drive-prefix wrapper ("C:/extension.json") -> Err(PathEscape)!
+    let mut tar_c = make_raw_tar_entry("C:/extension.json", b'0', b"{}");
+    tar_c.extend_from_slice(&make_raw_tar_entry("C:/integrity.json", b'0', b"{}"));
+    tar_c.resize(tar_c.len() + 1024, 0);
+    assert_eq!(
+        read_archive_bytes(&tar_c).unwrap_err().code,
+        ExtErrorCode::PathEscape
+    );
+
+    // (d) Directory traversal entry (`typeflag = b'5'`, `../../etc/`) -> Err(PathEscape)!
+    let mut tar_d = make_raw_tar_entry("../../etc/", b'5', b"");
+    tar_d.extend_from_slice(&make_raw_tar_entry("extension.json", b'0', b"{}"));
+    tar_d.resize(tar_d.len() + 1024, 0);
+    assert_eq!(
+        read_archive_bytes(&tar_d).unwrap_err().code,
+        ExtErrorCode::PathEscape
+    );
+}
+
+#[test]
+fn regression_6_card_size_check_counts_json_escaped_raw_tags() {
+    let dir = TempDir::new("reg6");
+    let proj = dir.path().join("project");
+    // Exact review reproducer: quotes in raw tags expand via `\"` in JSON!
+    let long_usage = "a ".repeat(123);
+    let files = make_pkg_files(
+        "ab.cd",
+        "1.0.0",
+        "Card escape test.",
+        &[r#"a""""""""""b"#, r#"c""""""""""d"#],
+        &["k"],
+        "op.a",
+        "op.a",
+        long_usage.trim(),
+        &["card"],
+    );
+    assert_eq!(
+        install_from_map(&proj, &files, None).unwrap_err().code,
+        ExtErrorCode::CardOversized
+    );
+}
+
+#[test]
+fn regression_7_check_plan_enforces_operation_declared_effects() {
+    let dir = TempDir::new("reg7");
+    let proj = dir.path().join("project");
+    let mut files = BTreeMap::new();
+    files.insert(
+        "esm/op.js".into(),
+        b"export async function run(ctx) { return { ok: true, phase: ctx.phase }; }\n".to_vec(),
+    );
+    files.insert(
+        "schemas/op.json".into(),
+        serde_json::to_vec(&json!({"type":"object"})).unwrap(),
+    );
+    let integrity = build_integrity_table(&files).unwrap();
+    files.insert(
+        "integrity.json".into(),
+        serde_json::to_vec(&integrity).unwrap(),
+    );
+    files.insert(
+        "extension.json".into(),
+        serde_json::to_vec(&json!({
+            "schema": "baku.extension/1",
+            "id": "acme.twoop",
+            "version": "1.0.0",
+            "summary": "Two operations with disjoint effects.",
+            "tags": ["two"],
+            "capabilities": ["op.one", "op.two"],
+            "cards": {
+                "op.one": {"cap": "op.one", "usage": "Scene only.", "example": {}},
+                "op.two": {"cap": "op.two", "usage": "Render only.", "example": {}}
+            },
+            "runtime": {"abi": "baku.ps-esm/1", "blender": "5.3"},
+            "operations": {
+                "op.one": {"entry": "esm/op.js#run", "schema": "schemas/op.json", "effects": ["scene"]},
+                "op.two": {"entry": "esm/op.js#run", "schema": "schemas/op.json", "effects": ["render"]}
+            }
+        }))
+        .unwrap(),
+    );
+    install_from_map(&proj, &files, None).unwrap();
+    let hit = search_project(&proj, "cap:op.one", 3).unwrap();
+    let resolved = resolve_selector(&proj, &hit.items[0].module).unwrap();
+    // op.one declared only "scene" even though lock grants ["render", "scene"]!
+    assert_eq!(
+        resolved
+            .check_plan(&proj, &json!({"effects": ["render"]}))
+            .unwrap_err()
+            .code,
+        ExtErrorCode::CapabilityMissing
+    );
+    // Declared + granted effect succeeds.
+    resolved
+        .check_plan(&proj, &json!({"effects": ["scene"]}))
+        .unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn regression_8_walk_package_dir_rejects_literal_backslash_on_posix() {
+    let dir = TempDir::new("reg8");
+    let proj = dir.path().join("project");
+    let pkg = dir.path().join("pkg");
+    let files = make_pkg_files(
+        "acme.bs",
+        "1.0.0",
+        "Backslash filename test.",
+        &["t"],
+        &["k"],
+        "op.a",
+        "op.a",
+        "Run.",
+        &["bs"],
+    );
+    write_files_to_dir(&pkg, &files);
+    // Remove esm/op.js and replace with a literal root file named `esm\op.js`.
+    fs::remove_file(pkg.join("esm/op.js")).unwrap();
+    fs::write(pkg.join(r"esm\op.js"), &files["esm/op.js"]).unwrap();
+    assert_eq!(
+        install(&proj, &pkg, None).unwrap_err().code,
+        ExtErrorCode::PathEscape
+    );
+}
+
+#[test]
+fn regression_9_fullwidth_unicode_wildcards_rejected() {
+    use ba_ext::validate_query;
+    for bad in [
+        "walk ＊", "tag:＊", "cap:？", "a＋b", "［a］", "a｜b", "＾start",
+    ] {
+        assert_eq!(
+            validate_query(bad).unwrap_err().code,
+            ExtErrorCode::QueryRequired,
+            "fullwidth wildcard {bad:?} must be rejected"
+        );
+    }
+}

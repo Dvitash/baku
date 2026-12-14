@@ -138,6 +138,23 @@ pub fn is_integrity_excluded(rel_path: &str) -> bool {
         || rel_path.ends_with(".sig")
 }
 
+/// Returns true iff `rel` has a strict lowercase ESM suffix (`.js` or `.mjs`).
+pub fn is_esm_path(rel: &str) -> bool {
+    rel.ends_with(".js") || rel.ends_with(".mjs")
+}
+
+/// Validate that `rel` is a normalized relative package path ending in lowercase `.js` or `.mjs`.
+pub fn validate_esm_rel_path(rel: &str) -> ExtResult<()> {
+    validate_rel_path(rel)?;
+    if !is_esm_path(rel) {
+        return Err(ExtError::new(
+            ExtErrorCode::InvalidManifest,
+            format!("ESM module path '{rel}' must end with lowercase '.js' or '.mjs'"),
+        ));
+    }
+    Ok(())
+}
+
 /// Parse an `"esm/path/file.js#exportName"` entry point.
 pub fn parse_entry_spec(entry: &str) -> ExtResult<(&str, &str)> {
     let (file, export) = entry.split_once('#').ok_or_else(|| {
@@ -146,7 +163,7 @@ pub fn parse_entry_spec(entry: &str) -> ExtResult<(&str, &str)> {
             format!("operation entry '{entry}' must have format '<rel_path>#<export_name>'"),
         )
     })?;
-    validate_rel_path(file)?;
+    validate_esm_rel_path(file)?;
     if !is_valid_js_ident(export) {
         return Err(ExtError::new(
             ExtErrorCode::InvalidManifest,
@@ -352,7 +369,7 @@ impl ExtensionManifest {
                 ),
             ));
         }
-        // Validate modules table paths.
+        // Validate modules table paths (must be lowercase .js/.mjs).
         for (mod_name, rel) in &self.modules {
             if mod_name.is_empty() {
                 return Err(ExtError::new(
@@ -360,7 +377,7 @@ impl ExtensionManifest {
                     "module key must not be empty",
                 ));
             }
-            validate_rel_path(rel)?;
+            validate_esm_rel_path(rel)?;
         }
         // Validate packs table paths.
         for rel in self.packs.values() {
@@ -583,8 +600,19 @@ impl ExtensionManifest {
 
         // 3. Scan every JS/MJS file in integrity.json to build & verify the closed import DAG.
         let mut graph: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        for (rel, entry) in integrity {
+            let lower = rel.to_ascii_lowercase();
+            if (entry.kind == "esm" || lower.ends_with(".js") || lower.ends_with(".mjs"))
+                && !is_esm_path(rel)
+            {
+                return Err(ExtError::new(
+                    ExtErrorCode::InvalidManifest,
+                    format!("ESM file '{rel}' must use lowercase '.js' or '.mjs' extension"),
+                ));
+            }
+        }
         for (rel, bytes) in files {
-            if is_integrity_excluded(rel) || !(rel.ends_with(".js") || rel.ends_with(".mjs")) {
+            if is_integrity_excluded(rel) || !is_esm_path(rel) {
                 continue;
             }
             let src = std::str::from_utf8(bytes).map_err(|_| {
@@ -600,6 +628,7 @@ impl ExtensionManifest {
                     continue;
                 }
                 let target = resolve_package_relative(rel, &spec)?;
+                validate_esm_rel_path(&target)?;
                 if !integrity.contains_key(&target) {
                     return Err(ExtError::new(
                         ExtErrorCode::UndeclaredImport,
@@ -673,7 +702,7 @@ impl ExtensionManifest {
         })?;
         let mut graph: BTreeMap<String, Vec<String>> = BTreeMap::new();
         for (rel, bytes) in files {
-            if is_integrity_excluded(rel) || !(rel.ends_with(".js") || rel.ends_with(".mjs")) {
+            if is_integrity_excluded(rel) || !is_esm_path(rel) {
                 continue;
             }
             let src = std::str::from_utf8(bytes).map_err(|_| {
@@ -688,7 +717,9 @@ impl ExtensionManifest {
                 if ALLOWED_BUILTINS.contains(&spec.as_str()) {
                     continue;
                 }
-                edges.push(resolve_package_relative(rel, &spec)?);
+                let target = resolve_package_relative(rel, &spec)?;
+                validate_esm_rel_path(&target)?;
+                edges.push(target);
             }
             graph.insert(rel.clone(), edges);
         }

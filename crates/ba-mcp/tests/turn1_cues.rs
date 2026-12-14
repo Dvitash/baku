@@ -30,7 +30,7 @@ fn the_instructions_carry_the_primer_recipes() {
         "im.pixels.foreach_get(px)",
         "ba.image.save({image:im.name,path})",
         "ba.camera.fit({reference:target, render:lastPng, apply:true})",
-        r#"Turn 1: Search installed extensions before building from scratch; reuse matches. ba_describe {topic:"extensions",query} → ba.extensions.use"#,
+        r#"Turn 1: Search extensions first; reuse matches. ba_describe {topic:"extensions",query} → ba.extensions.use"#,
     ] {
         assert!(text.contains(cue), "instructions lost {cue:?}");
     }

@@ -1,10 +1,15 @@
-//! Pure-Rust ESM import specifier scanner for validating closed package import graphs.
+//! Pure-Rust hardened ESM import specifier scanner for validating closed package import graphs.
 //!
 //! Recognizes:
 //! - `import ... from "spec"` / `import "spec"`
 //! - `export ... from "spec"`
 //! - `import("spec")` (enumerated literal dynamic import leaf)
 //!
+//! Properly lexes JS comments (`//`, `/* */`), string literals (`'...'`, `"..."`),
+//! template literals (including nested `${ ... }` expressions with full bounds checking),
+//! and RegExp literals (`/pattern/flags` with `[...]` character classes and `\/` escapes)
+//! so neither regex-hidden imports nor valid JS regexes cause bypasses or false rejections.
+//! Ignores property accesses like `obj.import(x)` and `import.meta`.
 //! Rejects non-literal dynamic `import(expr)` so every reachable module is statically known
 //! and verified against `integrity.json` and the selected operation's closure.
 
@@ -19,8 +24,9 @@ pub fn scan_imports(source: &str, file_path: &str) -> ExtResult<Vec<String>> {
     let mut specs = Vec::new();
     let mut i = 0;
     while i < tokens.len() {
+        let preceded_by_dot = i > 0 && matches!(tokens[i - 1], Tok::Punct('.'));
         match &tokens[i] {
-            Tok::Ident(word) if word == "import" => {
+            Tok::Ident(word) if word == "import" && !preceded_by_dot => {
                 // Skip `import.meta`
                 if matches!(tokens.get(i + 1), Some(Tok::Punct('.'))) {
                     i += 2;
@@ -73,7 +79,7 @@ pub fn scan_imports(source: &str, file_path: &str) -> ExtResult<Vec<String>> {
                 }
                 i = j;
             }
-            Tok::Ident(word) if word == "export" => {
+            Tok::Ident(word) if word == "export" && !preceded_by_dot => {
                 // Re-export: `export { ... } from "spec"` or `export * from "spec"`
                 let mut j = i + 1;
                 let mut depth = 0usize;
@@ -124,13 +130,51 @@ enum Tok {
     Ident(String),
     Str(String),
     Punct(char),
-    Other,
+    Op,
+    Value,
+}
+
+/// Keywords after which `/` begins a RegExp literal rather than division.
+fn is_regex_prefix_keyword(word: &str) -> bool {
+    matches!(
+        word,
+        "return"
+            | "throw"
+            | "case"
+            | "delete"
+            | "void"
+            | "typeof"
+            | "in"
+            | "instanceof"
+            | "of"
+            | "new"
+            | "yield"
+            | "await"
+            | "export"
+            | "default"
+            | "else"
+            | "do"
+    )
 }
 
 fn tokenize(src: &str, file_path: &str) -> ExtResult<Vec<Tok>> {
+    tokenize_depth(src, file_path, 0)
+}
+
+const MAX_TEMPLATE_DEPTH: usize = 32;
+
+fn tokenize_depth(src: &str, file_path: &str, depth: usize) -> ExtResult<Vec<Tok>> {
+    if depth > MAX_TEMPLATE_DEPTH {
+        return Err(ExtError::new(
+            ExtErrorCode::InvalidManifest,
+            format!("template literal nesting exceeds limit in '{file_path}'"),
+        ));
+    }
     let bytes = src.as_bytes();
     let mut out = Vec::new();
     let mut i = 0;
+    let mut can_start_regex = true;
+
     while i < bytes.len() {
         let b = bytes[i];
         // Whitespace
@@ -166,6 +210,64 @@ fn tokenize(src: &str, file_path: &str) -> ExtResult<Vec<Tok>> {
             }
             continue;
         }
+        // RegExp literal `/pattern/flags` when `/` appears in expression-start position
+        if b == b'/' && can_start_regex {
+            i += 1;
+            let mut in_class = false;
+            let mut closed = false;
+            while i < bytes.len() {
+                let c = bytes[i];
+                if c == b'\n' || c == b'\r' {
+                    return Err(ExtError::new(
+                        ExtErrorCode::InvalidManifest,
+                        format!("unterminated regex literal in '{file_path}'"),
+                    ));
+                }
+                if c == b'\\' {
+                    // Escaped char inside regex (must not be newline or EOF)
+                    i += 1;
+                    if i >= bytes.len() || bytes[i] == b'\n' || bytes[i] == b'\r' {
+                        return Err(ExtError::new(
+                            ExtErrorCode::InvalidManifest,
+                            format!("unterminated escape in regex literal in '{file_path}'"),
+                        ));
+                    }
+                    let ch = src[i..].chars().next().unwrap_or('\0');
+                    i += ch.len_utf8();
+                    continue;
+                }
+                if c == b'[' {
+                    in_class = true;
+                    i += 1;
+                    continue;
+                }
+                if c == b']' && in_class {
+                    in_class = false;
+                    i += 1;
+                    continue;
+                }
+                if c == b'/' && !in_class {
+                    i += 1;
+                    closed = true;
+                    break;
+                }
+                let ch = src[i..].chars().next().unwrap_or('\0');
+                i += ch.len_utf8();
+            }
+            if !closed {
+                return Err(ExtError::new(
+                    ExtErrorCode::InvalidManifest,
+                    format!("unterminated regex literal in '{file_path}'"),
+                ));
+            }
+            // Consume regex flags (ASCII letters)
+            while i < bytes.len() && bytes[i].is_ascii_alphabetic() {
+                i += 1;
+            }
+            out.push(Tok::Value);
+            can_start_regex = false;
+            continue;
+        }
         // String literal ('...' or "...")
         if b == b'\'' || b == b'"' {
             let quote = b;
@@ -176,17 +278,39 @@ fn tokenize(src: &str, file_path: &str) -> ExtResult<Vec<Tok>> {
                 let c = bytes[i];
                 if c == b'\\' {
                     i += 1;
-                    if i < bytes.len() {
-                        match bytes[i] {
-                            b'n' => val.push('\n'),
-                            b'r' => val.push('\r'),
-                            b't' => val.push('\t'),
-                            b'\\' => val.push('\\'),
-                            b'\'' => val.push('\''),
-                            b'"' => val.push('"'),
-                            other => val.push(other as char),
+                    if i >= bytes.len() {
+                        break;
+                    }
+                    match bytes[i] {
+                        b'n' => {
+                            val.push('\n');
+                            i += 1;
                         }
-                        i += 1;
+                        b'r' => {
+                            val.push('\r');
+                            i += 1;
+                        }
+                        b't' => {
+                            val.push('\t');
+                            i += 1;
+                        }
+                        b'\\' => {
+                            val.push('\\');
+                            i += 1;
+                        }
+                        b'\'' => {
+                            val.push('\'');
+                            i += 1;
+                        }
+                        b'"' => {
+                            val.push('"');
+                            i += 1;
+                        }
+                        _ => {
+                            let ch = src[i..].chars().next().unwrap_or('\0');
+                            val.push(ch);
+                            i += ch.len_utf8();
+                        }
                     }
                     continue;
                 }
@@ -206,53 +330,139 @@ fn tokenize(src: &str, file_path: &str) -> ExtResult<Vec<Tok>> {
                 ));
             }
             out.push(Tok::Str(val));
+            can_start_regex = false;
             continue;
         }
-        // Template literal (`...`) — skip safely, preserving `${ ... }` expressions as tokens
+        // Template literal (`...`) — safely bounds-checked, including nested `${ ... }`
         if b == b'`' {
             i += 1;
+            let mut closed = false;
             while i < bytes.len() {
                 if bytes[i] == b'\\' {
-                    i = (i + 2).min(bytes.len());
+                    i += 1;
+                    if i < bytes.len() {
+                        let ch = src[i..].chars().next().unwrap_or('\0');
+                        i += ch.len_utf8();
+                    }
                     continue;
                 }
                 if bytes[i] == b'`' {
                     i += 1;
+                    closed = true;
                     break;
                 }
                 if bytes[i] == b'$' && bytes.get(i + 1) == Some(&b'{') {
-                    // Scan nested expression until matching '}'
                     i += 2;
-                    let mut depth = 1usize;
-                    let start = i;
-                    while i < bytes.len() && depth > 0 {
+                    let expr_start = i;
+                    let mut brace_depth = 1usize;
+                    while i < bytes.len() && brace_depth > 0 {
                         match bytes[i] {
-                            b'{' => depth += 1,
-                            b'}' => depth -= 1,
-                            b'\'' | b'"' => {
-                                let q = bytes[i];
+                            b'{' => {
+                                brace_depth += 1;
                                 i += 1;
-                                while i < bytes.len() && bytes[i] != q {
-                                    if bytes[i] == b'\\' {
-                                        i += 1;
-                                    }
+                            }
+                            b'}' => {
+                                brace_depth -= 1;
+                                i += 1;
+                            }
+                            b'/' if bytes.get(i + 1) == Some(&b'/') => {
+                                i += 2;
+                                while i < bytes.len() && bytes[i] != b'\n' {
                                     i += 1;
                                 }
                             }
-                            _ => {}
+                            b'/' if bytes.get(i + 1) == Some(&b'*') => {
+                                i += 2;
+                                while i + 1 < bytes.len()
+                                    && !(bytes[i] == b'*' && bytes[i + 1] == b'/')
+                                {
+                                    i += 1;
+                                }
+                                i = (i + 2).min(bytes.len());
+                            }
+                            b'\'' | b'"' => {
+                                let q = bytes[i];
+                                i += 1;
+                                while i < bytes.len() {
+                                    if bytes[i] == b'\\' {
+                                        i += 1;
+                                        if i < bytes.len() {
+                                            let ch = src[i..].chars().next().unwrap_or('\0');
+                                            i += ch.len_utf8();
+                                        }
+                                        continue;
+                                    }
+                                    if bytes[i] == q {
+                                        i += 1;
+                                        break;
+                                    }
+                                    let ch = src[i..].chars().next().unwrap_or('\0');
+                                    i += ch.len_utf8();
+                                }
+                            }
+                            b'`' => {
+                                // Skip nested backtick conservatively
+                                i += 1;
+                                while i < bytes.len() {
+                                    if bytes[i] == b'\\' {
+                                        i += 1;
+                                        if i < bytes.len() {
+                                            let ch = src[i..].chars().next().unwrap_or('\0');
+                                            i += ch.len_utf8();
+                                        }
+                                        continue;
+                                    }
+                                    if bytes[i] == b'`' {
+                                        i += 1;
+                                        break;
+                                    }
+                                    let ch = src[i..].chars().next().unwrap_or('\0');
+                                    i += ch.len_utf8();
+                                }
+                            }
+                            _ => {
+                                let ch = src[i..].chars().next().unwrap_or('\0');
+                                i += ch.len_utf8();
+                            }
                         }
-                        i += 1;
                     }
-                    let expr = &src[start..i.saturating_sub(1)];
-                    out.extend(tokenize(expr, file_path)?);
+                    if brace_depth != 0 {
+                        return Err(ExtError::new(
+                            ExtErrorCode::InvalidManifest,
+                            format!("unterminated template expression in '{file_path}'"),
+                        ));
+                    }
+                    let expr_end = i - 1;
+                    let expr = &src[expr_start..expr_end];
+                    out.extend(tokenize_depth(expr, file_path, depth + 1)?);
                     continue;
                 }
-                i += 1;
+                let ch = src[i..].chars().next().unwrap_or('\0');
+                i += ch.len_utf8();
             }
-            out.push(Tok::Other);
+            if !closed {
+                return Err(ExtError::new(
+                    ExtErrorCode::InvalidManifest,
+                    format!("unterminated template literal in '{file_path}'"),
+                ));
+            }
+            out.push(Tok::Value);
+            can_start_regex = false;
             continue;
         }
-        // Identifier
+        // Numeric literal
+        if b.is_ascii_digit() {
+            i += 1;
+            while i < bytes.len()
+                && (bytes[i].is_ascii_alphanumeric() || matches!(bytes[i], b'.' | b'_'))
+            {
+                i += 1;
+            }
+            out.push(Tok::Value);
+            can_start_regex = false;
+            continue;
+        }
+        // Identifier / keyword
         if b.is_ascii_alphabetic() || b == b'_' || b == b'$' {
             let start = i;
             i += 1;
@@ -261,17 +471,43 @@ fn tokenize(src: &str, file_path: &str) -> ExtResult<Vec<Tok>> {
             {
                 i += 1;
             }
-            out.push(Tok::Ident(src[start..i].to_string()));
+            let word = &src[start..i];
+            can_start_regex = is_regex_prefix_keyword(word);
+            out.push(Tok::Ident(word.to_string()));
             continue;
         }
-        // Punctuation we care about
-        if matches!(b, b'(' | b')' | b'{' | b'}' | b';' | b',' | b'.') {
-            out.push(Tok::Punct(b as char));
+        // Multi-char increment/decrement (`++`, `--`): value-adjacent
+        if (b == b'+' && bytes.get(i + 1) == Some(&b'+'))
+            || (b == b'-' && bytes.get(i + 1) == Some(&b'-'))
+        {
+            i += 2;
+            out.push(Tok::Op);
+            // Keep can_start_regex as-is (`x++ / 2` is division; `++ /` isn't valid)
+            continue;
+        }
+        // Arrow `=>` allows regex after it
+        if b == b'=' && bytes.get(i + 1) == Some(&b'>') {
+            i += 2;
+            out.push(Tok::Op);
+            can_start_regex = true;
+            continue;
+        }
+        // Structural punctuation
+        if matches!(
+            b,
+            b'(' | b')' | b'{' | b'}' | b';' | b',' | b'.' | b'[' | b']'
+        ) {
+            let ch = b as char;
             i += 1;
+            can_start_regex = matches!(ch, '(' | '{' | ';' | ',' | '[');
+            out.push(Tok::Punct(ch));
             continue;
         }
-        out.push(Tok::Other);
-        i += 1;
+        // Other operators (`=`, `?`, `:`, `!`, `&`, `|`, `^`, `~`, `+`, `-`, `*`, `%`, `<`, `>`, `/`)
+        let ch = src[i..].chars().next().unwrap_or('\0');
+        i += ch.len_utf8();
+        out.push(Tok::Op);
+        can_start_regex = true;
     }
     Ok(out)
 }

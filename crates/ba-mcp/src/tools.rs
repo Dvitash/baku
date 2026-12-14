@@ -763,7 +763,7 @@ fn describe_tool_definition() -> Value {
     json!({
         "name": DESCRIBE_TOOL,
         "title": "ba describe",
-        "description": "Signature + example. full:true schemas; topic guide; errors:true codes.",
+        "description": "Signatures/examples, schemas (full), guides (topic), errors.",
         "inputSchema": {
             "type": "object",
             "properties": {

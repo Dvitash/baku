@@ -249,4 +249,4 @@ MCP primer
   Save with await ba.image.save({image:im.name,path}), not im.save().
   Binary glTF: .glb path, omit format. To append:
   const got=D.libraries.load(path,{objects:[name]}); C.scene.collection.objects.link(got.objects[0]);
-  Turn 1: Search installed extensions before building from scratch; reuse matches. ba_describe {topic:"extensions",query} → ba.extensions.use
+  Turn 1: Search extensions first; reuse matches. ba_describe {topic:"extensions",query} → ba.extensions.use

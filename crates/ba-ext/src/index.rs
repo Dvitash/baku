@@ -244,8 +244,12 @@ impl ExtensionIndex {
                     op_specific.insert(tok);
                 }
 
-                // Pre-validate card size (including worst-case 2 matched labels from this op's labels).
-                let worst_labels = worst_case_two_labels(&tier4, &tier3, &tier1);
+                // Pre-validate card size using ALL label candidates that search() can emit
+                // into matched (tokenized terms PLUS raw norm_tags, caps, and normalized id),
+                // ranked by their actual JSON-serialized byte length (including escaped quotes).
+                let norm_id = normalize_exact(&m.id);
+                let worst_labels =
+                    worst_case_two_labels(&tier4, &tier3, &tier1, &norm_tags, &caps, &norm_id);
                 let probe_card = SearchCard {
                     id: m.id.clone(),
                     version: m.version.clone(),
@@ -938,6 +942,15 @@ struct ParsedQuery {
     free_groups: Vec<Vec<String>>,
 }
 
+fn has_disallowed_metachar(s: &str) -> bool {
+    s.chars().any(|c| {
+        matches!(
+            c,
+            '*' | '?' | '^' | '$' | '[' | ']' | '(' | ')' | '{' | '}' | '|' | '\\' | '+' | '%'
+        )
+    })
+}
+
 fn parse_query(raw: &str) -> ExtResult<ParsedQuery> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -955,20 +968,31 @@ fn parse_query(raw: &str) -> ExtResult<ParsedQuery> {
             ),
         ));
     }
-    // Reject regex/wildcard metacharacters.
-    if trimmed.chars().any(|c| {
-        matches!(
-            c,
-            '*' | '?' | '^' | '$' | '[' | ']' | '(' | ')' | '{' | '}' | '|' | '\\' | '+' | '%'
-        )
-    }) {
+
+    // NFKC-normalize BEFORE checking wildcard/regex metacharacters so fullwidth equivalents
+    // (e.g. '＊', '？', '＋', '［', '］') are rejected identically to ASCII wildcards.
+    let normalized: String = trimmed.nfkc().collect::<String>().to_lowercase();
+    if normalized.trim().is_empty() {
+        return Err(ExtError::new(
+            ExtErrorCode::QueryRequired,
+            "extension search requires a non-empty query; full catalog enumeration is not allowed",
+        ));
+    }
+    if normalized.len() > MAX_QUERY_BYTES {
+        return Err(ExtError::new(
+            ExtErrorCode::QueryRequired,
+            format!(
+                "normalized extension search query is {} UTF-8 bytes, exceeding {MAX_QUERY_BYTES}-byte limit",
+                normalized.len()
+            ),
+        ));
+    }
+    if has_disallowed_metachar(trimmed) || has_disallowed_metachar(&normalized) {
         return Err(ExtError::new(
             ExtErrorCode::QueryRequired,
             "wildcards and regex syntax are refused; supply plain keywords or exact tag:x, cap:x, id:x filters",
         ));
     }
-
-    let normalized: String = trimmed.nfkc().collect::<String>().to_lowercase();
     let mut tags = BTreeSet::new();
     let mut caps = BTreeSet::new();
     let mut ids = BTreeSet::new();
@@ -1109,13 +1133,30 @@ fn worst_case_two_labels(
     t4: &BTreeSet<String>,
     t3: &BTreeSet<String>,
     t1: &BTreeSet<String>,
+    norm_tags: &[String],
+    caps: &[String],
+    norm_id: &str,
 ) -> Vec<String> {
-    let mut all: Vec<&String> = t4.iter().chain(t3.iter()).chain(t1.iter()).collect();
-    all.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
+    let mut all: Vec<(&str, usize)> = t4
+        .iter()
+        .chain(t3.iter())
+        .chain(t1.iter())
+        .chain(norm_tags.iter())
+        .chain(caps.iter())
+        .map(String::as_str)
+        .chain(std::iter::once(norm_id))
+        .map(|s| {
+            let json_len = serde_json::to_string(s)
+                .map(|j| j.len())
+                .unwrap_or(s.len() + 2);
+            (s, json_len)
+        })
+        .collect();
+    all.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(b.0)));
     let mut out = Vec::new();
-    for s in all {
-        if !out.contains(s) {
-            out.push(s.clone());
+    for (s, _) in all {
+        if !out.iter().any(|existing: &String| existing == s) {
+            out.push(s.to_string());
             if out.len() == 2 {
                 break;
             }

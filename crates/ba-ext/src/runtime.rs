@@ -55,10 +55,18 @@ impl ResolvedOperation {
     }
 
     /// Stable cache key for the synthesized single-export facade.
+    /// Includes selector, generation, and grants digest so any re-lock or grant change
+    /// immediately invalidates the baked selector/metadata inside cached facade bytecode.
     pub fn facade_cache_key(&self) -> String {
+        let grants_digest = crate::jcs::blake3_hex(self.grants.join(",").as_bytes());
         format!(
-            "ext-facade:{}:{}:{}",
-            self.pkg, self.op, self.package.manifest.runtime.abi
+            "ext-facade:{}:{}:{}:{}:{}:{}",
+            self.pkg,
+            self.op,
+            self.selector,
+            self.generation,
+            grants_digest,
+            self.package.manifest.runtime.abi
         )
     }
 
@@ -140,7 +148,7 @@ impl ResolvedOperation {
 
     /// Read a verified UTF-8 JS source file inside this operation's closed import graph.
     pub fn read_closure_source(&self, project_dir: &Path, rel_path: &str) -> ExtResult<String> {
-        validate_rel_path(rel_path)?;
+        crate::manifest::validate_esm_rel_path(rel_path)?;
         if !self.closure.contains(rel_path) {
             return Err(ExtError::new(
                 ExtErrorCode::UndeclaredImport,
@@ -200,9 +208,23 @@ impl ResolvedOperation {
             return Ok(());
         };
         let granted: BTreeSet<&str> = self.grants.iter().map(String::as_str).collect();
+        let mut declared: BTreeSet<&str> = BTreeSet::new();
+        for eff in &self.effects {
+            let (base, _) = parse_effect(eff)?;
+            declared.insert(base);
+        }
         if let Some(Value::Array(req_effects)) = obj.get("effects") {
             for eff in req_effects.iter().filter_map(Value::as_str) {
                 let (base, _) = parse_effect(eff)?;
+                if !declared.contains(base) {
+                    return Err(ExtError::new(
+                        ExtErrorCode::CapabilityMissing,
+                        format!(
+                            "plan for {}#{} requested effect '{base}' not declared by operation",
+                            self.id, self.op
+                        ),
+                    ));
+                }
                 if !granted.contains(base) {
                     return Err(ExtError::new(
                         ExtErrorCode::CapabilityMissing,

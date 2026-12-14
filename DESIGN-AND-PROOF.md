@@ -33,12 +33,9 @@ Measured on the **actual wire JSON** emitted by `ba mcp` (`initialize` + `tools/
 
 | Surface | Baseline (`0.6.1` / `origin/dev`) | `feat/baku-extensions` | Delta (o200k) |
 |---|---:|---:|---:|
-| `initialize.instructions` (MCP primer) | 795 | 824 | **+29** |
-| `ba_describe` tool definition | 298 | 299 | **+1** |
-| Full `tools/list` | 12,279 | 12,280 | **+1** |
-| Slim `--no-output-schema` `tools/list` | 6,599 | 6,600 | **+1** |
-| **Total startup (`instructions + full tools/list`)** | **13,074** | **13,104** | **+30** |
-| **Total startup (`instructions + slim tools/list`)** | **7,394** | **7,424** | **+30** |
+| `tools/list` (full & slim, legacy & stateless) | — | unchanged | **+0** |
+| **Decoded `instructions + tools/list` (all 4 modes)** | 12,998 (legacy full) | 13,023 | **+25** |
+| **Raw JSON-RPC wire `initialize/discover + tools/list` (all 4 modes)** | 13,093 (legacy full) | 13,120 | **+27** |
 | **Per installed extension (0 vs 1 vs 100)** | — | **Byte-identical** | **+0** |
 
 Byte-identity across **0, 1, and 100 installed extensions** is asserted for both legacy (`initialize` + `tools/list`) and stateless (`server/discover` + `tools/list`) MCP modes, with and without `outputSchema`, in both `crates/ba-mcp/tests/extensions_mcp.rs` and `tear/tests/pbt_extensions.rs`.
@@ -59,6 +56,6 @@ Search invariants enforced at index and query time:
 - `cargo clippy --target x86_64-pc-windows-gnu --workspace --all-targets -- -D warnings`: PASS
 - `patches/` diff against `origin/dev`: empty (zero C++ patch changes)
 - `ba` CLI binary `ldd`: zero `libbaku.so` linkage
-- Workspace tests (`ba-ext`, `ba-protocol`, `ba-spec`, `ba-imaging`, `ba-supervisor`, `ba-mcp`, `ba-cli`): **491 passed, 0 failed** (3 ignored)
-- Blender 5.3 + Psychoscript tests (`ba-commands --features script`: `extensions_e2e`, `script_modules`, `script_run`, `spec_contract`): **31 passed, 0 failed**
-- `tear` full PBT/MBT suite (`cargo test --locked --manifest-path tear/Cargo.toml`): **78 passed, 0 failed** (including `pbt_extensions` 4/4 and `mbt_extensions` 1/1)
+- Workspace tests (`ba-ext`, `ba-protocol`, `ba-spec`, `ba-imaging`, `ba-supervisor`, `ba-mcp`, `ba-cli`): **499 passed, 0 failed** (3 ignored)
+- Blender 5.3 + Psychoscript tests (`ba-commands --features script`: `extensions_e2e`, `script_modules`, `script_run`, `spec_contract`): **32 passed, 0 failed**
+- `tear` full PBT/MBT suite (`cargo test --locked --manifest-path tear/Cargo.toml`): **80 passed, 0 failed** (including `pbt_extensions` 6/6 and `mbt_extensions` 1/1)

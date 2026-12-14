@@ -16,11 +16,12 @@ use crate::path_hygiene::{check_no_collisions, validate_rel_path};
 use crate::semver::SemVer;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, OnceLock};
 
 pub const LOCKFILE_SCHEMA: &str = "baku.extensions.lock/1";
 pub const LOCKFILE_NAME: &str = "baku.extensions.lock";
@@ -149,6 +150,52 @@ pub fn index_file_path(project_dir: &Path, generation: u64) -> PathBuf {
 pub fn blob_path(project_dir: &Path, hex_b3: &str) -> ExtResult<PathBuf> {
     decode_hex32(hex_b3)?;
     Ok(blobs_dir(project_dir).join(&hex_b3[..2]).join(hex_b3))
+}
+
+/// Exclusive write lock guard for a project's lockfile and index generations.
+/// Combines a per-project in-process mutex (serializing threads in one process) with an
+/// OS exclusive advisory file lock (`File::lock()` on `<project>/.baku/extensions/.write.lock`)
+/// so concurrent processes never lose updates or tear `baku.extensions.lock` vs `gen-<N>.json`.
+struct ProjectWriteLock {
+    _file: fs::File,
+    _inproc: std::sync::MutexGuard<'static, ()>,
+}
+
+fn project_mutex(project_dir: &Path) -> &'static Mutex<()> {
+    static LOCKS: OnceLock<Mutex<HashMap<PathBuf, &'static Mutex<()>>>> = OnceLock::new();
+    let key = fs::canonicalize(project_dir).unwrap_or_else(|_| project_dir.to_path_buf());
+    let mut map = LOCKS
+        .get_or_init(Default::default)
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    map.entry(key)
+        .or_insert_with(|| Box::leak(Box::new(Mutex::new(()))))
+}
+
+fn acquire_project_write_lock(project_dir: &Path) -> ExtResult<ProjectWriteLock> {
+    fs::create_dir_all(store_root(project_dir)).map_err(|e| {
+        ExtError::io(
+            format!("creating store dir for '{}'", project_dir.display()),
+            e,
+        )
+    })?;
+    let inproc = project_mutex(project_dir)
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let lock_path = store_root(project_dir).join(".write.lock");
+    let file = fs::OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .truncate(false)
+        .open(&lock_path)
+        .map_err(|e| ExtError::io(format!("opening write lock '{}'", lock_path.display()), e))?;
+    file.lock()
+        .map_err(|e| ExtError::io(format!("acquiring write lock '{}'", lock_path.display()), e))?;
+    Ok(ProjectWriteLock {
+        _file: file,
+        _inproc: inproc,
+    })
 }
 
 /// Atomically write bytes to `target` via sibling temp file + fsync + rename.
@@ -383,6 +430,14 @@ fn walk_package_dir(root: &Path, rel: &Path, out: &mut BTreeMap<String, Vec<u8>>
                 format!("non-UTF-8 filename in '{}'", cur.display()),
             )
         })?;
+        // Reject literal path separators inside a single filename component (e.g. a POSIX
+        // file literally named `esm\op.js`) rather than silently rewriting `\` to `/`.
+        if name_str.contains('\\') || name_str.contains('/') {
+            return Err(ExtError::new(
+                ExtErrorCode::PathEscape,
+                format!("filename '{name_str}' contains disallowed path separator"),
+            ));
+        }
         let child_rel = if rel.as_os_str().is_empty() {
             PathBuf::from(name_str)
         } else {
@@ -403,7 +458,11 @@ fn walk_package_dir(root: &Path, rel: &Path, out: &mut BTreeMap<String, Vec<u8>>
         if meta.is_dir() {
             walk_package_dir(root, &child_rel, out)?;
         } else if meta.is_file() {
-            let rel_posix = child_rel.to_string_lossy().replace('\\', "/");
+            let rel_posix = child_rel
+                .components()
+                .map(|c| c.as_os_str().to_string_lossy())
+                .collect::<Vec<_>>()
+                .join("/");
             validate_rel_path(&rel_posix)?;
             let data = fs::read(&child_path)
                 .map_err(|e| ExtError::io(format!("reading '{}'", child_path.display()), e))?;
@@ -590,6 +649,7 @@ pub fn install_from_map(
     let integrity_b3_hex = encode_hex(&integrity_b3);
     let pkg_hex = encode_hex(&compute_package_root(&manifest_b3, &integrity_b3));
 
+    let _write_lock = acquire_project_write_lock(project_dir)?;
     let mut lock = load_lockfile(project_dir)?.unwrap_or_default();
 
     // Prevent mutable republishing: same (id, version) with different canonical root.
@@ -684,6 +744,7 @@ pub fn install_from_map(
 /// Remove an extension from the project lock and atomically rebuild the index generation.
 /// CAS blobs remain intact so released revisions stay reproducible.
 pub fn remove(project_dir: &Path, ext_id: &str) -> ExtResult<RemoveReceipt> {
+    let _write_lock = acquire_project_write_lock(project_dir)?;
     let mut lock = load_lockfile(project_dir)?.ok_or_else(|| {
         ExtError::new(
             ExtErrorCode::ExtNotInstalled,
@@ -716,6 +777,7 @@ pub fn remove(project_dir: &Path, ext_id: &str) -> ExtResult<RemoveReceipt> {
 /// Update the grants of an already locked extension, bumping the lock generation and rebuilding
 /// the immutable index atomically so stale selectors and cached grants are fenced immediately.
 pub fn set_grants(project_dir: &Path, ext_id: &str, grants: &[String]) -> ExtResult<u64> {
+    let _write_lock = acquire_project_write_lock(project_dir)?;
     let mut lock = load_lockfile(project_dir)?.ok_or_else(|| {
         ExtError::new(
             ExtErrorCode::ExtNotInstalled,

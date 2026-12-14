@@ -263,8 +263,18 @@ fn m_ext_lifecycle_state_machine() {
                         let resolved = resolve_selector(&proj, &expected.selector);
                         if expected.grants.contains("scene") {
                             let ok = resolved.unwrap();
-                            prop_assert_eq!(ok.pkg, expected.pkg_root);
+                            prop_assert_eq!(ok.pkg.clone(), expected.pkg_root.clone());
                             prop_assert_eq!(ok.generation, model.generation);
+                            // Facade cache key must embed current selector + generation so
+                            // generation bumps can never serve a stale cached facade!
+                            prop_assert!(ok.facade_cache_key().contains(&expected.selector));
+                            // Undeclared effect ("render") must always be refused by check_plan!
+                            prop_assert_eq!(
+                                ok.check_plan(&proj, &json!({"effects": ["render"]}))
+                                    .unwrap_err()
+                                    .code,
+                                ExtErrorCode::CapabilityMissing
+                            );
                         } else {
                             prop_assert_eq!(
                                 resolved.unwrap_err().code,

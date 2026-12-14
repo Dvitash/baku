@@ -241,7 +241,14 @@ impl Loader {
         })?;
 
         // Case 1: `ext:<32hex>` facade import from program or `ba.extensions.use`.
+        // NEVER allow an extension module (`ext:` / `ext-file:`) to import another `ext:` selector!
         if specifier.starts_with("ext:") {
+            if referrer.is_some_and(is_ext_id) {
+                return Err(format!(
+                    "{}: extension module cannot import '{specifier}' directly",
+                    ba_ext::ExtErrorCode::UndeclaredImport
+                ));
+            }
             let resolved = ba_ext::resolve_selector(project_dir, specifier)
                 .map_err(|e| format!("{}: {}", e.code, e.message))?;
             let cache_key = resolved.facade_cache_key();

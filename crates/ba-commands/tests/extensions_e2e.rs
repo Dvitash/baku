@@ -391,3 +391,121 @@ fn e2e_discover_import_use_tamper_grants_and_stale_selector_in_blender() {
         );
     });
 }
+
+#[test]
+fn regression_1_and_4_cached_facade_survives_generation_bump_and_blocks_cross_ext_import() {
+    use ba_commands::handlers::script_modules::{Loader, Roots};
+    use psychoscript_std::modules::ModuleLoader;
+
+    shared_engine(|eng| {
+        let tmp = TempDir::new("reg1-4");
+        let proj = tmp.path().join("film");
+        fs::create_dir_all(&proj).unwrap();
+
+        let (asset_len, asset_b3) = write_blob(&proj, b"payload").unwrap();
+        install_from_map(&proj, &sample_scene_extension(&asset_b3, asset_len), None).unwrap();
+
+        let mut s = Session::new(eng, proj.clone());
+        s.call("session.reset", json!({})).unwrap();
+
+        // Gen 1: run acme.scene_kit (populates global Loader::ext_cache with gen-1 facade!).
+        let h1 = search_project(&proj, "place marker", 3).unwrap();
+        let sel1 = h1.items[0].module.clone();
+        let out1 = s
+            .call(
+                "script.run",
+                json!({
+                    "code": "return await ba.extensions.use(params);",
+                    "params": {"module": sel1, "input": {"name": "G1", "pos": [0.0, 0.0, 0.0]}}
+                }),
+            )
+            .unwrap();
+        assert_eq!(out1["result"]["output"]["object"], "G1");
+
+        // Gen 2: install a completely unrelated second extension (bumps lock generation!).
+        let mut beta_files = BTreeMap::new();
+        beta_files.insert(
+            "esm/beta.js".into(),
+            b"export async function run(ctx) { return { beta: true, phase: ctx.phase }; }\n"
+                .to_vec(),
+        );
+        beta_files.insert(
+            "schemas/beta.json".into(),
+            serde_json::to_vec(&json!({"type":"object"})).unwrap(),
+        );
+        let beta_int = build_integrity_table(&beta_files).unwrap();
+        beta_files.insert(
+            "integrity.json".into(),
+            serde_json::to_vec(&beta_int).unwrap(),
+        );
+        beta_files.insert(
+            "extension.json".into(),
+            serde_json::to_vec(&json!({
+                "schema": "baku.extension/1",
+                "id": "acme.beta",
+                "version": "1.0.0",
+                "summary": "Unrelated beta extension.",
+                "tags": ["beta"],
+                "capabilities": ["beta.run"],
+                "cards": {"beta.run": {"cap": "beta.run", "usage": "Run beta.", "example": {}}},
+                "runtime": {"abi": "baku.ps-esm/1", "blender": "5.3"},
+                "operations": {
+                    "beta.run": {"entry": "esm/beta.js#run", "schema": "schemas/beta.json", "effects": ["read"]}
+                }
+            }))
+            .unwrap(),
+        );
+        install_from_map(&proj, &beta_files, None).unwrap();
+
+        // Fresh gen-2 selector for acme.scene_kit MUST succeed (not hit poisoned gen-1 facade!).
+        let h2 = search_project(&proj, "place marker", 3).unwrap();
+        let sel2 = h2.items[0].module.clone();
+        assert_ne!(sel1, sel2);
+        let out2 = s
+            .call(
+                "script.run",
+                json!({
+                    "code": "return await ba.extensions.use(params);",
+                    "params": {"module": sel2, "input": {"name": "G2", "pos": [1.0, 0.0, 0.0]}}
+                }),
+            )
+            .unwrap();
+        assert_eq!(out2["result"]["output"]["object"], "G2");
+
+        // Gen 3: update grants (adding "stage") -> fresh gen-3 selector MUST succeed with new grants!
+        set_grants(
+            &proj,
+            "acme.scene_kit",
+            &["scene".to_string(), "read".to_string(), "stage".to_string()],
+        )
+        .unwrap();
+        let h3 = search_project(&proj, "place marker", 3).unwrap();
+        let sel3 = h3.items[0].module.clone();
+        assert_ne!(sel2, sel3);
+        let out3 = s
+            .call(
+                "script.run",
+                json!({
+                    "code": "return await ba.extensions.use(params);",
+                    "params": {"module": sel3, "input": {"name": "G3", "pos": [2.0, 0.0, 0.0]}}
+                }),
+            )
+            .unwrap();
+        assert_eq!(out3["result"]["output"]["object"], "G3");
+
+        // Regression #4 runtime defense-in-depth: an extension file referrer CANNOT import another `ext:` selector!
+        let beta_hit = search_project(&proj, "id:acme.beta", 3).unwrap();
+        let beta_sel = beta_hit.items[0].module.clone();
+        let loader =
+            Loader::with_extensions(&Roots::default(), None, Vec::new(), Some(proj.clone()));
+        let ext_referrer = format!(
+            "ext-file:{}/esm/place.js",
+            sel3.strip_prefix("ext:").unwrap()
+        );
+        let err = loader.load(Some(&ext_referrer), &beta_sel).unwrap_err();
+        assert!(
+            err.contains("UNDECLARED_IMPORT"),
+            "cross-extension ext: import must fail closed: {err}"
+        );
+    });
+}

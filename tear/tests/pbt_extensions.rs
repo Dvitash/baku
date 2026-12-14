@@ -379,3 +379,101 @@ fn p_ext_4_mcp_zero_token_byte_identity() {
         }
     }
 }
+
+#[tear_pbt::test]
+fn p_ext_5_pax_esm_scan_and_nfkc_fuzz_never_panic() {
+    use ba_ext::archive::read_archive_bytes;
+    use ba_ext::esm_scan::scan_imports;
+    use ba_ext::validate_query;
+
+    // 1. Arbitrary PAX payloads must never panic (only Ok or Err).
+    let pax_gen = r#gen::constant_from(vec![
+        b"1 a\n".to_vec(),
+        "4 €\n".as_bytes().to_vec(),
+        b"0 \n".to_vec(),
+        b"999 path=foo\n".to_vec(),
+        b"no_space_at_all".to_vec(),
+        b"12 path=a/b\n".to_vec(),
+        vec![0xff, 0xfe, b' ', b'x', b'\n'],
+    ]);
+    property(pax_gen, |_cx, payload| {
+        let mut header = [0u8; 512];
+        header[..3].copy_from_slice(b"pax");
+        header[100..107].copy_from_slice(b"0000644");
+        header[108..115].copy_from_slice(b"0000000");
+        header[116..123].copy_from_slice(b"0000000");
+        let sz = format!("{:011o}", payload.len());
+        header[124..135].copy_from_slice(sz.as_bytes());
+        header[136..147].copy_from_slice(b"00000000000");
+        header[148..156].copy_from_slice(b"        ");
+        header[156] = b'x';
+        header[257..263].copy_from_slice(b"ustar\0");
+        header[263..265].copy_from_slice(b"00");
+        let cksum: u64 = header.iter().map(|&b| b as u64).sum();
+        header[148..156].copy_from_slice(format!("{cksum:06o}\0 ").as_bytes());
+        let mut tar = Vec::from(header);
+        tar.extend_from_slice(&payload);
+        let rem = payload.len() % 512;
+        if rem != 0 {
+            tar.resize(tar.len() + (512 - rem), 0);
+        }
+        tar.resize(tar.len() + 1024, 0);
+        let _ = read_archive_bytes(&tar);
+    })
+    .check();
+
+    // 2. Crafted template/regex snippets never panic and regex-hidden dynamic import is always refused.
+    let js_bad = r#gen::constant_from(vec![
+        "`${'\\",
+        "`${'unclosed",
+        "const a = /unterminated",
+        "const _a = /'/; await import(x); const _b = /'/;",
+        "const _a = /\"/; await import(y); const _b = /\"/;",
+    ]);
+    property(js_bad, |_cx, code| {
+        prop_assert!(scan_imports(code, "esm/fuzz.js").is_err());
+    })
+    .check();
+
+    // 3. Fullwidth Unicode metacharacters always fail with QUERY_REQUIRED.
+    let fw_bad = r#gen::constant_from(vec![
+        "walk ＊", "tag:＊", "cap:？", "a＋b", "［x］", "a｜b", "＾x", "x＄",
+    ]);
+    property(fw_bad, |_cx, q| {
+        prop_assert_eq!(
+            validate_query(q).unwrap_err().code,
+            ExtErrorCode::QueryRequired
+        );
+    })
+    .check();
+}
+
+#[test]
+fn p_ext_6_concurrent_lockfile_updates_never_lose_data_or_corrupt_index() {
+    let tmp = TempDir::new("conc-pbt");
+    let proj = tmp.path().join("proj");
+    fs::create_dir_all(&proj).unwrap();
+
+    let mut handles = Vec::new();
+    for i in 0..8 {
+        let p = proj.clone();
+        handles.push(std::thread::spawn(move || {
+            let files = make_pkg(
+                &format!("c.ext{i}"),
+                &["conc"],
+                &[&format!("k{i}")],
+                "op.run",
+                &format!("c.op{i}"),
+                "Run.",
+            );
+            install_from_map(&p, &files, None).unwrap();
+        }));
+    }
+    for h in handles {
+        h.join().unwrap();
+    }
+    let v = verify_project(&proj).unwrap();
+    assert!(v.ok);
+    assert_eq!(v.generation, 8);
+    assert_eq!(v.extensions_verified, 8);
+}

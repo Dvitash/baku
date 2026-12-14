@@ -2,8 +2,10 @@
 //!
 //! Security properties:
 //! - Rejects symlinks, hardlinks, device nodes, FIFOs, and unknown special entries
-//! - Rejects absolute paths, `..` traversal, backslashes, NUL bytes, duplicate paths,
-//!   and case-fold / NFKC path collisions
+//! - Validates EVERY entry path (including `b'5'` directory entries and optional wrapper
+//!   directory prefixes) against absolute paths, drive prefixes (`C:/`), `..` traversal,
+//!   backslashes, NUL bytes, duplicate paths, and case-fold / NFKC path collisions
+//! - Parses PAX extended headers strictly on raw bytes with checked arithmetic (no panics)
 //! - Enforces entry count and total uncompressed byte caps to prevent archive bombs
 
 use crate::error::{ExtError, ExtErrorCode, ExtResult};
@@ -105,9 +107,13 @@ fn parse_tar(buf: &[u8]) -> ExtResult<BTreeMap<String, Vec<u8>>> {
             }
             // PAX global header ('g') — ignore safely
             b'g' => continue,
-            // Directory ('5')
+            // Directory ('5') — MUST still validate against PATH_ESCAPE!
             b'5' => {
-                let _ = next_long_name.take();
+                let dir_name = match next_long_name.take() {
+                    Some(long) => long,
+                    None => extract_header_name(header)?,
+                };
+                validate_tar_dir_path(&dir_name)?;
                 continue;
             }
             // Regular file ('0' or '\0')
@@ -156,22 +162,20 @@ fn parse_tar(buf: &[u8]) -> ExtResult<BTreeMap<String, Vec<u8>>> {
         ));
     }
 
-    // Normalize leading "./" and detect optional single top-level wrapper directory
-    // (only when every entry starts with "<dir>/" and there is no root "extension.json").
-    let cleaned: Vec<(String, Vec<u8>)> = raw_entries
-        .into_iter()
-        .map(|(name, bytes)| {
-            let trimmed = name.strip_prefix("./").unwrap_or(&name).to_string();
-            (trimmed, bytes)
-        })
-        .collect();
+    // Validate EVERY raw entry BEFORE optional top-level wrapper stripping so drive prefixes
+    // (`C:/...`), `../...`, backslashes, and absolute paths can NEVER be stripped away.
+    let mut cleaned: Vec<(String, Vec<u8>)> = Vec::with_capacity(raw_entries.len());
+    for (name, bytes) in raw_entries {
+        let trimmed = name.strip_prefix("./").unwrap_or(&name);
+        validate_rel_path(trimmed)?;
+        cleaned.push((trimmed.to_string(), bytes));
+    }
 
     let has_root_manifest = cleaned.iter().any(|(n, _)| n == "extension.json");
     let strip_prefix: Option<String> = if !has_root_manifest {
         let first_dir = cleaned[0].0.split('/').next().unwrap_or("");
         if !first_dir.is_empty()
-            && first_dir != "."
-            && first_dir != ".."
+            && validate_rel_path(first_dir).is_ok()
             && cleaned
                 .iter()
                 .all(|(n, _)| n.starts_with(&format!("{first_dir}/")))
@@ -202,6 +206,24 @@ fn parse_tar(buf: &[u8]) -> ExtResult<BTreeMap<String, Vec<u8>>> {
 
     check_no_collisions(files.keys().map(String::as_str))?;
     Ok(files)
+}
+
+/// Validate a tar directory (`b'5'`) entry path against traversal, absolute paths,
+/// backslashes, NUL bytes, and Windows drive prefixes.
+fn validate_tar_dir_path(raw: &str) -> ExtResult<()> {
+    let stripped = raw.strip_prefix("./").unwrap_or(raw);
+    let stripped = stripped.strip_suffix('/').unwrap_or(stripped);
+    if stripped.is_empty() || stripped == "." {
+        // Root "." / "./" directory entry is harmless if raw had no escapes/backslashes/NUL.
+        if raw.contains('\\') || raw.contains('\0') || raw.starts_with('/') {
+            return Err(ExtError::new(
+                ExtErrorCode::PathEscape,
+                format!("directory entry '{raw}' escapes archive root"),
+            ));
+        }
+        return Ok(());
+    }
+    validate_rel_path(stripped)
 }
 
 fn verify_tar_checksum(header: &[u8]) -> ExtResult<()> {
@@ -252,24 +274,39 @@ fn extract_header_name(header: &[u8]) -> ExtResult<String> {
     }
 }
 
+/// Parse PAX extended header (`typeflag == b'x'`) strictly on raw byte slices using checked
+/// arithmetic so crafted/truncated/multi-byte-UTF-8 lengths can NEVER underflow or panic.
 fn parse_pax_path(data: &[u8]) -> ExtResult<Option<String>> {
-    let text = std::str::from_utf8(data)
-        .map_err(|_| ExtError::new(ExtErrorCode::ArchiveError, "non-UTF-8 PAX header"))?;
-    let mut rest = text;
+    let mut rest = data;
     while !rest.is_empty() {
-        let Some((len_str, after_sp)) = rest.split_once(' ') else {
-            break;
+        let Some(sp_pos) = rest.iter().position(|&b| b == b' ') else {
+            return Err(ExtError::new(
+                ExtErrorCode::ArchiveError,
+                "malformed PAX header: missing length delimiter",
+            ));
         };
+        let len_str = std::str::from_utf8(&rest[..sp_pos]).map_err(|_| {
+            ExtError::new(ExtErrorCode::ArchiveError, "non-UTF-8 PAX record length")
+        })?;
         let len: usize = len_str
             .parse()
             .map_err(|_| ExtError::new(ExtErrorCode::ArchiveError, "invalid PAX record length"))?;
-        if len == 0 || len > rest.len() {
-            break;
+        let header_prefix_len = sp_pos.checked_add(1).ok_or_else(|| {
+            ExtError::new(ExtErrorCode::ArchiveError, "PAX record length overflow")
+        })?;
+        if len <= header_prefix_len || len > rest.len() {
+            return Err(ExtError::new(
+                ExtErrorCode::ArchiveError,
+                format!("PAX record length {len} out of bounds"),
+            ));
         }
-        let rec_end = len - (len_str.len() + 1);
-        let record = &after_sp[..rec_end.min(after_sp.len())].trim_end_matches('\n');
-        if let Some(val) = record.strip_prefix("path=") {
-            return Ok(Some(val.to_string()));
+        let body = &rest[header_prefix_len..len];
+        let record = body.strip_suffix(b"\n").unwrap_or(body);
+        if let Some(val_bytes) = record.strip_prefix(b"path=") {
+            let path = std::str::from_utf8(val_bytes).map_err(|_| {
+                ExtError::new(ExtErrorCode::ArchiveError, "non-UTF-8 PAX path value")
+            })?;
+            return Ok(Some(path.to_string()));
         }
         rest = &rest[len..];
     }
