@@ -283,7 +283,7 @@ pub fn specs() -> Vec<CommandSpec> {
             category: "asset".into(),
             summary: "Exports objects to glTF/GLB, USD, Alembic, OBJ, STL or FBX for another tool. → session.save: a .blend.".into(),
             description: "The path's extension sets the format; an explicit format must match it.\nExporter animation default when export_animations is omitted: on for GLB, GLTF, FBX, ALEMBIC; off for USD, OBJ. OBJ writes one file per frame.\nExporter warnings (unsupported nodes, missing images) are surfaced, not dropped.\nNothing reads these formats back: asset.load brings in .blend data-blocks.".into(),
-            side_effects: "Writes or overwrites the destination file plus sidecars (.bin, textures directory, .mtl).".into(),
+            side_effects: "Writes or overwrites the destination file plus sidecars (.bin, textures directory, .mtl). glTF is written in a hidden .ba-export-<stem>-<hex> directory beside it and moved into place; a crash while a multi-file .gltf moves in can leave that directory, whose .ba-previous holds the replaced files under their names to move back.".into(),
             cost_hint: "Grows with geometry, animation length and format.".into(),
             params_schema: json!({
                 "type": "object",
@@ -314,7 +314,17 @@ pub fn specs() -> Vec<CommandSpec> {
                         "description": "Include animation; omitted uses the exporter default. Rejected for STL."
                     },
                     "frame_start": {"type": "integer", "description": "First frame of the exported animation; implies export_animations. Defaults to the scene range. Rejected for STL."},
-                    "frame_end": {"type": "integer", "description": "Last frame of the exported animation; implies export_animations. Defaults to the scene range. Rejected for STL."}
+                    "frame_end": {"type": "integer", "description": "Last frame of the exported animation; implies export_animations. Defaults to the scene range. Rejected for STL."},
+                    "max_texture_edge": {"type": "integer", "minimum": 1, "maximum": 16384, "description": "glTF only: textures longer than this are scaled down to it, aspect kept (colour in linear light with its alpha, normal maps renormalised; a lossy WebP is re-encoded losslessly and may grow); the scene's images are untouched."},
+                    "budget": {
+                        "type": "object",
+                        "properties": {
+                            "triangles": {"type": "integer"}, "primitives": {"type": "integer"}, "materials": {"type": "integer"}, "textures": {"type": "integer"},
+                            "max_texture_edge": {"type": "integer"}, "texture_bytes": {"type": "integer"}, "total_bytes": {"type": "integer"}
+                        },
+                        "additionalProperties": false,
+                        "description": "glTF only: the most the export may have, as the result's gltf fields. Over any limit it is refused with details.violations (limit, max, actual, top contributors) and nothing is written."
+                    }
                 },
                 "required": ["path"],
                 "additionalProperties": false
@@ -327,6 +337,23 @@ pub fn specs() -> Vec<CommandSpec> {
                     "bytes": {"type": "integer"},
                     "objects": {"type": "array", "items": {"type": "string"}, "description": "Objects written to the file."},
                     "apply_modifiers": {"type": "boolean"},
+                    "gltf": {
+                        "type": "object",
+                        "description": ".glb/.gltf only: what the written file makes a renderer draw and hold, measured from it.",
+                        "properties": {
+                            "triangles": {"type": "integer", "description": "Triangles drawn: triangle, strip and fan primitives per mesh instance in the default scene; lines and points excluded."},
+                            "unique_triangles": {"type": "integer", "description": "The same, counted once per mesh."},
+                            "primitives": {"type": "integer", "description": "Primitives drawn per mesh instance: a draw-call proxy."},
+                            "materials": {"type": "integer"},
+                            "textures": {"type": "integer", "description": "Distinct images materials sample (an extension's image, e.g. KTX2, over its fallback)."},
+                            "max_texture_edge": {"type": "integer", "description": "Longest side of those images, in pixels."},
+                            "texture_bytes": {"type": "integer", "description": "Estimated resident GPU bytes of those images: PNG, JPEG and WebP as RGBA8 (4 bytes a texel) with full mip chains; KTX2 by its format and level count (Basis as BC7/ASTC 4x4, an unrecognised format as RGBA8)."},
+                            "extensions_required": {"type": "array", "items": {"type": "string"}},
+                            "total_bytes": {"type": "integer", "description": "What a loader fetches: the .glb, or the .gltf with every buffer and image file it references (a missing one fails the export)."}
+                        },
+                        "required": ["triangles", "unique_triangles", "primitives", "materials", "textures", "max_texture_edge", "texture_bytes", "extensions_required", "total_bytes"],
+                        "additionalProperties": false
+                    },
                     "elapsed_ms": {"type": "number"}
                 },
                 "required": ["path", "format", "bytes", "objects", "elapsed_ms"],

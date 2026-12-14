@@ -3,10 +3,11 @@
 
 use ba_imaging::{
     ContactSheetOptions, ContactSheetTile, LabelPosition, MODEL_IMAGE_MAX_BASE64_BYTES,
-    MODEL_IMAGE_MAX_EDGE, RgbTile, auto_cols, auto_label_scale, base64_len, compose_contact_sheet,
-    compose_contact_sheet_rgb8, compose_contact_sheet_with, compute_image_stats, fit_image_rgb8,
-    frame_label, is_transparent, label_band_height, model_image_extension, model_image_file,
-    model_image_rgba8, reaches_model_unchanged, title_strip_height,
+    MODEL_IMAGE_MAX_EDGE, RgbTile, SheetWork, auto_cols, auto_label_scale, base64_len,
+    compose_contact_sheet, compose_contact_sheet_rgb8, compose_contact_sheet_with,
+    compute_image_stats, fit_image_rgb8, frame_label, is_transparent, label_band_height,
+    model_image_extension, model_image_file, model_image_rgba8, reaches_model_unchanged,
+    take_sheet_work, title_strip_height,
 };
 use image::{GenericImageView, GrayImage, Luma, Rgb, RgbImage, RgbaImage};
 use std::path::{Path, PathBuf};
@@ -467,8 +468,12 @@ fn contact_sheet_errors_are_actionable() {
     assert!(err.contains("contact sheet cell"), "{err}");
 }
 
+/// Six 320x180 tiles: each file is decoded once, an opaque sheet builds no alpha plane and is
+/// written as RGB, and an alpha sheet builds one plane a tile from the same decode. The work is
+/// counted, not timed (a wall clock under a loaded test run only measures the load); the time is
+/// printed for information.
 #[test]
-fn six_tile_320x180_contact_sheet_benchmark() {
+fn six_tile_320x180_contact_sheet_decodes_each_tile_once() {
     let dir = TempDir::new("bench");
     let mut tiles = Vec::new();
     for i in 0..6u8 {
@@ -477,29 +482,35 @@ fn six_tile_320x180_contact_sheet_benchmark() {
         tiles.push(ContactSheetTile::new(path, i as i64 + 1));
     }
     let out = dir.path().join("bench_sheet.png");
-
-    // Warm the OS cache and code paths once.
-    compose_contact_sheet(&tiles, 3, 2, 0, &out).expect("warmup");
-
-    let mut best = f64::MAX;
-    for run in 0..5 {
-        let started = Instant::now();
-        compose_contact_sheet(&tiles, 3, 2, 0, &out).expect("bench compose");
-        let ms = started.elapsed().as_secs_f64() * 1000.0;
-        eprintln!("six-tile contact sheet run {run}: {ms:.2} ms");
-        best = best.min(ms);
-    }
-    eprintln!("six-tile contact sheet best: {best:.2} ms");
-
-    if cfg!(debug_assertions) {
-        // Dev builds are unoptimised; keep a generous guard against pathology.
-        assert!(best < 5000.0, "debug compose too slow: {best:.2} ms");
-    } else {
-        assert!(
-            best < 25.0,
-            "contact sheet target is <25 ms, got {best:.2} ms"
-        );
-    }
+    take_sheet_work();
+    let started = Instant::now();
+    compose_contact_sheet(&tiles, 3, 2, 0, &out).expect("compose");
+    eprintln!(
+        "six-tile contact sheet: {:.2} ms",
+        started.elapsed().as_secs_f64() * 1000.0
+    );
+    assert_eq!(
+        take_sheet_work(),
+        SheetWork {
+            decodes: 6,
+            alpha_planes: 0
+        }
+    );
+    assert_eq!(image::open(&out).unwrap().color(), image::ColorType::Rgb8);
+    let options = ContactSheetOptions {
+        cols: 3,
+        alpha: true,
+        ..ContactSheetOptions::default()
+    };
+    compose_contact_sheet_with(&tiles, &options, &out).expect("compose");
+    assert_eq!(
+        take_sheet_work(),
+        SheetWork {
+            decodes: 6,
+            alpha_planes: 6
+        }
+    );
+    assert_eq!(image::open(&out).unwrap().color(), image::ColorType::Rgba8);
 }
 
 #[test]
@@ -514,6 +525,7 @@ fn contact_sheet_custom_labels_strip_and_title_header() {
             rgb: [200u8, 200, 200].repeat(480 * 270),
             frame: i as i64 + 1,
             label: Some(label.to_string()),
+            alpha: None,
         })
         .collect();
     let dir = TempDir::new("labels");
@@ -580,6 +592,7 @@ fn contact_sheet_rgb8_rejects_bad_buffers() {
         rgb: vec![0; 10],
         frame: 1,
         label: None,
+        alpha: None,
     }];
     let err = compose_contact_sheet_rgb8(bad, &ContactSheetOptions::default(), &out).unwrap_err();
     assert!(err.contains("pixel buffer"), "{err}");
@@ -596,6 +609,7 @@ fn gradient_tile(w: u32, h: u32, frame: i64, label: &str) -> (RgbImage, RgbTile)
         rgb: img.as_raw().clone(),
         frame,
         label: Some(label.to_string()),
+        alpha: None,
     };
     (img, tile)
 }

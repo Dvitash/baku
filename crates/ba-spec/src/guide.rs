@@ -64,11 +64,17 @@ fn exit_codes() -> String {
         .join(", ")
 }
 
+/// The width of a key command's signature line in the guide, in bytes.
+pub const SIGNATURE_BYTES: usize = 230;
+
 /// One line per key command: its short-form signature.
 fn signatures(registry: &SpecRegistry) -> String {
     let mut text = String::new();
     for spec in KEY_COMMANDS.iter().filter_map(|name| registry.get(name)) {
-        text.push_str(&format!("  {}\n", crate::describe::signature(spec, 220)));
+        text.push_str(&format!(
+            "  {}\n",
+            crate::describe::signature(spec, SIGNATURE_BYTES)
+        ));
     }
     text
 }

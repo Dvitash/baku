@@ -1,5 +1,6 @@
 pub mod anim;
 pub mod asset;
+pub mod asset_gltf;
 pub mod asset_library;
 pub mod bake;
 pub mod config;
