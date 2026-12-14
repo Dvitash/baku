@@ -349,11 +349,12 @@ fn p_edit_5_actual_scene_influence() {
                 r#gen::u32_range(65..=145),
                 r#gen::u32_range(65..=120),
                 r#gen::u32_range(83..=120),
+                r#gen::i32_range(2..=6),
             )),
-            |_, (axis, bounds, quad)| {
+            |_, (axis, bounds, quad, end)| {
                 scene::constraint(eng, f64::from(axis) / 100.);
                 scene::driver(eng, f64::from(bounds) / 100.);
-                scene::attribute(eng);
+                scene::attribute(eng, end);
                 scene::geometry(eng, f64::from(quad) / 100.);
             },
         )
@@ -361,7 +362,7 @@ fn p_edit_5_actual_scene_influence() {
         .property_id("P-EDIT-5")
         .title("Cycles constraints, drivers, View Layer attributes and imports equal fresh pixels")
         .runs(3)
-        .example((130, 120, 100))
+        .example((130, 120, 100, 3))
         .check();
     });
 }

@@ -152,13 +152,60 @@ impl<'a> Probe<'a> {
             })
             .collect()
     }
-    fn remove_first_blob(&self) {
-        if let Ok(raw) = fs::read(self.root.path().join("plates/frames.json")) {
-            let m: ba_frames::Manifest = serde_json::from_slice(&raw).unwrap();
-            let blob = ba_frames::Store::new(&self.store)
-                .blob(&m.frames[0])
-                .unwrap();
-            fs::remove_file(blob).unwrap();
+    fn delivery(&self) -> (ba_frames::Manifest, ba_frames::Report) {
+        let read = |name| fs::read(self.root.path().join("plates").join(name)).unwrap();
+        (
+            serde_json::from_slice(&read("frames.json")).unwrap(),
+            serde_json::from_slice(&read("frame-report.json")).unwrap(),
+        )
+    }
+
+    /// Exercise the same sparse schedule with two independent observers.
+    /// A cold-only fallback must not make the comparison pass vacuously.
+    fn check_range(&mut self, authored_end: i32) {
+        self.eng
+            .rna_set_i32("scene.frame_end", authored_end)
+            .unwrap();
+        self.eng.scene_set_frame(1).unwrap();
+        self.eng.depsgraph_update().unwrap();
+        let before = self.render(1);
+        let (initial, report) = self.delivery();
+        assert_eq!(report.rendered, 3);
+        let blob = ba_frames::Store::new(&self.store)
+            .blob(&initial.frames[0])
+            .unwrap();
+        fs::remove_file(blob).unwrap();
+        let repaired = self.render(1);
+        let (repair, report) = self.delivery();
+        let stepped = self.render(2);
+        let (_, hits) = self.delivery();
+        self.fresh();
+        let cold = self.render(2);
+        assert_eq!(repaired, before, "a sparse repair changed frame_end");
+        assert_eq!(stepped, cold, "frame_step returned stale pixels");
+        assert_eq!(report.runs, [[1, 1, 1]]);
+        assert_eq!((report.rendered, report.hit_verified), (1, 2));
+        assert_eq!(repair.frames[0].key, initial.frames[0].key);
+        assert_eq!((hits.rendered, hits.hit_verified), (0, 2));
+        assert_eq!((&stepped[0], &stepped[1]), (&before[0], &before[2]));
+
+        // A request stride selects pictures. Changing the *authored* step
+        // or end must still affect this scene, invalidate it and agree with
+        // an empty store. Keep the request identical throughout.
+        let mut previous = cold;
+        for (path, value) in [
+            ("scene.frame_step", 2),
+            ("scene.frame_end", authored_end + 1),
+        ] {
+            self.eng.rna_set_i32(path, value).unwrap();
+            self.eng.depsgraph_update().unwrap();
+            let changed = self.render(2);
+            assert_eq!(self.delivery().1.rendered, 2, "stale proof after {path}");
+            self.fresh();
+            let fresh = self.render(2);
+            assert_ne!(fresh[0], previous[0], "{path} must change the raster");
+            assert_eq!(changed, fresh, "{path} returned stale pixels");
+            previous = fresh;
         }
     }
 }
@@ -170,9 +217,7 @@ pub fn build_change(eng: &BlenderEngine) {
     p.fresh();
     let mut render = || {
         let pixels = p.render(1);
-        let read = |name| fs::read(p.root.path().join("plates").join(name)).unwrap();
-        let m: ba_frames::Manifest = serde_json::from_slice(&read("frames.json")).unwrap();
-        let r: ba_frames::Report = serde_json::from_slice(&read("frame-report.json")).unwrap();
+        let (m, r) = p.delivery();
         (pixels, m.frozen, r.rendered)
     };
     let (pixels, old, count) = render();
@@ -253,17 +298,7 @@ pub fn driver(eng: &BlenderEngine, scale: f64) {
     let expr = CString::new(format!("{scale} * (x-y) + 0.0001 * frame")).unwrap();
     set(driver, "expression", Arg::text_of(rna::STRING, &expr));
     rna::end();
-    eng.scene_set_frame(1).unwrap();
-    eng.depsgraph_update().unwrap();
-    let before = p.render(1);
-    p.remove_first_blob();
-    let repaired = p.render(1);
-    let stepped = p.render(2);
-    p.fresh();
-    let cold = p.render(2);
-    assert_ne!(cold[0], before[0], "frame_step must change the driver");
-    assert_eq!(repaired, before, "a sparse repair changed frame_end");
-    assert_eq!(stepped, cold, "frame_step returned stale pixels");
+    p.check_range(3);
 }
 
 fn ply(path: &Path, x: f64) {
@@ -279,7 +314,7 @@ fn ply(path: &Path, x: f64) {
 
 /// A driver-free Cycles material reads the evaluated scene's RNA through
 /// two View Layer attributes. The first controls strength, the second color.
-pub fn attribute(eng: &BlenderEngine) {
+pub fn attribute(eng: &BlenderEngine, authored_end: i32) {
     let mut p = Probe::new(eng);
     p.fresh();
     rna::begin().unwrap();
@@ -334,23 +369,7 @@ pub fn attribute(eng: &BlenderEngine) {
         &[handle(mat)],
     );
     rna::end();
-    eng.scene_set_frame(1).unwrap();
-    eng.depsgraph_update().unwrap();
-
-    let before = p.render(1);
-    p.remove_first_blob();
-    let repaired = p.render(1);
-    let stepped = p.render(2);
-    p.fresh();
-    let cold = p.render(2);
-    assert_eq!(
-        repaired, before,
-        "a sparse repair changed frame_end (attribute node)"
-    );
-    assert_eq!(
-        stepped, cold,
-        "frame_step returned stale pixels (attribute node)"
-    );
+    p.check_range(authored_end);
 }
 
 pub fn geometry(eng: &BlenderEngine, x: f64) {

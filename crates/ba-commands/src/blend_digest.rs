@@ -1223,7 +1223,7 @@ fn digest_scene(
 
 /// SHA-256 of one take's whole render-relevant content: every datablock that can reach a
 /// render (scene and render settings, colour management, worlds, lights, cameras, meshes,
-/// materials, node trees, actions), the scene's camera and marker routing, including
+/// materials, node trees, actions, drivers), the scene's camera and marker routing, including
 /// the timeline markers that switch cameras, and every camera, isolated or not. UI datablocks
 /// are left out, and so are the frame a request asks for and the render output path: both are
 /// the request's, not the take's.
@@ -1233,7 +1233,7 @@ fn digest_scene(
 /// hashes, and datablocks are hashed in name order, so this identity can be persisted and
 /// compared across saves, runs and machines rather than only within one process.
 ///
-/// A scene that depends on external nodes, bakes, strips, drivers or evaluation
+/// A scene that depends on external nodes, bakes, strips or evaluation
 /// history has no whole-take identity and is rejected. Other external files (textures, caches,
 /// fonts) are not visible here: checking them is the caller's job.
 pub(crate) fn sequence_digest(bytes: &[u8]) -> Result<[u8; 32], String> {
@@ -1241,17 +1241,6 @@ pub(crate) fn sequence_digest(bytes: &[u8]) -> Result<[u8; 32], String> {
     let scene = parse_scene(&save)?;
     if let Some(why) = uncacheable(&scene.blocks, &scene.dna) {
         return Err(format!("Cannot identify a take: {why}"));
-    }
-    // ba_render_anim sets sfra, efra and frame_step to the chunk it
-    // actually evaluates. A driver's inputs can observe those, directly
-    // or transitively. Until independence is proven, replay the original
-    // chunk schedule rather than ever evaluating a sparse repair.
-    if scene
-        .blocks
-        .iter()
-        .any(|b| scene.dna.struct_name(b.sdna) == "ChannelDriver")
-    {
-        return Err("scene drivers can observe the render range or step".into());
     }
     Ok(strong_scene_hash(&scene))
 }
@@ -1302,9 +1291,9 @@ fn strong_scene_hash(scene: &Parsed<'_>) -> [u8; 32] {
         ))
     });
     let mut h = Strong::sink();
-    // Invalidate all prior Blender source keys. Existing immutable reel
-    // deliveries still validate against their own pinned proof and bytes.
-    h.write(b"baku.take.v2");
+    // v2 renders could observe a repair's temporary range. Frame-list
+    // renders always observe the authored sfra/efra/frame_step hashed above.
+    h.write(b"baku.take.v3");
     for gi in order {
         Strong::write_hash(&mut h, canon.hash_group::<Strong>(gi, false));
     }

@@ -5,9 +5,9 @@ and play audio, load a filmstrip or review a delivery without a Blender
 process. `ba-frames` is the shared source-frame implementation. Neither
 imports a CLI, MCP server, GUI, Blender or FilmCraft.
 
-**Size.** The `ba-edit` library is 7,952 physical Rust lines across `src`,
-including inline tests; 7,327 lines before each file's `#[cfg(test)]`
-module (6,734 nonblank, non-comment). Its separate integration tests add
+**Size.** The `ba-edit` library is 7,953 physical Rust lines across `src`,
+including inline tests; 7,328 lines before each file's `#[cfg(test)]`
+module (6,735 nonblank, non-comment). Its separate integration tests add
 1,141 lines. `ba-frames` is 606 library + 229 test lines. The standalone
 fast gate is 921 lines including its packet oracle and latency study.
 `cargo tree --edges normal -p ba-edit-fast` contains neither `blender-sys`
@@ -218,12 +218,16 @@ bytes. Old immutable pages stay reachable after restart. `at_revision` and
 * The sequence adapter hashes a canonical SDNA save with full SHA-256
   references, effective settings, build, bundled color tables and renderer
   cohort once per sequence. Both author and worker install the build identity.
-  `baku.take.v2` preserves binary `char[]` members (including constraint
-  axes) and normalizes only known C strings, invalidating older Blender recipes.
+  Binary `char[]` members (including constraint axes) are preserved; only
+  known C strings are normalized. `baku.take.v3` invalidates earlier renders
+  whose pixels could depend on the particular run used to produce them.
+  Every sequence run, cold or sparse, calls `ba_render_frames` with explicit
+  frame numbers. A request's start, end and step select frames. Drivers and
+  View Layer shader attributes see the **authored** scene range and step,
+  which are part of the digest. A repair never changes those inputs.
   Reuse is conservative: whole sealed scene by default, explicit per-frame
-  influence only where known. Drivers can observe the chunk range or step;
-  Geometry Nodes imports can resolve paths during evaluation. Both take the
-  cold path, as do unsealed external inputs, dirty image buffers,
+  influence only where known. Geometry Nodes imports that can resolve paths
+  during evaluation take the cold path, as do other unsealed inputs, dirty image buffers,
   history-dependent data and unknown color inputs. Per-take leases coalesce
   overlapping misses.
   Sparse runs split **before** the chunk cap; damaged newly written slots
@@ -395,11 +399,11 @@ write and ends after complete container decode and publication.
   GOP alone and reproduced the original movie byte-for-byte after relocation,
   grading, remastering, deleting inputs/caches and restoring a bookmark.
 * MCP stdio `initialize` and default `tools/list` compared byte-for-byte to
-  an isolated build of `origin/dev` `75485a1`. 42 tools, 49,567 listing
+  an isolated build of `origin/dev` `b73dda8`. 42 tools, 49,957 listing
   bytes including the JSON-RPC envelope and newline, SHA-256
-  `71a707fb67c56e8be427d6189068905bb96901a4ca564acdecd11e934813337a`.
+  `c30c206a29ab135c11110d8bfd0f6bc72f010a69fb875d24d869989c1506d7de`.
   The identical byte stream guarantees **+0 default tokens** for any fixed
-  tokenizer. `--edit` only: 43 tools, 50,260 bytes (+693 bytes).
+  tokenizer. `--edit` only: 43 tools, 50,650 bytes (+693 bytes).
 * The `handle_frame` source slice through the next handler declaration is
   byte-identical to `origin/dev`, SHA-256
   `dcd49b1de57575c551c24ca4b89606cd9f088f22c218cc3031e8955ea60a508d`.
@@ -419,6 +423,8 @@ The actual GPU case is `verified_cycles_gpu` and must be scheduled separately.
 
 The test-only commit `test: reproduce all 16 edit review findings before fixes`
 records 17 failures, with separate PCM and AAC checks for the final crest.
+The follow-up `test: reproduce sparse repair drift through View Layer shader attributes`
+reproduces the driver-free material bug in both `sequence_influence` and P-EDIT-5.
 To rerun these groups with the SDKs and independent `ffprobe` available:
 
 ```sh
@@ -438,7 +444,7 @@ edit properties; the fast benchmark owns the performance gate.
 
 ### Review checklist and limits
 
-* Rust build/test inputs: `origin/dev` `75485a1` (Baku 0.6.1), matching Blender SDK patch
+* Rust build/test inputs: `origin/dev` `b73dda8` (Baku 0.6.1), matching Blender SDK patch
   `76f0ff8cf1d04bea81b08253a872a53c88c5a5c76db5e0cf8a86b573130988df`.
   `cargo fmt --all -- --check`, `tools/check-old-name.sh`,
   `cargo clippy --locked --workspace --all-targets -- -D warnings` and
@@ -455,8 +461,8 @@ edit properties; the fast benchmark owns the performance gate.
   deltas, a frame window and 8,192 stereo sample frames. The sample clock
   advanced from picture 10 to 14 with three missed presentations. The
   executable linked only the system runtime (`libgcc_s`, `libm`, `libc`).
-* Real CPU still measurements, policy off/on: p50 **708/775 μs**, p95
-  **3,041/22,327 μs**. Both 1,000-call runs made **0 cache hash calls, 0
+* Real CPU still measurements, policy off/on: p50 **732/739 μs**, p95
+  **1,778/2,108 μs**. Both 1,000-call runs made **0 cache hash calls, 0
   sequence freezes** and never created a frame store. These are actual
   still-render timings on a shared host; no inference from their difference
   is needed to establish the zero-hashing property.
@@ -467,21 +473,27 @@ edit properties; the fast benchmark owns the performance gate.
   all seven. Imported Blender's real `.blend` exact save, deleted it and
   moved the original plates away. Editor→sequence and sequence→editor both
   gave 7/7 verified hits; a fresh store was refilled from the project.
-* Final device test, **Cycles OptiX**, one team GPU token, 2.41 s in the
+* Frame-list verification (CPU): 57 `ba-edit`/`ba-frames` tests including
+  native codecs, five `sequence_influence` tests and all four CPU
+  `verified_sequence` cases passed. Both the driver and driver-free View
+  Layer material actually repaired one frame, hit two at stride 2, and
+  matched a fresh store. Editing the scene's own step or end changed the
+  raster and forced new renders.
+* Prior to the frame-list change, **Cycles OptiX**, one team GPU token, 2.41 s in the
   test harness excluding queue time. Actual render counts were **7 → 0 → 3 → 0 → 7**:
   cold, rematerialize, two sparse repair runs, editor-refilled store, changed
   samples. Canonical pixels matched after repair. Both directions of
   `render.sequence` ↔ `Project::build` gave 7/7 hits. No render warnings.
   The token was released when the test exited.
 
-The native workspace run passed **1,172 tests with 0 failures**; 47 tests
+The earlier workspace run on base `75485a1` passed **1,172 tests with 0 failures**; 47 tests
 are normally ignored, including the separate native and device probes above.
 All 17 previously failing regressions passed across the workspace and
 the separate release codec/master run.
 The no-interpreter gate compiles the whole workspace, including the legacy
 test targets. Thirteen existing tests directly launch `python3` or pass
 Python source to stock Blender; their execution is excluded under the
-Rust/shell-only instruction. No existing test was disabled or rewritten.
+Rust/shell-only instruction. None of those legacy tests was modified.
 These are the exact runtime filters (in addition to ordinary `#[ignore]`):
 
 ```sh

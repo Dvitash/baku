@@ -150,8 +150,10 @@ disable Tear's `TooSlow` check: only case counts bound the search, never wall ti
 - **P-EDIT-4** A mapped dependency changes just its own source frame. A build change invalidates
   every frame. Verify the numbered rasters as well as the actual fill counts.
 - **P-EDIT-5** Check the real build stamp and compare warm and fresh Cycles pixels after changing
-  a binary transform map, repairing a range-driven scene, changing its step and moving an imported
-  PLY. The fixture uses direct Rust RNA, in a CPU process with its own frame store.
+  a binary transform map and moving an imported PLY. With both a driver and a driver-free View
+  Layer attribute material, check that a one-frame repair and stepped selection preserve pixels
+  while editing the authored end or step invalidates them. The Rust RNA fixture runs in a CPU
+  process with its own frame store.
 - **P-EDIT-6** Forward travel time of a moving dialogue event predicts both the audible envelope
   and pre-fader ducking across mixer block boundaries.
 - **P-EDIT-7** True peak at the last sample equals the same crest inside a longer clip; padding

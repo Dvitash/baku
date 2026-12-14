@@ -18,7 +18,7 @@ fn range_drivers_cannot_observe_sparse_repair_bounds() {
 
 #[test]
 fn view_layer_attributes_cannot_observe_sparse_repair_bounds() {
-    inputs::isolated(inputs::attribute);
+    inputs::isolated(|eng| inputs::attribute(eng, 3));
 }
 
 #[test]
