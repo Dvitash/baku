@@ -61,7 +61,12 @@ case "$(uname -s)" in
     )
     ;;
   *)
-    PLATFORM_LIBS="linux_x64"
+    # Blender publishes precompiled libs for both Linux architectures (lib-linux_x64,
+    # lib-linux_arm64). HIP is AMD-only, which no aarch64 Linux host carries.
+    case "$(uname -m)" in
+      aarch64|arm64) PLATFORM_LIBS="linux_arm64"; LINUX_HIP=OFF ;;
+      *)             PLATFORM_LIBS="linux_x64";   LINUX_HIP=ON ;;
+    esac
     LIB_EXT="so"
     LIB_FILE="libbaku.so"
     PLATFORM_ARGS=(
@@ -72,7 +77,7 @@ case "$(uname -s)" in
       -DWITH_CYCLES_CUDA_BINARIES=OFF
       -DWITH_CUDA_DYNLOAD=ON
       -DOPTIX_ROOT_DIR="${OPTIX_DIR}"
-      -DWITH_CYCLES_DEVICE_HIP=ON
+      -DWITH_CYCLES_DEVICE_HIP="${LINUX_HIP}"
       -DWITH_CYCLES_HIP_BINARIES=OFF
       -DWITH_CYCLES_DEVICE_HIPRT=OFF
       -DWITH_CYCLES_DEVICE_METAL=OFF
@@ -410,10 +415,10 @@ if [ -n "${CCACHE:-}" ]; then
   EXTRA_ARGS+=("-DCMAKE_C_COMPILER_LAUNCHER=${CCACHE}" "-DCMAKE_CXX_COMPILER_LAUNCHER=${CCACHE}")
 fi
 
-if [ "${PLATFORM_LIBS}" = "linux_x64" ] && [ ! -d "${OPTIX_DIR}/.git" ]; then
+if [ "${PLATFORM_LIBS}" != "macos_arm64" ] && [ ! -d "${OPTIX_DIR}/.git" ]; then
   git clone --depth 1 --branch "${OPTIX_TAG}" https://github.com/NVIDIA/optix-dev.git "${OPTIX_DIR}"
 fi
-if [ "${PLATFORM_LIBS}" = "linux_x64" ] && [ "$(git -C "${OPTIX_DIR}" rev-parse HEAD)" != "${OPTIX_COMMIT}" ]; then
+if [ "${PLATFORM_LIBS}" != "macos_arm64" ] && [ "$(git -C "${OPTIX_DIR}" rev-parse HEAD)" != "${OPTIX_COMMIT}" ]; then
   echo "OptiX ${OPTIX_TAG} in ${OPTIX_DIR} is not the pinned ${OPTIX_COMMIT}" >&2
   exit 1
 fi
@@ -515,7 +520,7 @@ no_python
 # Cycles' precompiled CUDA/OptiX and HIP kernels (Linux), from the official Blender 5.3.0 at
 # PORTABLE_BLENDER_DIR (tools/fetch-cycles-kernels.sh fetches just them): this build makes none
 # (WITH_CYCLES_{CUDA,HIP}_BINARIES=OFF); without them Cycles has no NVIDIA/AMD GPU, so missing ones fail.
-if [ "${PLATFORM_LIBS}" = "linux_x64" ]; then
+if [ "${PLATFORM_LIBS}" != "macos_arm64" ]; then
   KERNELS="${PORTABLE_BLENDER}/5.3/scripts/addons_core/cycles/lib"
   for pattern in 'kernel_sm_*.cubin.zst' 'kernel_compute_*.ptx.zst' 'kernel_optix*.ptx.zst' 'kernel_gfx*.fatbin.zst'; do
     if ! compgen -G "${KERNELS}/${pattern}" > /dev/null; then

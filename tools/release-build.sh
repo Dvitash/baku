@@ -36,8 +36,10 @@
 #
 # usage: tools/release-build.sh <out>
 #        tools/release-build.sh --verify-gates [known-python-binary]
-# Environment: RELEASE_VERSION, PLATFORM (linux-x64 or darwin-arm64), BAKU_LIB_DIR,
-#              BA_PYTHON_CONTROL (optional control binary for --verify-gates).
+# Environment: RELEASE_VERSION, PLATFORM (linux-x64, linux-arm64 or darwin-arm64), BAKU_LIB_DIR,
+#              BA_PYTHON_CONTROL (optional control binary for --verify-gates),
+#              BAKU_GLIBC_FLOOR / BAKU_GLIBCXX_FLOOR (Linux symbol-version ceilings, default
+#              2.28 / 3.4.25; raise them for a package only this host's distro runs).
 set -euo pipefail
 
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -155,7 +157,7 @@ scan_binary_file() {
   local file=$1 rel=$2 base syms deps n ldd_out
   base="$(basename "$file")"
   case "${platform}" in
-    linux-x64)
+    linux-x64|linux-arm64)
       if ! syms="$(nm -D "$file" 2>&1)"; then
         add_bad "$rel: nm -D failed: $(printf '%s' "$syms" | sed -n '1p')"
         return
@@ -225,7 +227,7 @@ verify_gates() {
   if [ -z "${platform:-}" ]; then
     case "$(uname -s)" in
       Darwin) platform=darwin-arm64 ;;
-      *) platform=linux-x64 ;;
+      *) case "$(uname -m)" in aarch64|arm64) platform=linux-arm64 ;; *) platform=linux-x64 ;; esac ;;
     esac
   fi
   echo "release-build --verify-gates: controls for the Python-free gate (${platform})"
@@ -322,7 +324,7 @@ verify_gates() {
 
   if [ -n "$control" ]; then
     [ -f "$control" ] || { echo "  FAILED: control binary $control does not exist" >&2; exit 1; }
-    if [ "${platform}" = linux-x64 ]; then
+    if [ "${platform}" != darwin-arm64 ]; then
       syms="$(nm -D "$control" 2>&1)" || die "nm -D failed on the control binary $control"
     else
       syms="$(nm -g "$control" 2>&1)" || die "nm -g failed on the control binary $control"
@@ -375,6 +377,12 @@ case "$env_platform" in
     platform=linux-x64
     ext=tar.zst
     ;;
+  linux-arm64)
+    [ "$(uname -s)" = Linux ] && case "$(uname -m)" in aarch64|arm64) true ;; *) false ;; esac \
+      || die "build $env_platform on aarch64 Linux"
+    platform=linux-arm64
+    ext=tar.zst
+    ;;
   darwin-arm64)
     [ "$(uname -s)" = Darwin ] || die "build $env_platform on macOS"
     platform=darwin-arm64
@@ -420,7 +428,9 @@ done < <(find "$pkg" -type l)
 
 elves=0
 machos=0
-if [ "$platform" = linux-x64 ]; then
+glibc_floor=${BAKU_GLIBC_FLOOR:-2.28}
+glibcxx_floor=${BAKU_GLIBCXX_FLOOR:-3.4.25}
+if [ "$platform" != darwin-arm64 ]; then
   [ -f "$pkg/lib/edit/libba_media.so" ] && [ -s "$pkg/lib/edit/libba_media.so" ] ||
     die "missing or empty lib/edit/libba_media.so in Linux package"
   newest() { tr ' ' '\n' | { grep -o "^$1[0-9.]*[0-9]" || true; } | sed "s/^$1//" | sort -uV | tail -1; }
@@ -446,8 +456,8 @@ if [ "$platform" = linux-x64 ]; then
     symbols="$(printf '%s\n' "$objdump_out" | awk '{ for (i = 1; i <= NF; i++) if ($i ~ /^\(?GLIBC/) print $i }' | tr -d '()' | tr '\n' ' ')"
     glibc="$(newest GLIBC_ <<< "$symbols")"
     glibcxx="$(newest GLIBCXX_ <<< "$symbols")"
-    if [ -n "$glibc" ] && newer "$glibc" 2.28; then add_bad "$rel needs GLIBC_$glibc (floor 2.28)"; fi
-    if [ -n "$glibcxx" ] && newer "$glibcxx" 3.4.25; then add_bad "$rel needs GLIBCXX_$glibcxx (floor 3.4.25)"; fi
+    if [ -n "$glibc" ] && newer "$glibc" "$glibc_floor"; then add_bad "$rel needs GLIBC_$glibc (floor $glibc_floor)"; fi
+    if [ -n "$glibcxx" ] && newer "$glibcxx" "$glibcxx_floor"; then add_bad "$rel needs GLIBCXX_$glibcxx (floor $glibcxx_floor)"; fi
     scan_binary_file "$file" "$rel"
   done < <(find "$pkg" -type f)
 else
@@ -475,7 +485,7 @@ fi
 
 # A package that produced no binaries (or fewer than its required libraries plus the two
 # executables) must never pass: zero inspected is a failure, not "nothing to complain about".
-if [ "$platform" = linux-x64 ]; then
+if [ "$platform" != darwin-arm64 ]; then
   [ "$elves" -ge 5 ] || add_bad "only $elves ELF file(s) inspected in the package (at least 5 required: ba, ba-daemon, libbaku, libusd_ms, bf_intern_ktx_bridge)"
 else
   [ "$machos" -ge 5 ] || add_bad "only $machos Mach-O file(s) inspected in the package (at least 5 required: ba, ba-daemon, libbaku, libusd_ms, bf_intern_ktx_bridge)"
@@ -486,8 +496,8 @@ check_required_binaries "$pkg/lib"
 scan_python_payload "$pkg"
 gate_accepts || die "the package failed the release gates:$(printf '\n%s' "$bad" | sed -n '1,40p')"
 
-if [ "$platform" = linux-x64 ]; then
-  echo "Checked $elves ELF files: search paths relative, glibc 2.28 and libstdc++ 3.4.25 at most,"
+if [ "$platform" != darwin-arm64 ]; then
+  echo "Checked $elves ELF files: search paths relative, glibc $glibc_floor and libstdc++ $glibcxx_floor at most,"
   echo "  no Python/boost::python symbols or libpython dependencies, required libraries present."
   # Cycles on NVIDIA and AMD GPUs needs the official kernels (build-blender.sh installs them).
   kernels="$pkg/lib/5.3/scripts/addons_core/cycles/lib"

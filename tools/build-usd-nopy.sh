@@ -137,7 +137,10 @@ done
 case "$(uname -s)" in
   Linux)
     PLATFORM="linux"
-    PLATFORM_LIBS="linux_x64"
+    case "$(uname -m)" in
+      aarch64|arm64) PLATFORM_LIBS="linux_arm64" ;;
+      *)             PLATFORM_LIBS="linux_x64" ;;
+    esac
     SHLIB_EXT="so"
     DEFAULT_JOBS=8
     DEFAULT_NICE=19
@@ -292,7 +295,7 @@ resolve_tarball() {
       [ -f "$cand" ] && { USD_TARBALL="$cand"; break; }
     done
   fi
-  if [ -z "$USD_TARBALL" ] || [ ! -f "$USD_TARBALL" ]; then
+  if [ -z "${USD_TARBALL:-}" ] || [ ! -f "$USD_TARBALL" ]; then
     mkdir -p "$WORKDIR"
     USD_TARBALL="$WORKDIR/usd-v$USD_VERSION.tar.gz"
     log "downloading $USD_URI"

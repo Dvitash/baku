@@ -24,7 +24,12 @@ tag="$(sed -n 's/^BLENDER_TAG="\(.*\)"$/\1/p' "$here/build-blender.sh")"
 commit="$(sed -n 's/^BLENDER_COMMIT="\(.*\)"$/\1/p' "$here/build-blender.sh")"
 case "$(uname -s)" in
   Darwin) platform=macos_arm64 ;;
-  *) platform=linux_x64 ;;
+  *)
+    case "$(uname -m)" in
+      aarch64|arm64) platform=linux_arm64 ;;
+      *)             platform=linux_x64 ;;
+    esac
+    ;;
 esac
 mkdir -p "$src"
 
@@ -63,7 +68,8 @@ GIT_LFS_SKIP_SMUDGE=1 git -C "$libs" checkout -q FETCH_HEAD
 git -C "$libs" -c lfs.concurrenttransfers=16 lfs pull
 echo "lib/$platform at $lib_commit: $(du -sh "$libs" | cut -f1)"
 
-if [ "$platform" = linux_x64 ]; then
+# CUDA/OptiX kernels are GPU code, the same for either host CPU: aarch64 takes the x64 build's.
+if [ "$platform" != macos_arm64 ]; then
   "$here/fetch-cycles-kernels.sh" "$src/blender-official"
   export PORTABLE_BLENDER_DIR="$src/blender-official"
 fi
@@ -87,6 +93,6 @@ BAKU_SCAN_ONLY=1 BAKU_LIB_DIR="$install" "$here/build-blender.sh"
 
 # The Linux release's source tree (including the pinned codec archives)
 # is removed before the Rust binaries build. Link the opt-in SDK here.
-if [ "$platform" = linux_x64 ]; then
+if [ "$platform" != macos_arm64 ]; then
   BAKU_EDIT_FFMPEG="$libs/ffmpeg" "$here/build-edit-codecs.sh" "$install/edit"
 fi

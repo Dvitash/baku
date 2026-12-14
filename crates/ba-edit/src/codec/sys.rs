@@ -181,8 +181,8 @@ macro_rules! api {
 
 fn bundle_error(path: &std::path::Path) -> String {
     let hint = match (std::env::consts::OS, std::env::consts::ARCH) {
-        ("linux", "x86_64") => {
-            "Reinstall the Linux x86-64 package or set BAKU_EDIT_LIB_DIR to an absolute directory containing the FFmpeg 8 edit bundle."
+        ("linux", _) => {
+            "Reinstall the Linux package or set BAKU_EDIT_LIB_DIR to an absolute directory containing the FFmpeg 8 edit bundle."
         }
         ("macos", _) => {
             "The macOS package does not ship libba_media.dylib. Build and verify movies on Linux x86-64 or supply a matching macOS bundle via BAKU_EDIT_LIB_DIR."
