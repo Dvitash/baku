@@ -4,9 +4,11 @@
 //! never in Mantaflow. This module only translates the request: it builds a
 //! `DomainConfig` (mode, preset, grid, bounds, gravity, fps, particle budget),
 //! the emitters and the colliders from the flexible `gpu_fluid` JSON, steps a
-//! `FluidSession` once per requested frame, then hands the liquid surface
-//! straight to Blender in memory (`engine.mesh_upload`, zero disk serialization)
-//! and/or writes the gas frames as `.vdb` / the liquid cache as `.bfluid`.
+//! `FluidSession` once per requested frame, writes the gas frames as `.vdb` /
+//! the liquid cache as `.bfluid`, and only once the whole range has simulated
+//! and every cache file has been written hands the final liquid surface to
+//! Blender in memory (`engine.mesh_upload`, zero disk serialization). A bake that
+//! fails mid-range therefore leaves the scene untouched.
 //!
 //! Everything stays lazy: parsing, [`presets_json`] and [`shader_preset_json`]
 //! (and building a session or its domain) never create a `wgpu` instance,
@@ -21,6 +23,7 @@ use ba_fluid_gpu::config::{
 };
 use ba_fluid_gpu::emitter::{GasEmitter, LiquidEmitter};
 use ba_fluid_gpu::export::{self, BfluidFrame};
+use ba_fluid_gpu::mesher::FluidMesh;
 use ba_fluid_gpu::session::FluidSession;
 use ba_fluid_gpu::{FluidError, MAX_GRID_RES, MIN_GRID_RES};
 use ba_protocol::{CommandError, ErrorCode};
@@ -36,6 +39,11 @@ const DEFAULT_RESOLUTION: [u32; 3] = [64, 64, 64];
 const SCENE_RESOLUTION: [u32; 3] = [128, 128, 128];
 /// Liquid particle budget the canonical shorthand scenes build with.
 const SCENE_PARTICLES: u32 = 200_000;
+/// Object the liquid surface is published to when `output_object` is absent.
+///
+/// The bake never writes over an object the request merely filtered on: `objects:
+/// ["Hero"]` selects what to bake, not a mesh the solver may replace.
+const DEFAULT_OUTPUT_OBJECT: &str = "FluidGPU";
 
 /// Shape variants of `ba_fluid_gpu::emitter::LiquidEmitterShape`.
 const LIQUID_SHAPES: [&str; 7] = [
@@ -102,7 +110,16 @@ pub fn shader_preset_json(name: &str) -> Result<Value, CommandError> {
 /// JSON entry point for scripts: `presets`, `shader_preset` or `bake`.
 ///
 /// Only `bake` can reach the GPU; the introspection actions are pure data.
-pub fn run_gpu_fluid_script(engine: &BlenderEngine, params: &Value) -> Result<Value, CommandError> {
+///
+/// `dirs` are the cache directories the run already resolved against its own fs roots
+/// (`ba.fluid.solve` resolves `vdb_dir`/`bfluid_dir`, flat or inside `gpu_fluid`, so a
+/// run with a root writes its cache under it). A caller with no resolved directories
+/// passes [`CacheDirs::default`] and the request's own paths are expanded instead.
+pub fn run_gpu_fluid_script(
+    engine: &BlenderEngine,
+    params: &Value,
+    dirs: &CacheDirs,
+) -> Result<Value, CommandError> {
     let empty = Value::Object(Map::new());
     let params = if params.is_null() { &empty } else { params };
     let Some(map) = params.as_object() else {
@@ -159,13 +176,29 @@ pub fn run_gpu_fluid_script(engine: &BlenderEngine, params: &Value) -> Result<Va
                 None => {
                     // Accept flat ba.fluid.solve({ scene, preset, resolution, output_object, ... }) directly
                     let mut flat = map.clone();
-                    for meta in ["action", "objects", "frame_start", "frame_end", "frames"] {
+                    for meta in [
+                        "action",
+                        "objects",
+                        "frame_start",
+                        "frame_end",
+                        "frames",
+                        "overwrite",
+                    ] {
                         flat.remove(meta);
                     }
                     Value::Object(flat)
                 }
             };
-            run_gpu_fluid_bake(engine, &objects, frame_start, frame_end, &gpu_fluid)
+            let overwrite = overwrite_flag(map, &gpu_fluid)?;
+            run_gpu_fluid_bake(
+                engine,
+                &objects,
+                frame_start,
+                frame_end,
+                &gpu_fluid,
+                overwrite,
+                dirs,
+            )
         }
         other => Err(validation(
             format!("Unknown fluid action '{other}'"),
@@ -177,6 +210,19 @@ pub fn run_gpu_fluid_script(engine: &BlenderEngine, params: &Value) -> Result<Va
 // ---------------------------------------------------------------------------
 // bake.physics solver=GPU
 // ---------------------------------------------------------------------------
+
+/// Cache directories the caller already resolved.
+///
+/// A `ba.fluid.solve` script resolves `vdb_dir` / `bfluid_dir` against the run's fs
+/// roots, so a run with a root writes its cache under it; a `bake.physics` call leaves
+/// both `None` and the request's own paths are expanded (Blender's `//` rule) instead.
+#[derive(Debug, Default, Clone)]
+pub struct CacheDirs {
+    /// A resolved `vdb_dir`, when the caller resolved one.
+    pub vdb_dir: Option<PathBuf>,
+    /// A resolved `bfluid_dir`, when the caller resolved one.
+    pub bfluid_dir: Option<PathBuf>,
+}
 
 /// One fully configured GPU fluid bake, ready for a lazy `FluidSession`.
 struct GpuFluidPlan {
@@ -196,27 +242,92 @@ struct GpuFluidPlan {
 /// `gpu_fluid` is read flexibly (see `gpu_fluid_plan`): every key is optional,
 /// and emitters/colliders accept both the crate's serialized form and a friendly
 /// `{"shape": {"type": "sphere", ...}}` tag.
+///
+/// With `overwrite: false` a cache that already holds every requested frame is left
+/// exactly as it is and reported as skipped, and the scene is never touched before the
+/// whole range has simulated and its cache files have been written.
 pub fn run_gpu_fluid_bake(
     engine: &BlenderEngine,
     objects: &[String],
     frame_start: i64,
     frame_end: i64,
     gpu_fluid: &Value,
+    overwrite: bool,
+    dirs: &CacheDirs,
 ) -> Result<Value, CommandError> {
-    let (frame_count, mut cache_frame) = frame_window(frame_start, frame_end)?;
+    let (frame_count, first_frame) = frame_window(frame_start, frame_end)?;
 
     let blend_file = engine.file_path();
-    let plan = gpu_fluid_plan(&blend_file, objects, gpu_fluid)?;
+    let plan = gpu_fluid_plan(&blend_file, gpu_fluid, dirs)?;
     let GpuFluidPlan {
         domain,
-        liquid,
-        gas,
+        mut liquid,
+        mut gas,
         colliders,
         output_object,
         vdb_dir,
         bfluid_dir,
         include_velocity,
     } = plan;
+    // An `overwrite: false` bake leaves a complete cache alone: every requested frame is
+    // already on disk, so the call reports it skipped instead of re-simulating it (and
+    // rewriting the frames it was told not to touch).
+    if !overwrite && cache_is_complete(&vdb_dir, &bfluid_dir, first_frame, frame_count) {
+        return Ok(json!({
+            "count": 0,
+            "baked": [],
+            "skipped": [json!({
+                "object": output_object.clone(),
+                "kind": "FLUID",
+                "reason": "already_baked",
+            })],
+            "errors": [],
+            "frame_start": frame_start,
+            "frame_end": frame_end,
+            "frame_step": 1,
+            "total_frames": 0,
+            "types": ["fluid"],
+            "requested_objects": objects,
+            "solver": "GPU",
+            "gpu_fluid": {
+                "mode": domain.mode,
+                "output_object": output_object,
+                "overwrite": false,
+                "vdb": vdb_dir.as_ref().map(|dir| json!({
+                    "dir": dir.display().to_string(),
+                    "frames": frame_count,
+                })),
+                "bfluid": bfluid_dir.as_ref().map(|dir| json!({
+                    "dir": dir.display().to_string(),
+                    "frames": frame_count,
+                })),
+            },
+            "elapsed_ms": 0.0,
+        }));
+    }
+
+    // Emitters count frames from the session's own clock, which starts at 0: a bake over
+    // `12..=12` steps session frame 0, so a window written for the scene (`start_frame:
+    // 12`) would never match. Shift every explicit window onto the requested range.
+    for emitter in &mut liquid {
+        if !shift_window(
+            &mut emitter.start_frame,
+            &mut emitter.end_frame,
+            first_frame,
+        ) {
+            emitter.enabled = false;
+        }
+    }
+    for emitter in &mut gas {
+        if !shift_window(
+            &mut emitter.start_frame,
+            &mut emitter.end_frame,
+            first_frame,
+        ) {
+            emitter.enabled = false;
+        }
+    }
+
     let mode = domain.mode;
     let resolution = domain.resolution;
     let domain_min = domain.domain_min;
@@ -257,7 +368,8 @@ pub fn run_gpu_fluid_bake(
     let mut peak_whitewater = 0u32;
     let mut peak_bricks = 0u32;
     let mut max_temp_k = 0.0f32;
-    let mut mesh_frames = 0u32;
+    let mut surface_frames = 0u32;
+    let mut final_surface: Option<FluidMesh> = None;
     let mut vertices = 0usize;
     let mut triangles = 0usize;
     let mut overflow = false;
@@ -267,7 +379,12 @@ pub fn run_gpu_fluid_bake(
     let mut bfluid_bytes = 0usize;
 
     for offset in 0..frame_count {
-        let frame_number = frame_start + offset;
+        // A cancel stops between frames, never inside one: `step_frame` commits a frame
+        // all-or-nothing, so stopping here leaves no half-stepped frame behind.
+        if super::jobs::is_cancelled() {
+            return Err(fluid_error(FluidError::Cancelled));
+        }
+        let frame_number = first_frame + offset;
         let telemetry = session.step_frame().map_err(fluid_error)?;
         if let Some(liquid) = &telemetry.liquid {
             step_ms += liquid.step_ms;
@@ -291,7 +408,7 @@ pub fn run_gpu_fluid_bake(
 
         if let (Some(dir), Some(mesh)) = (&bfluid_dir, mesh.as_ref()) {
             let cache = BfluidFrame {
-                frame: cache_frame,
+                frame: frame_number,
                 mesh: mesh.clone(),
                 whitewater: session.read_whitewater().map_err(fluid_error)?,
             };
@@ -300,24 +417,14 @@ pub fn run_gpu_fluid_bake(
             bfluid_frames += 1;
         }
 
-        if let Some(mesh) = &mesh
-            && !mesh.is_empty()
-        {
-            // Zero disk serialization: the payload goes straight to Blender 5.3.
-            let payload = export::to_blender_mesh_payload(mesh, true).map_err(fluid_error)?;
-            engine
-                .mesh_upload(
-                    &output_object,
-                    &payload.verts_xyz,
-                    &payload.face_verts,
-                    &payload.face_sizes,
-                    true,
-                )
-                .map_err(super::session::map_shim_err)?;
-            mesh_frames += 1;
+        // Keep the last frame that has a surface: an empty trailing frame must not blank
+        // the object, and the scene is published only once the whole range is done.
+        if let Some(mesh) = mesh.filter(|mesh| !mesh.is_empty()) {
+            surface_frames += 1;
             vertices = mesh.vertex_count();
             triangles = mesh.triangle_count();
             overflow |= mesh.vertex_overflow || mesh.triangle_overflow;
+            final_surface = Some(mesh);
         }
 
         if let Some(dir) = &vdb_dir {
@@ -327,11 +434,28 @@ pub fn run_gpu_fluid_bake(
                 .map_err(fluid_error)?;
             vdb_frames += 1;
         }
-
-        cache_frame = cache_frame.saturating_add(1);
     }
 
-    if mode == SolverMode::Liquid && mesh_frames == 0 {
+    // The one scene write of the bake, after every frame simulated and every cache file
+    // written: a failure anywhere above leaves the scene exactly as it was. Zero disk
+    // serialization: the payload goes straight to Blender 5.3.
+    let uploaded = if let Some(mesh) = &final_surface {
+        let payload = export::to_blender_mesh_payload(mesh, true).map_err(fluid_error)?;
+        engine
+            .mesh_upload(
+                &output_object,
+                &payload.verts_xyz,
+                &payload.face_verts,
+                &payload.face_sizes,
+                true,
+            )
+            .map_err(super::session::map_shim_err)?;
+        true
+    } else {
+        false
+    };
+
+    if mode == SolverMode::Liquid && surface_frames == 0 {
         return Err(CommandError::new(
             ErrorCode::InvalidState,
             format!(
@@ -350,7 +474,7 @@ pub fn run_gpu_fluid_bake(
     }
 
     let elapsed_ms = round_ms(started.elapsed().as_secs_f64() * 1000.0);
-    let frames = frame_count.max(1) as f64;
+    let frames = f64::from(frame_count.max(1));
     let adapter = session.adapter_summary().map(|summary| {
         json!({
             "name": summary.name,
@@ -372,7 +496,8 @@ pub fn run_gpu_fluid_bake(
         "colliders": collider_count,
         "output_object": output_object,
         "mesh": {
-            "frames": mesh_frames,
+            "frames": surface_frames,
+            "uploads": u32::from(uploaded),
             "vertices": vertices,
             "triangles": triangles,
             "overflow": overflow,
@@ -431,8 +556,12 @@ pub fn run_gpu_fluid_bake(
 // Request parsing
 // ---------------------------------------------------------------------------
 
-/// Validate the requested frame window and return `(frame_count, first_cache_frame)`.
-fn frame_window(frame_start: i64, frame_end: i64) -> Result<(i64, u32), CommandError> {
+/// Validate the requested frame window and return `(frame_count, first_frame)`.
+///
+/// Both ends must fit the solver's `u32` clock, and the inclusive count is derived with
+/// checked arithmetic: `frame_end` at `u32::MAX` makes `0..=frame_end` one frame longer
+/// than a `u32` holds, which used to wrap the count instead of failing.
+fn frame_window(frame_start: i64, frame_end: i64) -> Result<(u32, u32), CommandError> {
     if frame_start < 0 {
         return Err(validation(
             format!("frame_start ({frame_start}) must be >= 0 for solver=GPU"),
@@ -445,20 +574,99 @@ fn frame_window(frame_start: i64, frame_end: i64) -> Result<(i64, u32), CommandE
             "For a single-frame bake pass frame_start: 12, frame_end: 12.",
         ));
     }
-    let first = u32::try_from(frame_start).map_err(|_| {
+    let convert = |label: &str, frame: i64| {
+        u32::try_from(frame).map_err(|_| {
+            validation(
+                format!("{label} ({frame}) is beyond the GPU solver's frame range"),
+                "Bake a range inside 0..=4294967295.",
+            )
+        })
+    };
+    let first = convert("frame_start", frame_start)?;
+    let last = convert("frame_end", frame_end)?;
+    let count = (last - first).checked_add(1).ok_or_else(|| {
         validation(
-            format!("frame_start ({frame_start}) is beyond the GPU solver's frame range"),
-            "Bake a range that starts inside 0..=4294967295.",
+            format!(
+                "The frame range {first}..={last} holds more frames than the GPU solver can count"
+            ),
+            "Bake at most 4294967295 frames.",
         )
     })?;
-    Ok((frame_end - frame_start + 1, first))
+    Ok((count, first))
+}
+
+// ---------------------------------------------------------------------------
+// Cache resume, emitter windows and overwrite
+// ---------------------------------------------------------------------------
+
+/// Whether every frame of `first_frame..first_frame + frame_count` is already cached.
+///
+/// With no directory configured there is no cache on disk to resume, so the answer is
+/// `false` and the bake runs (a mesh-only bake has nothing to skip).
+fn cache_is_complete(
+    vdb_dir: &Option<PathBuf>,
+    bfluid_dir: &Option<PathBuf>,
+    first_frame: u32,
+    frame_count: u32,
+) -> bool {
+    if vdb_dir.is_none() && bfluid_dir.is_none() {
+        return false;
+    }
+    for (dir, extension) in [(vdb_dir, "vdb"), (bfluid_dir, "bfluid")] {
+        let Some(dir) = dir else {
+            continue;
+        };
+        for offset in 0..frame_count {
+            let name = format!("frame_{:04}.{extension}", first_frame + offset);
+            if !dir.join(name).is_file() {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+/// Move an explicit emitter window onto the bake's frame range.
+///
+/// Emitters count frames from the session's own clock, which starts at 0, so a bake over
+/// `12..=12` steps session frame 0 and a window written for the scene (`start_frame:
+/// 12`) would never match. Shifting the window down by the range's first frame makes it
+/// mean scene frames again; a window that had already closed before the range emits on
+/// no frame at all, which `false` reports so the caller can disable the emitter.
+fn shift_window(start_frame: &mut u32, end_frame: &mut Option<u32>, frame_start: u32) -> bool {
+    if end_frame.is_some_and(|end| end < frame_start) {
+        return false;
+    }
+    *start_frame = start_frame.saturating_sub(frame_start);
+    if let Some(end) = end_frame {
+        *end = end.saturating_sub(frame_start);
+    }
+    true
+}
+
+/// `overwrite` for a script bake: the flat `ba.fluid.solve({overwrite: false})` form,
+/// or the nested `gpu_fluid.overwrite`; the default bakes and rewrites.
+fn overwrite_flag(map: &Map<String, Value>, gpu_fluid: &Value) -> Result<bool, CommandError> {
+    let value = get(map, "overwrite").or_else(|| {
+        gpu_fluid
+            .as_object()
+            .and_then(|object| get(object, "overwrite"))
+    });
+    match value {
+        None => Ok(true),
+        Some(Value::Bool(flag)) => Ok(*flag),
+        Some(other) => Err(validation(
+            format!("'overwrite' must be a boolean, got {other}"),
+            "Pass overwrite: true (default) to rewrite existing cache frames, or false to keep a complete cache and report it skipped.",
+        )),
+    }
 }
 
 /// Resolve `gpu_fluid` into a fully validated plan (no GPU work).
 fn gpu_fluid_plan(
     blend_file: &str,
-    objects: &[String],
     params: &Value,
+    dirs: &CacheDirs,
 ) -> Result<GpuFluidPlan, CommandError> {
     let empty = Value::Object(Map::new());
     let params = if params.is_null() { &empty } else { params };
@@ -548,6 +756,12 @@ fn gpu_fluid_plan(
         }
     }
     domain.mode = mode;
+    // A coupled solve meshes the liquid phase, so choosing it enables meshing: the fireball
+    // scene builds with meshing off (a gas-only bake has no surface), which must not carry
+    // over and silently deny the coupled bake its surface.
+    if mode == SolverMode::Coupled {
+        domain.meshing.enabled = true;
+    }
 
     if let Some(value) = get(map, "preset") {
         let Some(raw) = value.as_str() else {
@@ -619,55 +833,67 @@ fn gpu_fluid_plan(
         colliders = colliders_from(value)?;
     }
 
-    if let Some(value) = get(map, "output_object") {
-        let Some(name) = value
-            .as_str()
-            .map(str::trim)
-            .filter(|name| !name.is_empty())
-        else {
-            return Err(validation(
-                format!("'output_object' must be a non-empty object name, got {value}"),
-                "Pass the Blender object that receives the GPU liquid surface, e.g. \"FluidGPU\".",
-            ));
-        };
-        let output_object = name.to_string();
-        return finish_plan(
-            domain,
-            liquid,
-            gas,
-            colliders,
-            output_object,
-            blend_file,
-            map,
-        );
-    }
-    let output_object = objects
-        .first()
-        .cloned()
-        .unwrap_or_else(|| "FluidGPU".to_string());
+    // Only an explicit `gpu_fluid.output_object` names the object the surface replaces.
+    // The `objects` filter says what to bake, never consent to overwriting one of those
+    // meshes: without `output_object` the surface goes to its own dedicated object.
+    let output_object = match get(map, "output_object") {
+        Some(value) => {
+            let Some(name) = value
+                .as_str()
+                .map(str::trim)
+                .filter(|name| !name.is_empty())
+            else {
+                return Err(validation(
+                    format!("'output_object' must be a non-empty object name, got {value}"),
+                    "Pass the Blender object that receives the GPU liquid surface, e.g. \"FluidGPU\".",
+                ));
+            };
+            name.to_string()
+        }
+        None => DEFAULT_OUTPUT_OBJECT.to_string(),
+    };
     finish_plan(
         domain,
         liquid,
         gas,
         colliders,
         output_object,
-        blend_file,
+        cache_dirs(blend_file, map, dirs)?,
         map,
     )
 }
 
-/// Validate the domain and read the optional cache directories.
+/// The `vdb_dir` / `bfluid_dir` of a plan.
+///
+/// A directory the caller already resolved (`dirs`) wins; otherwise the request's own
+/// `vdb_dir` / `bfluid_dir` is expanded (Blender's `//` rule).
+fn cache_dirs(
+    blend_file: &str,
+    map: &Map<String, Value>,
+    dirs: &CacheDirs,
+) -> Result<(Option<PathBuf>, Option<PathBuf>), CommandError> {
+    let vdb_dir = match dirs.vdb_dir.clone() {
+        Some(dir) => Some(dir),
+        None => directory(blend_file, map, "vdb_dir")?,
+    };
+    let bfluid_dir = match dirs.bfluid_dir.clone() {
+        Some(dir) => Some(dir),
+        None => directory(blend_file, map, "bfluid_dir")?,
+    };
+    Ok((vdb_dir, bfluid_dir))
+}
+
+/// Validate the domain and finish the plan.
 fn finish_plan(
     domain: DomainConfig,
     liquid: Vec<LiquidEmitter>,
     gas: Vec<GasEmitter>,
     colliders: Vec<Collider>,
     output_object: String,
-    blend_file: &str,
+    caches: (Option<PathBuf>, Option<PathBuf>),
     map: &Map<String, Value>,
 ) -> Result<GpuFluidPlan, CommandError> {
-    let vdb_dir = directory(blend_file, map, "vdb_dir")?;
-    let bfluid_dir = directory(blend_file, map, "bfluid_dir")?;
+    let (vdb_dir, bfluid_dir) = caches;
     if vdb_dir.is_some() && domain.mode == SolverMode::Liquid {
         return Err(validation(
             "'vdb_dir' needs mode \"gas\" or \"coupled\"",
@@ -1182,7 +1408,7 @@ mod tests {
     use ba_fluid_gpu::emitter::{GasEmitterShape, LiquidEmitterShape};
 
     fn plan(params: Value) -> Result<GpuFluidPlan, CommandError> {
-        gpu_fluid_plan("", &[], &params)
+        gpu_fluid_plan("", &params, &CacheDirs::default())
     }
 
     fn validation_error(params: Value) -> CommandError {
@@ -1340,12 +1566,26 @@ mod tests {
         assert_eq!(blood.domain.resolution, SCENE_RESOLUTION);
         assert_eq!(blood.liquid.len(), 3);
         assert_eq!(blood.colliders.len(), 1);
-        assert!(
-            blood
-                .liquid
-                .iter()
-                .any(|emitter| matches!(emitter.shape, LiquidEmitterShape::WallSplat { .. }))
-        );
+        // The wall splat is the arterial jet: a nozzle at the back of the domain firing
+        // (+X) into the sticky glass wall, not a disc lying on the wall itself.
+        let splat = blood
+            .liquid
+            .iter()
+            .find(|emitter| emitter.id == "wall_splat_burst")
+            .expect("the canonical wall splat emitter");
+        let LiquidEmitterShape::Jet {
+            origin,
+            direction,
+            radius,
+        } = splat.shape
+        else {
+            panic!("the wall splat is a Jet, got {:?}", splat.shape);
+        };
+        assert!(origin[0] < 0.55, "{origin:?} starts behind the wall");
+        assert!(direction[0] > 0.0, "{direction:?} fires +X into the wall");
+        assert!(radius > 0.0);
+        assert!(splat.continuous);
+        assert_eq!(splat.end_frame, Some(12));
 
         let fireball = plan(json!({"scene": "fireball", "resolution": [48, 48, 48]})).unwrap();
         assert_eq!(fireball.domain.mode, SolverMode::Gas);
@@ -1361,14 +1601,33 @@ mod tests {
     }
 
     #[test]
-    fn output_object_defaults_to_the_first_requested_object() {
-        let objects = ["Hero".to_string()];
-        let default = gpu_fluid_plan("", &objects, &json!({})).unwrap();
-        assert_eq!(default.output_object, "Hero");
-        let chosen = gpu_fluid_plan("", &objects, &json!({"output_object": "Splash"})).unwrap();
+    fn a_coupled_bake_enables_liquid_meshing() {
+        // The fireball scene disables meshing (a gas-only bake has no surface); running it
+        // coupled wants the liquid surface, so choosing Coupled turns meshing back on.
+        let coupled = plan(json!({"scene": "fireball", "mode": "coupled"})).unwrap();
+        assert_eq!(coupled.domain.mode, SolverMode::Coupled);
+        assert!(coupled.domain.meshing.enabled);
+        let gas = plan(json!({"scene": "fireball"})).unwrap();
+        assert_eq!(gas.domain.mode, SolverMode::Gas);
+        assert!(!gas.domain.meshing.enabled);
+    }
+
+    #[test]
+    fn output_object_is_never_a_requested_object_unless_named() {
+        // `objects: ["Hero"]` filters what to bake; it is not permission to replace the
+        // Hero mesh with the surface, so the surface gets its own object instead.
+        let explicit = gpu_fluid_plan("", &json!({}), &CacheDirs::default()).unwrap();
+        assert_eq!(explicit.output_object, DEFAULT_OUTPUT_OBJECT);
+        assert_eq!(explicit.output_object, "FluidGPU");
+        let chosen = gpu_fluid_plan(
+            "",
+            &json!({"output_object": "Splash"}),
+            &CacheDirs::default(),
+        )
+        .unwrap();
         assert_eq!(chosen.output_object, "Splash");
         assert_eq!(
-            gpu_fluid_plan("", &objects, &json!({"output_object": " "}))
+            gpu_fluid_plan("", &json!({"output_object": " "}), &CacheDirs::default())
                 .err()
                 .map(|error| error.code),
             Some(ErrorCode::ValidationError)
@@ -1379,12 +1638,24 @@ mod tests {
     fn blend_relative_cache_directories_are_expanded() {
         let plan = gpu_fluid_plan(
             "/tmp/hero.blend",
-            &[],
             &json!({"mode": "gas", "vdb_dir": "//fluid_cache"}),
+            &CacheDirs::default(),
         )
         .unwrap();
         assert_eq!(plan.vdb_dir.as_deref(), Some(Path::new("/tmp/fluid_cache")));
         assert!(plan.bfluid_dir.is_none());
+        // A caller-resolved directory wins over the request's own string.
+        let resolved = CacheDirs {
+            vdb_dir: Some(PathBuf::from("/work/run/vdb")),
+            bfluid_dir: None,
+        };
+        let plan = gpu_fluid_plan(
+            "/tmp/hero.blend",
+            &json!({"mode": "gas", "vdb_dir": "//fluid_cache"}),
+            &resolved,
+        )
+        .unwrap();
+        assert_eq!(plan.vdb_dir.as_deref(), Some(Path::new("/work/run/vdb")));
     }
 
     #[test]
@@ -1415,9 +1686,60 @@ mod tests {
     fn frame_window_rejects_negative_and_inverted_ranges() {
         assert_eq!(frame_window(1, 24).unwrap(), (24, 1));
         assert_eq!(frame_window(0, 0).unwrap(), (1, 0));
+        assert_eq!(frame_window(12, 12).unwrap(), (1, 12));
         for (start, end) in [(-1, 4), (4, 3)] {
             let error = frame_window(start, end).unwrap_err();
             assert_eq!(error.code, ErrorCode::ValidationError);
         }
+        // 0..=u32::MAX holds one frame more than a u32 counts, and a frame_end past
+        // u32::MAX is outside the solver's clock: both are refused, never wrapped.
+        for (start, end) in [(0, i64::from(u32::MAX)), (0, i64::from(u32::MAX) + 1)] {
+            let error = frame_window(start, end).unwrap_err();
+            assert_eq!(error.code, ErrorCode::ValidationError, "{start}..={end}");
+        }
+        assert_eq!(
+            frame_window(0, i64::from(u32::MAX) - 1).unwrap(),
+            (u32::MAX, 0)
+        );
+    }
+
+    #[test]
+    fn emitter_windows_shift_onto_the_bake_range() {
+        // A bake over 12..=12 steps session frame 0: a window starting at scene frame
+        // 12 emits on that first stepped frame instead of never matching.
+        let mut start = 12u32;
+        let mut end = Some(12u32);
+        assert!(shift_window(&mut start, &mut end, 12));
+        assert_eq!((start, end), (0, Some(0)));
+
+        // A window that had already closed before the range emits on nothing.
+        let mut start = 2u32;
+        let mut end = Some(5u32);
+        assert!(!shift_window(&mut start, &mut end, 6));
+
+        // An open-ended window keeps its length, clamped onto the first baked frame.
+        let mut start = 3u32;
+        let mut end = None;
+        assert!(shift_window(&mut start, &mut end, 1));
+        assert_eq!((start, end), (2, None));
+    }
+
+    #[test]
+    fn only_a_complete_cache_resumes() {
+        let dir = std::env::temp_dir().join(format!("ba-fluid-cache-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let vdb = Some(dir.clone());
+        let none: Option<PathBuf> = None;
+        // No directory at all means nothing is cached: a mesh-only bake always runs.
+        assert!(!cache_is_complete(&none, &none, 12, 2));
+        assert!(!cache_is_complete(&vdb, &none, 12, 2));
+        std::fs::write(dir.join("frame_0012.vdb"), b"x").unwrap();
+        assert!(!cache_is_complete(&vdb, &none, 12, 2));
+        std::fs::write(dir.join("frame_0013.vdb"), b"x").unwrap();
+        assert!(cache_is_complete(&vdb, &none, 12, 2));
+        // A configured bfluid directory must be complete too.
+        assert!(!cache_is_complete(&vdb, &Some(dir.clone()), 12, 2));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -11,7 +11,7 @@
 //!   oracle marks it `GpuRequired` and the executor proves the session has **no**
 //!   adapter before and after it: lazy initialisation holds right up to the point of
 //!   the first GPU solve. A clean-subprocess probe proves the whole process stays
-//!   GPU-free.
+//!   GPU-free, down to never creating a `wgpu::Instance`.
 //! * `m_fluid_gpu_state_machine` executes the same action set on a real GPU (16^3)
 //!   whenever an adapter exists, running real steps, mesh and gas extraction, resets
 //!   and cancellations, and verifying finite telemetry, monotonic frames and a clean
@@ -24,10 +24,14 @@
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use ba_fluid_gpu::collider::{Collider, ColliderShape};
-use ba_fluid_gpu::config::{DomainConfig, LiquidConfig, LiquidPreset, MeshingConfig, SolverMode};
+use ba_fluid_gpu::config::{
+    BRICK_DIM, BRICK_VOXELS, DomainConfig, LiquidConfig, LiquidPreset, MeshingConfig, SolverMode,
+};
 use ba_fluid_gpu::emitter::{GasEmitter, GasEmitterShape, LiquidEmitter, LiquidEmitterShape};
 use ba_fluid_gpu::error::FluidError;
-use ba_fluid_gpu::gpu_context::{gpu_available, is_gpu_initialized};
+use ba_fluid_gpu::gas_solver::GasVolumeFrame;
+use ba_fluid_gpu::gpu_context::{gpu_available, gpu_instance_probe_count, is_gpu_initialized};
+use ba_fluid_gpu::mesher::FluidMesh;
 use ba_fluid_gpu::session::{FluidSession, FrameTelemetry};
 use tear_pbt::prelude::*;
 
@@ -450,21 +454,57 @@ fn verify_telemetry(telemetry: &FrameTelemetry, domain: &DomainConfig) -> Result
     Ok(())
 }
 
-fn verify_mesh(mesh: &ba_fluid_gpu::mesher::FluidMesh) -> Result<(), String> {
+/// Verifies one extracted surface against the domain that produced it.
+///
+/// Marching Cubes can only place a vertex inside the cell lattice it samples, so a
+/// position outside the domain (plus one smoothing cell of slack) means the mesher
+/// read the wrong grid, and a normal that is not unit length breaks every shading
+/// and collision consumer downstream.
+fn verify_mesh(mesh: &FluidMesh, domain: &DomainConfig) -> Result<(), String> {
     if mesh.normals.len() != mesh.positions.len() || mesh.velocities.len() != mesh.positions.len() {
         return Err("mesh parallel arrays disagree".into());
     }
     if !mesh.indices.len().is_multiple_of(3) {
         return Err("mesh indices are not a triangle list".into());
     }
+    if mesh.positions.len() > domain.meshing.max_vertices as usize {
+        return Err(format!(
+            "mesh holds {} vertices, above the {} cap",
+            mesh.positions.len(),
+            domain.meshing.max_vertices
+        ));
+    }
+    if mesh.triangle_count() > domain.meshing.max_triangles as usize {
+        return Err(format!(
+            "mesh holds {} triangles, above the {} cap",
+            mesh.triangle_count(),
+            domain.meshing.max_triangles
+        ));
+    }
+    let slack = 2.0 * domain.voxel_size();
     for position in &mesh.positions {
         if !position.iter().all(|lane| lane.is_finite()) {
             return Err(format!("non-finite mesh position {position:?}"));
+        }
+        for axis in 0..3 {
+            if position[axis] < domain.domain_min[axis] - slack
+                || position[axis] > domain.domain_max[axis] + slack
+            {
+                return Err(format!(
+                    "mesh position {position:?} lies outside the domain on axis {axis}"
+                ));
+            }
         }
     }
     for normal in &mesh.normals {
         if !normal.iter().all(|lane| lane.is_finite()) {
             return Err(format!("non-finite mesh normal {normal:?}"));
+        }
+        let length = (normal[0] * normal[0] + normal[1] * normal[1] + normal[2] * normal[2]).sqrt();
+        if (length - 1.0).abs() > 1.0e-2 {
+            return Err(format!(
+                "mesh normal {normal:?} is not unit length ({length})"
+            ));
         }
     }
     for velocity in &mesh.velocities {
@@ -480,17 +520,76 @@ fn verify_mesh(mesh: &ba_fluid_gpu::mesher::FluidMesh) -> Result<(), String> {
     Ok(())
 }
 
-fn verify_volume(frame: &ba_fluid_gpu::gas_solver::GasVolumeFrame) -> Result<(), String> {
+/// Verifies one extracted gas volume against the domain and the frame it came from.
+///
+/// The volume is the only renderer/export-facing view of the gas grid, so it has to
+/// describe *this* domain (`resolution`, `voxel_size`, `domain_min`) and *this* frame,
+/// and every brick has to be a complete 8^3 leaf whose coordinate lies inside the grid:
+/// a truncated brick or an out-of-range coordinate produces a `.vdb` that Blender
+/// silently re-samples onto the wrong cells.
+fn verify_volume(
+    frame: &GasVolumeFrame,
+    domain: &DomainConfig,
+    expected_frame: u32,
+) -> Result<(), String> {
+    if frame.frame != expected_frame {
+        return Err(format!(
+            "volume frame {} but the session is at {expected_frame}",
+            frame.frame
+        ));
+    }
+    if frame.resolution != domain.resolution {
+        return Err(format!(
+            "volume resolution {:?} != domain {:?}",
+            frame.resolution, domain.resolution
+        ));
+    }
+    if frame.domain_min != domain.domain_min {
+        return Err(format!(
+            "volume origin {:?} != domain {:?}",
+            frame.domain_min, domain.domain_min
+        ));
+    }
     if !frame.voxel_size.is_finite() || frame.voxel_size <= 0.0 {
         return Err("non-finite voxel size".into());
     }
-    if !frame.domain_min.iter().all(|lane| lane.is_finite()) {
-        return Err("non-finite volume origin".into());
+    if (frame.voxel_size - domain.voxel_size()).abs() > domain.voxel_size() * 1.0e-6 {
+        return Err(format!(
+            "volume voxel size {} != domain {}",
+            frame.voxel_size,
+            domain.voxel_size()
+        ));
     }
     if !frame.max_temp_k.is_finite() || !frame.total_density.is_finite() {
         return Err("non-finite volume totals".into());
     }
+    if frame.total_density < 0.0 {
+        return Err(format!("negative total density {}", frame.total_density));
+    }
+    let brick_voxels = BRICK_VOXELS as usize;
     for brick in &frame.active_bricks {
+        for (field, values) in [
+            ("density", brick.density.len()),
+            ("temperature", brick.temperature.len()),
+            ("flame", brick.flame.len()),
+            ("velocity", brick.velocity.len()),
+        ] {
+            if values != brick_voxels {
+                return Err(format!(
+                    "brick {:?} holds {values} {field} samples, expected {brick_voxels}",
+                    brick.brick_coord
+                ));
+            }
+        }
+        for axis in 0..3 {
+            let first_cell = brick.brick_coord[axis].saturating_mul(BRICK_DIM);
+            if first_cell >= frame.resolution[axis] {
+                return Err(format!(
+                    "brick {:?} starts at cell {first_cell} outside the {} resolution on axis {axis}",
+                    brick.brick_coord, frame.resolution[axis]
+                ));
+            }
+        }
         for value in brick
             .density
             .iter()
@@ -598,7 +697,11 @@ fn execute(session: &mut FluidSession, action: &Action, expect: Expect) -> Resul
             if let Ok(mesh) = &result
                 && expect == Expect::Ok
             {
-                verify_mesh(mesh)?;
+                let domain = session
+                    .domain()
+                    .ok_or("mesh extraction succeeded without a domain")?
+                    .clone();
+                verify_mesh(mesh, &domain)?;
             }
             expect_result(result.map(|_| ()), expect, action)
         }
@@ -616,7 +719,11 @@ fn execute(session: &mut FluidSession, action: &Action, expect: Expect) -> Resul
             if let Ok(volume) = &result
                 && expect == Expect::Ok
             {
-                verify_volume(volume)?;
+                let domain = session
+                    .domain()
+                    .ok_or("gas extraction succeeded without a domain")?
+                    .clone();
+                verify_volume(volume, &domain, session.current_frame())?;
             }
             expect_result(result.map(|_| ()), expect, action)
         }
@@ -678,13 +785,28 @@ fn synthetic_program(seed: u64) -> Vec<Action> {
     program
 }
 
+/// Proves the process has not touched `wgpu` at all: no device exists **and** no
+/// instance or adapter was ever created.
+///
+/// `is_gpu_initialized` only latches once a `wgpu::Device` exists, so on its own it
+/// would still pass for code that builds a `wgpu::Instance` or enumerates adapters.
+/// `gpu_instance_probe_count` counts those probes, so both are asserted together.
+fn assert_zero_gpu(context: &str) {
+    assert!(
+        !is_gpu_initialized(),
+        "{context}: a wgpu device was created"
+    );
+    assert_eq!(
+        gpu_instance_probe_count(),
+        0,
+        "{context}: a wgpu instance or adapter was probed"
+    );
+}
+
 #[test]
 #[ignore = "run in a clean subprocess by m_fluid_lifecycle_gpu_free"]
 fn zero_gpu_lifecycle_probe() {
-    assert!(
-        !is_gpu_initialized(),
-        "probe process already initialised a wgpu device"
-    );
+    assert_zero_gpu("probe start");
     for seed in 0..32u64 {
         let mut session = FluidSession::new();
         let mut model = Model::default();
@@ -704,10 +826,10 @@ fn zero_gpu_lifecycle_probe() {
                 session.adapter_summary().is_none(),
                 "probe seed {seed} step {index} acquired a device"
             );
-            assert!(!is_gpu_initialized(), "probe process touched the GPU");
+            assert_zero_gpu(&format!("probe seed {seed} step {index}"));
         }
     }
-    assert!(!is_gpu_initialized());
+    assert_zero_gpu("probe end");
 }
 
 fn assert_clean_process_probe() {
@@ -726,6 +848,75 @@ fn assert_clean_process_probe() {
         status.success(),
         "zero-GPU lifecycle probe failed with {status}"
     );
+}
+
+// ---------------------------------------------------------------------------
+// Real-GPU gas volume oracle: a fire emitter fills bricks, reset() empties them
+// ---------------------------------------------------------------------------
+
+/// Proves the gas volume is a faithful, frame-accurate view of the grid: a lit fire
+/// emitter must leave hot, soot-carrying 8^3 bricks behind, and `reset()` must return
+/// an empty, zeroed volume at frame 0 rather than a stale snapshot of the last step.
+fn verify_fire_volume_and_reset() -> Result<(), String> {
+    let domain = valid_domain(SolverMode::Gas);
+    let mut session = FluidSession::new();
+    session
+        .init_domain(domain.clone())
+        .map_err(|error| error.to_string())?;
+    session
+        .add_gas_emitter(valid_gas_emitter())
+        .map_err(|error| error.to_string())?;
+
+    // Frames the fire gets to fill the grid before the volume is judged.
+    const STEPS: u32 = 4;
+    for _ in 0..STEPS {
+        session.step_frame().map_err(|error| error.to_string())?;
+    }
+
+    let burning = session
+        .extract_gas_frame(1.0e-3)
+        .map_err(|error| error.to_string())?;
+    verify_volume(&burning, &domain, STEPS)?;
+    if burning.active_bricks.is_empty() {
+        return Err("a continuous fire emitter left no active gas bricks after 4 steps".into());
+    }
+    if burning.total_density <= 0.0 {
+        return Err(format!(
+            "a burning fire emitter produced no soot (total density {})",
+            burning.total_density
+        ));
+    }
+    if burning.max_temp_k <= domain.gas.ambient_temp_k {
+        return Err(format!(
+            "fire must be hotter than the {} K ambient, got {} K",
+            domain.gas.ambient_temp_k, burning.max_temp_k
+        ));
+    }
+
+    session.reset().map_err(|error| error.to_string())?;
+    let cleared = session
+        .extract_gas_frame(1.0e-3)
+        .map_err(|error| error.to_string())?;
+    verify_volume(&cleared, &domain, 0)?;
+    if !cleared.active_bricks.is_empty() {
+        return Err(format!(
+            "reset() left {} active gas bricks behind",
+            cleared.active_bricks.len()
+        ));
+    }
+    if cleared.total_density != 0.0 {
+        return Err(format!(
+            "reset() left a total density of {}",
+            cleared.total_density
+        ));
+    }
+    if (cleared.max_temp_k - domain.gas.ambient_temp_k).abs() > 1.0e-3 {
+        return Err(format!(
+            "reset() left the volume at {} K instead of the {} K ambient",
+            cleared.max_temp_k, domain.gas.ambient_temp_k
+        ));
+    }
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------
@@ -853,6 +1044,10 @@ fn m_fluid_gpu_state_machine() {
         eprintln!("[M-FLUID-GPU-2] no wgpu adapter; skipping the real-GPU state machine");
         return;
     }
+    // One deterministic gas scene first: the random programs below only reach a gas
+    // extraction by chance, and a volume oracle must also cover the empty state.
+    verify_fire_volume_and_reset()
+        .unwrap_or_else(|error| panic!("M-FLUID-GPU-2 gas volume oracle: {error}"));
     let steps = AtomicUsize::new(0);
     property(r#gen::vec(action_gen(), 6..=12), |cx, program| {
         let mut session = FluidSession::new();

@@ -998,22 +998,111 @@ impl RigidMotion {
     }
 }
 
-/// One voxelized mesh: its rigid motion and the adhesion stamped on its band.
-#[derive(Debug, Clone, Copy)]
-struct MeshState {
-    motion: RigidMotion,
-    adhesion: f32,
+/// Sparse narrow band of a single mesh, keyed by cell.
+///
+/// Each mesh is voxelized on its own so its interior flood fill can see *only*
+/// its own surfaces. Sharing one grid across meshes let one mesh's positive
+/// band survive inside another mesh's solid, which is exactly the hollow
+/// pocket that then reads as empty space to the solver.
+struct MeshBand {
+    /// Band slot of every cell, or `u32::MAX` when the cell is outside the band.
+    slot_of: Vec<u32>,
+    /// Linear cell index of every band slot.
+    cells: Vec<u32>,
+    /// `(normal.xyz, signed_distance)` per band slot.
+    sdf: Vec<[f32; 4]>,
+    /// `(surface_velocity.xyz, adhesion)` per band slot.
+    vel: Vec<[f32; 4]>,
 }
 
-/// Mutable voxel grids the narrow-band rasterizer writes.
-struct VoxelGrids<'a> {
-    /// `(normal.xyz, signed_distance)` per cell.
+impl MeshBand {
+    /// Allocates an empty band for a `cells`-sized lattice.
+    fn new(cells: usize) -> Self {
+        Self {
+            slot_of: vec![u32::MAX; cells],
+            cells: Vec::new(),
+            sdf: Vec::new(),
+            vel: Vec::new(),
+        }
+    }
+
+    /// Drops every band value of the previous mesh.
+    fn reset(&mut self) {
+        for &cell in &self.cells {
+            if let Some(slot) = self.slot_of.get_mut(cell as usize) {
+                *slot = u32::MAX;
+            }
+        }
+        self.cells.clear();
+        self.sdf.clear();
+        self.vel.clear();
+    }
+}
+
+/// Signed union of every mesh, accumulated cell by cell.
+///
+/// Two values are tracked per cell: the **closest** surface distance any mesh
+/// reported (the narrow band is only accurate there) and whether *any* mesh
+/// contains the cell. The final signed distance keeps the closest band detail
+/// but takes its sign from the union, i.e. `min(sdf_a, sdf_b)` over closed
+/// meshes: overlapping solids can never leave a positive (empty) pocket inside
+/// the union.
+struct UnionGrid<'a> {
+    /// `(normal.xyz, signed_distance)` per cell, written through to the caller.
     sdf: &'a mut [[f32; 4]],
-    /// `(surface_velocity.xyz, adhesion)` per cell.
+    /// `(surface_velocity.xyz, adhesion)` per cell, from the closest surface.
     vel: &'a mut [[f32; 4]],
-    /// Mesh that owns the cell's closest surface, or `u32::MAX` when the cell
-    /// has no band value yet.
-    owner: &'a mut [u32],
+    /// Smallest `|signed_distance|` any mesh reported for the cell.
+    best: Vec<f32>,
+    /// Set once a mesh contains the cell.
+    solid: Vec<bool>,
+}
+
+impl<'a> UnionGrid<'a> {
+    /// Wraps the output grids the caller uploads.
+    fn new(sdf: &'a mut [[f32; 4]], vel: &'a mut [[f32; 4]]) -> Self {
+        let cells = sdf.len().min(vel.len());
+        Self {
+            sdf,
+            vel,
+            best: vec![f32::INFINITY; cells],
+            solid: vec![false; cells],
+        }
+    }
+
+    /// Folds one mesh value into the union.
+    ///
+    /// `signed` is that mesh's own signed distance (negative inside it),
+    /// `normal` its outward surface normal and `velocity` its surface velocity.
+    fn accumulate(&mut self, slot: usize, signed: f32, normal: [f32; 3], velocity: [f32; 4]) {
+        if slot >= self.best.len() || !signed.is_finite() {
+            return;
+        }
+        let distance = signed.abs();
+        if distance < self.best[slot] {
+            self.best[slot] = distance;
+            self.sdf[slot] = [normal[0], normal[1], normal[2], signed];
+            self.vel[slot] = velocity;
+        }
+        if signed < 0.0 {
+            self.solid[slot] = true;
+        }
+    }
+
+    /// Applies the union sign to every accumulated cell.
+    fn finish(&mut self) {
+        for slot in 0..self.best.len() {
+            let distance = self.best[slot];
+            if !distance.is_finite() {
+                continue;
+            }
+            self.sdf[slot][3] = if self.solid[slot] {
+                -distance
+            } else {
+                distance
+            };
+        }
+    }
 }
 
 /// Regular voxel lattice description matching `GpuColliderParams`.
@@ -1069,15 +1158,14 @@ impl GridSpec {
         }
     }
 
-    /// Triangle-driven narrow-band rasterization: each triangle visits only the
-    /// cells of its own AABB expanded by the band width.
+    /// Triangle-driven narrow-band rasterization into `band`: each triangle
+    /// visits only the cells of its own AABB expanded by the band width.
     fn rasterize_mesh(
         &self,
         accel: &MeshAccel,
         motion: &RigidMotion,
         adhesion: f32,
-        mesh: u32,
-        grids: &mut VoxelGrids<'_>,
+        band: &mut MeshBand,
     ) {
         for (t, tri) in accel.indices.iter().enumerate() {
             let (ia, ib, ic) = (tri[0] as usize, tri[1] as usize, tri[2] as usize);
@@ -1125,20 +1213,34 @@ impl GridSpec {
                         let pseudo = accel.feature_normal(t, feature);
                         let signed = if dot(rel, pseudo) >= 0.0 { dist } else { -dist };
                         let slot = self.index(i, j, k);
-                        if slot >= grids.sdf.len()
-                            || slot >= grids.vel.len()
-                            || slot >= grids.owner.len()
-                        {
+                        if slot >= band.slot_of.len() {
                             continue;
                         }
-                        // Strictly closer surfaces win; equal distances keep the
-                        // first collider, matching the shader's union order.
-                        if signed.abs() < grids.sdf[slot][3].abs() {
-                            let n = normalize_or(pseudo, accel.face_normals[t]);
-                            grids.sdf[slot] = [n[0], n[1], n[2], signed];
-                            let v = motion.velocity(p);
-                            grids.vel[slot] = [v[0], v[1], v[2], adhesion];
-                            grids.owner[slot] = mesh;
+                        let n = normalize_or(pseudo, accel.face_normals[t]);
+                        let v = motion.velocity(p);
+                        let value = [n[0], n[1], n[2], signed];
+                        let velocity = [v[0], v[1], v[2], adhesion];
+                        let position = band.slot_of[slot];
+                        if position == u32::MAX {
+                            let Ok(position) = u32::try_from(band.cells.len()) else {
+                                continue;
+                            };
+                            let Ok(cell) = u32::try_from(slot) else {
+                                continue;
+                            };
+                            band.slot_of[slot] = position;
+                            band.cells.push(cell);
+                            band.sdf.push(value);
+                            band.vel.push(velocity);
+                        } else if let Some(entry) = band.sdf.get_mut(position as usize)
+                            && signed.abs() < entry[3].abs()
+                        {
+                            // Strictly closer surfaces win inside one mesh; equal
+                            // distances keep the first triangle.
+                            *entry = value;
+                            if let Some(entry) = band.vel.get_mut(position as usize) {
+                                *entry = velocity;
+                            }
                         }
                     }
                 }
@@ -1146,58 +1248,79 @@ impl GridSpec {
         }
     }
 
-    /// Exterior flood fill, solid interior marking and interior velocity fill.
+    /// Solid interior of one mesh, folded into the union.
     ///
     /// The triangle narrow band only tags cells within `band` metres of a
     /// surface. The interior of a mesh that is much thicker than the band stays
     /// at [`SDF_FAR`] and the shader reads it as empty space, so fluid drains
     /// into solid bodies. A 3D BFS from every free domain-boundary cell walks
-    /// only cells the shader considers empty (`sdf.w > 0.0`, i.e. the
-    /// untouched [`SDF_FAR`] and the positive side of the band) and therefore
-    /// reaches exactly the connected exterior. Every untouched cell it cannot
-    /// reach is enclosed by the mesh: those cells become solid
-    /// (`sdf = [0, 0, 1, -SDF_FAR]`) and take the rigid velocity of the
-    /// closest enclosing mesh, propagated inwards from the band cells.
+    /// only cells the shader considers empty (positive band side and untouched
+    /// cells) and therefore reaches exactly the connected exterior. Every cell
+    /// it cannot reach is enclosed by **this** mesh, so it is folded into the
+    /// union as solid (`-SDF_FAR`, normal `+Z`) with the mesh's rigid velocity.
     ///
-    /// An open or leaky mesh floods completely, so nothing is marked solid and
-    /// the previous band-only behaviour is preserved.
-    fn flood_solid_interior(&self, grids: &mut VoxelGrids<'_>, meshes: &[MeshState]) {
+    /// The flood is per mesh on purpose: sharing one grid let a positive band of
+    /// mesh A survive inside the solid of mesh B, which the solver then read as
+    /// empty space inside a body. Because the union keeps the closest band
+    /// value and ORs the "inside" flag, an enclosed cell is negative even when
+    /// another mesh's band is nearer, i.e. `min(sdf_a, sdf_b)`.
+    ///
+    /// An open or leaky mesh floods completely, so nothing is added and the
+    /// band-only behaviour is preserved.
+    fn accumulate_solid_interior(
+        &self,
+        band: &MeshBand,
+        motion: &RigidMotion,
+        adhesion: f32,
+        state: &mut [u8],
+        union: &mut UnionGrid<'_>,
+    ) {
+        /// Cell is a solid part of the band (its own sign is negative).
+        const BLOCKED: u8 = 1;
+        /// Cell was reached from the domain boundary: it is empty space.
+        const EXTERIOR: u8 = 2;
+
         let nx = self.dims[0] as usize;
         let ny = self.dims[1] as usize;
         let nz = self.dims[2] as usize;
         let Some(cells) = nx.checked_mul(ny).and_then(|v| v.checked_mul(nz)) else {
             return;
         };
-        if cells == 0
-            || grids.sdf.len() < cells
-            || grids.vel.len() < cells
-            || grids.owner.len() < cells
-        {
+        if cells == 0 || state.len() < cells {
             return;
         }
-        let sdf = &mut *grids.sdf;
-        let vel = &mut *grids.vel;
-        let owner = &mut *grids.owner;
-        // Untouched cells carry exactly SDF_FAR and the positive side of the
-        // band carries a small positive distance, so "empty" is simply `> 0.0`
-        // (NaN compares false and is treated as blocked).
-        let is_free = |w: f32| w > 0.0;
+        // A band with no solid side cannot enclose anything (a single triangle
+        // or an open shell floods completely), so skip the full-grid walk.
+        if !band.sdf.iter().any(|value| value[3] <= 0.0) {
+            return;
+        }
+        // 1) The narrow band's own solid side blocks the flood.
+        state[..cells].fill(0);
+        for (position, &cell) in band.cells.iter().enumerate() {
+            let Some(signed) = band.sdf.get(position).map(|value| value[3]) else {
+                continue;
+            };
+            if signed <= 0.0
+                && let Some(entry) = state.get_mut(cell as usize)
+            {
+                *entry = BLOCKED;
+            }
+        }
 
-        // 1) Exterior flood: seed from every free cell on the domain boundary.
+        // 2) Exterior flood: seed from every free cell on the domain boundary.
         let stride_y = nx;
         let stride_z = nx * ny;
-        let mut exterior = vec![false; cells];
         let mut stack: Vec<usize> = Vec::new();
-        for slot in 0..cells {
+        for (slot, value) in state[..cells].iter_mut().enumerate() {
             let x = slot % nx;
             let y = (slot / nx) % ny;
             let z = slot / stride_z;
             let on_boundary =
                 x == 0 || y == 0 || z == 0 || x + 1 == nx || y + 1 == ny || z + 1 == nz;
-            if !on_boundary || !is_free(sdf[slot][3]) {
+            if !on_boundary || *value != 0 {
                 continue;
             }
-            exterior[slot] = true;
+            *value = EXTERIOR;
             stack.push(slot);
         }
         while let Some(slot) = stack.pop() {
@@ -1225,93 +1348,31 @@ impl GridSpec {
                     continue;
                 }
                 let next = xi as usize + yi as usize * stride_y + zi as usize * stride_z;
-                if exterior[next] || !is_free(sdf[next][3]) {
+                if state[next] != 0 {
                     continue;
                 }
-                exterior[next] = true;
+                state[next] = EXTERIOR;
                 stack.push(next);
             }
         }
 
-        // 2) Enclosed untouched cells are solid.
-        let solid_threshold = SDF_FAR * 0.5;
-        let mut solid_count = 0usize;
-        for slot in 0..cells {
-            if exterior[slot] || sdf[slot][3] < solid_threshold {
+        // 3) Everything the flood never reached is enclosed by this mesh.
+        for (slot, &value) in state[..cells].iter().enumerate() {
+            if value != 0 {
+                // `EXTERIOR` is empty space; `BLOCKED` already contributed
+                // through its own band value.
                 continue;
             }
-            sdf[slot] = [0.0, 0.0, 1.0, -SDF_FAR];
-            solid_count += 1;
-        }
-        if solid_count == 0 {
-            return;
-        }
-
-        // 3) Propagate the enclosing mesh inwards from the band cells: the
-        // band already stores the closest surface's owner, so a 6-connected
-        // flood over the solid core attributes every interior cell to the same
-        // mesh without a point-to-mesh query.
-        stack.clear();
-        for (slot, &mesh) in owner[..cells].iter().enumerate() {
-            if mesh != u32::MAX {
-                stack.push(slot);
-            }
-        }
-        while let Some(slot) = stack.pop() {
-            let mesh = owner[slot];
-            let x = slot % nx;
-            let y = (slot / nx) % ny;
-            let z = slot / stride_z;
-            for (dx, dy, dz) in [
-                (-1i64, 0i64, 0i64),
-                (1, 0, 0),
-                (0, -1, 0),
-                (0, 1, 0),
-                (0, 0, -1),
-                (0, 0, 1),
-            ] {
-                let xi = x as i64 + dx;
-                let yi = y as i64 + dy;
-                let zi = z as i64 + dz;
-                if xi < 0
-                    || yi < 0
-                    || zi < 0
-                    || xi >= nx as i64
-                    || yi >= ny as i64
-                    || zi >= nz as i64
-                {
-                    continue;
-                }
-                let next = xi as usize + yi as usize * stride_y + zi as usize * stride_z;
-                if owner[next] != u32::MAX || sdf[next][3] > -solid_threshold {
-                    continue;
-                }
-                owner[next] = mesh;
-                stack.push(next);
-            }
-        }
-
-        // 4) Solid cells move with their enclosing rigid body.
-        for slot in 0..cells {
-            if sdf[slot][3] > -solid_threshold {
-                continue;
-            }
-            let mesh = owner[slot];
-            if mesh == u32::MAX {
-                continue;
-            }
-            let Some(state) = meshes.get(mesh as usize) else {
-                continue;
-            };
-            let x = slot % nx;
-            let y = (slot / nx) % ny;
-            let z = slot / stride_z;
-            let v = state.motion.velocity(self.center(
-                u32::try_from(x).unwrap_or(0),
-                u32::try_from(y).unwrap_or(0),
-                u32::try_from(z).unwrap_or(0),
-            ));
-            vel[slot] = [v[0], v[1], v[2], state.adhesion];
+            let x = u32::try_from(slot % nx).unwrap_or(0);
+            let y = u32::try_from((slot / nx) % ny).unwrap_or(0);
+            let z = u32::try_from(slot / stride_z).unwrap_or(0);
+            let velocity = motion.velocity(self.center(x, y, z));
+            union.accumulate(
+                slot,
+                -SDF_FAR,
+                [0.0, 0.0, 1.0],
+                [velocity[0], velocity[1], velocity[2], adhesion],
+            );
         }
     }
 }
@@ -1324,9 +1385,16 @@ impl GridSpec {
 /// * `sdf` — `nx * ny * nz` RGBA cells `(normal.xyz, signed_distance)`, with
 ///   `SDF_FAR` outside the narrow band (exactly the `grid_obs_sdf` layout of
 ///   `collider_sdf.wgsl`). Cells enclosed by a closed mesh that is much
-///   thicker than the band are solid: they hold `(0, 0, 1, -SDF_FAR)` after
-///   the exterior flood fill of `GridSpec::flood_solid_interior`, so the
+///   thicker than the band are solid: the per-mesh exterior flood fill of
+///   `GridSpec::accumulate_solid_interior` folds them in as `-SDF_FAR`, so the
 ///   interior of a hollow-looking band never reads as empty space.
+///
+///   Every mesh is voxelized and flooded **independently** and the results are
+///   combined as a signed union (`min(sdf_a, sdf_b)`): the closest band detail
+///   is kept, and a cell inside any mesh stays negative. Overlapping closed
+///   meshes therefore never leave a positive (empty) pocket inside the union.
+///   The union is monotone in the number of meshes: it is the solid of
+///   `mesh_a ∪ mesh_b`, not "closest surface wins" with mixed signs.
 /// * `velocity` — parallel RGBA cells `(surface_velocity.xyz, adhesion)`, where
 ///   `.w` is the collider's [`Collider::adhesion_override`] (`0.0` = use the
 ///   domain default) and the velocity is the rigid-body value
@@ -1358,10 +1426,9 @@ pub fn voxelize_triangle_meshes_cpu(
         return (Vec::new(), Vec::new(), false);
     }
 
-    let mut sdf = vec![[0.0f32, 0.0, 1.0, SDF_FAR]; cell_count as usize];
-    let mut vel = vec![[0.0f32; 4]; cell_count as usize];
-    // Mesh index of each cell's closest surface; `u32::MAX` = no band value.
-    let mut owner = vec![u32::MAX; cell_count as usize];
+    let cells = cell_count as usize;
+    let mut sdf = vec![[0.0f32, 0.0, 1.0, SDF_FAR]; cells];
+    let mut vel = vec![[0.0f32; 4]; cells];
 
     let raw_band = domain.liquid.adhesion.band_voxels + 1.5;
     let band_cells = if raw_band.is_finite() {
@@ -1378,7 +1445,11 @@ pub fn voxelize_triangle_meshes_cpu(
     };
 
     let mut any_mesh = false;
-    let mut meshes: Vec<MeshState> = Vec::new();
+    // One sparse band and one flood state, reused for every mesh: both are
+    // proportional to the surface area, not to `meshes * cells`.
+    let mut band = MeshBand::new(cells);
+    let mut state = vec![0u8; cells];
+    let mut union = UnionGrid::new(&mut sdf, &mut vel);
     for collider in colliders {
         if !collider.enabled {
             continue;
@@ -1400,35 +1471,27 @@ pub fn voxelize_triangle_meshes_cpu(
             pivot: accel.centroid,
         };
         let adhesion = collider.adhesion_override.unwrap_or(0.0);
-        let Ok(mesh_index) = u32::try_from(meshes.len()) else {
-            break;
-        };
-        meshes.push(MeshState { motion, adhesion });
-        grid.rasterize_mesh(
-            &accel,
-            &motion,
-            adhesion,
-            mesh_index,
-            &mut VoxelGrids {
-                sdf: &mut sdf,
-                vel: &mut vel,
-                owner: &mut owner,
-            },
-        );
-    }
 
-    // Only a closed mesh creates an interior, and only a rasterized band can
-    // seed the inward velocity fill.
-    if any_mesh {
-        grid.flood_solid_interior(
-            &mut VoxelGrids {
-                sdf: &mut sdf,
-                vel: &mut vel,
-                owner: &mut owner,
-            },
-            &meshes,
-        );
+        // 1) This mesh's own narrow band.
+        band.reset();
+        grid.rasterize_mesh(&accel, &motion, adhesion, &mut band);
+        for position in 0..band.cells.len() {
+            let cell = band.cells[position] as usize;
+            let value = band.sdf[position];
+            union.accumulate(
+                cell,
+                value[3],
+                [value[0], value[1], value[2]],
+                band.vel[position],
+            );
+        }
+
+        // 2) Its own enclosed interior, so overlapping closed meshes union to
+        //    one solid instead of leaving positive pockets.
+        grid.accumulate_solid_interior(&band, &motion, adhesion, &mut state, &mut union);
     }
+    union.finish();
+    drop(union);
 
     (sdf, vel, any_mesh)
 }
@@ -2000,6 +2063,47 @@ mod tests {
         let index = 16 + 16 * nx + 16 * nx * ny;
         near(sdf[index][3], -(0.2 - 0.03125), 2.0 * dx);
         near(vel[index][3], 1.0, 1e-6);
+    }
+
+    #[test]
+    fn voxelize_overlapping_meshes_never_hollow_a_solid() {
+        // A small cube sits entirely inside a big one. The small cube's outer
+        // (positive) band is enclosed by the big cube's shell, so a shared
+        // narrow band left those cells positive: an empty pocket in the middle
+        // of a solid body that fluid could flow into.
+        let domain = test_domain(32);
+        let dx = domain.voxel_size();
+        let nx = domain.resolution[0] as usize;
+        let ny = domain.resolution[1] as usize;
+
+        let big = base_collider(ColliderShape::TriangleMesh(cube_mesh(0.6)));
+        let mut inner = base_collider(ColliderShape::TriangleMesh(cube_mesh(0.15)));
+        inner.id = "inner".to_string();
+
+        for colliders in [vec![inner.clone(), big.clone()], vec![big.clone(), inner]] {
+            let (sdf, _, any_mesh) = voxelize_triangle_meshes_cpu(&domain, &colliders);
+            assert!(any_mesh);
+            for k in 0..nx {
+                for j in 0..ny {
+                    for i in 0..nx {
+                        let p = [
+                            domain.domain_min[0] + (i as f32 + 0.5) * dx,
+                            domain.domain_min[1] + (j as f32 + 0.5) * dx,
+                            domain.domain_min[2] + (k as f32 + 0.5) * dx,
+                        ];
+                        if p.iter().any(|axis| axis.abs() > 0.45) {
+                            continue;
+                        }
+                        let cell = sdf[i + j * nx + k * nx * ny];
+                        assert!(
+                            cell[3] < 0.0,
+                            "cell at {p:?} is inside the union but reads {}",
+                            cell[3]
+                        );
+                    }
+                }
+            }
+        }
     }
 
     #[test]

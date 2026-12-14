@@ -56,9 +56,20 @@ fn cell_index(x: u32, y: u32, z: u32) -> u32 {
   return x + y * nx + z * nx * ny;
 }
 
+// Node (x, y, z) is the centre of the voxel that starts at that index, so it
+// sits half a voxel past the grid corner. Keeping this +0.5 here and the
+// matching -0.5 in world_to_grid makes the extracted mesh and every particle /
+// collider coordinate share one frame with zero half-voxel offset.
 fn node_world(x: u32, y: u32, z: u32) -> vec3<f32> {
   let d = params.domain_min_dx;
-  return d.xyz + vec3<f32>(f32(x), f32(y), f32(z)) * d.w;
+  return d.xyz + (vec3<f32>(f32(x), f32(y), f32(z)) + vec3<f32>(0.5)) * d.w;
+}
+
+// World position -> continuous node index (inverse of `node_world`).
+fn world_to_grid(p: vec3<f32>) -> vec3<f32> {
+  let d = params.domain_min_dx;
+  let dx = max(d.w, 1e-9);
+  return (p - d.xyz) / dx - vec3<f32>(0.5, 0.5, 0.5);
 }
 
 // Standard Marching Cubes corner offsets.
@@ -108,15 +119,13 @@ fn vel_node(ix: u32, iy: u32, iz: u32) -> vec3<f32> {
 // ---------------------------------------------------------------------------
 
 fn sample_sdf(p: vec3<f32>) -> f32 {
-  let d = params.domain_min_dx;
-  let dx = max(d.w, 1e-9);
   let nx = params.grid_dims.x;
   let ny = params.grid_dims.y;
   let nz = params.grid_dims.z;
   if (nx < 2u || ny < 2u || nz < 2u) { return field_at(0u, 0u, 0u); }
 
   let imax = vec3<u32>(nx - 1u, ny - 1u, nz - 1u);
-  let g = (p - d.xyz) / dx;
+  let g = world_to_grid(p);
   let gc = clamp(g, vec3<f32>(0.0, 0.0, 0.0),
                  vec3<f32>(f32(imax.x), f32(imax.y), f32(imax.z)));
 
@@ -143,15 +152,13 @@ fn sample_sdf(p: vec3<f32>) -> f32 {
 }
 
 fn sample_vel(p: vec3<f32>) -> vec3<f32> {
-  let d = params.domain_min_dx;
-  let dx = max(d.w, 1e-9);
   let nx = params.grid_dims.x;
   let ny = params.grid_dims.y;
   let nz = params.grid_dims.z;
   if (nx < 2u || ny < 2u || nz < 2u) { return vel_node(0u, 0u, 0u); }
 
   let imax = vec3<u32>(nx - 1u, ny - 1u, nz - 1u);
-  let g = (p - d.xyz) / dx;
+  let g = world_to_grid(p);
   let gc = clamp(g, vec3<f32>(0.0, 0.0, 0.0),
                  vec3<f32>(f32(imax.x), f32(imax.y), f32(imax.z)));
 
@@ -271,18 +278,37 @@ fn extract_triangles(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num
   let max_v = min(params.caps.x, arrayLength(&out_vertices));
   let max_t = min(params.caps.y, arrayLength(&out_indices) / 3u);
 
-  let v_base = atomicAdd(&counters[0], v_need);
+  // Reserve the cube's triangles with one atomic and derive the vertex range
+  // from the reserved triangle range: vertices and indices can never disagree,
+  // and the reservations of all cubes tile [0, total_tris) with no holes.
   let t_base = atomicAdd(&counters[1], tri_count);
+  let v_base = t_base * 3u;
 
-  // Out of capacity: flag overflow and bail before any out-of-bounds write.
-  if (v_base + v_need > max_v || t_base + tri_count > max_t) {
-    atomicOr(&counters[5], 2u);
+  // Exact overflow flags: bit 1 = vertex capacity, bit 2 = triangle capacity.
+  // A base past either limit emits nothing (no out-of-bounds write).
+  if (t_base >= max_t || v_base >= max_v) {
+    if (t_base >= max_t) { atomicOr(&counters[5], 4u); }
+    if (v_base >= max_v) { atomicOr(&counters[5], 2u); }
     return;
   }
+  if (t_base + tri_count > max_t) { atomicOr(&counters[5], 4u); }
+  if (v_base + v_need > max_v) { atomicOr(&counters[5], 2u); }
+
+  // Emit only the part of the reservation that fits in BOTH buffers. The
+  // written triangles are therefore always the contiguous prefix
+  // 0..min(t_count, max_t): no unwritten holes between cubes and no stale
+  // triangles left over from the previous frame inside the reported range.
+  let emit_tris = min(tri_count, min(max_t - t_base, (max_v - v_base) / 3u));
+  if (emit_tris == 0u) {
+    return;
+  }
+  // Publish the live vertex prefix; clamped so it never names an unwritten slot
+  // (cells that bailed above contribute nothing).
+  atomicMax(&counters[0], min(v_base + emit_tris * 3u, max_v));
 
   let dx = max(params.domain_min_dx.w, 1e-9);
 
-  for (var tri = 0u; tri < tri_count; tri = tri + 1u) {
+  for (var tri = 0u; tri < emit_tris; tri = tri + 1u) {
     // Local arrays are vec4-packed (16 B stride) for strict alignment.
     var p_tri: array<vec4<f32>, 3>;
     var v_tri: array<vec4<f32>, 3>;

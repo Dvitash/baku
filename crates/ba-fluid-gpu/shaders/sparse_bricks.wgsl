@@ -351,8 +351,9 @@ fn compact_bricks(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_wo
 
 // ---------------------------------------------------------------------------
 // 4) write_dispatch_args
-//     dispatch_args = (groups, 1, 1, count). groups is clamped to at least one
-//     workgroup so the indirect dispatch is always legal, while dispatch_args[3]
+//     dispatch_args = (x, y, 1, count). The launch is split over both dispatch
+//     dimensions so neither one exceeds the 65535u per-dimension limit, and both
+//     stay >= 1 so the indirect dispatch is always legal. dispatch_args[3]
 //     carries the real brick count for shaders that early-out per invocation.
 // ---------------------------------------------------------------------------
 @compute @workgroup_size(1)
@@ -365,8 +366,15 @@ fn write_dispatch_args(@builtin(global_invocation_id) gid: vec3<u32>) {
     let cap = max_active_bricks();
     let count = min(atomicLoad(&counters[4]), cap);
 
-    dispatch_args[0] = max(count, 1u);
-    if (args_len > 1u) { dispatch_args[1] = 1u; }
+    // Split the launch over X and Y: a row holds at most 65535u workgroups, so
+    // a 512x256x256 brick grid (or any larger one) never exceeds the
+    // per-dimension limit. Both axes stay >= 1u, keeping the indirect dispatch
+    // legal even for an empty pool.
+    let y = max((count + 65534u) / 65535u, 1u);
+    let x = max((count + y - 1u) / y, 1u);
+
+    dispatch_args[0] = x;
+    if (args_len > 1u) { dispatch_args[1] = y; }
     if (args_len > 2u) { dispatch_args[2] = 1u; }
     if (args_len > 3u) { dispatch_args[3] = count; }
 }

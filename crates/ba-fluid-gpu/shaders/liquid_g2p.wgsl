@@ -169,8 +169,14 @@ fn sample_sdf_gp(gp_in: vec3<f32>) -> f32 {
   return mix(c0, c1, t.z);
 }
 
+// Voxel (i, j, k) stores its sample at the CELL CENTER domain_min + (i + 0.5) * dx
+// (see collider_sdf.wgsl), so a world position maps to the continuous grid
+// coordinate world_to_grid(pos) - 0.5: without the half-cell shift the trilinear
+// stencil is offset by half a voxel and every collider is hit half a cell early on
+// one side and half a cell late on the other (particles resting inside the wall,
+// or hovering next to it).
 fn sample_sdf_world(pos: vec3<f32>) -> f32 {
-  return sample_sdf_gp(world_to_grid(pos));
+  return sample_sdf_gp(world_to_grid(pos) - vec3<f32>(0.5));
 }
 
 // -----------------------------------------------------------------------------
@@ -206,7 +212,9 @@ fn sample_obsvel_gp(gp_in: vec3<f32>) -> vec3<f32> {
 }
 
 fn sample_obsvel_world(pos: vec3<f32>) -> vec3<f32> {
-  return sample_obsvel_gp(world_to_grid(pos));
+  // Same cell-center shift as sample_sdf_world, so the wall velocity and the SDF
+  // normal are gathered from the very same voxels.
+  return sample_obsvel_gp(world_to_grid(pos) - vec3<f32>(0.5));
 }
 
 // obstacle surface normal in world space from the SDF gradient (points away
@@ -459,39 +467,68 @@ fn g2p_advect(@builtin(global_invocation_id) gid: vec3<u32>) {
   let inside_max = domain_max - vec3<f32>(margin);
   let mask = params.bounds_flags.x;
 
-  // closed faces are treated per axis: bits 0/1 -> x, 2/3 -> y, 4/5 -> z
-  let closed_x = ((mask & 1u) != 0u) || ((mask & 2u) != 0u);
-  let closed_y = ((mask & 4u) != 0u) || ((mask & 8u) != 0u);
-  let closed_z = ((mask & 16u) != 0u) || ((mask & 32u) != 0u);
+  // Six INDEPENDENT boundary bits, one per face:
+  //   bit0 = x_min, bit1 = x_max, bit2 = y_min, bit3 = y_max, bit4 = z_min, bit5 = z_max.
+  // Each face is tested on its own. ORing the low and high bit of an axis (the
+  // previous form) made a partially closed axis behave as fully closed, so a mask
+  // such as the floor-closed / ceiling-open BoundaryMask::open_top() clamped and
+  // killed the normal velocity at the OPEN ceiling and liquid could never leave.
+  let closed_x_min = (mask & 1u) != 0u;
+  let closed_x_max = (mask & 2u) != 0u;
+  let closed_y_min = (mask & 4u) != 0u;
+  let closed_y_max = (mask & 8u) != 0u;
+  let closed_z_min = (mask & 16u) != 0u;
+  let closed_z_max = (mask & 32u) != 0u;
   var deactivate = false;
 
-  if (closed_x) {
-    let cx = clamp(new_pos.x, inside_min.x, inside_max.x);
-    if (cx != new_pos.x) {
-      v_new.x = 0.0;
+  if (closed_x_min) {
+    if (new_pos.x < inside_min.x) {
+      new_pos.x = inside_min.x;
+      v_new.x = max(v_new.x, 0.0); // no flux into the wall
     }
-    new_pos.x = cx;
-  } else if (!(new_pos.x > domain_min.x - dx) || !(new_pos.x < domain_max.x + dx)) {
+  } else if (!(new_pos.x > domain_min.x - dx)) {
+    deactivate = true;
+  }
+  if (closed_x_max) {
+    if (new_pos.x > inside_max.x) {
+      new_pos.x = inside_max.x;
+      v_new.x = min(v_new.x, 0.0);
+    }
+  } else if (!(new_pos.x < domain_max.x + dx)) {
     deactivate = true;
   }
 
-  if (closed_y) {
-    let cy = clamp(new_pos.y, inside_min.y, inside_max.y);
-    if (cy != new_pos.y) {
-      v_new.y = 0.0;
+  if (closed_y_min) {
+    if (new_pos.y < inside_min.y) {
+      new_pos.y = inside_min.y;
+      v_new.y = max(v_new.y, 0.0);
     }
-    new_pos.y = cy;
-  } else if (!(new_pos.y > domain_min.y - dx) || !(new_pos.y < domain_max.y + dx)) {
+  } else if (!(new_pos.y > domain_min.y - dx)) {
+    deactivate = true;
+  }
+  if (closed_y_max) {
+    if (new_pos.y > inside_max.y) {
+      new_pos.y = inside_max.y;
+      v_new.y = min(v_new.y, 0.0);
+    }
+  } else if (!(new_pos.y < domain_max.y + dx)) {
     deactivate = true;
   }
 
-  if (closed_z) {
-    let cz = clamp(new_pos.z, inside_min.z, inside_max.z);
-    if (cz != new_pos.z) {
-      v_new.z = 0.0;
+  if (closed_z_min) {
+    if (new_pos.z < inside_min.z) {
+      new_pos.z = inside_min.z;
+      v_new.z = max(v_new.z, 0.0);
     }
-    new_pos.z = cz;
-  } else if (!(new_pos.z > domain_min.z - dx) || !(new_pos.z < domain_max.z + dx)) {
+  } else if (!(new_pos.z > domain_min.z - dx)) {
+    deactivate = true;
+  }
+  if (closed_z_max) {
+    if (new_pos.z > inside_max.z) {
+      new_pos.z = inside_max.z;
+      v_new.z = min(v_new.z, 0.0);
+    }
+  } else if (!(new_pos.z < domain_max.z + dx)) {
     deactivate = true;
   }
 
@@ -561,18 +598,21 @@ fn g2p_advect(@builtin(global_invocation_id) gid: vec3<u32>) {
           let jitter = vec3<f32>(jx, jy, jz);
           let spread = jitter * (0.5 * dx);
 
+          // ONE lifetime value feeds both slots: `pos_life.w` is the remaining life
+          // and `extra_meta.y` is the initial lifetime (`types::GpuWhitewater::meta`
+          // documents y = initial lifetime, used to normalize the fade). The old code
+          // stored wetness there, so spray and foam faded against an unrelated number
+          // and every emission looked like it lived a different time than it did.
+          let ww_life: f32 = select(1.8f, 0.9f, is_foam);
           var ww: GpuWhitewater;
-          ww.pos_life = vec4<f32>(
-            new_pos + spread,
-            select(1.8f, 0.9f, is_foam)
-          );
+          ww.pos_life = vec4<f32>(new_pos + spread, ww_life);
           ww.vel_kind = vec4<f32>(
             v_new * 0.9 + jitter * (0.15 * spd_w),
             select(0.0f, 1.0f, is_foam)
           );
           ww.extra_meta = vec4<f32>(
             max(dx * 0.6, 1.0e-4),
-            clamp(wetness, 0.0, 1.0),
+            ww_life,
             select(0.0f, 1.0f, is_foam),
             f32(seed & 1023u) * (1.0 / 1023.0)
           );
@@ -587,6 +627,11 @@ fn g2p_advect(@builtin(global_invocation_id) gid: vec3<u32>) {
   }
 
   // ------------------------------------------------------------- write back
+  // Bit 1 mirrors the current wall-stick state (`types::GpuParticle` documents
+  // bit0 = active, bit1 = stuck), so the stick state reaches the host through the
+  // particle buffer instead of being write-only statistics.
+  flags = select(flags & ~2u, flags | 2u, stuck);
+
   if (deactivate) {
     flags = flags & ~1u;
   }

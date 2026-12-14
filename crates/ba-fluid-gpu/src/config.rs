@@ -12,6 +12,23 @@ pub const BRICK_DIM: u32 = 8;
 /// Voxels per brick (8^3 = 512).
 pub const BRICK_VOXELS: u32 = BRICK_DIM * BRICK_DIM * BRICK_DIM;
 
+/// Bytes of dense grid state a liquid solver keeps resident for **one cell**.
+///
+/// Sum of the buffers `GpuLiquidSolver` allocates per padded cell:
+/// fixed-point momentum (16 B), velocity (16 B), the pre-forces velocity
+/// snapshot used by FLIP/viscosity (16 B), pressure (4 B), divergence (4 B),
+/// volumetric expansion (4 B), the obstacle SDF (16 B) and the obstacle surface
+/// velocity (16 B).
+pub const LIQUID_GRID_BYTES_PER_CELL: u64 = 92;
+
+/// Bytes of dense grid state a gas solver keeps resident for **one cell**.
+///
+/// Sum of the buffers `GpuGasSolver` allocates per cell: velocity ping-pong
+/// (2 x 16 B), scalar ping-pong (2 x 16 B), pressure (4 B), divergence (4 B),
+/// volumetric expansion (4 B), the obstacle SDF (16 B) and the obstacle surface
+/// velocity (16 B).
+pub const GAS_GRID_BYTES_PER_CELL: u64 = 108;
+
 /// Simulation mode.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
@@ -849,14 +866,22 @@ impl DomainConfig {
         self.time_scale / self.fps
     }
 
-    /// Estimate total GPU VRAM required by this configuration (conservative upper bound).
+    /// Estimate total GPU VRAM required by this configuration.
+    ///
+    /// Every resident solver contributes its **actual** per-cell field set: a
+    /// `Coupled` domain keeps the liquid and the gas solver alive at the same
+    /// time, so its grid cost is the sum of both. The previous table (48/64/96 B
+    /// per cell) underestimated the liquid grid (92 B) and the gas grid (108 B)
+    /// by roughly two, which let `validate` accept domains that then failed
+    /// inside `GpuLiquidSolver::new`/`GpuGasSolver::new` with
+    /// [`FluidError::MemoryBudgetExceeded`] — or worse, overcommitted a card
+    /// shared with the renderer.
     pub fn estimate_vram_bytes(&self) -> u64 {
         let cells = self.total_cells().unwrap_or(u64::MAX);
-        // Grid storage: liquid grid (vel/mass/pressure/div/sdf/obs) or gas grid
         let grid_bytes_per_cell: u64 = match self.mode {
-            SolverMode::Liquid => 48, // fixed-point momentum(16) + vel(16) + pressure/div/sdf/obs(16)
-            SolverMode::Gas => 64,    // vel ping-pong(32) + scalar ping-pong(32)
-            SolverMode::Coupled => 96,
+            SolverMode::Liquid => LIQUID_GRID_BYTES_PER_CELL,
+            SolverMode::Gas => GAS_GRID_BYTES_PER_CELL,
+            SolverMode::Coupled => LIQUID_GRID_BYTES_PER_CELL + GAS_GRID_BYTES_PER_CELL,
         };
         let grid_bytes = cells.saturating_mul(grid_bytes_per_cell);
         let particle_bytes = if matches!(self.mode, SolverMode::Liquid | SolverMode::Coupled) {

@@ -1564,23 +1564,41 @@ pub fn handle_physics(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Va
     // solver picks the FLUID backend: MANTAFLOW (Blender's default) or GPU (ba-fluid-gpu).
     let solver = fluid_solver(params)?;
     if solver == "GPU" {
-        if !types.contains(&"fluid") {
+        // The GPU solver bakes liquid/smoke/fire only. AUTO (and `all`, or a mixed `types`
+        // list) also selects cloth, rigidbody, particle and geometry-nodes caches, which the
+        // GPU path would drop without a word — so a bake that asked for them is refused
+        // instead of reporting a success that baked less than the request named.
+        if types != ["fluid"] {
             return Err(invalid(
-                "solver=GPU bakes fluid simulations only: this request selects no fluid",
-                "Pass kind: \"FLUID\" (or AUTO) with solver: \"GPU\", or drop solver to bake with Mantaflow.",
+                format!(
+                    "solver=GPU bakes fluid simulations only: this request selects {}",
+                    if types.is_empty() {
+                        "no simulation family".to_string()
+                    } else {
+                        types.join(", ")
+                    }
+                ),
+                "Pass kind: \"FLUID\" with solver: \"GPU\", or drop solver to bake cloth, rigidbody, particle and geometry-nodes caches with Mantaflow.",
             )
-            .with_details(json!({"fix": {"param": "kind", "accepted": ["FLUID", "AUTO"]}})));
+            .with_details(json!({
+                "fix": {"param": "kind", "accepted": ["FLUID"]},
+                "selected": types,
+            })));
         }
         let gpu_fluid = params
             .get("gpu_fluid")
             .cloned()
             .unwrap_or_else(|| json!({}));
+        // overwrite: false keeps a complete cache: the GPU bake then reports the object
+        // skipped (reason "already_baked") instead of rewriting its frames.
         return super::fluid_gpu::run_gpu_fluid_bake(
             ctx.engine,
             &objects,
             frame_start,
             frame_end,
             &gpu_fluid,
+            request.overwrite,
+            &super::fluid_gpu::CacheDirs::default(),
         );
     }
     let keyed_objects = if to_keyframes {

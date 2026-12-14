@@ -110,7 +110,14 @@ const BRICK_AXIS: u32 = BRICK_DIM;
 /// physical number instead of an arbitrary one.
 const GAS_REST_DENSITY_KG_M3: f32 = 1.2;
 /// Density / fuel / flame cutoff above which `mark_gas_bricks` keeps a brick.
-const GAS_ACTIVE_THRESHOLD: f32 = 0.01;
+///
+/// This is the GPU sparse-brick residency test (fed to `sparse_bricks.wgsl` as
+/// `pool.w`), not the export test: it has to be at least as permissive as any
+/// threshold a caller passes to [`GpuGasSolver::extract_volume_frame`], because
+/// a brick the GPU dropped can never be extracted again. At `0.01` a caller
+/// extracting with `1e-3` silently lost every fading smoke brick; `1e-4`
+/// matches the Vec3/scalar "above background" cutoff of the VDB writer.
+const GAS_ACTIVE_THRESHOLD: f32 = 1.0e-4;
 /// Temperature above which `mark_gas_bricks` keeps a brick even without soot.
 const GAS_HOT_TEMP_K: f32 = 315.0;
 /// Hard temperature ceiling shared with `gas_advect.wgsl` (`MAX_TEMP_K`).
@@ -119,6 +126,21 @@ const MAX_TEMP_K: f32 = 8_000.0;
 const MAX_GAS_EMITTERS: usize = 2_048;
 /// Upper bound on collider primitives packed into one upload.
 const MAX_GAS_COLLIDERS: usize = 4_096;
+
+/// Storage buffers a single compute stage must be able to bind.
+///
+/// The widest layout of the gas pipeline is `gas_advect.wgsl` (bindings 1..=7,
+/// seven storage buffers); the WebGPU baseline guarantees eight. Checking the
+/// baseline up front turns a downlevel adapter into a clean
+/// [`FluidError::GpuUnavailable`] instead of a panic during pipeline validation.
+const MIN_STORAGE_BUFFERS: u32 = 8;
+
+/// `counters[5]` bit `sparse_bricks.wgsl` sets when the active-brick pool fills.
+///
+/// Matches `OVERFLOW_ACTIVE_BRICKS` in `shaders/sparse_bricks.wgsl`: bricks
+/// past the pool capacity are dropped, so an extraction taken while it is set
+/// would silently export a truncated volume.
+const COUNTER_OVERFLOW_ACTIVE_BRICKS: u32 = 4;
 /// Slot of [`GpuCounters`] the gas pipeline uses for the max-temperature bits.
 ///
 /// `max_speed_fixed` is a liquid-only counter; gas uses it to carry
@@ -711,7 +733,13 @@ pub struct GpuGasSolver {
     lattice_dispatch: (u32, u32, u32),
     uniform_stride: u64,
     max_substeps: u32,
+    /// `gas_advect.wgsl` wall mask: one bit per face, set = closed
+    /// (`bit0 = x-`, `bit1 = x+`, `bit2 = y-`, `bit3 = y+`, `bit4 = z-`,
+    /// `bit5 = z+`).
     closed_mask: u32,
+    /// `pressure_solve.wgsl` open mask: one bit per face, set = open
+    /// (`bit0 = x-`, `bit1 = y-`, `bit2 = z-`, `bit3 = x+`, `bit4 = y+`,
+    /// `bit5 = z+`).
     open_mask: u32,
     layouts: GasLayouts,
     pipelines: GasPipelines,
@@ -747,6 +775,8 @@ impl GpuGasSolver {
     ///   adapter, or a field larger than one storage-buffer binding.
     /// * [`FluidError::MemoryBudgetExceeded`] when the real buffer pool is
     ///   larger than `domain.memory_budget.max_vram_bytes`.
+    /// * [`FluidError::GpuUnavailable`] when the adapter cannot bind the
+    ///   pipeline's storage-buffer count (downlevel devices).
     /// * [`FluidError::GpuExecution`] when a shader or pipeline is rejected by
     ///   the device.
     pub fn new(ctx: Arc<GpuContext>, domain: DomainConfig) -> FluidResult<Self> {
@@ -774,6 +804,8 @@ impl GpuGasSolver {
                 "voxel size {dx} must be finite and > 0"
             )));
         }
+
+        check_storage_buffers(&ctx)?;
 
         let limits = ctx.device.limits();
         let max_workgroups = limits.max_compute_workgroups_per_dimension.max(1);
@@ -1711,6 +1743,10 @@ impl GpuGasSolver {
     /// # Errors
     ///
     /// * [`FluidError::InvalidConfig`] for a non-finite or negative `threshold`.
+    /// * [`FluidError::BufferOverflow`] when the gathered brick payload exceeds
+    ///   the adapter's storage-buffer binding / buffer size, or when the sparse
+    ///   pool overflowed (`counters[5] & 4`) and the active set is therefore
+    ///   incomplete.
     /// * [`FluidError::GpuExecution`] if the gather dispatch, the device poll or
     ///   any read-back fails.
     pub fn extract_volume_frame(&self, frame: u32, threshold: f32) -> FluidResult<GasVolumeFrame> {
@@ -1720,6 +1756,16 @@ impl GpuGasSolver {
             )));
         }
         let counters = self.read_counters()?;
+        if counters.overflow_flags & COUNTER_OVERFLOW_ACTIVE_BRICKS != 0 {
+            // The sparse pool filled up, so bricks past `max_active_bricks` were
+            // never registered and cannot be gathered: exporting now would write
+            // a silently truncated volume.
+            return Err(FluidError::BufferOverflow {
+                kind: "gas sparse bricks",
+                needed: u64::from(self.max_active_bricks).saturating_add(1),
+                capacity: u64::from(self.max_active_bricks),
+            });
+        }
         let active = counters.active_brick_count.min(self.max_active_bricks) as usize;
         let mut volume = GasVolumeFrame {
             frame,
@@ -1749,6 +1795,27 @@ impl GpuGasSolver {
                     "a {voxels}-voxel gather does not fit a 64-bit buffer size"
                 ))
             })?;
+        // The gather writes a *padded* brick-major field: `active * 8^3`
+        // `vec4<f32>`, not the real grid, so it can exceed the pool that
+        // `new()` checked. Validate both adapter limits before allocating so a
+        // huge active set reports BufferOverflow instead of panicking inside
+        // `create_buffer`.
+        let binding_limit = self.ctx.summary.max_storage_buffer_binding_size;
+        if field_bytes > binding_limit {
+            return Err(FluidError::BufferOverflow {
+                kind: "gas gather field",
+                needed: field_bytes,
+                capacity: binding_limit,
+            });
+        }
+        let buffer_limit = self.ctx.summary.max_buffer_size;
+        if field_bytes > buffer_limit {
+            return Err(FluidError::BufferOverflow {
+                kind: "gas gather field",
+                needed: field_bytes,
+                capacity: buffer_limit,
+            });
+        }
 
         let device = &self.ctx.device;
         let usage = wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC;
@@ -1856,6 +1923,24 @@ impl GpuGasSolver {
         Ok(volume)
     }
 }
+/// Rejects an adapter that cannot bind the pipeline's widest storage-block set.
+///
+/// The widest bind-group layout of the gas pipeline is `gas_advect.wgsl`
+/// (bindings 1..=7, seven storage buffers). Downlevel devices expose as few as
+/// four, which would otherwise surface as an opaque pipeline-validation panic
+/// deep inside `wgpu`.
+fn check_storage_buffers(ctx: &GpuContext) -> FluidResult<()> {
+    let available = ctx.summary.max_storage_buffers;
+    if available < MIN_STORAGE_BUFFERS {
+        return Err(FluidError::GpuUnavailable(format!(
+            "the gas solver needs {MIN_STORAGE_BUFFERS} storage buffers per shader stage but \
+             adapter '{}' only exposes {available}",
+            ctx.summary.name
+        )));
+    }
+    Ok(())
+}
+
 /// Splits `items` flat invocations into the `(x, y)` workgroup counts a
 /// `WG_SIZE`-wide shader's `idx = gid.x + gid.y * (nwg.x * WG_SIZE)` convention
 /// can address.
@@ -1886,14 +1971,21 @@ fn split_dispatch(items: u64, max_workgroups: u32, workgroup: u32) -> FluidResul
 /// Boundary bits of `gas_advect.wgsl` (wall clamps) and `pressure_solve.wgsl`
 /// (open faces).
 ///
-/// The advect shader tests one bit per axis and clamps both faces of that axis,
-/// so an axis counts as closed when *either* face is closed. The pressure shader
-/// tests one bit per *face*, with a set bit meaning "open".
+/// Both shaders test one bit per *face*:
+///
+/// * the returned `closed` mask (`BoundaryMask::to_bitmask`, set bit = the face
+///   is a wall) is bit0 = x-, bit1 = x+, bit2 = y-, bit3 = y+, bit4 = z-,
+///   bit5 = z+ and is what `gas_advect.wgsl` clamps;
+/// * the returned `open` mask is the same six faces for `pressure_solve.wgsl`
+///   with a set bit meaning "open", in the liquid pressure layout
+///   (bit0 = x-, bit1 = y-, bit2 = z-, bit3 = x+, bit4 = y+, bit5 = z+).
+///
+/// Collapsing an axis to one bit ("closed when *either* face is closed") turned
+/// `BoundaryMask::open_top()` into a fully sealed box: the ceiling was clamped
+/// exactly like the floor. Keeping the six faces independent lets an open top
+/// vent while the floor stays solid.
 fn boundary_masks(boundaries: BoundaryMask) -> (u32, u32) {
-    let x_closed = u32::from(boundaries.x_min_closed || boundaries.x_max_closed);
-    let y_closed = u32::from(boundaries.y_min_closed || boundaries.y_max_closed);
-    let z_closed = u32::from(boundaries.z_min_closed || boundaries.z_max_closed);
-    let closed = x_closed | (y_closed << 1) | (z_closed << 2);
+    let closed = boundaries.to_bitmask();
 
     let mut open = 0u32;
     if !boundaries.x_min_closed {
@@ -1928,15 +2020,25 @@ fn fnv_bytes(mut hash: u64, bytes: &[u8]) -> u64 {
 
 /// Structural fingerprint of a collider set.
 ///
-/// Analytic primitives are hashed as their exact GPU layout; triangle meshes are
-/// hashed over their vertex positions (a mesh edit must re-voxelize the band, so
-/// a size-only hash would miss a moved vertex). Meshes therefore cost `O(V)` per
-/// frame, which is negligible next to the voxelization they trigger.
+/// Analytic primitives are hashed as their exact GPU layout (which already
+/// carries their linear/angular velocity). Triangle meshes produce no primitive,
+/// so their vertex positions **and** triangle indices are hashed, and the
+/// rigid-body velocities of every collider are mixed in as well: a rotating or
+/// sliding mesh bakes a different surface velocity into `grid_obs_vel`, so a
+/// velocity-only edit must not reuse the previous voxelized band. Meshes
+/// therefore cost `O(V + T)` per frame, which is negligible next to the
+/// voxelization they trigger.
 fn collider_signature(colliders: &[Collider]) -> u64 {
     let mut hash = FNV_OFFSET;
     for collider in colliders {
         hash = fnv_bytes(hash, collider.id.as_bytes());
         hash = fnv_bytes(hash, &[u8::from(collider.enabled)]);
+        for component in collider.linear_velocity {
+            hash = fnv_bytes(hash, &component.to_le_bytes());
+        }
+        for component in collider.angular_velocity {
+            hash = fnv_bytes(hash, &component.to_le_bytes());
+        }
         if let Some(prim) = collider.to_gpu_prim() {
             hash = fnv_bytes(hash, cast_slice(&[prim]));
         }
@@ -1946,6 +2048,11 @@ fn collider_signature(colliders: &[Collider]) -> u64 {
             for vertex in &mesh.vertices {
                 for component in vertex {
                     hash = fnv_bytes(hash, &component.to_le_bytes());
+                }
+            }
+            for triangle in &mesh.triangles {
+                for index in triangle {
+                    hash = fnv_bytes(hash, &index.to_le_bytes());
                 }
             }
         }
@@ -2482,15 +2589,16 @@ mod tests {
     #[test]
     fn boundary_masks_map_to_shader_bits() {
         let (closed, open) = boundary_masks(BoundaryMask::all_closed());
-        assert_eq!(closed, 0b111);
+        assert_eq!(closed, 0b11_1111);
         assert_eq!(open, 0);
 
+        // An open ceiling must leave the floor (bit4) and every side closed.
         let (closed, open) = boundary_masks(BoundaryMask::open_top());
-        assert_eq!(closed, 0b111);
+        assert_eq!(closed, 0b01_1111);
         assert_eq!(open, 1 << 5);
 
         let (closed, open) = boundary_masks(BoundaryMask::open_sides_and_top());
-        assert_eq!(closed, 0b100);
+        assert_eq!(closed, 1 << 4);
         // Every side and the top are open: x_min, x_max, y_min, y_max, z_max.
         assert_eq!(open, (1 << 0) | (1 << 1) | (1 << 3) | (1 << 4) | (1 << 5));
     }

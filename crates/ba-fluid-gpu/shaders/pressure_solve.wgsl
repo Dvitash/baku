@@ -181,11 +181,58 @@ fn sample_p_nb(
   return s;
 }
 
+// Read-only variant of sample_p_nb, used by the gradient pass only.
+//
+// `subtract_pressure_gradient` has every thread WRITING `grid_vel`, so any
+// neighbour test that reads `grid_vel[nidx].w` (that is `is_air`) races with
+// those writes and can classify the same cell as fluid in one thread and air in
+// another. It is also redundant: `compute_divergence` writes
+// `grid_pressure[air] = 0.0`, the air fast-paths in the SOR sweeps never lift an
+// air cell off zero and `grid_pressure` is not written by this pass, so air
+// cells already carry the Dirichlet p = 0 value. Domain bounds and the
+// (read-only) solid flag are the only tests needed.
+fn sample_p_nb_ro(
+  x: i32, y: i32, z: i32,
+  d: Dims,
+  axis: u32,
+  high_side: bool,
+) -> Pnb {
+  var s: Pnb;
+  if (!in_bounds(x, y, z, d)) {
+    let open = select(face_open_low(axis), face_open_high(axis), high_side);
+    if (open) {
+      s.value = 0.0;        // Dirichlet, open domain face
+      s.contributes = true;
+    } else {
+      s.value = 0.0;        // Neumann, closed domain wall
+      s.contributes = false;
+    }
+    return s;
+  }
+  let nidx = cell_idx(u32(x), u32(y), u32(z), d);
+  if (is_solid(nidx)) {
+    s.value = 0.0;          // Neumann against solid obstacle
+    s.contributes = false;
+    return s;
+  }
+  s.value = grid_pressure[nidx]; // air already holds 0.0 (Dirichlet free surface)
+  s.contributes = true;
+  return s;
+}
+
 // Face velocity for the divergence stencil.
 //   solid neighbor      -> obstacle velocity (moving wall drag / no-slip flux)
 //   closed domain face  -> 0 (zero normal flux)
 //   open domain face    -> cell velocity (free outflow)
-//   air neighbor        -> cell velocity
+//   air neighbor        -> cell velocity (free surface: an empty cell holds no
+//                          meaningful velocity, so the wet cell keeps its flux)
+//   fluid neighbor      -> the NEIGHBOUR's velocity
+//
+// Returning the local cell velocity for an interior fluid neighbour (instead of
+// the neighbour's) made both faces of a collocated central difference identical,
+// which cancelled every interior velocity difference and flattened the divergence
+// field to (almost) zero: no pressure was ever built and the fluid never held its
+// volume.
 fn sample_face_vel(
   idx: u32,
   x: i32, y: i32, z: i32,
@@ -201,7 +248,10 @@ fn sample_face_vel(
   if (is_solid(nidx)) {
     return obs_face_vel(nidx, axis);
   }
-  return cell_vel_axis(idx, axis);
+  if (is_air(nidx, d)) {
+    return cell_vel_axis(idx, axis);
+  }
+  return cell_vel_axis(nidx, axis);
 }
 
 // ---------------------------------------------------------------------------
@@ -405,8 +455,10 @@ fn grad_component(
     mz = iz - 1;
   }
 
-  let sp = sample_p_nb(px, py, pz, d, axis, true);
-  let sm = sample_p_nb(mx, my, mz, d, axis, false);
+  // Read-only sampling: no `is_air` (it would read the neighbour `grid_vel.w`
+  // that other threads in this very dispatch are writing).
+  let sp = sample_p_nb_ro(px, py, pz, d, axis, true);
+  let sm = sample_p_nb_ro(mx, my, mz, d, axis, false);
 
   if (sp.contributes && sm.contributes) {
     return (sp.value - sm.value) * (0.5 * inv_dx);

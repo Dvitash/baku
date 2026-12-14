@@ -283,7 +283,7 @@ fn clear_surface(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_wor
 // -----------------------------------------------------------------------------
 // Pass 2/4: splat_particles_sdf
 // Splats the cubic kernel k(r) = max(0, 1 - r^2)^3 for every active particle
-// (pid < params.grid_dims.w, mass > 0, finite position).
+// (pid < params.grid_dims.w, active flag bit set, mass > 0, finite position).
 //   * isotropic: r = |d| / radius
 //   * anisotropic (caps.z != 0): ellipsoid whose long axis is the APIC strain
 //     principal stretch axis blended with the velocity direction, aspect ratio
@@ -310,6 +310,12 @@ fn splat_particles_sdf(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(n
   }
 
   let p: GpuParticle = particles[pid];
+  // Bit 0 of c2_flags.w marks an active particle. Deactivated / escaped
+  // particles keep stale positions and masses, so splatting them would carve
+  // phantom surface geometry into the SDF forever.
+  if ((bitcast<u32>(p.c2_flags.w) & 1u) == 0u) {
+    return;
+  }
   let ppos: vec3<f32> = p.pos_mass.xyz;
   let pmass: f32 = p.pos_mass.w;
   if (!(pmass > 0.0)) {

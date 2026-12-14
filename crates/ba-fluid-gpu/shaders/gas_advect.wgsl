@@ -18,7 +18,7 @@ struct GpuGasParams {
   combustion: vec4<f32>,         // ignition_temp_k, burn_rate, heat_release_k, soot_rate
   expansion_wind: vec4<f32>,     // expansion_rate, wind_x, wind_y, wind_z
   radiative: vec4<f32>,          // rad_cooling, vel_damping, maccormack_f32, time_s
-  bounds_flags: vec4<u32>,       // boundary_mask, frame_index, substep_index, sor_parity
+  bounds_flags: vec4<u32>,       // boundary_mask (6 face bits), frame_index, substep_index, sor_parity
   sor_extra: vec4<f32>,          // sor_omega, max_speed, inv_dx, collider_count_f32
 };
 
@@ -364,12 +364,18 @@ fn gas_emit_and_forces(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(n
     if (em.shape_flags.y == 0u) {
       continue;
     }
+    // A zero (or negative) emission rate injects nothing at all. Leaving such
+    // an emitter in the loop still stamped its temperature through the `max`
+    // below, so a "muted" fire emitter kept heating the whole neighbourhood.
+    let rate = em.extents_rate.w;
+    if (rate <= 0.0) {
+      continue;
+    }
     let shape = em.shape_flags.x;
     let em_seed = em.shape_flags.z ^ seed_base ^ time_seed;
     let center = em.pos_radius.xyz;
     let radius = max(em.pos_radius.w, EPS);
     let ext = max(em.extents_rate.xyz, vec3<f32>(EPS));
-    let rate = em.extents_rate.w;
     let rel = cell_center - center;
 
     // Soft falloff in [0,1]: 1 at the emitter core, 0 outside its volume.
@@ -389,12 +395,20 @@ fn gas_emit_and_forces(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(n
       let wa = clamp(1.0 - abs(rel.y) / ext.y, 0.0, 1.0);
       w = wr * wa;
     } else {
-      // Jet: widening column along +y, widest at ext.y.
-      let tc = clamp(rel.y / ext.y, 0.0, 1.0);
+      // Jet: widening cone along the emitter's signed axis, widest at the far
+      // end of `extents_rate.xyz`. The host packs a Jet's extents as
+      // `direction * plume_radius`, so the normalized extents are exactly its
+      // axis: projecting `rel` onto them lets Z- and X-directed jets emit along
+      // their own axis instead of always being measured along +Y (which made a
+      // horizontal jet a near-empty slab).
+      let dir = safe_normalize(em.extents_rate.xyz, up);
+      let along = dot(rel, dir);
+      let half_len = max(dot(ext, dir), EPS);
+      let radial = length(rel - dir * along);
+      let tc = clamp(along / half_len, 0.0, 1.0);
       let rad_at = mix(radius * 0.35, radius, tc);
-      let radial = length(vec2<f32>(rel.x, rel.z));
       let wr = clamp(1.0 - radial / max(rad_at, EPS), 0.0, 1.0);
-      let wa = clamp(1.0 - abs(rel.y) / ext.y, 0.0, 1.0);
+      let wa = clamp(1.0 - abs(along) / half_len, 0.0, 1.0);
       w = wr * wa;
     }
 
@@ -505,20 +519,19 @@ fn gas_emit_and_forces(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(n
     vel = vel * (max_speed * inverseSqrt(speed2));
   }
 
-  // --- Boundary handling (closed / open walls per boundary_mask bits). ---
+  // --- Boundary handling: one bit per *face*, set = closed wall. ---
+  // bit0 = x-, bit1 = x+, bit2 = y-, bit3 = y+, bit4 = z-, bit5 = z+
+  // (BoundaryMask::to_bitmask on the host). Testing the two faces of an axis
+  // independently is what keeps `open_top()` venting through the ceiling while
+  // the floor stays a solid wall; the old per-axis bits sealed the open face
+  // too because "either face closed" collapsed both.
   let bmask = params.bounds_flags.x;
-  if ((bmask & 1u) != 0u) {
-    if (c.x == 0u && vel.x < 0.0) { vel.x = 0.0; }
-    if (c.x == nx - 1u && vel.x > 0.0) { vel.x = 0.0; }
-  }
-  if ((bmask & 2u) != 0u) {
-    if (c.y == 0u && vel.y < 0.0) { vel.y = 0.0; }
-    if (c.y == ny - 1u && vel.y > 0.0) { vel.y = 0.0; }
-  }
-  if ((bmask & 4u) != 0u) {
-    if (c.z == 0u && vel.z < 0.0) { vel.z = 0.0; }
-    if (c.z == nz - 1u && vel.z > 0.0) { vel.z = 0.0; }
-  }
+  if (c.x == 0u && (bmask & 1u) != 0u && vel.x < 0.0) { vel.x = 0.0; }
+  if (c.x == nx - 1u && (bmask & 2u) != 0u && vel.x > 0.0) { vel.x = 0.0; }
+  if (c.y == 0u && (bmask & 4u) != 0u && vel.y < 0.0) { vel.y = 0.0; }
+  if (c.y == ny - 1u && (bmask & 8u) != 0u && vel.y > 0.0) { vel.y = 0.0; }
+  if (c.z == 0u && (bmask & 16u) != 0u && vel.z < 0.0) { vel.z = 0.0; }
+  if (c.z == nz - 1u && (bmask & 32u) != 0u && vel.z > 0.0) { vel.z = 0.0; }
 
   vel_out[idx_flat] = vec4<f32>(vel, 0.0);
   scalars_out[idx_flat] = scal;

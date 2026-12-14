@@ -305,8 +305,13 @@ impl FluidSession {
                     .wrapping_add((ei as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15));
                 let batch = emitter.emit_particles(&domain, frame_idx, seed, remaining)?;
                 if !batch.is_empty() {
-                    let appended = solver.append_particles(&batch)?;
-                    remaining = remaining.saturating_sub(appended as usize);
+                    // `append_particles` returns the **new total** particle
+                    // count, not the number it appended. Subtracting that total
+                    // from the current remainder emptied the budget on the first
+                    // emitter of the second frame (0 particles left), which is
+                    // what silently dropped every later crown emitter.
+                    let new_total = solver.append_particles(&batch)?;
+                    remaining = max_particles.saturating_sub(new_total as usize);
                 }
             }
             // No cancellation check between the emitter append above and the liquid

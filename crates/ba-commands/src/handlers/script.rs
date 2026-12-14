@@ -3617,42 +3617,64 @@ export default Object.freeze({ data: __D, context: __C, ops: __ops, path: __path
             // solver, writes cache directories and publishes the surface — so it is refused with
             // the same SCRIPT_ERROR the `bake` command root gets.
             let refused = fluid_solve_refusal(&params, bake);
-            // Not inside with_session: prepare reaches the run the same way.
+            if !bake {
+                // A preset lookup publishes nothing and reads nothing from the scene, so it
+                // returns without the write path — and above all without `rna::sync`. A sync
+                // here would consume the pending-write flag a command *before* this call queued
+                // on the scene, and the run would forget the scene still holds unevaluated RNA
+                // writes (the exact way a `presets` lookup used to swallow them).
+                if run_stopped() {
+                    let error = cancelled();
+                    return Err(error_value("fluid.solve", &error));
+                }
+                if let Some(error) = refused {
+                    return Err(error_value("fluid.solve", &error));
+                }
+                let started = Instant::now();
+                let result = with_session(|ctx, stats| {
+                    let result = fluid_gpu::run_gpu_fluid_script(
+                        ctx.engine,
+                        &params,
+                        &fluid_gpu::CacheDirs::default(),
+                    );
+                    record(stats, "fluid.solve", &result, location, started);
+                    result
+                });
+                return fluid_host_result(result);
+            }
+            // Not inside with_session: prepare reaches the run the same way, and the cache
+            // directories are resolved against the run's fs roots first (both the flat
+            // `vdb_dir` form and the nested `gpu_fluid.vdb_dir` one).
             let ready = if run_stopped() {
                 Err(cancelled())
             } else {
                 match refused {
                     Some(error) => Err(error),
-                    None => prepare(bake),
+                    None => resolved_cache_dirs(&params).and_then(|dirs| {
+                        prepare(bake)?;
+                        Ok(dirs)
+                    }),
                 }
             };
             let result = with_session(|ctx, stats| {
                 let started = Instant::now();
-                let result = if let Err(error) = ready {
-                    Err(error)
-                } else {
-                    if bake {
+                let result = match ready {
+                    Err(error) => Err(error),
+                    Ok(dirs) => {
                         note_rna_writes(ctx);
+                        let result = fluid_gpu::run_gpu_fluid_script(ctx.engine, &params, &dirs);
+                        let uploaded = uploaded_frames(&result);
+                        if uploaded {
+                            ctx.state.dirty = true;
+                        }
+                        rna::sync(uploaded);
+                        result
                     }
-                    let result = fluid_gpu::run_gpu_fluid_script(ctx.engine, &params);
-                    let uploaded = uploaded_frames(&result);
-                    if uploaded {
-                        ctx.state.dirty = true;
-                    }
-                    rna::sync(uploaded);
-                    result
                 };
                 record(stats, "fluid.solve", &result, location, started);
                 result
             });
-            match result {
-                Some(Ok(value)) => Ok(HostValue::from_json(&value)),
-                Some(Err(error)) if error.code == ErrorCode::JobCancelled => {
-                    Err(HostValue::Interrupt)
-                }
-                Some(Err(error)) => Err(error_value("fluid.solve", &error)),
-                None => Err(not_serving("fluid.solve")),
-            }
+            fluid_host_result(result)
         });
         HostValue::Object(vec![
             ("solve".into(), HostValue::Function(solve)),
@@ -3692,6 +3714,69 @@ export default Object.freeze({ data: __D, context: __C, ops: __ops, path: __path
             }
         }
         None
+    }
+
+    /// The bake's cache directories, resolved against the run's fs roots.
+    ///
+    /// A solve writes frame files into `vdb_dir` / `bfluid_dir`, so a run with a root
+    /// resolves them under it exactly as `fs.write` does (a relative path resolves under
+    /// the root, an absolute one must be inside it) instead of leaving a relative path to
+    /// the solver's own .blend-relative handling. Both the flat
+    /// `ba.fluid.solve({vdb_dir})` form and the nested `{gpu_fluid: {vdb_dir}}` form
+    /// name the same directory. A run without a root keeps the session's path handling,
+    /// exactly as its ba commands do.
+    fn resolved_cache_dirs(params: &Value) -> Result<fluid_gpu::CacheDirs, CommandError> {
+        let mut dirs = fluid_gpu::CacheDirs::default();
+        let Some(policy) = policy() else {
+            return Ok(dirs);
+        };
+        if policy.fs.root.is_none() {
+            return Ok(dirs);
+        }
+        // The effective configuration is the whole solve: `gpu_fluid` when the call has
+        // one, else the flat parameters, exactly as `run_gpu_fluid_script` reads them.
+        let effective = match params.get("gpu_fluid").and_then(Value::as_object) {
+            Some(nested) => nested,
+            None => match params.as_object() {
+                Some(flat) => flat,
+                None => return Ok(dirs),
+            },
+        };
+        for (key, slot) in [
+            ("vdb_dir", &mut dirs.vdb_dir),
+            ("bfluid_dir", &mut dirs.bfluid_dir),
+        ] {
+            let Some(raw) = effective
+                .get(key)
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|raw| !raw.is_empty())
+            else {
+                continue;
+            };
+            let resolved = policy.fs.resolve("write", raw, true).map_err(|message| {
+                CommandError::new(
+                    ErrorCode::ValidationError,
+                    format!("fluid.solve {key} '{raw}': {message}"),
+                )
+                .with_hint(
+                    "Pass a cache directory under script.run root (a relative path resolves under it), or bake through bake.physics.",
+                )
+            })?;
+            *slot = Some(resolved);
+        }
+        Ok(dirs)
+    }
+
+    /// A `ba.fluid.solve` reply: the value, an interrupt for a cancelled bake, the
+    /// SCRIPT_ERROR form of any other failure, or the error for a run that is over.
+    fn fluid_host_result(result: Option<Result<Value, CommandError>>) -> HostResult {
+        match result {
+            Some(Ok(value)) => Ok(HostValue::from_json(&value)),
+            Some(Err(error)) if error.code == ErrorCode::JobCancelled => Err(HostValue::Interrupt),
+            Some(Err(error)) => Err(error_value("fluid.solve", &error)),
+            None => Err(not_serving("fluid.solve")),
+        }
     }
 
     /// Whether a fluid solve published a mesh into the scene: the frames it uploaded, which a

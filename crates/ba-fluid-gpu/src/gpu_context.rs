@@ -10,11 +10,13 @@
 //! Tests can therefore prove the zero-initialisation guarantee directly:
 //!
 //! ```no_run
-//! # use ba_fluid_gpu::gpu_context::{GpuContext, is_gpu_initialized};
+//! # use ba_fluid_gpu::gpu_context::{GpuContext, gpu_instance_probe_count, is_gpu_initialized};
 //! // Building a domain configuration, presets or a CPU solver never gets here.
 //! assert!(!is_gpu_initialized());
+//! assert_eq!(gpu_instance_probe_count(), 0);
 //! let _gpu = GpuContext::acquire()?;
 //! assert!(is_gpu_initialized());
+//! assert!(gpu_instance_probe_count() > 0);
 //! # Ok::<(), ba_fluid_gpu::FluidError>(())
 //! ```
 //!
@@ -24,7 +26,7 @@
 //! pool) while an idle application still releases the GPU once the last
 //! [`std::sync::Arc`] is dropped.
 
-use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError, Weak};
 use std::time::Duration;
 
@@ -39,6 +41,14 @@ use crate::error::{FluidError, FluidResult};
 /// device request, and it is never cleared, so a `false` reading is a hard
 /// proof that this process has not initialised `wgpu` at all.
 static GPU_INITIALIZED: AtomicBool = AtomicBool::new(false);
+
+/// Number of `wgpu::Instance` objects this process ever created.
+///
+/// Every adapter probe and every device acquisition has to build an instance
+/// first, so a `0` reading is a hard proof that a CPU-only path never touched a
+/// graphics driver at all — not even for a capability query. Tear's lazy-init
+/// oracles assert exactly that.
+static GPU_INSTANCE_PROBES: AtomicU64 = AtomicU64::new(0);
 
 /// Adapter probing has not been attempted yet.
 const PROBE_UNKNOWN: u8 = 0;
@@ -106,9 +116,23 @@ pub fn gpu_available() -> bool {
     }
 }
 
+/// Number of `wgpu::Instance` objects created by this process so far.
+///
+/// This is the strongest available proof of lazy GPU initialisation: the
+/// instance is the first `wgpu` object in existence, it is built for every
+/// adapter probe as well as every device request, and nothing in the crate
+/// builds one outside `create_instance`. A CPU-only scene (presets,
+/// configuration, validation, the CPU voxelizer, `.vdb`/`.bfluid` export) must
+/// leave this at `0`.
+#[must_use]
+pub fn gpu_instance_probe_count() -> u64 {
+    GPU_INSTANCE_PROBES.load(Ordering::SeqCst)
+}
+
 /// Build a headless `wgpu::Instance` honoring `WGPU_BACKEND` (defaulting to DX12 on Windows,
 /// Metal on macOS, Vulkan on Linux for maximum stability across headless drivers).
 fn create_instance() -> wgpu::Instance {
+    GPU_INSTANCE_PROBES.fetch_add(1, Ordering::SeqCst);
     let default_backends = if cfg!(target_os = "windows") {
         wgpu::Backends::DX12
     } else if cfg!(target_os = "macos") {

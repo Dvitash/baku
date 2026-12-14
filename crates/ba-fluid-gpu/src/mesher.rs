@@ -40,11 +40,12 @@
 //! [`GpuDispatchArgs`] inside an `INDIRECT | STORAGE` buffer, so the GPU sizes
 //! its own Marching Cubes dispatch while the CPU is still recording.
 //!
-//! Both standalone shaders take a flat one-dimensional
-//! `global_invocation_id.x` dispatch of 128 threads (`WORKGROUP_SIZE`), so a
-//! single pass covers at most `128 * max_compute_workgroups_per_dimension`
-//! items. [`GpuMesher::new`] rejects grids that would not fit, and every
-//! dispatch is bounds-checked, so work is never silently dropped.
+//! Both standalone shaders linearize a 2D dispatch as
+//! `gid.x + gid.y * (num_workgroups.x * WORKGROUP_SIZE)`, so a pass wider than
+//! `max_compute_workgroups_per_dimension` workgroups is split over Y instead of
+//! being rejected: resolutions such as 208^3 .. 512^3 mesh cleanly on every
+//! backend. Every dispatch is bounds-checked, so work is never silently
+//! dropped.
 
 use std::mem::size_of;
 use std::sync::Arc;
@@ -643,25 +644,50 @@ fn map_and_read(device: &wgpu::Device, buffer: &wgpu::Buffer, size: u64) -> Flui
             let _ = sender.send(result);
         });
 
-    device
-        .poll(wgpu::PollType::wait_indefinitely())
-        .map_err(|err| {
-            FluidError::GpuExecution(format!("device poll failed during read-back: {err}"))
-        })?;
+    // Never wait forever: a wedged or lost GPU must surface as an error instead
+    // of hanging the caller. Every failure path unmaps the slice first so the
+    // staging buffer is left clean and reusable for the next read-back.
+    match device.poll(wgpu::PollType::Wait {
+        submission_index: None,
+        timeout: Some(READBACK_TIMEOUT),
+    }) {
+        Ok(status) if status.wait_finished() => {}
+        Ok(status) => {
+            buffer.unmap();
+            return Err(FluidError::GpuExecution(format!(
+                "device poll did not complete the {size}-byte GPU read-back ({status:?})"
+            )));
+        }
+        Err(wgpu::PollError::Timeout) => {
+            buffer.unmap();
+            return Err(FluidError::GpuExecution(format!(
+                "timed out after {READBACK_TIMEOUT:?} waiting for the GPU to finish a {size}-byte read-back"
+            )));
+        }
+        Err(err) => {
+            buffer.unmap();
+            return Err(FluidError::GpuExecution(format!(
+                "device poll failed during read-back of {size} bytes: {err}"
+            )));
+        }
+    }
 
     match receiver.recv_timeout(READBACK_TIMEOUT) {
         Ok(Ok(())) => {}
         Ok(Err(error)) => {
+            buffer.unmap();
             return Err(FluidError::GpuExecution(format!(
                 "mapping {size} bytes of a GPU buffer failed: {error:?}"
             )));
         }
         Err(mpsc::RecvTimeoutError::Timeout) => {
+            buffer.unmap();
             return Err(FluidError::GpuExecution(format!(
                 "timed out after {READBACK_TIMEOUT:?} waiting for a {size}-byte GPU read-back"
             )));
         }
         Err(mpsc::RecvTimeoutError::Disconnected) => {
+            buffer.unmap();
             return Err(FluidError::GpuExecution(
                 "GPU buffer mapping callback was dropped before completion".into(),
             ));
@@ -681,6 +707,29 @@ fn map_and_read(device: &wgpu::Device, buffer: &wgpu::Buffer, size: u64) -> Flui
     drop(view);
     buffer.unmap();
     Ok(bytes)
+}
+
+/// Convert an item count into a checked 2D dispatch size `(x, y)`.
+///
+/// Both meshing shaders linearize a 2D dispatch as
+/// `gid.x + gid.y * (num_workgroups.x * WORKGROUP_SIZE)`, so a pass wider than
+/// the device's per-dimension workgroup limit is split over Y rather than being
+/// rejected. Returns a message naming `what` when even `limit x limit`
+/// workgroups cannot cover `items`.
+fn check_workgroups_2d(items: u64, what: &str, max_workgroups: u32) -> Result<(u32, u32), String> {
+    let groups = items.div_ceil(u64::from(WORKGROUP_SIZE)).max(1);
+    let lim = u64::from(max_workgroups.max(1));
+    if groups <= lim {
+        return Ok((groups as u32, 1));
+    }
+    let y = groups.div_ceil(lim);
+    if y > lim {
+        return Err(format!(
+            "{what} pass needs {groups} workgroups exceeding 2D device dispatch limit ({lim}x{lim})"
+        ));
+    }
+    let x = groups.div_ceil(y);
+    Ok((x as u32, y as u32))
 }
 
 /// Surface SDF bind groups cached across frames, keyed by the particle buffer.
@@ -752,8 +801,8 @@ impl GpuMesher {
     ///
     /// Returns [`FluidError::MemoryBudgetExceeded`] when the SDF, cell, mesh and
     /// read-back buffers would not fit `config.memory_budget.max_vram_bytes`, and
-    /// [`FluidError::InvalidConfig`] when the grid cannot be covered by the
-    /// shaders' one-dimensional dispatch.
+    /// [`FluidError::InvalidConfig`] when the grid cannot be covered even by a
+    /// two-dimensional dispatch.
     pub fn new(ctx: Arc<GpuContext>, config: DomainConfig) -> FluidResult<Self> {
         config.validate()?;
 
@@ -780,13 +829,12 @@ impl GpuMesher {
         let max_triangles = u64::from(config.meshing.max_triangles);
         let max_workgroups = limits.max_compute_workgroups_per_dimension.max(1);
 
-        let cell_groups = cells.div_ceil(u64::from(WORKGROUP_SIZE));
-        if cell_groups > u64::from(max_workgroups) {
-            return Err(FluidError::InvalidConfig(format!(
-                "resolution {nx}x{ny}x{nz} needs {cell_groups} workgroups for the surface passes but \
-                 the device allows {max_workgroups} per dispatch dimension"
-            )));
-        }
+        // The surface passes linearize `gid.y * (num_workgroups.x * WORKGROUP_SIZE)`,
+        // so a grid wider than one dispatch dimension is split over Y: 208^3 to
+        // 512^3 resolutions build and mesh cleanly instead of being rejected by
+        // the obsolete one-dimensional workgroup check.
+        check_workgroups_2d(cells, "surface SDF", max_workgroups)
+            .map_err(FluidError::InvalidConfig)?;
 
         let sdf_fixed_bytes = cells * SDF_FIXED_STRIDE;
         let sdf_scalar_bytes = cells * SDF_SCALAR_STRIDE;
@@ -1516,19 +1564,7 @@ impl GpuMesher {
 
     /// Convert an item count into a checked 2D dispatch size `(x, y)` supporting >65535 workgroups.
     fn check_workgroups_2d(&self, items: u64, what: &str) -> FluidResult<(u32, u32)> {
-        let groups = items.div_ceil(u64::from(WORKGROUP_SIZE)).max(1);
-        let lim = u64::from(self.max_workgroups.max(1));
-        if groups <= lim {
-            return Ok((groups as u32, 1));
-        }
-        let y = groups.div_ceil(lim);
-        if y > lim {
-            return Err(FluidError::GpuExecution(format!(
-                "{what} pass needs {groups} workgroups exceeding 2D device dispatch limit ({lim}x{lim})"
-            )));
-        }
-        let x = groups.div_ceil(y);
-        Ok((x as u32, y as u32))
+        check_workgroups_2d(items, what, self.max_workgroups).map_err(FluidError::GpuExecution)
     }
 }
 

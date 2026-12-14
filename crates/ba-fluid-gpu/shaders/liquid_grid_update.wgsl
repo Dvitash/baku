@@ -170,10 +170,20 @@ fn grid_normalize_and_forces(@builtin(global_invocation_id) gid: vec3<u32>) {
 
   if (mass <= MASS_EPS) {
     grid_vel[idx] = vec4<f32>(0.0, 0.0, 0.0, 0.0);
+    grid_vel_prev[idx] = vec4<f32>(0.0, 0.0, 0.0, 0.0);
     return;
   }
 
+  // Normalized P2G velocity BEFORE any external impulse.
+  //
+  // FLIP integrates  v_flip = p_vel + (v_pic - v_prev)  and the grid delta is what
+  // carries the acceleration history, so this snapshot must be the pre-force
+  // velocity. Storing the post-force velocity here (as the previous revision did,
+  // at the end of this kernel) made the delta contain nothing but the pressure and
+  // viscosity corrections and silently discarded every gravity / wind / vortex /
+  // surface-tension / adhesion impulse accumulated below.
   var vel: vec3<f32> = momentum / mass;
+  grid_vel_prev[idx] = vec4<f32>(vel, mass);
 
   // ---- gravity + wind ----
   let g: vec3<f32> = params.gravity_dt.xyz;
@@ -242,16 +252,18 @@ fn grid_normalize_and_forces(@builtin(global_invocation_id) gid: vec3<u32>) {
 
       // Cohesion fallback when the gradient is degenerate (isolated droplet):
       // pull toward the local mass centroid of the 6-neighbourhood.
+      //
+      // Written as a RELATIVE displacement, never as an absolute coordinate
+      // centroid: the old (mass * ix) terms made the pull depend on where the domain
+      // sits in world/grid space (far-from-origin cells lost precision and a
+      // perfectly symmetric neighbourhood could still pick up a spurious push), and
+      // any remaining centroid offset was an origin artefact rather than a force.
+      // With the displacement form a symmetric neighbourhood gives exactly 0.
       if (grad_len <= 1e-5) {
         let wsum: f32 = mL + mR + mD + mU + mB + mF + mass;
         if (wsum > MASS_EPS) {
-          let cx: f32 = (mL * f32(ix - 1) + mR * f32(ix + 1) + mass * f32(ix)) / wsum;
-          let cy: f32 = (mD * f32(iy - 1) + mU * f32(iy + 1) + mass * f32(iy)) / wsum;
-          let cz: f32 = (mB * f32(iz - 1) + mF * f32(iz + 1) + mass * f32(iz)) / wsum;
-          let centroid: vec3<f32> = vec3<f32>(cx, cy, cz);
-          let here: vec3<f32> = vec3<f32>(f32(ix), f32(iy), f32(iz));
-          let pull: vec3<f32> = (centroid - here) * dx;
-          f_csf = sigma * pull * 4.0;
+          let disp: vec3<f32> = vec3<f32>(mR - mL, mU - mD, mF - mB) / max(wsum, 1e-6);
+          f_csf = sigma * (disp * dx) * 4.0;
         }
       }
 
@@ -420,8 +432,9 @@ fn grid_normalize_and_forces(@builtin(global_invocation_id) gid: vec3<u32>) {
   }
 
   // ---- Write back ----
+  // Only the current velocity is written here: grid_vel_prev already holds the
+  // pre-force snapshot taken above and must stay untouched.
   grid_vel[idx] = vec4<f32>(vel, mass);
-  grid_vel_prev[idx] = vec4<f32>(vel, mass);
 
   // ---- Counter: max speed (fixed point) ----
   // counters[7] (stuck particles) is owned by liquid_g2p.wgsl only: adding a
@@ -605,15 +618,20 @@ fn grid_viscosity_rb(@builtin(global_invocation_id) gid: vec3<u32>) {
   let alpha: f32 = (mu_eff_safe / rho) * dt / max(dx * dx, 1e-12);
 
   // ---- red-black Gauss-Seidel update ----
-  let v_prev: vec4<f32> = grid_vel_prev[idx];
-  let vel_prev: vec3<f32> = v_prev.xyz;
+  // The right-hand side is the CURRENT, post-force velocity (v = grid_vel[idx],
+  // fetched above). grid_vel_prev now holds the strictly pre-force P2G velocity
+  // that FLIP relies on, so reading it here would both smooth the wrong field and
+  // force the earlier code to overwrite the FLIP snapshot. Neighbours come from
+  // grid_vel as well, so this is a clean Gauss-Seidel smoothing sweep of the
+  // post-force velocity that never touches grid_vel_prev.
+  let vel_rhs: vec3<f32> = v.xyz;
 
   let denom: f32 = 1.0 + alpha * active_count;
-  var vel_new: vec3<f32> = (vel_prev + vel_sum * alpha) / max(denom, 1e-12);
+  var vel_new: vec3<f32> = (vel_rhs + vel_sum * alpha) / max(denom, 1e-12);
 
   // Guard against divergence / NaN.
   if (!(dot(vel_new, vel_new) >= 0.0)) {
-    vel_new = vel_prev;
+    vel_new = vel_rhs;
   }
 
   let new_speed: f32 = length(vel_new);

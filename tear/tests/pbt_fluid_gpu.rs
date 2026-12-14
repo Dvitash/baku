@@ -21,12 +21,14 @@
 //! - **P-FLUID-GPU-4** `.bfluid` frames round-trip losslessly through memory and disk,
 //!   and arbitrary/truncated/mutated/hostile buffers are rejected without panicking.
 //! - **P-FLUID-GPU-5** sparse 8^3 `GasVolumeFrame`s write a valid, deterministic
-//!   OpenVDB 224 file, sanitize NaN/Inf voxels to the grid background, and reject
-//!   malformed geometry.
+//!   OpenVDB 224 file whose complete header, grid descriptor table (density,
+//!   temperature, flame, optional velocity) and grid bodies parse back, sanitize
+//!   NaN/Inf voxels to the grid background, and reject malformed geometry.
 //! - **P-FLUID-GPU-6** a shrunk 16^3..24^3 liquid scene on a real GPU conserves
 //!   particles, keeps every position/velocity finite, does not penetrate a static
 //!   wall, retains fluid on a vertical sticky wall and replays bit-identically.
 
+use std::collections::BTreeMap;
 use std::ops::RangeInclusive;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -42,7 +44,7 @@ use ba_fluid_gpu::export::{
     read_bfluid_file, validate_mesh, write_bfluid_bytes, write_bfluid_file,
 };
 use ba_fluid_gpu::gas_solver::{GasBrickData, GasVolumeFrame};
-use ba_fluid_gpu::gpu_context::{gpu_available, is_gpu_initialized};
+use ba_fluid_gpu::gpu_context::{gpu_available, gpu_instance_probe_count, is_gpu_initialized};
 use ba_fluid_gpu::mesher::FluidMesh;
 use ba_fluid_gpu::session::FluidSession;
 use ba_fluid_gpu::types::{GpuParticle, GpuWhitewater};
@@ -246,16 +248,32 @@ fn valid_obstacle() -> Collider {
     }
 }
 
+/// Proves the process has not touched `wgpu` at all: no device exists **and** no
+/// instance or adapter was ever created.
+///
+/// `is_gpu_initialized` only latches after a `wgpu::Device` exists, so on its own it
+/// would still pass for code that allocates a `wgpu::Instance`, enumerates adapters or
+/// probes a driver. `gpu_instance_probe_count` counts exactly those probes, so both
+/// counters are asserted together.
+fn assert_zero_gpu(context: &str) {
+    assert!(
+        !is_gpu_initialized(),
+        "{context}: a wgpu device was created"
+    );
+    assert_eq!(
+        gpu_instance_probe_count(),
+        0,
+        "{context}: a wgpu instance or adapter was probed"
+    );
+}
+
 /// A clean-subprocess probe. It runs a deterministic corpus of every GPU-free path and
-/// proves the process never latches `is_gpu_initialized`; the properties invoke it as a
+/// proves the process never even creates a `wgpu::Instance`; the properties invoke it as
 /// child process so a concurrently running GPU property cannot pollute the observation.
 #[test]
 #[ignore = "run in a clean subprocess by the lazy-initialisation properties"]
 fn zero_gpu_purity_probe() {
-    assert!(
-        !is_gpu_initialized(),
-        "probe process already initialised a wgpu device"
-    );
+    assert_zero_gpu("probe start");
     for i in 0..64u64 {
         let mode = solver_mode(i as u8);
         let config = valid_domain(16, mode);
@@ -268,7 +286,7 @@ fn zero_gpu_purity_probe() {
         assert!(session.adapter_summary().is_none());
         session.reset().unwrap();
         assert!(session.adapter_summary().is_none());
-        assert!(!is_gpu_initialized(), "iteration {i} touched the GPU");
+        assert_zero_gpu(&format!("lifecycle iteration {i}"));
     }
 
     let bad = DomainConfig {
@@ -291,9 +309,9 @@ fn zero_gpu_purity_probe() {
     };
     let bytes = write_bfluid_bytes(&frame).unwrap();
     assert_eq!(read_bfluid_bytes(&bytes).unwrap().frame, 1);
-    assert!(!is_gpu_initialized(), "bfluid round-trip touched the GPU");
+    assert_zero_gpu("bfluid round-trip");
 
-    assert!(!is_gpu_initialized());
+    assert_zero_gpu("probe end");
 }
 
 /// Runs `zero_gpu_purity_probe` in a fresh process and fails if it is not clean.
@@ -786,6 +804,23 @@ fn active_mean_z(particles: &[GpuParticle]) -> (usize, f64) {
         sum / active as f64
     };
     (active, mean)
+}
+
+/// Live (bit-0 active) particle count and total mass, summed over `pos_mass.w`.
+///
+/// The uploaded buffer keeps every allocated slot: an unused slot keeps its default
+/// zero position and zero mass, so neither a raw `len()` nor a telemetry count of
+/// allocated slots says anything about how much fluid is actually alive.
+fn live_population(particles: &[GpuParticle]) -> (usize, f64) {
+    let mut live = 0usize;
+    let mut mass = 0.0f64;
+    for particle in particles {
+        if particle.c2_flags[3].to_bits() & 1 == 1 {
+            live += 1;
+            mass += f64::from(particle.pos_mass[3]);
+        }
+    }
+    (live, mass)
 }
 
 #[tear_pbt::test]
@@ -1322,6 +1357,287 @@ fn without_uuid(bytes: &[u8]) -> Vec<u8> {
     copy
 }
 
+/// Byte reader for the OpenVDB wire format that refuses to read past the end.
+///
+/// A truncated header is the failure mode this oracle exists for, so every single
+/// read asserts that the requested span is inside the buffer: no descriptor, name or
+/// body can silently fall back to zeros.
+struct VdbReader<'a> {
+    bytes: &'a [u8],
+    position: usize,
+}
+
+impl<'a> VdbReader<'a> {
+    fn new(bytes: &'a [u8]) -> Self {
+        Self { bytes, position: 0 }
+    }
+
+    /// Moves to `position`, which must be inside the file.
+    fn seek(&mut self, position: usize) {
+        assert!(
+            position <= self.bytes.len(),
+            "VDB offset {position} is past the end of the {}-byte file",
+            self.bytes.len()
+        );
+        self.position = position;
+    }
+
+    fn take(&mut self, count: usize) -> &'a [u8] {
+        let end = self
+            .position
+            .checked_add(count)
+            .expect("VDB read offset overflow");
+        assert!(
+            end <= self.bytes.len(),
+            "truncated VDB stream: {} + {count} bytes is past the {}-byte file",
+            self.position,
+            self.bytes.len()
+        );
+        let slice = &self.bytes[self.position..end];
+        self.position = end;
+        slice
+    }
+
+    fn u8(&mut self) -> u8 {
+        self.take(1)[0]
+    }
+
+    fn u32(&mut self) -> u32 {
+        let mut word = [0u8; 4];
+        word.copy_from_slice(self.take(4));
+        u32::from_le_bytes(word)
+    }
+
+    fn i32(&mut self) -> i32 {
+        let mut word = [0u8; 4];
+        word.copy_from_slice(self.take(4));
+        i32::from_le_bytes(word)
+    }
+
+    fn i64(&mut self) -> i64 {
+        let mut word = [0u8; 8];
+        word.copy_from_slice(self.take(8));
+        i64::from_le_bytes(word)
+    }
+
+    fn u64(&mut self) -> u64 {
+        let mut word = [0u8; 8];
+        word.copy_from_slice(self.take(8));
+        u64::from_le_bytes(word)
+    }
+
+    fn f32(&mut self) -> f32 {
+        let mut word = [0u8; 4];
+        word.copy_from_slice(self.take(4));
+        f32::from_le_bytes(word)
+    }
+
+    fn f64(&mut self) -> f64 {
+        let mut word = [0u8; 8];
+        word.copy_from_slice(self.take(8));
+        f64::from_le_bytes(word)
+    }
+
+    /// Reads a length-prefixed OpenVDB string (`u32` byte count, then the bytes).
+    fn name(&mut self) -> String {
+        let length = self.u32() as usize;
+        assert!(length <= 1024, "implausible VDB name length {length}");
+        String::from_utf8(self.take(length).to_vec()).expect("VDB names are UTF-8")
+    }
+
+    /// Reads a MetaMap (`u32` count, then `name`, `type`, `u32` byte size, value)
+    /// into a `name -> printable value` map.
+    fn meta_map(&mut self) -> BTreeMap<String, String> {
+        let count = self.u32();
+        assert!(count <= 64, "implausible VDB metadata count {count}");
+        let mut entries = BTreeMap::new();
+        for _ in 0..count {
+            let key = self.name();
+            let type_tag = self.name();
+            let size = self.u32() as usize;
+            let raw = self.take(size);
+            let mut value = VdbReader::new(raw);
+            let printable = match type_tag.as_str() {
+                "string" => String::from_utf8(value.take(size).to_vec())
+                    .expect("VDB string metadata is UTF-8"),
+                "float" => value.f32().to_string(),
+                "int64" => value.i64().to_string(),
+                "vec3i" => format!("{},{},{}", value.i32(), value.i32(), value.i32()),
+                "bool" => (value.u8() != 0).to_string(),
+                other => panic!("unexpected VDB metadata type {other}"),
+            };
+            assert_eq!(
+                value.position,
+                raw.len(),
+                "metadata {key} declares {size} bytes but reads {}",
+                value.position
+            );
+            entries.insert(key, printable);
+        }
+        entries
+    }
+}
+
+/// One grid as its descriptor and its body describe it.
+#[derive(Debug)]
+struct ParsedGrid {
+    name: String,
+    type_name: String,
+    grid_position: i64,
+    block_position: i64,
+    end_position: i64,
+    class: String,
+    base_resolution: String,
+    voxel_size: f32,
+    /// Index-to-world translation of the `UniformScaleTranslateMap`.
+    translation: [f64; 3],
+    /// Uniform index-to-world scale (the voxel size) of that map.
+    scale: f64,
+}
+
+/// Parses the full OpenVDB 224 header, the grid descriptor table and every grid body
+/// far enough to prove each descriptor points at a real, complete grid.
+///
+/// Returns the file UUID and the parsed grids. Any truncation, misordered offset,
+/// missing body or renamed grid panics, which is what makes "the first 12 bytes look
+/// right" an insufficient oracle.
+fn parse_openvdb(bytes: &[u8]) -> (String, Vec<ParsedGrid>) {
+    let mut reader = VdbReader::new(bytes);
+    assert_eq!(reader.u64(), 0x0000_0000_5644_4220, "OpenVDB magic number");
+    assert_eq!(reader.u32(), VDB_VERSION, "OpenVDB file format version");
+    assert!(
+        reader.u32() >= 11,
+        "an OpenVDB 224 file must advertise library 11 or newer"
+    );
+    let _library_minor = reader.u32();
+    assert_eq!(reader.u8(), 1, "hasGridOffsets must be set");
+    let uuid = String::from_utf8(reader.take(VDB_UUID_LEN).to_vec()).expect("ASCII UUID");
+    assert!(uuid.len() == VDB_UUID_LEN);
+    assert!(uuid.bytes().all(|byte| byte.is_ascii_graphic()));
+    for hyphen in [8, 13, 18, 23] {
+        assert_eq!(
+            uuid.as_bytes()[hyphen],
+            b'-',
+            "UUID group separator at byte {hyphen}"
+        );
+    }
+
+    // File-level MetaMap, then the number of non-null grids.
+    let _file_metadata = reader.meta_map();
+    let grid_count = reader.i32();
+    assert!(
+        matches!(grid_count, 3 | 4),
+        "a gas volume must hold 3 (scalar) or 4 (with velocity) grids, got {grid_count}"
+    );
+
+    let mut grids = Vec::with_capacity(grid_count as usize);
+    for _ in 0..grid_count {
+        let name = reader.name();
+        let type_name = reader.name();
+        let instance_parent = reader.name();
+        assert!(
+            instance_parent.is_empty(),
+            "grid {name} must be written, not instanced from {instance_parent:?}"
+        );
+        let grid_position = reader.i64();
+        let block_position = reader.i64();
+        let end_position = reader.i64();
+
+        // The writer records the position it is about to write at, so a descriptor
+        // necessarily ends exactly where its grid body begins. Anything else means the
+        // offsets were never patched and the file is not seekable.
+        assert_eq!(
+            grid_position,
+            i64::try_from(reader.position).expect("file position fits in i64"),
+            "grid {name} grid offset must be the end of its descriptor"
+        );
+        // An empty grid writes no node buffers, so its block and end offsets coincide.
+        assert!(
+            grid_position > 0 && block_position > grid_position && end_position >= block_position,
+            "grid {name} offsets must be ordered and non-zero: grid={grid_position} block={block_position} end={end_position}"
+        );
+        assert!(
+            usize::try_from(end_position).is_ok_and(|end| end <= bytes.len()),
+            "grid {name} ends at {end_position}, past the {}-byte file",
+            bytes.len()
+        );
+
+        // The body starts with the compression word, the grid MetaMap and the
+        // index-to-world transform; the node buffers follow the tree topology.
+        let mut body = VdbReader::new(bytes);
+        body.seek(usize::try_from(grid_position).expect("validated grid offset"));
+        assert_eq!(
+            body.u32(),
+            0x2,
+            "grid {name} must be written with COMPRESS_ACTIVE_MASK"
+        );
+        let metadata = body.meta_map();
+        assert_eq!(
+            metadata.get("name").map(String::as_str),
+            Some(name.as_str()),
+            "grid {name} metadata name must match its descriptor"
+        );
+        let class = metadata.get("class").cloned().unwrap_or_default();
+        let base_resolution = metadata
+            .get("file_base_resolution")
+            .cloned()
+            .unwrap_or_default();
+        let voxel_size = metadata
+            .get("file_voxel_size")
+            .and_then(|value| value.parse::<f32>().ok())
+            .expect("the grid metadata must carry a float file_voxel_size");
+        assert_eq!(
+            body.name(),
+            "UniformScaleTranslateMap",
+            "grid {name} index-to-world transform"
+        );
+        let mut transform = [[0.0f64; 3]; 6];
+        for vector in &mut transform {
+            // Translation, scale, voxel size, inverse scale, inverse squared, twice inverse.
+            *vector = [body.f64(), body.f64(), body.f64()];
+        }
+        assert!(
+            body.position <= usize::try_from(block_position).expect("validated block offset"),
+            "grid {name} topology must be written before its node buffers"
+        );
+
+        grids.push(ParsedGrid {
+            name,
+            type_name,
+            grid_position,
+            block_position,
+            end_position,
+            class,
+            base_resolution,
+            voxel_size,
+            translation: transform[0],
+            scale: transform[1][0],
+        });
+        // The next descriptor starts where this grid's body ends.
+        reader.seek(usize::try_from(end_position).expect("validated end offset"));
+    }
+
+    assert_eq!(
+        grids.last().map(|grid| grid.end_position),
+        i64::try_from(bytes.len()).ok(),
+        "the last grid must end exactly at the end of the file"
+    );
+    (uuid, grids)
+}
+
+/// Grid names and OpenVDB tree type names the writer must emit, in file order.
+fn expected_grid_table(include_velocity: bool) -> Vec<(&'static str, &'static str)> {
+    let mut grids = vec![
+        ("density", "Tree_float_5_4_3"),
+        ("temperature", "Tree_float_5_4_3"),
+        ("flame", "Tree_float_5_4_3"),
+    ];
+    if include_velocity {
+        grids.push(("velocity", "Tree_vec3s_5_4_3"));
+    }
+    grids
+}
+
 #[tear_pbt::test]
 fn p_fluid_vdb_binary_invariants() {
     property(vdb_case(), |cx, case| {
@@ -1369,6 +1685,139 @@ fn p_fluid_vdb_binary_invariants() {
                 write_vdb_bytes(&frame, case.include_velocity).expect("deterministic write");
             prop_assert!(bytes == again, "OpenVDB output must be deterministic");
 
+            // Parse the whole header, the grid descriptor table and every grid body.
+            // A truncated, misordered or body-less header can no longer pass on the
+            // first twelve bytes alone.
+            let (uuid, grids) = parse_openvdb(&bytes);
+            let expected = expected_grid_table(case.include_velocity);
+            prop_assert!(
+                grids.len() == expected.len(),
+                "the file must hold exactly one grid per exported channel, got {} for {}",
+                grids.len(),
+                expected.len()
+            );
+            let resolution_text = format!(
+                "{},{},{}",
+                frame.resolution[0], frame.resolution[1], frame.resolution[2]
+            );
+            for (grid, (name, type_name)) in grids.iter().zip(&expected) {
+                prop_assert!(
+                    grid.name.as_str() == *name,
+                    "grid descriptors must be ordered density, temperature, flame, velocity, got {}",
+                    grid.name
+                );
+                prop_assert!(
+                    grid.type_name.as_str() == *type_name,
+                    "grid {} must use the OpenVDB tree type {type_name} for its value layout, got {}",
+                    grid.name,
+                    grid.type_name
+                );
+                let expected_class = if *name == "velocity" {
+                    "unknown"
+                } else {
+                    "fog volume"
+                };
+                prop_assert!(
+                    grid.class.as_str() == expected_class,
+                    "grid {} must be a {expected_class} grid, got {}",
+                    grid.name,
+                    grid.class
+                );
+                prop_assert!(
+                    grid.base_resolution.as_str() == resolution_text.as_str(),
+                    "grid {} must record the frame resolution {resolution_text}, got {}",
+                    grid.name,
+                    grid.base_resolution
+                );
+                prop_assert!(
+                    (grid.voxel_size - frame.voxel_size).abs()
+                        <= frame.voxel_size.abs() * 1.0e-6,
+                    "grid {} voxel size {} != frame {}",
+                    grid.name,
+                    grid.voxel_size,
+                    frame.voxel_size
+                );
+                // The index-to-world map must be the frame's own voxel grid, not the
+                // identity: a wrong scale or origin re-samples the whole volume.
+                let scale = f64::from(frame.voxel_size);
+                prop_assert!(
+                    grid.scale == scale,
+                    "grid {} transform scale {} != {}",
+                    grid.name,
+                    grid.scale,
+                    scale
+                );
+                for axis in 0..3 {
+                    let expected_origin = f64::from(frame.domain_min[axis]) + 0.5 * scale;
+                    prop_assert!(
+                        grid.translation[axis] == expected_origin,
+                        "grid {} transform translation on axis {axis} is {} instead of {}",
+                        grid.name,
+                        grid.translation[axis],
+                        expected_origin
+                    );
+                }
+                // Every descriptor offset must be non-zero, ordered and inside the file.
+                prop_assert!(
+                    grid.grid_position > 0
+                        && grid.block_position > grid.grid_position
+                        && grid.end_position >= grid.block_position,
+                    "grid {} descriptor offsets must be ordered: {:?}",
+                    grid.name,
+                    (
+                        grid.grid_position,
+                        grid.block_position,
+                        grid.end_position
+                    )
+                );
+                prop_assert!(
+                    grid.end_position <= bytes.len() as i64,
+                    "grid {} ends at {} in a {}-byte file",
+                    grid.name,
+                    grid.end_position,
+                    bytes.len()
+                );
+            }
+
+            // Distinct frames must not share a content UUID, so two exports can never be
+            // mistaken for one another (a constant or truncated UUID fails here).
+            let mut next_frame = frame.clone();
+            next_frame.frame = frame.frame.wrapping_add(1);
+            let next_bytes =
+                write_vdb_bytes(&next_frame, case.include_velocity).expect("next frame");
+            let (next_uuid, _) = parse_openvdb(&next_bytes);
+            prop_assert!(
+                uuid != next_uuid,
+                "frames {} and {} share the UUID {uuid}",
+                frame.frame,
+                next_frame.frame
+            );
+
+            // The velocity flag is a distinct file: exactly one extra Vec3S grid, the
+            // three scalar grids untouched, and its own content UUID, so a 3-grid and a
+            // 4-grid export of the same voxels can never be confused (downstream caches
+            // and VDB re-imports key on the header UUID).
+            let other = expected_grid_table(!case.include_velocity);
+            let other_bytes =
+                write_vdb_bytes(&frame, !case.include_velocity).expect("the other grid set");
+            let (other_uuid, other_grids) = parse_openvdb(&other_bytes);
+            prop_assert_eq!(other_grids.len(), other.len());
+            prop_assert!(
+                other_grids.len() != grids.len(),
+                "include_velocity={} must toggle the grid count",
+                case.include_velocity
+            );
+            prop_assert!(
+                other_uuid != uuid,
+                "include_velocity={} and {} share the UUID {uuid}",
+                case.include_velocity,
+                !case.include_velocity
+            );
+            for (grid, (name, type_name)) in other_grids.iter().zip(&other) {
+                prop_assert!(grid.name.as_str() == *name);
+                prop_assert!(grid.type_name.as_str() == *type_name);
+            }
+
             // NaN/Inf samples are written exactly like inactive zeros: the file is
             // byte-identical outside the content-UUID field.
             let cleaned = GasVolumeFrame {
@@ -1400,7 +1849,7 @@ fn p_fluid_vdb_binary_invariants() {
         }
     })
     .property_id("P-FLUID-GPU-5")
-    .title("OpenVDB 224 output is deterministic and sanitizes non-finite voxels")
+    .title("OpenVDB 224 headers, grid descriptors and bodies parse and sanitize non-finite voxels")
     .seed(0xBAF1_00D5)
     .check();
 }
@@ -1523,22 +1972,35 @@ fn p_fluid_gpu_physics_invariants() {
             .expect("GPU liquid replay must succeed");
         let slip = run_gpu_scene(&slip_domain, &slip_emitters, &slip_colliders, case.frames)
             .expect("non-adhesive baseline run must succeed");
+        // One extra single-frame run captures the seeded population (bit-active count
+        // and total mass) that every later frame of the closed domain must still hold.
+        let seeded = run_gpu_scene(&domain, &emitters, &colliders, 1)
+            .expect("seeded population run must succeed");
 
         prop_assert!(!first.particles.is_empty(), "the burst must seed particles");
         prop_assert_eq!(first.particle_counts.len(), case.frames as usize);
-        let settled = first.particle_counts[0];
-        prop_assert!(settled > 0);
+        // The domain is closed and the burst emitter is a one-shot, so the particles
+        // seeded on frame 0 are the only ones that ever exist: every frame must report
+        // exactly that seeded count.
+        let initial_seeded = first.particle_counts[0];
+        prop_assert!(initial_seeded > 0);
         for count in &first.particle_counts {
             prop_assert!(
-                *count == settled,
-                "closed-domain particle conservation: {count} != {settled}"
+                *count == initial_seeded,
+                "closed-domain particle conservation: {count} != {initial_seeded}"
             );
         }
 
         let wall = colliders.first().expect("wall collider");
         let dx = domain.voxel_size();
         let mut clinging = 0usize;
+        let (live_active, live_mass) = live_population(&first.particles);
         for particle in &first.particles {
+            // Inactive budget slots keep their default zero position and are not part
+            // of the live fluid, so they must not dilute any of the physics oracles.
+            if particle.c2_flags[3].to_bits() & 1 == 0 {
+                continue;
+            }
             let position = [
                 particle.pos_mass[0],
                 particle.pos_mass[1],
@@ -1569,15 +2031,61 @@ fn p_fluid_gpu_physics_invariants() {
                 normal.iter().all(|lane| lane.is_finite()),
                 "non-finite wall normal {normal:?}"
             );
+            // Half a voxel is strictly less than the wall's 0.30 m thickness, so a
+            // particle this close to the surface can never be hiding inside the
+            // obstacle where the SDF push-out would have to tunnel it back out.
             prop_assert!(
-                distance >= -2.5 * dx,
-                "particle penetrated the wall by {} m at {position:?}",
-                -distance
+                distance >= -0.5 * dx,
+                "particle penetrated the wall by {} m ({} voxels) at {position:?}",
+                -distance,
+                -distance / dx
             );
             if position[0] >= 0.10 && position[2] >= 0.35 {
                 clinging += 1;
             }
         }
+        // The bound must be falsifiable *and* thinner than the obstacle: a point in the
+        // wall's core has to fail this very oracle, and half a voxel has to be less than
+        // the wall thickness, so no particle can hide inside the obstacle.
+        if let ColliderShape::Box {
+            center,
+            half_extents,
+        } = &wall.shape
+        {
+            let (_, core_distance) = wall.evaluate_sdf(*center);
+            prop_assert!(
+                core_distance < -0.5 * dx,
+                "the wall-penetration oracle must reject the wall core: {core_distance} m"
+            );
+            let thickness = 2.0 * half_extents[0].min(half_extents[1]).min(half_extents[2]);
+            prop_assert!(
+                0.5 * dx < thickness,
+                "the allowed penetration {} m must stay below the {thickness} m wall thickness",
+                0.5 * dx
+            );
+        }
+        // Live-particle conservation: the closed domain must still hold exactly the
+        // particles *and* the total mass it seeded. Comparing the adhesion arms against
+        // each other alone would stay green if both lost the same particles.
+        let (seeded_live, seeded_mass) = live_population(&seeded.particles);
+        prop_assert!(
+            live_active > 0,
+            "the sticky run reported no live particles"
+        );
+        // Telemetry counts allocated slots, so it may exceed the live population but
+        // can never under-count it.
+        prop_assert!(
+            seeded_live > 0 && seeded_live <= initial_seeded as usize,
+            "telemetry counted {initial_seeded} slots but {seeded_live} particles were live after seeding"
+        );
+        prop_assert!(
+            live_active == seeded_live,
+            "the closed domain lost or gained live particles: {live_active} live of {seeded_live} seeded"
+        );
+        prop_assert!(
+            live_mass > 0.0 && (live_mass - seeded_mass).abs() <= seeded_mass * 1.0e-6,
+            "the closed domain lost live mass: {live_mass} kg of {seeded_mass} kg seeded"
+        );
         prop_assert!(
             first.stuck_peak > 0 || clinging > 0,
             "sticky vertical wall retained no fluid (stuck={}, clinging={clinging})",

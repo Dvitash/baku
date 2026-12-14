@@ -11,7 +11,7 @@
 //! | 3 | `page_table` | `u32` per brick; `0` = inactive, otherwise `slot + 1` |
 //! | 4 | `active_bricks` | compacted 30-bit brick keys, slot order is unspecified |
 //! | 5 | caller (`counters`) | `GpuCounters`; slot 4 = active brick count, slot 5 = overflow flags |
-//! | 6 | `dispatch_args` | `(workgroups, 1, 1, brick_count)`, ready for an indirect dispatch |
+//! | 6 | `dispatch_args` | `(x, y, 1, brick_count)`, ready for an indirect dispatch |
 //!
 //! Brick keys pack `(bx, by, bz)` as `bx | (by << 10) | (bz << 20)`, which caps the
 //! domain at 1024 bricks (8192 voxels) per axis. [`pack_brick_coord`] and
@@ -22,6 +22,7 @@
 
 use std::borrow::Cow;
 use std::sync::Arc;
+use std::time::Duration;
 
 use bytemuck::bytes_of;
 
@@ -32,6 +33,9 @@ use crate::types::{GpuCounters, GpuDispatchArgs, GpuParticle, GpuSparseParams};
 
 /// Workgroup size of every `sparse_bricks.wgsl` entry point except `write_dispatch_args`.
 const WORKGROUP_SIZE: u32 = 64;
+
+/// Upper bound on how long a blocking sparse-brick read-back waits for the GPU.
+const READBACK_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Bits per packed brick coordinate field (10 bits => 1024 bricks => 8192 voxels per axis).
 const BRICK_KEY_BITS: u32 = 10;
@@ -463,11 +467,12 @@ impl SparseBrickGrid {
         Ok(keys.iter().map(|&key| unpack_brick_coord(key)).collect())
     }
 
-    /// The indirect dispatch arguments `(workgroups, 1, 1, brick_count)` of the latest update.
+    /// The indirect dispatch arguments `(x, y, 1, brick_count)` of the latest update.
     ///
-    /// As `write_dispatch_args` specifies, `workgroups` is `max(brick_count, 1)`: one workgroup
-    /// per active brick, clamped so the indirect dispatch is always legal. The arguments read
-    /// `(1, 1, 1, 0)` before the first update.
+    /// As `write_dispatch_args` specifies, the launch is split over X and Y so neither axis
+    /// exceeds the 65535-workgroup per-dimension limit, with one workgroup per active brick
+    /// (and both axes clamped to at least one). The arguments read `(1, 1, 1, 0)` before the
+    /// first update.
     #[must_use]
     pub fn dispatch_args_buffer(&self) -> &wgpu::Buffer {
         &self.dispatch_args
@@ -688,28 +693,58 @@ impl SparseBrickGrid {
         slice.map_async(wgpu::MapMode::Read, move |result| {
             let _ = sender.send(result);
         });
-        self.ctx
-            .device
-            .poll(wgpu::PollType::wait_indefinitely())
-            .map_err(|err| {
-                FluidError::GpuExecution(format!("sparse brick readback poll failed: {err}"))
-            })?;
-        match receiver.recv() {
+        // Never wait forever: a wedged or lost GPU must surface as an error
+        // instead of hanging a Bake run or script. Each failure path unmaps the
+        // staging buffer so no mapping is left pending.
+        match self.ctx.device.poll(wgpu::PollType::Wait {
+            submission_index: None,
+            timeout: Some(READBACK_TIMEOUT),
+        }) {
+            Ok(status) if status.wait_finished() => {}
+            Ok(status) => {
+                staging.unmap();
+                return Err(FluidError::GpuExecution(format!(
+                    "sparse brick readback poll did not complete ({status:?})"
+                )));
+            }
+            Err(wgpu::PollError::Timeout) => {
+                staging.unmap();
+                return Err(FluidError::GpuExecution(format!(
+                    "timed out after {READBACK_TIMEOUT:?} waiting for the sparse brick readback"
+                )));
+            }
+            Err(err) => {
+                staging.unmap();
+                return Err(FluidError::GpuExecution(format!(
+                    "sparse brick readback poll failed: {err}"
+                )));
+            }
+        }
+        match receiver.recv_timeout(READBACK_TIMEOUT) {
             Ok(Ok(())) => {}
             Ok(Err(err)) => {
+                staging.unmap();
                 return Err(FluidError::GpuExecution(format!(
                     "sparse brick buffer map failed: {err}"
                 )));
             }
-            Err(err) => {
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                staging.unmap();
                 return Err(FluidError::GpuExecution(format!(
-                    "sparse brick map callback never ran: {err}"
+                    "timed out after {READBACK_TIMEOUT:?} waiting for the sparse brick map callback"
                 )));
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                staging.unmap();
+                return Err(FluidError::GpuExecution(
+                    "sparse brick map callback never ran: channel closed".into(),
+                ));
             }
         }
 
         let words = {
             let view = slice.get_mapped_range().map_err(|err| {
+                staging.unmap();
                 FluidError::GpuExecution(format!("sparse brick mapped range failed: {err}"))
             })?;
             let bytes: &[u8] = view.as_ref();

@@ -9,8 +9,9 @@
 //   * spray : ballistic gravity + exponential air drag + wind
 //   * foam  : advect with fluid surface velocity + mild gravity
 //   * bubble: buoyant rise (-0.6 * g) + fluid drag
+//   * speed clamping, then advection (pos += vel * dt) BEFORE the collision test
 //   * obstacle SDF push-out with sticky damping or 0.25 restitution bounce
-//   * speed clamping, domain exit deactivation, non-finite guards
+//   * domain exit deactivation, non-finite guards
 //
 // counters[3] is the per-frame whitewater ring cursor owned by liquid_g2p.wgsl.
 // Nothing in this pass may decrement it: a mid-frame decrement lets the next
@@ -166,6 +167,36 @@ fn step_whitewater(@builtin(global_invocation_id) gid: vec3<u32>) {
     vel = mix(vel, fluid_vel, blend);
   }
 
+  // --- velocity sanity guard ------------------------------------------------
+  if (!ww_is_vec3_finite(vel)) {
+    vel = vec3<f32>(0.0);
+  }
+
+  // --- speed clamp ----------------------------------------------------------
+  let fp_scale = params.extra.w;
+  let vel_scale = select(FIXED_POINT_VEL_SCALE, fp_scale, fp_scale > 0.0);
+
+  let max_speed = max(params.rheology.w, 0.0);
+  let speed = length(vel);
+  var clamped_speed = speed;
+  if (speed > max_speed && speed > 1e-20) {
+    vel *= max_speed / speed;
+    clamped_speed = max_speed;
+  }
+  ww_bump_max_speed_fixed(clamped_speed, vel_scale);
+
+  // --- advect with the clamped velocity -------------------------------------
+  // Integration runs BEFORE the obstacle collision and the domain-exit test:
+  // previously the particle only ever received a velocity and never moved, so
+  // spray, foam and bubbles stayed welded to the surface they were emitted from.
+  pos += vel * dt;
+  if (!ww_is_vec3_finite(pos)) {
+    w.pos_life = vec4<f32>(w.pos_life.xyz, 0.0);
+    w.vel_kind = vec4<f32>(vec3<f32>(0.0), kind);
+    whitewater[idx] = w;
+    return;
+  }
+
   // --- obstacle collision ---------------------------------------------------
   let cell1 = vec3<i32>(floor((pos - domain_min) * inv_dx));
   let sdf_idx = ww_cell_index(cell1, dims);
@@ -200,19 +231,6 @@ fn step_whitewater(@builtin(global_invocation_id) gid: vec3<u32>) {
       }
     }
   }
-
-  // --- speed clamp ----------------------------------------------------------
-  let fp_scale = params.extra.w;
-  let vel_scale = select(FIXED_POINT_VEL_SCALE, fp_scale, fp_scale > 0.0);
-
-  let max_speed = max(params.rheology.w, 0.0);
-  let speed = length(vel);
-  var clamped_speed = speed;
-  if (speed > max_speed && speed > 1e-20) {
-    vel *= max_speed / speed;
-    clamped_speed = max_speed;
-  }
-  ww_bump_max_speed_fixed(clamped_speed, vel_scale);
 
   // --- non-finite guard -----------------------------------------------------
   if (!ww_is_vec3_finite(pos) || !ww_is_vec3_finite(vel)) {

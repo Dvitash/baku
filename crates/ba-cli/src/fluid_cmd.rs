@@ -519,6 +519,17 @@ fn run_solve(args: &[String]) -> Result<serde_json::Value, CliError> {
             max_temp_k = max_temp_k.max(gas.max_temp_k);
         }
 
+        // Meshing is part of the solve, not only of the export: the surface is extracted
+        // even without --out-dir, so triangles_peak and avg_mesh_ms report the real meshing
+        // cost of this run (the summary already says "meshing": true either way).
+        let mesh = if gas || options.no_mesh {
+            None
+        } else {
+            let mesh = session.extract_mesh().map_err(fluid_to_cli)?;
+            mesh_ms_sum += mesh.extract_ms;
+            peak_triangles = peak_triangles.max(mesh.triangle_count());
+            Some(mesh)
+        };
         let Some(dir) = &options.out_dir else {
             continue;
         };
@@ -533,14 +544,7 @@ fn run_solve(args: &[String]) -> Result<serde_json::Value, CliError> {
                 .map_err(fluid_to_cli)?;
             vdb_writer::write_vdb_file(&path, &volume, true).map_err(fluid_to_cli)?
         } else {
-            let mesh = if options.no_mesh {
-                FluidMesh::default()
-            } else {
-                let mesh = session.extract_mesh().map_err(fluid_to_cli)?;
-                mesh_ms_sum += mesh.extract_ms;
-                peak_triangles = peak_triangles.max(mesh.triangle_count());
-                mesh
-            };
+            let mesh = mesh.unwrap_or_else(FluidMesh::default);
             match options.format {
                 OutputFormat::Bfluid => {
                     let whitewater = session.read_whitewater().map_err(fluid_to_cli)?;

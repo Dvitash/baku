@@ -123,6 +123,15 @@ const SORT_INTERVAL_FRAMES: u32 = 4;
 /// Upper bound on analytic collider primitives packed into one upload.
 const MAX_LIQUID_COLLIDERS: usize = 4_096;
 
+/// Storage buffers a single compute stage must be able to bind.
+///
+/// The widest layout of the pipeline is `liquid_g2p.wgsl` (bindings 1..=7, i.e.
+/// seven storage buffers); the WebGPU baseline guarantees eight. Requiring the
+/// baseline here turns a downlevel adapter into a clean
+/// [`FluidError::GpuUnavailable`] instead of a panic deep inside pipeline
+/// validation.
+const MIN_STORAGE_BUFFERS: u32 = 8;
+
 /// Bytes per particle, derived from the WGSL layout (5 x `vec4<f32>`).
 const PARTICLE_STRIDE: u64 = size_of::<GpuParticle>() as u64;
 /// Bytes per whitewater particle (3 x `vec4<f32>`).
@@ -281,7 +290,8 @@ pub struct GpuLiquidSolver {
     uniform_stride: u64,
     max_substeps: u32,
     max_particles: u32,
-    /// `max_particles` rounded up to a power of two (Morton padding).
+    /// `max_particles` rounded up to a power of two (Morton padding), or `1`
+    /// when `liquid.enable_morton_sort` is off and no sort is ever dispatched.
     padded_capacity: u32,
     closed_mask: u32,
     open_mask: u32,
@@ -318,6 +328,8 @@ impl GpuLiquidSolver {
     ///   binding.
     /// * [`FluidError::MemoryBudgetExceeded`] when the real buffer pool is
     ///   larger than `domain.memory_budget.max_vram_bytes`.
+    /// * [`FluidError::GpuUnavailable`] when the adapter cannot bind the
+    ///   pipeline's storage-buffer count (downlevel devices).
     /// * [`FluidError::GpuExecution`] when a shader or pipeline is rejected by
     ///   the device.
     pub fn new(ctx: Arc<GpuContext>, domain: DomainConfig) -> FluidResult<Self> {
@@ -359,6 +371,8 @@ impl GpuLiquidSolver {
             ));
         }
 
+        check_storage_buffers(&ctx)?;
+
         let limits = ctx.device.limits();
         let max_workgroups = limits.max_compute_workgroups_per_dimension.max(1);
         let cell_groups = check_workgroups_2d(
@@ -384,14 +398,20 @@ impl GpuLiquidSolver {
             "liquid particle capacity",
             max_workgroups,
         )?;
-        let padded_capacity = max_particles.checked_next_power_of_two().ok_or_else(|| {
-            FluidError::InvalidConfig("particle capacity overflows a power of two".to_string())
-        })?;
-        check_workgroups(
-            u64::from(padded_capacity),
-            "Morton sort padding",
-            max_workgroups,
-        )?;
+        // Morton sorting is optional: when it is disabled the solver never
+        // allocates the scratch/order buffers nor dispatches a bitonic network,
+        // so neither the power-of-two padding nor its dispatch width may reject
+        // a domain that is otherwise perfectly runnable.
+        let sort_enabled = domain.liquid.enable_morton_sort;
+        let padded_capacity = if sort_enabled {
+            let padded = max_particles.checked_next_power_of_two().ok_or_else(|| {
+                FluidError::InvalidConfig("particle capacity overflows a power of two".to_string())
+            })?;
+            check_workgroups(u64::from(padded), "Morton sort padding", max_workgroups)?;
+            padded
+        } else {
+            1
+        };
         let sort_slots = bitonic_step_count(padded_capacity) + 1;
 
         let whitewater_capacity = if domain.liquid.whitewater.enabled {
@@ -412,8 +432,19 @@ impl GpuLiquidSolver {
         let max_substeps = domain.max_substeps.max(1);
 
         let particle_bytes = u64::from(max_particles) * PARTICLE_STRIDE;
-        let scratch_bytes = particle_bytes;
-        let key_bytes = u64::from(padded_capacity) * KEY_STRIDE;
+        // The sort ping-pong and the Morton key array only exist when sorting is
+        // enabled; otherwise one element keeps the buffers bindable and the
+        // resident-byte accounting honest.
+        let scratch_bytes = if sort_enabled {
+            particle_bytes
+        } else {
+            PARTICLE_STRIDE
+        };
+        let key_bytes = if sort_enabled {
+            u64::from(padded_capacity) * KEY_STRIDE
+        } else {
+            KEY_STRIDE
+        };
         let whitewater_bytes = u64::from(whitewater_elements) * WHITEWATER_STRIDE;
         let cell_vec_bytes = cells_u64 * 16;
         let cell_scalar_bytes = cells_u64 * 4;
@@ -663,7 +694,7 @@ impl GpuLiquidSolver {
         Ok(())
     }
 
-    /// Appends particles to the GPU buffer and returns the new total.
+    /// Appends particles to the GPU buffer and returns the **new total**.
     ///
     /// Each particle is sanitized before upload: non-finite positions,
     /// velocities and APIC rows are zeroed, a non-positive or non-finite mass
@@ -671,6 +702,11 @@ impl GpuLiquidSolver {
     /// activity flag is mirrored into both lanes the shaders disagree about
     /// (`c2_flags.x` is read as a float flag by `liquid_g2p.wgsl`, while
     /// `liquid_p2g.wgsl` bitcasts `c2_flags.w`).
+    ///
+    /// The fastest appended particle also raises `last_max_speed`, which is the
+    /// characteristic speed of the next frame's CFL substep count. Without it a
+    /// brand-new high-speed jet would step frame 0 with a single substep (the
+    /// previous frame measured 0 m/s) and tunnel straight through thin walls.
     ///
     /// # Errors
     ///
@@ -691,13 +727,17 @@ impl GpuLiquidSolver {
         }
 
         let mut packed = Vec::with_capacity(new_particles.len());
+        let mut batch_max_speed = 0.0f32;
         for particle in new_particles {
-            packed.push(normalize_particle(*particle, self.default_particle_volume));
+            let particle = normalize_particle(*particle, self.default_particle_volume);
+            batch_max_speed = batch_max_speed.max(particle_speed(&particle));
+            packed.push(particle);
         }
         let offset = u64::from(self.particle_count) * PARTICLE_STRIDE;
         self.queue()
             .write_buffer(&self.particles, offset, cast_slice(&packed));
         self.particle_count = u32::try_from(needed).unwrap_or(self.max_particles);
+        self.last_max_speed = self.last_max_speed.max(batch_max_speed);
         Ok(self.particle_count)
     }
 
@@ -1493,6 +1533,24 @@ fn create_buffer(
     }))
 }
 
+/// Rejects an adapter that cannot bind the pipeline's widest storage-block set.
+///
+/// The widest bind-group layout of the liquid pipeline is `liquid_g2p.wgsl`
+/// (bindings 1..=7, seven storage buffers). Downlevel devices expose as few as
+/// four, which would otherwise surface as an opaque pipeline-validation panic
+/// deep inside `wgpu`.
+fn check_storage_buffers(ctx: &GpuContext) -> FluidResult<()> {
+    let available = ctx.summary.max_storage_buffers;
+    if available < MIN_STORAGE_BUFFERS {
+        return Err(FluidError::GpuUnavailable(format!(
+            "the liquid solver needs {MIN_STORAGE_BUFFERS} storage buffers per shader stage, \
+             but adapter '{}' only exposes {available}",
+            ctx.summary.name
+        )));
+    }
+    Ok(())
+}
+
 /// Converts an item count into a checked one-dimensional dispatch size.
 fn check_workgroups(items: u64, what: &str, max_workgroups: u32) -> FluidResult<u32> {
     let groups = items.div_ceil(u64::from(WORKGROUP_SIZE)).max(1);
@@ -1611,6 +1669,25 @@ fn padded_particle_count(count: u32) -> u32 {
     count.max(1).checked_next_power_of_two().unwrap_or(u32::MAX)
 }
 
+/// Speed of one (already sanitized) particle in m/s.
+///
+/// Fresh emissions carry their velocity in `vel_vol.xyz` in m/s, which is
+/// exactly the unit `counters[6]` reports after a step, so the two can be
+/// compared directly when seeding the CFL characteristic speed.
+fn particle_speed(particle: &GpuParticle) -> f32 {
+    let [vx, vy, vz] = [
+        particle.vel_vol[0],
+        particle.vel_vol[1],
+        particle.vel_vol[2],
+    ];
+    let speed = (vx * vx + vy * vy + vz * vz).sqrt();
+    if speed.is_finite() {
+        speed.max(0.0)
+    } else {
+        0.0
+    }
+}
+
 /// Decodes `counters[6]` (fixed-point speed, `FIXED_POINT_VEL_SCALE` units).
 fn sanitize_speed(fixed: u32) -> f32 {
     let speed = fixed as f32 / FIXED_POINT_VEL_SCALE;
@@ -1631,11 +1708,25 @@ fn fnv_bytes(mut hash: u64, bytes: &[u8]) -> u64 {
 }
 
 /// Stable fingerprint of a collider set (geometry, motion and overrides).
+///
+/// Analytic primitives are hashed as their exact GPU layout, which already
+/// carries their linear/angular velocity. Triangle meshes produce no primitive,
+/// so their vertex positions **and** triangle indices are hashed here, and the
+/// rigid-body velocities are mixed in for every collider: a rotating or sliding
+/// mesh must re-voxelize its band (surface velocity is baked into
+/// `grid_obs_vel`), and a pure index/velocity edit would otherwise reuse a
+/// stale band.
 fn collider_signature(colliders: &[Collider]) -> u64 {
     let mut hash = FNV_OFFSET;
     for collider in colliders {
         hash = fnv_bytes(hash, collider.id.as_bytes());
         hash = fnv_bytes(hash, &[u8::from(collider.enabled)]);
+        for component in collider.linear_velocity {
+            hash = fnv_bytes(hash, &component.to_le_bytes());
+        }
+        for component in collider.angular_velocity {
+            hash = fnv_bytes(hash, &component.to_le_bytes());
+        }
         if let Some(prim) = collider.to_gpu_prim() {
             hash = fnv_bytes(hash, cast_slice(&[prim]));
         }
@@ -1645,6 +1736,11 @@ fn collider_signature(colliders: &[Collider]) -> u64 {
             for vertex in &mesh.vertices {
                 for component in vertex {
                     hash = fnv_bytes(hash, &component.to_le_bytes());
+                }
+            }
+            for triangle in &mesh.triangles {
+                for index in triangle {
+                    hash = fnv_bytes(hash, &index.to_le_bytes());
                 }
             }
         }

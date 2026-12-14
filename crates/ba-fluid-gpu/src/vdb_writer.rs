@@ -21,7 +21,13 @@
 //!
 //! Three scalar grids are always written -- `density`, `temperature` and
 //! `flame` (`FloatGrid`, grid class `fog volume`) -- plus an optional
-//! `velocity` vector grid (`Vec3SGrid`, grid class `staggered`).
+//! `velocity` vector grid (`Vec3SGrid`, grid class `unknown`).
+//!
+//! The velocity grid is **collocated**: the solver stores one velocity vector
+//! per cell centre, exactly like density and temperature, so advertising the
+//! Mac-X staggered layout (`"staggered"`) made Blender/OpenVDB sample it half a
+//! voxel away from every scalar. `"unknown"` is the only grid class OpenVDB
+//! defines for a collocated vector grid.
 //!
 //! Values are written without compression codecs (no Blosc, no zlib) but with
 //! OpenVDB's standard *active mask* compression (`COMPRESS_ACTIVE_MASK`):
@@ -131,10 +137,13 @@ impl Field {
         }
     }
 
-    /// OpenVDB grid class (`fog volume` for scalars, `staggered` for velocity).
+    /// OpenVDB grid class (`fog volume` for the scalars, `unknown` for velocity).
+    ///
+    /// `unknown` is what OpenVDB defines for a collocated vector grid; the
+    /// solver's velocity lives at cell centres, not on a MAC staggered layout.
     fn grid_class(self) -> &'static str {
         match self {
-            Self::Velocity => "staggered",
+            Self::Velocity => "unknown",
             _ => "fog volume",
         }
     }
@@ -283,7 +292,7 @@ pub fn write_vdb_bytes(frame: &GasVolumeFrame, include_velocity: bool) -> FluidR
     writer.u32(VDB_LIBRARY_MAJOR_VERSION);
     writer.u32(VDB_LIBRARY_MINOR_VERSION);
     writer.u8(VDB_HAS_GRID_OFFSETS);
-    writer.raw(uuid_bytes(frame).as_bytes());
+    writer.raw(uuid_bytes(frame, include_velocity).as_bytes());
 
     // File-level MetaMap (empty) and the number of non-null grids.
     writer.u32(0);
@@ -429,7 +438,7 @@ fn build_tree(frame: &GasVolumeFrame, field: Field) -> FluidResult<GridTree> {
             })?;
         }
 
-        let leaf = build_leaf(field, brick, origin)?;
+        let leaf = build_leaf(field, brick, origin, frame.resolution)?;
         let leaf_active = leaf.active_count();
         if leaf_active == 0 {
             continue;
@@ -494,7 +503,18 @@ fn build_tree(frame: &GasVolumeFrame, field: Field) -> FluidResult<GridTree> {
 
 /// Builds one leaf, transposing gas-brick order (`x + 8*y + 64*z`) into
 /// OpenVDB leaf order (`x*64 + 8*y + z`).
-fn build_leaf(field: Field, brick: &GasBrickData, origin: [i32; 3]) -> FluidResult<LeafNodeData> {
+///
+/// `resolution` clips the leaf: a brick is a full 8^3 block, but the grid only
+/// owns `resolution` voxels per axis. Without the clip, every non-multiple-of-8
+/// resolution (e.g. 100^3) exported its last brick row one voxel past the
+/// domain, so density and velocity were written into cells that do not exist in
+/// the simulation (and Blender re-sampled a slightly larger domain).
+fn build_leaf(
+    field: Field,
+    brick: &GasBrickData,
+    origin: [i32; 3],
+    resolution: [u32; 3],
+) -> FluidResult<LeafNodeData> {
     let mut mask = [0u64; LEAF_MASK_WORDS];
     let mut values = Vec::new();
 
@@ -502,6 +522,17 @@ fn build_leaf(field: Field, brick: &GasBrickData, origin: [i32; 3]) -> FluidResu
         let x = offset >> 6;
         let y = (offset >> 3) & 0x7;
         let z = offset & 0x7;
+        let cell = [
+            origin[0] + i32::try_from(x).unwrap_or(0),
+            origin[1] + i32::try_from(y).unwrap_or(0),
+            origin[2] + i32::try_from(z).unwrap_or(0),
+        ];
+        if cell[0] >= resolution_i32(resolution[0])
+            || cell[1] >= resolution_i32(resolution[1])
+            || cell[2] >= resolution_i32(resolution[2])
+        {
+            continue;
+        }
         let gas_index = x + (y << 3) + (z << 6);
         let value = field.read(brick, gas_index);
         if !field.is_active(value) {
@@ -801,9 +832,15 @@ fn estimate_size(include_velocity: bool, trees: &[GridTree]) -> usize {
 ///
 /// OpenVDB uses a random UUID; a content-derived hash keeps exports
 /// reproducible while still giving every distinct frame its own identifier.
-fn uuid_bytes(frame: &GasVolumeFrame) -> String {
+///
+/// `include_velocity` is part of the hash: a 3-grid file and a 4-grid file with
+/// otherwise identical voxels are different files, and sharing one UUID made
+/// downstream caches (and VDB re-imports keyed by header id) treat them as the
+/// same asset.
+fn uuid_bytes(frame: &GasVolumeFrame, include_velocity: bool) -> String {
     let mut hash = ContentHash::new();
     hash.push_u32(frame.frame);
+    hash.push_u32(u32::from(include_velocity));
     for &value in &frame.resolution {
         hash.push_u32(value);
     }
@@ -1323,7 +1360,7 @@ mod tests {
         assert_eq!(grids.len(), 4);
         assert_eq!(grids[3].name, "velocity");
         assert_eq!(grids[3].type_name, "Tree_vec3s_5_4_3");
-        assert_eq!(grids[3].class, "staggered");
+        assert_eq!(grids[3].class, "unknown");
     }
 
     #[test]
@@ -1532,9 +1569,40 @@ mod tests {
     }
 
     #[test]
+    fn leaf_clips_voxels_past_the_resolution() {
+        // 10 voxels along X is not a multiple of the 8-voxel brick: the last
+        // brick owns global x = 8..15, but the grid ends at x = 9.
+        let data = brick([1, 0, 0], 400.0);
+        let bytes = write_vdb_bytes(&frame([10, 8, 8], vec![data]), true).expect("write");
+        let grids = parse_file(&bytes);
+        // Temperature is the active channel of this brick (400 K > 305 K).
+        let temperature = &grids[1];
+        assert!(
+            temperature.voxels.keys().all(|cell| cell[0] < 10),
+            "exported voxels past the domain resolution"
+        );
+        assert_eq!(temperature.voxels.len(), 2 * 8 * 8);
+        assert!(temperature.voxels.contains_key(&[9, 7, 7]));
+        assert!(!temperature.voxels.contains_key(&[10, 0, 0]));
+    }
+
+    #[test]
+    fn uuid_separates_three_and_four_grid_files() {
+        let frame = frame([16, 16, 16], vec![brick([0, 0, 0], 400.0)]);
+        assert_ne!(uuid_bytes(&frame, false), uuid_bytes(&frame, true));
+        assert_eq!(uuid_bytes(&frame, true), uuid_bytes(&frame, true));
+
+        // The same voxels uploaded as a 3-grid and a 4-grid file must also get
+        // distinct header ids, not just distinct payloads.
+        let three = write_vdb_bytes(&frame, false).expect("write");
+        let four = write_vdb_bytes(&frame, true).expect("write");
+        assert_ne!(&three[21..57], &four[21..57]);
+    }
+
+    #[test]
     fn uuid_is_36_ascii_characters() {
         let frame = frame([8, 8, 8], vec![brick([0, 0, 0], 0.0)]);
-        let uuid = uuid_bytes(&frame);
+        let uuid = uuid_bytes(&frame, true);
         assert_eq!(uuid.len(), 36);
         assert!(uuid.is_ascii());
         let groups: Vec<&str> = uuid.split('-').collect();
