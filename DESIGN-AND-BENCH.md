@@ -5,10 +5,10 @@ and play audio, load a filmstrip or review a delivery without a Blender
 process. `ba-frames` is the shared source-frame implementation. Neither
 imports a CLI, MCP server, GUI, Blender or FilmCraft.
 
-**Size.** The `ba-edit` library is 7,705 physical Rust lines across `src`,
-including inline tests; 7,080 lines before each file's `#[cfg(test)]`
-module (6,528 nonblank, non-comment). Its separate integration tests add
-612 lines. `ba-frames` is 466 library + 156 test lines. The standalone
+**Size.** The `ba-edit` library is 7,952 physical Rust lines across `src`,
+including inline tests; 7,327 lines before each file's `#[cfg(test)]`
+module (6,734 nonblank, non-comment). Its separate integration tests add
+1,141 lines. `ba-frames` is 606 library + 229 test lines. The standalone
 fast gate is 921 lines including its packet oracle and latency study.
 `cargo tree --edges normal -p ba-edit-fast` contains neither `blender-sys`
 nor a CLI, MCP, daemon, FilmCraft or GUI crate. Only the application and
@@ -140,19 +140,25 @@ ba edit snapshot restore daily --project reel --rev 6 --id restore
 chapter contracts, beat anchors, ramps, grades, masters, notes and sound lanes
 are per cut. The scene registry, bin and available takes are shared.
 `media.set` advances a named bin entry. Audio placements bound via
-`"media":"voice"` follow updates to that ID; image takes and scene inputs
-pin their exact original asset version. `Project::asset_index` (CLI `index
+`"media":"voice"` follow updates to that ID. Replacing a stem by path
+allocates a fresh implicit binding so other cuts keep the waveform they
+actually play. Image takes and scene inputs pin their exact original asset
+version. `Project::asset_index` (CLI `index
 --media ID`) produces a keyframe/thumbnail/peak index as applicable to the
-media kind. It indexes verified Baku-shape MP4, 48 kHz WAV, PNG and JPEG;
+media kind. Cached facts carry the BLAKE3 of the source; an old or mismatched
+index is regenerated. It indexes verified Baku-shape MP4, 48 kHz WAV, PNG and JPEG;
 a generic `reference` remains opaque. A title can be a pinned raster or
 a native card. `ba edit help OP` gives a single JSON operation example.
 
-Every durable action checks the idempotency key before the expected revision.
-Source ingestion and immutable page preparation run outside the write lease;
-the writer rechecks the exact head and replay key before commit. Write and
-sync the prepare, replace `project.json` atomically, then finish indexing the
-revision. Recovery compares both sides of the interrupted replacement and
-refuses an unexpected third state. A manual edit cannot bypass the journal.
+Under the project lease, validate the journal tip **before** checking a retry
+key or expected revision. If only `project.json` was rolled back, follow the
+contiguous records that hash-link to that exact head. Source ingestion and
+immutable page preparation run outside the lease; the writer rechecks both
+the head and replay key before commit. Sync the prepare, replace `project.json`
+atomically, link the prepared record into its revision slot without replacement,
+sync the operation index and retire the prepare. Recovery accepts an installed
+slot only if it is byte-identical. Journal directories, nested metadata pages
+and files must stay local to the root; links and junctions are rejected.
 
 Undo and redo use two persistent linked stacks. `Project::undo(rev,id)`,
 `redo`, `snapshot_save`, `snapshot_restore` all append new revisions.
@@ -187,7 +193,8 @@ bytes. Old immutable pages stay reachable after restart. `at_revision` and
   Frame zero is presentation zero. Record-local retime knots map exactly to
   source boundaries; hold sampling, including reverse. An incoming transition
   replaces `[cut-left, cut+right)` using real media handles, exact endpoints
-  and linear-light dissolve/dip or wipe. Time does not grow at a join.
+  and linear-light dissolve/dip or wipe. Window pagination includes both
+  contributors anywhere in this interval. Time does not grow at a join.
 * `Source::Frames` pins numbered `frame_####.png` files. `Source::Sequence`
   pins a `frames.json` delivery, including the renderer's actual frozen proof.
   `Source::Scene` takes that proof directly. `Project::build_with` accepts a
@@ -204,13 +211,21 @@ bytes. Old immutable pages stay reachable after restart. `at_revision` and
   and use `source_in:1`. Output copies can be regenerated from verified blobs;
   the editor can also refill a new store from those pinned copies. Without
   the opt-in, sequences still use empty staging, strict CRC/IEND, raster and
-  decode checks. One-off stills never consult a frame store.
+  decode checks. Validate the entire IDAT zlib stream across chunks, including
+  the scanline count and Adler trailer. A cold sequence retires old delivery
+  sidecars before replacing its first frame. One-off stills never consult a
+  frame store.
 * The sequence adapter hashes a canonical SDNA save with full SHA-256
   references, effective settings, build, bundled color tables and renderer
-  cohort once per sequence. Reuse is conservative: whole sealed scene by
-  default, explicit per-frame influence only where known. Unsealed external
-  inputs, dirty image buffers, history-dependent data and unknown color
-  inputs take the cold path. Per-take leases coalesce overlapping misses.
+  cohort once per sequence. Both author and worker install the build identity.
+  `baku.take.v2` preserves binary `char[]` members (including constraint
+  axes) and normalizes only known C strings, invalidating older Blender recipes.
+  Reuse is conservative: whole sealed scene by default, explicit per-frame
+  influence only where known. Drivers can observe the chunk range or step;
+  Geometry Nodes imports can resolve paths during evaluation. Both take the
+  cold path, as do unsealed external inputs, dirty image buffers,
+  history-dependent data and unknown color inputs. Per-take leases coalesce
+  overlapping misses.
   Sparse runs split **before** the chunk cap; damaged newly written slots
   get one targeted retry. Separate file and interpreted-pixel hashes allow
   equal pixels to stop invalidation.
@@ -224,7 +239,8 @@ bytes. Old immutable pages stay reachable after restart. `at_revision` and
   Web is a quality preset, not a guaranteed byte cap.
 * Sound uses 48 kHz mono/stereo PCM16/24/32 or float32 WAV, rational gain,
   fades, ordered automation, balance, optional Doppler and a pre-gain
-  dialogue detector. Each 24,000-sample PCM block keys the active inputs and
+  dialogue detector. The detector and audible signal share the same source-time
+  interpolation. Each 24,000-sample PCM block keys the active inputs and
   incoming duck state. The checkpoint stores exact `f64` bits. Measured
   stereo-linked attenuation protects the master; decoded delivery above
   −1 dBTP is rejected. An audio edit may require one continuous AAC print;
@@ -236,23 +252,75 @@ bytes. Old immutable pages stay reachable after restart. `at_revision` and
   QA, scheduling and packet placement. No external media process in a build.
   Every published file is decoded through EOF. The Rust MP4 reader separately
   checks sample tables, sync indices, media times, edit duration and faststart.
-  BS.1770 and true peak use `ebur128`; correlation is acoustic, and ambiguous
-  or silent windows report no lag estimate. Review pages come from decoded
-  output, not unverified source thumbnails.
+  BS.1770 and true peak use `ebur128`. Drain the peak interpolator with
+  silence after recording integrated loudness; padding never extends the
+  presentation. Signed lag correlation uses the same overlap for every
+  candidate, including on short edits. Ambiguous or silent windows report
+  no lag estimate. Review pages come from decoded output.
 
 The design takes timing, mixer and edit-list semantics from
 `kommander/filmcraft@2ae9887f`, chapter/take and beat controls from Slasher,
 and scoped evidence from HyperFrames. No upstream editor or UI dependency.
 
+## Blood Motion interop (`ae/main@0bcaec7`)
+
+`Take.events` stores contacts and other triggers in **source picture time**.
+Empty lists are omitted, preserving previous take digests. Sealing plates
+preserves the signed `available` interval including handles. Picture `P` in
+Blood Motion is `source_frame - available[0]`: with `[1,301)`, picture 270
+is source frame 271. For example:
+
+```json
+{"id":"cup_impact_01","kind":"contact","source_frame":271,
+ "sub_frame_ppm":250000,"sample_offset":500,"tags":["rigidbody","wood"],
+ "world_pos_mm":[120,-40,0],"uv_ppm":[520000,610000],"intensity_ppm":850000}
+```
+
+IDs are unique within a take. Order by `(source_frame, sub_frame_ppm, id)`;
+phase is in `[0,1000000)`. `clip.record_frames_for(271)` returns every
+matching absolute record frame in the clip's half-open span, equivalent to
+`motion project sample edit.json --clip take --picture 270`. `timeline.resolve_events(None)`
+uses all placements of the selected takes; `Some("take")` limits it to that
+clip ID. Slips, ripples, freezes, repeats and reverse ramps all use the same
+picture sampler. For each match at `f`, the exact audio location is `S(f) +
+sample_offset` (signed, default zero). The phase orders source events and
+is never added a second time. These queries are Rust APIs.
+
+Display PNGs carry an explicit `sRGB` chunk for the Metal straight-alpha
+path. Preserve imported images and native sequence bytes as delivered.
+
+**Phase 2** (planned):
+
+* `ba edit export --format bm-take`: seal a relative-path, SHA-256-verified
+  `baku.take/1` manifest with frame origin, events, Blender `matrix_world`
+  cameras in meters, aligned 48 kHz stereo PCM24 and zero-PTS CFR ProRes
+  4444 or FFV1 plates for `clock:"pictures"`. Bake non-equivalent ramps as
+  explicit picture maps. Reject reduced rate numerators divisible by 256
+  on export to avoid ties-to-even vs ties-away sample ambiguity.
+* `Source::ExrSequence` and `Source::Movie`: ingest verified returns, including
+  signed `lin_rec709_scene` scanline HALF `A,B,G,R` with associated alpha
+  and NONE/ZIPS/ZIP compression. Blood Motion currently accepts EXR stills
+  rather than EXR sequences as inputs.
+* Honor `cICP`/`iCCP` before converting other profiles, especially BT.709
+  transfer in 16-bit linear-engine PNG proofs (`cICP=1,1,0,1`).
+
 ## Measured gates
 
-Linux x86-64, Rust 1.100.1, optimized binaries, `nice -n 19`, CPUs
-24–31, local NVMe. Builds capped at 5 Cargo jobs. Timers exclude compilation
+Linux x86-64, Rust 1.100.1, optimized binaries, `nice -n 19`, local NVMe
+(ext4). Builds capped at 5 Cargo jobs. Timers exclude compilation
 but include checks, file I/O and publication. Each fast run starts in a fresh
 directory. This is a workload-specific gate, not a prediction for an arbitrary
 feature-length master.
 
-| `ba-edit-fast --check` | Total ms | Audio ms | Picture ms | History + relocation ms |
+**After review and interop, `ba-edit-fast --check`: 1.509 s, $0, CPU only.**
+Audio 131.46 ms, picture 88.58 ms, history and relocation 397.92 ms.
+The 3 s limit includes durability barriers. An earlier run on the same
+shared disk passed the content checks but missed that limit at 6.369 s;
+a diagnostic trace under load measured 76 ms per `fsync` on average.
+The successful run and the 720p study below used CPUs 8–15 and a fresh
+project on the same filesystem.
+
+| Pre-review `ba-edit-fast --check` (CPUs 24–31) | Total ms | Audio ms | Picture ms | History + relocation ms |
 |---|---:|---:|---:|---:|
 | 1 | 1,630.98 | 109.03 | 83.94 | 496.70 |
 | 2 | 1,871.07 | 112.98 | 159.05 | 495.36 |
@@ -260,7 +328,7 @@ feature-length master.
 | 4 | 2,201.60 | 143.14 | 89.67 | 704.73 |
 | 5 | 2,269.82 | 125.43 | 123.58 | 768.00 |
 
-**After rebasing onto 0.6.1: 5/5 passed, median 1.871 s, worst 2.270 s, $0,
+**Pre-review baseline on 0.6.1: 5/5 passed, median 1.871 s, worst 2.270 s, $0,
 zero GPU.** An earlier five-run series on `c2d5570` measured 1.272 s
 median, 1.297 s worst. Shared-host scheduling and storage latency vary.
 A development run after adding the history fixture took 3.426 s. The two isolated cold
@@ -301,9 +369,9 @@ oracle follows `stco/stsc/stsz` into `mdat` and compares actual sample bytes:
 
 | `ba-edit-fast --latency`, 20 fresh 1280×720 projects | p50 ms | p95 ms |
 |---|---:|---:|
-| Cold 48-frame SDR master | 216.44 | 422.31 |
-| Warm +20% stem, zero picture encodes | 113.63 | **319.89** |
-| Warm 24-frame replacement, zero audio encodes | 193.79 | **367.51** |
+| Cold 48-frame SDR master | 206.84 | 607.95 |
+| Warm +20% stem, zero picture encodes | 126.93 | **204.01** |
+| Warm 24-frame replacement, zero audio encodes | 195.56 | **272.39** |
 
 The 720p study uses two seconds of generated cards/slugs, not new 3D work.
 Nearest-rank percentiles. Each warm timer starts before the revision-checked
@@ -319,11 +387,15 @@ write and ends after complete container decode and publication.
   30000/1001, seven Main10 frames **11,211**. All start at zero; an impulse
   at sample 4,200 decoded there. A 25-frame four-profile generation played
   exactly **50,000** samples per file with the same AAC packet hashes.
+  For a final four-sample crest `[-0.8,+0.8,+0.8,-0.8]` in a 48,000-sample
+  presentation, independent decoded true peak changed from +1.713 dBTP
+  before the fix to **−2.004 dBTP** after it (native −2.189 dBTP, linked
+  attenuation 3.719 dB). Duration stayed exactly 48,000 samples.
   Additional integration tests rejected stale promotion, repaired a damaged
   GOP alone and reproduced the original movie byte-for-byte after relocation,
   grading, remastering, deleting inputs/caches and restoring a bookmark.
 * MCP stdio `initialize` and default `tools/list` compared byte-for-byte to
-  an isolated build of `origin/dev` `6f66abc`. 42 tools, 49,567 listing
+  an isolated build of `origin/dev` `75485a1`. 42 tools, 49,567 listing
   bytes including the JSON-RPC envelope and newline, SHA-256
   `71a707fb67c56e8be427d6189068905bb96901a4ca564acdecd11e934813337a`.
   The identical byte stream guarantees **+0 default tokens** for any fixed
@@ -345,15 +417,35 @@ Reproduce the CPU gates with `tools/test-edit.sh --latency`, then, with
 command followed by `-- --ignored --exact still_microbenchmark --nocapture`.
 The actual GPU case is `verified_cycles_gpu` and must be scheduled separately.
 
+The test-only commit `test: reproduce all 16 edit review findings before fixes`
+records 17 failures, with separate PCM and AAC checks for the final crest.
+To rerun these groups with the SDKs and independent `ffprobe` available:
+
+```sh
+cargo test --locked -p ba-edit -p ba-daemon --no-fail-fast \
+  --test project --test signal --test worker_build
+cargo test --locked -p ba-commands --features script -p ba-frames -p ba-edit \
+  --no-fail-fast --test sequence_influence --test recovery --test masters \
+  -- --include-ignored --nocapture
+```
+
+The [edit properties and state machine](tear/PROPERTIES.md) run under
+`cargo test --manifest-path tear/Cargo.toml --locked` with the same SDKs.
+Use `--test pbt_edit --test mbt_edit` for just these suites. They compare
+real CPU renders, waveforms, packet tables and decoded frame IDs against
+fresh renders or independent models. There are no speed assertions in the
+edit properties; the fast benchmark owns the performance gate.
+
 ### Review checklist and limits
 
-* Rust build/test inputs: `origin/dev` `6f66abc` (Baku 0.6.1), matching Blender SDK patch
+* Rust build/test inputs: `origin/dev` `75485a1` (Baku 0.6.1), matching Blender SDK patch
   `76f0ff8cf1d04bea81b08253a872a53c88c5a5c76db5e0cf8a86b573130988df`.
   `cargo fmt --all -- --check`, `tools/check-old-name.sh`,
   `cargo clippy --locked --workspace --all-targets -- -D warnings` and
   the same Clippy invocation with `--target x86_64-pc-windows-gnu` pass.
-  The separate Tear tests compile via `cargo check --tests --offline
-  --locked --manifest-path tear/Cargo.toml`. No Blender patch,
+  The separate locked Tear suite runs 86 tests, including 12 edit properties
+  and a seeded model with fixed coverage traces. Both new targets pass strict
+  native and Windows GNU Clippy. No Blender patch,
   new interpreter or FilmCraft dependency. A staged Linux prefix containing
   only `bin/ba` and `lib/edit/libba_media.so` built and indexed the four
   example profiles with no library-path override.
@@ -363,8 +455,8 @@ The actual GPU case is `verified_cycles_gpu` and must be scheduled separately.
   deltas, a frame window and 8,192 stereo sample frames. The sample clock
   advanced from picture 10 to 14 with three missed presentations. The
   executable linked only the system runtime (`libgcc_s`, `libm`, `libc`).
-* Real CPU still measurements, policy off/on: p50 **511/580 μs**, p95
-  **5,373/872 μs**. Both 1,000-call runs made **0 cache hash calls, 0
+* Real CPU still measurements, policy off/on: p50 **708/775 μs**, p95
+  **3,041/22,327 μs**. Both 1,000-call runs made **0 cache hash calls, 0
   sequence freezes** and never created a frame store. These are actual
   still-render timings on a shared host; no inference from their difference
   is needed to establish the zero-hashing property.
@@ -375,15 +467,17 @@ The actual GPU case is `verified_cycles_gpu` and must be scheduled separately.
   all seven. Imported Blender's real `.blend` exact save, deleted it and
   moved the original plates away. Editor→sequence and sequence→editor both
   gave 7/7 verified hits; a fresh store was refilled from the project.
-* Final device test, **Cycles OptiX**, one team GPU token, 17.14 s including
-  process startup. Actual render counts were **7 → 0 → 3 → 0 → 7**:
+* Final device test, **Cycles OptiX**, one team GPU token, 2.41 s in the
+  test harness excluding queue time. Actual render counts were **7 → 0 → 3 → 0 → 7**:
   cold, rematerialize, two sparse repair runs, editor-refilled store, changed
   samples. Canonical pixels matched after repair. Both directions of
   `render.sequence` ↔ `Project::build` gave 7/7 hits. No render warnings.
   The token was released when the test exited.
 
-The native workspace run passed **1,153 tests with 0 failures**; 45 tests
+The native workspace run passed **1,172 tests with 0 failures**; 47 tests
 are normally ignored, including the separate native and device probes above.
+All 17 previously failing regressions passed across the workspace and
+the separate release codec/master run.
 The no-interpreter gate compiles the whole workspace, including the legacy
 test targets. Thirteen existing tests directly launch `python3` or pass
 Python source to stock Blender; their execution is excluded under the
