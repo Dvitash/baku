@@ -191,3 +191,99 @@ fn relocated_project_recovers_picture_sound_and_grade_by_content() -> Result<()>
     assert_eq!(restored.sound.aac, first.sound.aac);
     Ok(())
 }
+
+#[test]
+#[ignore = "requires the bundled FFmpeg SDK"]
+fn project_file_requests_return_the_actual_published_paths() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let project = dir.path().join("project.json");
+    let init = json!({"action":"init","args":{"timeline":{
+        "schema":"baku.edit/1","rate":[24,1],"canvas":[96,64],
+        "shots":{"s":{"pick":"a","takes":{"a":{"available":[0,4],"source":{"kind":"solid","rgb":[22,42,64]}}}}},
+        "clips":[{"id":"c","shot":"s","at":[0,4]}]
+    }}});
+    ba_edit::request(&project, init)?;
+    for action in ["build", "verify"] {
+        let result = ba_edit::request(&project, json!({"action":action}))?;
+        let proof = std::path::Path::new(result["proof"].as_str().unwrap());
+        let folder = std::path::Path::new(result["directory"].as_str().unwrap());
+        assert!(proof.is_file(), "{action}: {proof:?}");
+        assert!(folder.join("sdr.mp4").is_file());
+        assert_eq!(proof, folder.join("proof.json"));
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires the bundled FFmpeg SDK and independent ffprobe"]
+fn end_of_edit_crest_survives_aac_true_peak_verification() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let p = Project::open(dir.path())?;
+    let mut wav = hound::WavWriter::create(
+        dir.path().join("edge.wav"),
+        hound::WavSpec {
+            channels: 1,
+            sample_rate: 48000,
+            bits_per_sample: 32,
+            sample_format: hound::SampleFormat::Float,
+        },
+    )?;
+    for _ in 0..47996 {
+        wav.write_sample(0f32)?;
+    }
+    for s in [-0.8f32, 0.8, 0.8, -0.8] {
+        wav.write_sample(s)?;
+    }
+    wav.finalize()?;
+    let t = serde_json::from_value(json!({
+        "schema":"baku.edit/1","rate":[24,1],"canvas":[96,64],
+        "shots":{"s":{"pick":"a","takes":{"a":{"available":[0,24],"source":{"kind":"solid","rgb":[22,42,64]}}}}},
+        "clips":[{"id":"c","shot":"s","at":[0,24]}],
+        "stems":[{"id":"edge","source":"edge.wav"}]
+    }))?;
+    p.init(t)?;
+    let b = p.build(None)?;
+    let proof = p.verify(Some(0))?;
+    let movie = dir
+        .path()
+        .join("masters")
+        .join(&b.generation)
+        .join("sdr.mp4");
+    let graph = format!(
+        "amovie={}:dec_threads=1,atrim=end_sample=48000,apad=pad_len=4800,ebur128=metadata=1:peak=true",
+        movie.file_name().unwrap().to_string_lossy()
+    );
+    let out = Command::new("ffprobe")
+        .current_dir(movie.parent().unwrap())
+        .args([
+            "-v",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            &graph,
+            "-show_frames",
+            "-of",
+            "json",
+        ])
+        .output()?;
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let frames: Value = serde_json::from_slice(&out.stdout)?;
+    let peak = frames["frames"].as_array().unwrap().last().unwrap()["tags"]["lavfi.r128.true_peak"]
+        .as_str()
+        .unwrap()
+        .parse::<f64>()?;
+    let db = 20. * peak.log10();
+    let reported = proof.movies[0].qa.decoded_sound.true_peak_dbtp.unwrap();
+    eprintln!(
+        "AAC tail: native {reported:.3}, independent {db:.3} dBTP, gain reduction {:.3} dB",
+        b.sound.reduction_db
+    );
+    assert!(peak > 0. && db <= -1. && reported <= -1. && (db - reported).abs() < 0.3);
+    assert_eq!(proof.movies[0].qa.timing.audio_samples, 48000);
+    Ok(())
+}

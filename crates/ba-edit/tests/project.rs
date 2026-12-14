@@ -185,3 +185,215 @@ fn manual_edits_and_the_contract_conflict() {
     assert_eq!(p.snapshot().unwrap().revision, 0);
     assert_eq!(p.apply(0, "ok", chapter(24)).unwrap().revision, 1);
 }
+
+#[test]
+fn mapped_scene_take_round_trips_through_tagged_history() -> anyhow::Result<()> {
+    use ba_edit::{Source, Take};
+    let (d, p) = init();
+    let mut frozen = ba_frames::Frozen::new([1920, 1080], &"scene", &"test")?;
+    for f in [-1, 1] {
+        frozen.mapped.insert(f, ba_frames::sha256(&f.to_le_bytes()));
+    }
+    let media = Take {
+        available: [-1, 48],
+        source: Source::Scene { frozen },
+        scene: None,
+        scene_hash: None,
+    };
+    let check = media.digest()?;
+    p.apply(
+        0,
+        "mapped",
+        vec![Op::Add {
+            shot: "s".into(),
+            take: "mapped".into(),
+            media: media.clone(),
+        }],
+    )?;
+    let p = Project::open(d.path())?;
+    assert_eq!(p.summary()?.revision, 1);
+    assert_eq!(p.snapshot()?.shots["s"].takes["mapped"].digest()?, check);
+    assert_eq!(p.deltas(0, 1)?.len(), 1);
+    p.undo(1, "remove-mapped")?;
+    assert!(!p.snapshot()?.shots["s"].takes.contains_key("mapped"));
+    p.redo(2, "return-mapped")?;
+    assert_eq!(p.snapshot()?.shots["s"].takes["mapped"].digest()?, check);
+    let (other, p) = open();
+    let mut t = timeline();
+    t.shots
+        .get_mut("s")
+        .unwrap()
+        .takes
+        .insert("mapped".into(), media);
+    p.init(t)?;
+    let p = Project::open(other.path())?;
+    p.apply(0, "select", pick("mapped"))?;
+    assert_eq!(p.snapshot()?.selected("s")?.digest()?, check);
+    Ok(())
+}
+
+#[test]
+fn restored_old_head_cannot_erase_a_committed_revision() -> anyhow::Result<()> {
+    let (d, p) = init();
+    let original = doc(&d);
+    let first = p.apply(0, "A", pick("b"))?;
+    let journal = d.path().join("history/revisions/1.json");
+    let committed = fs::read(&journal)?;
+    fs::write(d.path().join("project.json"), original)?;
+    let p = Project::open(d.path())?;
+    // Retry cannot silently report success with a rolled-back head, and a
+    // different writer at the old revision cannot reuse A's slot.
+    let replay = p.apply(0, "A", pick("b"));
+    let competing = p.apply(0, "B", pick("a"));
+    assert!(competing.is_err(), "overwrote revision 1: {competing:?}");
+    assert_eq!(fs::read(&journal)?, committed);
+    assert_eq!(replay?, first);
+    assert_eq!(p.summary()?.revision, 1);
+    assert_eq!(p.snapshot()?.shots["s"].pick, "b");
+    p.undo(1, "branch")?;
+    assert_eq!(p.apply(2, "B", pick("a"))?.revision, 3);
+    assert_eq!(p.deltas(0, 10)?[0].committed, first);
+    assert_eq!(p.apply(0, "A", pick("b"))?, first);
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn nested_journal_links_cannot_redirect_project_commits() -> anyhow::Result<()> {
+    use std::os::unix::fs::symlink;
+    for child in ["revisions", "operations", "timelines", "shots"] {
+        let outside = tempfile::tempdir()?;
+        let (d, already_open) = open();
+        let history = d.path().join("history");
+        fs::create_dir(&history)?;
+        symlink(outside.path(), history.join(child))?;
+        let fresh = Project::open(d.path()).and_then(|p| p.init(timeline()));
+        assert!(fresh.is_err(), "accepted linked history/{child}");
+        assert!(
+            already_open.init(timeline()).is_err(),
+            "stale handle followed {child}"
+        );
+        assert!(!d.path().join("project.json").exists());
+        assert_eq!(fs::read_dir(outside.path())?.count(), 0);
+    }
+    let (d, p) = init();
+    let hash = p.catalog()?.timelines["main"].clone();
+    let page = d.path().join("history/timelines").join(hash);
+    let external = tempfile::tempdir()?;
+    fs::rename(&page, external.path().join("copy"))?;
+    symlink(external.path().join("copy"), page)?;
+    assert!(p.snapshot().is_err(), "followed a nested page directory");
+    Ok(())
+}
+
+fn wave(dir: &TempDir, name: &str, amp: f32) -> anyhow::Result<()> {
+    let mut out = hound::WavWriter::create(
+        dir.path().join(name),
+        hound::WavSpec {
+            channels: 1,
+            sample_rate: 48_000,
+            bits_per_sample: 32,
+            sample_format: hound::SampleFormat::Float,
+        },
+    )?;
+    for _ in 0..2048 {
+        out.write_sample(amp)?;
+    }
+    out.finalize()?;
+    Ok(())
+}
+
+#[test]
+fn replacing_a_stem_in_a_fork_preserves_the_other_cuts_waveform() -> anyhow::Result<()> {
+    let (d, p) = init();
+    wave(&d, "one.wav", 0.05)?;
+    wave(&d, "two.wav", 0.40)?;
+    let stem = |file| op(json!({"op":"stem.set","stem":{"id":"vox","source":file}}));
+    p.apply(0, "main-vox", vec![stem("one.wav")])?;
+    p.apply(
+        1,
+        "fork",
+        vec![
+            op(json!({"op":"timeline.add","id":"alt","copy_from":"main"})),
+            Op::Select { id: "alt".into() },
+            stem("two.wav"),
+            Op::Select { id: "main".into() },
+        ],
+    )?;
+    let p = Project::open(d.path())?;
+    for (name, level) in [("main", 0.05), ("alt", 0.40)] {
+        let t = p.timeline(name)?;
+        let win = t.window(Some([0, 1]), None, None, 8)?;
+        let media = win
+            .items
+            .iter()
+            .find_map(|item| match item {
+                Item::Stem { media, .. } => media.as_deref(),
+                _ => None,
+            })
+            .unwrap();
+        let asset = p.asset(media)?;
+        let idx = p.asset_index(media)?;
+        assert_eq!(
+            idx.peak_levels[0].channels[0][0][1], level,
+            "wrong binding on {name}"
+        );
+        assert_eq!(t.stems[0].sha256, asset.blob.sha256);
+        assert_eq!(asset.blob.blake3, idx.hash);
+    }
+    Ok(())
+}
+
+#[test]
+fn equal_size_assets_cannot_swap_cached_peak_evidence() -> anyhow::Result<()> {
+    let (d, p) = init();
+    for (name, amp) in [("quiet", 0.05), ("loud", 0.4)] {
+        wave(&d, name, amp)?;
+    }
+    let register = |name| op(json!({"op":"media.set","kind":"dialogue","id":name,"path":name}));
+    p.apply(0, "waves", vec![register("quiet"), register("loud")])?;
+    let quiet = p.asset_index("quiet")?;
+    let loud = p.asset_index("loud")?;
+    assert_eq!(quiet.bytes, loud.bytes);
+    assert_ne!(quiet.hash, loud.hash);
+    fs::copy(
+        d.path().join(&loud.directory).join("index.json"),
+        d.path().join(&quiet.directory).join("index.json"),
+    )?;
+    let again = p.asset_index("quiet")?;
+    assert_eq!(again.hash, quiet.hash);
+    assert_eq!(again.peak_levels[0].channels[0][0][1], 0.05);
+    assert_eq!(again.peak_levels, quiet.peak_levels);
+    Ok(())
+}
+
+#[test]
+fn viewport_includes_both_sides_of_a_dissolve_across_pages() -> anyhow::Result<()> {
+    let (_dir, p) = open();
+    let mut cut = timeline();
+    cut.shots.insert("white".into(), cut.shots["s"].clone());
+    cut.shots.get_mut("white").unwrap().pick = "b".into();
+    cut.clips[0].at = [0, 10];
+    cut.clips[1].at = [10, 20];
+    cut.clips[1].shot = "white".into();
+    cut.clips[1].transition = Some(ba_edit::Transition {
+        kind: ba_edit::Effect::Dissolve,
+        left: 2,
+        right: 2,
+    });
+    p.init(cut)?;
+    for range in [[9, 10], [10, 11]] {
+        let first = p.edit_get(Some(range), None, 1)?;
+        assert!(matches!(&first.items[..],[Item::Clip{clip,..}] if clip.id=="c1"));
+        let cursor = first.next.expect("a visible contributor was hidden");
+        let second = p.edit_get(Some(range), Some(&cursor), 1)?;
+        assert!(
+            matches!(&second.items[..],[Item::Clip{clip,..}] if clip.id=="c2" && clip.transition.is_some())
+        );
+        assert!(second.next.is_none());
+    }
+    for range in [[7, 8], [12, 13]] {
+        assert_eq!(p.edit_get(Some(range), None, 8)?.items.len(), 1);
+    }
+    Ok(())
+}

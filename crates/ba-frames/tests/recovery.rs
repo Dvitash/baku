@@ -154,3 +154,76 @@ fn cold_output_cannot_hide_an_empty_write() -> Result<()> {
     assert!(result.is_err());
     Ok(())
 }
+
+/// A single uncompressed deflate block split across two IDATs. All PNG
+/// chunk CRCs are valid, including when only the zlib trailer is damaged.
+fn numbered_png(trailer: usize, flip: bool) -> Vec<u8> {
+    fn chunk(png: &mut Vec<u8>, kind: &[u8; 4], data: &[u8]) {
+        png.extend((data.len() as u32).to_be_bytes());
+        let start = png.len();
+        png.extend(kind);
+        png.extend(data);
+        png.extend(crc32fast::hash(&png[start..]).to_be_bytes());
+    }
+    let mut png = b"\x89PNG\r\n\x1a\n".to_vec();
+    chunk(&mut png, b"IHDR", &[0, 0, 0, 8, 0, 0, 0, 6, 8, 2, 0, 0, 0]);
+    let mut block = vec![0x78, 1, 1, 150, 0, 105, 255];
+    let (mut a, mut b) = (1_u32, 0_u32);
+    for y in 0..6u8 {
+        for c in std::iter::once(0).chain((0..24).map(|i| i * 10 + y)) {
+            block.push(c);
+            a = (a + u32::from(c)) % 65521;
+            b = (b + a) % 65521;
+        }
+    }
+    block.extend(&((b << 16) | (a ^ u32::from(flip))).to_be_bytes()[..trailer]);
+    chunk(&mut png, b"IDAT", &block[..76]);
+    chunk(&mut png, b"IDAT", &block[76..]);
+    chunk(&mut png, b"IEND", &[]);
+    png
+}
+
+#[test]
+fn a_complete_raster_without_a_valid_zlib_trailer_is_never_a_hit() -> Result<()> {
+    let ok = numbered_png(4, false);
+    verify(&frozen(), 1, &ok)?;
+    let mut accepted = Vec::new();
+    for (trailer, flip) in [(4, true), (0, false), (3, false)] {
+        let dir = tempfile::tempdir()?;
+        let store = Store::new(dir.path());
+        let bytes = numbered_png(trailer, flip);
+        let result = store.resolve(&frozen(), &[1], 1, 1, None, |_, stage| {
+            fs::write(path(stage, 1), &bytes)?;
+            Ok(())
+        });
+        let (_, report) = store.resolve(&frozen(), &[1], 1, 1, None, render)?;
+        if result.is_ok() || report.hit_verified != 0 {
+            accepted.push((trailer, flip));
+        }
+    }
+    assert!(
+        accepted.is_empty(),
+        "accepted invalid IDAT trailers {accepted:?}"
+    );
+    Ok(())
+}
+
+#[test]
+fn cold_replacement_retires_the_previous_delivery_proof() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let out = root.path().join("delivery");
+    let store = Store::new(root.path().join("cas"));
+    store.resolve(&frozen(), &[1, 2], 1, 2, Some(&out), render)?;
+    assert!(out.join("frames.json").is_file());
+    ba_frames::render_once(&out, Some([8, 6]), &[1, 2], 1, 2, |frames, stage| {
+        for &f in frames {
+            fs::write(path(stage, f), png(f + 10))?;
+        }
+        Ok(())
+    })?;
+    assert_eq!(fs::read(path(&out, 1))?, png(11));
+    for file in ["frames.json", "frame-report.json"] {
+        assert!(!out.join(file).exists(), "stale {file} after cold render");
+    }
+    Ok(())
+}
