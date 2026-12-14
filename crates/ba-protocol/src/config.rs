@@ -179,8 +179,8 @@ pub struct BaConfig {
     /// unavailable park, shuts down instead. 0 disables both.
     pub idle_shutdown_secs: u64,
     /// Stops a multi-frame GPU render that writes no frame for this long (or 10x its slowest
-    /// frame, if longer) after its first, the work after its last frame included; a single frame
-    /// isn't timed. 0 disables.
+    /// frame, if longer) after its first, frame stats included; a single frame and the MP4 encode
+    /// aren't timed. 0 disables.
     pub render_stall_secs: u64,
     /// Daemon log filter (error, warn, info, debug, trace).
     pub log_level: String,

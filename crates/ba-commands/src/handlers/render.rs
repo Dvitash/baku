@@ -4074,17 +4074,11 @@ fn frame_rate(eng: &BlenderEngine, params: &Value) -> Result<(i32, f32), Command
     Ok((fps, base))
 }
 
-/// Frames per movie append, whatever the core count. The encode reports progress per append,
-/// and a renderer's stall deadline is at least render_stall_secs (300 s) between reports: 16
-/// frames is seconds even for 8K H.264. The shim still decodes each append's frames in
-/// parallel; what an append costs is its first decode, which the next frames' encode can't
-/// overlap (about 1 ms a frame at 1080p against one append of everything).
-const ENCODE_BATCH: usize = 16;
-
-/// The appends of an encode, in order.
-fn encode_batches(frames: &[i32]) -> std::slice::Chunks<'_, i32> {
-    frames.chunks(ENCODE_BATCH)
-}
+/// The stage a GPU render reports as it starts its MP4 encode, which reports nothing until it
+/// returns: a renderer's stall clock stops until the next stage.
+pub const ENCODE_STAGE: &str = "encode";
+/// The stage reported when the encode returned, restarting the stall clock.
+pub const ENCODED_STAGE: &str = "encoded";
 
 /// Encode the frames into `video` through the library's FFmpeg (Blender's movie writer, as stock
 /// writes FFMPEG output): H.264 at CRF 20, yuv420p, at the scene's rate `fps / fps_base`. With
@@ -4108,15 +4102,11 @@ fn encode_mp4(
         .with_hint("Check that the output path is writable and the audio file is a sound file.")
     };
     blender_sys::movie::begin(video, size, rate, frames.len() as i32, audio).map_err(movie_err)?;
-    // Batches, each reported: a long encode is progress, not a stall.
-    let appended = encode_batches(frames).try_for_each(|batch| {
-        super::jobs::stage("encode");
-        let images: Vec<PathBuf> = batch
-            .iter()
-            .map(|frame| frame_png_path(out_dir, *frame))
-            .collect();
-        blender_sys::movie::append_files(&images).map_err(movie_err)
-    });
+    let images: Vec<PathBuf> = frames
+        .iter()
+        .map(|frame| frame_png_path(out_dir, *frame))
+        .collect();
+    let appended = blender_sys::movie::append_files(&images).map_err(movie_err);
     let ended = blender_sys::movie::end().map_err(movie_err);
     appended?;
     ended?;
@@ -4426,7 +4416,11 @@ pub fn handle_sequence(
                     resolution[0] * resolution[2] / 100,
                     resolution[1] * resolution[2] / 100,
                 ];
-                encode_mp4(&out_dir, &frames, size, rate, audio.as_deref(), &video)?;
+                // Nothing inside the encode reports progress: it is not timed (stall clock off).
+                super::jobs::stage(ENCODE_STAGE);
+                let encoded = encode_mp4(&out_dir, &frames, size, rate, audio.as_deref(), &video);
+                super::jobs::stage(ENCODED_STAGE);
+                encoded?;
                 json!(video.to_string_lossy())
             }
         }
@@ -4563,21 +4557,6 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         dir
-    }
-
-    #[test]
-    fn an_encode_batch_is_bounded_whatever_the_core_count() {
-        // Nothing here reads the machine: a 192-core host appends the same 16 frames at a time.
-        for count in [0, 1, 15, 16, 17, 1000] {
-            let frames: Vec<i32> = (1..=count).collect();
-            let batches: Vec<&[i32]> = encode_batches(&frames).collect();
-            assert!(
-                batches.iter().all(|b| !b.is_empty() && b.len() <= 16),
-                "{count}"
-            );
-            assert_eq!(batches.concat(), frames, "every frame, in order");
-        }
-        assert_eq!(encode_batches(&[0; 1000]).len(), 63);
     }
 
     #[test]

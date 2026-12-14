@@ -1,6 +1,7 @@
 //! Drive the real author, frame codec, renderer connection and exact scene
 //! exporter on CPU. Only the process on the other side of the socket is fake.
 use super::*;
+use ba_commands::handlers::render::{ENCODE_STAGE, ENCODED_STAGE};
 use std::sync::atomic::AtomicBool;
 
 fn next(s: &mut Stream) -> Request {
@@ -275,12 +276,15 @@ const STALL_ROLE: &str = "RENDER_STALL_ROLE";
 const GIVE_UP: u32 = 1000;
 
 fn written(frame: i32, done: i32) -> Message {
+    written_of(frame, done, 9)
+}
+fn written_of(frame: i32, done: i32, total: i32) -> Message {
     Message::Progress(
         ProgressEvent {
             job_id: "local".into(),
             frame,
             frames_done: done,
-            total_frames: 9,
+            total_frames: total,
             progress: done as f32 / 9.,
             stage: "render".into(),
         },
@@ -313,6 +317,13 @@ fn step(stage: &str) -> Message {
         },
         None,
     )
+}
+/// Frames 7 to 9 of a three-frame render, a beat apart.
+fn last_frames(s: &mut Stream) {
+    for frame in 7..=9 {
+        beats(s, 1).unwrap();
+        write_frame(s, &written_of(frame, frame - 6, 3)).unwrap();
+    }
 }
 fn beats(s: &mut Stream, n: u32) -> std::io::Result<()> {
     for _ in 0..n {
@@ -370,19 +381,30 @@ fn stall_peer(role: &str) {
             done(&mut s);
         }
         "tail" => {
-            // Three fast frames (limit: the floor or 10 beats), then 4K frame stats and an MP4
-            // encode, far longer in all, each step within the limit.
-            for frame in 7..=9 {
-                beats(&mut s, 1).unwrap();
-                write_frame(&mut s, &written(frame, frame - 6)).unwrap();
+            // All three frames, fast (limit: the floor or 10 beats), then 4K frame stats far
+            // longer in all, each step within the limit, then an MP4 encode that reports nothing
+            // for far longer than the limit.
+            last_frames(&mut s);
+            for _ in 0..20 {
+                beats(&mut s, 9).unwrap();
+                write_frame(&mut s, &step("stats")).unwrap();
             }
-            for stage in ["stats", "encode"] {
-                for _ in 0..20 {
-                    beats(&mut s, 9).unwrap();
-                    write_frame(&mut s, &step(stage)).unwrap();
-                }
-            }
+            write_frame(&mut s, &step(ENCODE_STAGE)).unwrap();
+            beats(&mut s, GIVE_UP).unwrap();
+            write_frame(&mut s, &step(ENCODED_STAGE)).unwrap();
             done(&mut s);
+        }
+        "stats_stall" => {
+            // All three frames, two frames' stats, then nothing but heartbeats.
+            last_frames(&mut s);
+            for _ in 0..2 {
+                beats(&mut s, 1).unwrap();
+                write_frame(&mut s, &step("stats")).unwrap();
+            }
+            if beats(&mut s, GIVE_UP).is_ok() {
+                done(&mut s);
+            }
+            let _: Result<Option<Request>, _> = read_frame(&mut s);
         }
         "bystander" => done(&mut s),
         _ => unreachable!("{role}"),
@@ -555,6 +577,27 @@ fn a_single_frame_without_progress_is_never_timed() {
             Ok(Outcome::Rendered(_))
         ));
         assert!(local.lane.is_some());
+    });
+}
+
+#[test]
+fn a_stall_in_the_frame_stats_is_stopped() {
+    const NAME: &str = "renderer::tests::a_stall_in_the_frame_stats_is_stopped";
+    stall_test(NAME, || {
+        let mut local = Local::new(&Default::default());
+        local.lane = Some(stall_lane(NAME, "stats_stall", None));
+        let err = match render(&mut local, Operation::Sequence, Some((7, 1))) {
+            Ok(_) => panic!("a renderer stuck in its frame stats rendered"),
+            Err(err) => err,
+        };
+        assert_eq!(err.code, ErrorCode::Timeout, "{err:?}");
+        assert!(
+            err.message
+                .starts_with("GPU render stalled after its last frame:"),
+            "{}",
+            err.message
+        );
+        assert!(local.lane.is_none());
     });
 }
 

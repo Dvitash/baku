@@ -2,14 +2,15 @@
 //! a worker stuck inside a GPU wait (a Cycles Metal kernel that is never built) stays "alive"
 //! forever. This is the separate deadline on what a multi-frame render produces.
 //!
-//! Blender reports nothing inside a frame to the library, so only what can be measured is
-//! timed: once a render has written its first frame, every later frame, and each step of the
-//! work after its last (frame stats, the MP4 encode), must come within
+//! Only what reports progress is timed: once a render has written its first frame, every later
+//! frame, and each frame's stats after the last, must come within
 //! `max(floor, MULTIPLE x the slowest frame of this render)`, the floor being
-//! config.render_stall_secs (default 300 s). Nothing before the first frame is timed (loading,
-//! kernel compiles, the frame itself), so a single frame never is: a slow 8K still and a hang
-//! look the same. Time queued for GPU admission never counts.
+//! config.render_stall_secs (default 300 s). What reports nothing until it ends is not timed:
+//! everything before the first frame (loading, kernel compiles, the frame itself, so a single
+//! frame never is: a slow 8K still and a hang look the same) and the MP4 encode. Time queued for
+//! GPU admission never counts. Heartbeats and cancel still apply throughout.
 use super::worker_log::Destination;
+use ba_commands::handlers::render::ENCODE_STAGE;
 use ba_protocol::{CommandError, ErrorCode, ProgressEvent};
 use serde_json::json;
 use std::time::Duration;
@@ -51,7 +52,8 @@ pub(super) struct Watch {
     frames: Option<(i32, i32)>,
     started: Duration,
     since: Duration,
-    waiting: bool,
+    /// Queued for GPU admission or encoding: nothing to time until the next stage.
+    paused: bool,
     /// The slowest interval up to a written frame, the first (with setup) included.
     slowest: Duration,
     last: Option<ProgressEvent>,
@@ -64,7 +66,7 @@ impl Watch {
             frames,
             started: Duration::ZERO,
             since: Duration::ZERO,
-            waiting: false,
+            paused: false,
             slowest: Duration::ZERO,
             last: None,
         }
@@ -74,14 +76,15 @@ impl Watch {
         self.started = now;
         self.since = now;
     }
-    /// A progress event from the renderer; `queued` while it waits for GPU admission. A
-    /// written frame sets the pace; any other step resets the clock without changing it.
+    /// A progress event from the renderer; `queued` while it waits for GPU admission. Admission
+    /// and the encode pause the clock; a written frame sets the pace; any other step resets the
+    /// clock without changing it.
     pub(super) fn progress(&mut self, now: Duration, event: &ProgressEvent, queued: bool) {
-        if queued {
-            self.waiting = true;
+        if queued || event.stage == ENCODE_STAGE {
+            self.paused = true;
             return;
         }
-        self.waiting = false;
+        self.paused = false;
         if event.stage == "render" {
             self.slowest = self.slowest.max(now.saturating_sub(self.since));
             self.last = Some(event.clone());
@@ -95,7 +98,7 @@ impl Watch {
     pub(super) fn expired(&self, now: Duration) -> bool {
         !self.floor.is_zero()
             && self.last.is_some()
-            && !self.waiting
+            && !self.paused
             && now.saturating_sub(self.since) > self.limit()
     }
     /// The frame the render is stuck on, when the range is regular and frames remain.
@@ -269,15 +272,21 @@ mod tests {
         w.begin(secs(0));
         w.progress(secs(10), &written(1, 9), false);
         w.progress(secs(20), &written(2, 10), false);
-        // Stats and encode steps far apart in total, each within the limit (300 s).
+        // Frame stats far apart in total, each within the limit (300 s).
         let mut now = 20;
-        for stage in ["stats", "stats", "encode", "encode"] {
+        for _ in 0..4 {
             now += 290;
             assert!(!w.expired(secs(now)));
-            w.progress(secs(now), &event(stage, 2, 10), false);
+            w.progress(secs(now), &event("stats", 2, 10), false);
         }
         assert_eq!(w.limit(), secs(300));
-        // A stuck encode: after the last frame, so no frame number.
+        // The encode reports nothing until it returns: a day of it is not timed.
+        w.progress(secs(now), &event(ENCODE_STAGE, 2, 10), false);
+        assert!(!w.expired(secs(now + 86_400)));
+        now += 86_400;
+        w.progress(secs(now), &event("encoded", 2, 10), false);
+        assert!(!w.expired(secs(now + 300)));
+        // Stuck after the encode: past the last frame, so no frame number.
         let err = w.stalled(secs(now + 301), 1, None);
         assert!(w.expired(secs(now + 301)));
         assert!(

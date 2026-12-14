@@ -81,7 +81,7 @@ fn config_properties() -> Value {
             "minimum": 0,
             "maximum": 86400,
             "default": DEFAULT_RENDER_STALL_SECS,
-            "description": "Stops a multi-frame GPU render that writes no frame for this long (or 10x its slowest frame, if longer) after its first, stats and MP4 encode included; a single frame isn't timed. Ends with TIMEOUT; the scene stays open. GPU admission waits don't count. 0 disables."
+            "description": "Stops a multi-frame GPU render that writes no frame for this long (or 10x its slowest frame, if longer) after its first, frame stats included; a single frame and the MP4 encode aren't timed. Ends with TIMEOUT; the scene stays open. GPU admission waits don't count. 0 disables."
         },
         "log_level": {
             "type": "string",
