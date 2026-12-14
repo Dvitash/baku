@@ -755,6 +755,7 @@ fn seccomp_program() -> Vec<libc::sock_filter> {
 }
 
 fn denied_syscalls() -> Vec<u32> {
+    #[cfg_attr(not(target_arch = "x86_64"), allow(unused_mut))]
     let mut numbers: Vec<u32> = [
         libc::SYS_ptrace,
         libc::SYS_process_vm_readv,
@@ -799,7 +800,6 @@ fn denied_syscalls() -> Vec<u32> {
         libc::SYS_personality,
         libc::SYS_name_to_handle_at,
         libc::SYS_open_by_handle_at,
-        libc::SYS_mknod,
         libc::SYS_mknodat,
         libc::SYS_chroot,
         libc::SYS_fanotify_init,
@@ -810,8 +810,10 @@ fn denied_syscalls() -> Vec<u32> {
     .iter()
     .map(|number| *number as u32)
     .collect();
+    // aarch64 has no legacy mknod (only mknodat, denied above).
     #[cfg(target_arch = "x86_64")]
     {
+        numbers.push(libc::SYS_mknod as u32);
         numbers.push(libc::SYS_iopl as u32);
         numbers.push(libc::SYS_ioperm as u32);
     }
