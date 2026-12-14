@@ -183,9 +183,9 @@ extensions
   Query: ba_describe {topic:"extensions", query:"<terms> [tag:x] [cap:x] [id:x]"}.
   Returns top 3 ready-to-use cards (<=512B/card, <=2 KiB reply) with inline usage,
   ext:<32hex> selector, import, entrypoint, minimal example and effects.
-  Invoke immediately in script_run:
-    const {submit} = await import(params.module); return await submit(params.input)
-  or: return await ba.extensions.use(params) with params: {module: hit.module, input}.
+  Invoke immediately: script_run with params {module: hit.module, input} and the code
+    const {module, input} = params; const {submit} = await import(module); return await submit(input)
+  or: return await ba.extensions.use(params).
   Optional deep help (selected hit only): ba_describe {command: hit.module, full: true}.
   CLI: ba extension install <dir|archive>, list --query <q> --limit 3, verify, remove <id>.
 
