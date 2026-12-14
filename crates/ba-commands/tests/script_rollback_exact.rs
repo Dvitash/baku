@@ -16,7 +16,7 @@ use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 struct Session<'a> {
     eng: &'a BlenderEngine,
@@ -142,14 +142,27 @@ fn a_rolled_back_run_leaves_the_opened_file_exactly() {
             .expect("the test holds the only slot");
         let gone = Arc::new(AtomicBool::new(false));
         let flag = Arc::clone(&gone);
+        let queue = ba_supervisor::gpu_slot::queue_dir(&prefix);
         let disconnect = std::thread::spawn(move || {
-            std::thread::sleep(Duration::from_millis(1500));
+            // The disconnect comes once the render waits in the slot queue (its ticket is there).
+            let deadline = Instant::now() + Duration::from_secs(120);
+            let queued = loop {
+                if ticket_in(&queue) {
+                    break true;
+                }
+                if Instant::now() > deadline {
+                    break false;
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            };
             flag.store(true, Ordering::SeqCst);
+            queued
         });
         let error =
             ba_commands::handlers::jobs::with_request_cancel(gone, || s.fails(&work, json!({})));
-        disconnect.join().unwrap();
+        let queued = disconnect.join().unwrap();
         drop(held);
+        assert!(queued, "the render never queued for the slot: {error:?}");
         assert_eq!(error.code, ErrorCode::JobCancelled, "{error:?}");
         assert_eq!(error.details.unwrap_or_default()["rolled_back"], true);
         assert_eq!(s.scene(), before, "after a cancel");
@@ -244,4 +257,13 @@ fn a_rolled_back_run_that_loaded_its_scene_says_what_is_left() {
         assert_eq!(details["scene"], Value::Null, "{error:?}");
         let _ = std::fs::remove_dir_all(&dir);
     });
+}
+
+/// Whether a request waits in the slot queue `dir` (its ticket file is there).
+fn ticket_in(dir: &Path) -> bool {
+    std::fs::read_dir(dir).is_ok_and(|entries| {
+        entries
+            .flatten()
+            .any(|entry| entry.file_name().to_string_lossy().ends_with(".ticket"))
+    })
 }

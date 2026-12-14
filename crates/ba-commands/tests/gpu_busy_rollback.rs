@@ -1,5 +1,5 @@
 //! A render inside script.run waits for the GPU as long as it takes; only its caller giving up
-//! (here the client disconnecting) ends the wait. The run then did not complete, so its edits are
+//! (here the client disconnecting while it waits) ends the wait. The run then did not complete, so its edits are
 //! rolled back like any failed run's, and a file it saved before the render is reported in
 //! details.saved, still holding the run's state.
 //!
@@ -12,9 +12,10 @@ use ba_protocol::BaConfig;
 use ba_spec::SpecRegistry;
 use blender_sys::{BlenderEngine, shared_engine};
 use serde_json::json;
+use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 #[test]
 fn a_cancelled_gpu_wait_rolls_back_the_run_and_names_the_saved_file() {
@@ -46,14 +47,25 @@ fn main_test(eng: &BlenderEngine) {
 
     let png = dir.join("frame.png");
     let saved = dir.join("round.blend");
-    // Nothing ends the wait but the disconnect.
+    // Nothing ends the wait but the disconnect, made once the render waits in the slot queue (its
+    // ticket is there): the run has saved by then, since its calls run in order.
     let gone = Arc::new(AtomicBool::new(false));
     let flag = Arc::clone(&gone);
+    let queue = ba_supervisor::gpu_slot::queue_dir(&prefix);
     let disconnect = std::thread::spawn(move || {
-        std::thread::sleep(Duration::from_millis(1500));
+        let deadline = Instant::now() + Duration::from_secs(120);
+        let queued = loop {
+            if ticket_in(&queue) {
+                break true;
+            }
+            if Instant::now() > deadline {
+                break false;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        };
         flag.store(true, Ordering::SeqCst);
+        queued
     });
-    let started = std::time::Instant::now();
     let error = ba_commands::handlers::jobs::with_request_cancel(gone, || {
         call(
             "script.run",
@@ -65,11 +77,8 @@ fn main_test(eng: &BlenderEngine) {
         )
     })
     .expect_err("the render never got the GPU");
-    disconnect.join().unwrap();
-    assert!(
-        started.elapsed() >= Duration::from_millis(1400),
-        "it waited until cancelled"
-    );
+    let queued = disconnect.join().unwrap();
+    assert!(queued, "the render never queued for the slot: {error:?}");
     assert_eq!(
         error.code,
         ba_protocol::ErrorCode::JobCancelled,
@@ -78,6 +87,7 @@ fn main_test(eng: &BlenderEngine) {
     let details = error.details.clone().expect("details");
     assert_eq!(details["rolled_back"], true, "{error:?}");
     assert_eq!(details["saved"], json!([saved]), "{error:?}");
+    assert!(saved.is_file(), "{} was not written", saved.display());
     drop(held);
 
     let after = call(
@@ -90,4 +100,13 @@ fn main_test(eng: &BlenderEngine) {
         "the edit before the render was rolled back: {after}"
     );
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Whether a request waits in the slot queue `dir` (its ticket file is there).
+fn ticket_in(dir: &Path) -> bool {
+    std::fs::read_dir(dir).is_ok_and(|entries| {
+        entries
+            .flatten()
+            .any(|entry| entry.file_name().to_string_lossy().ends_with(".ticket"))
+    })
 }
