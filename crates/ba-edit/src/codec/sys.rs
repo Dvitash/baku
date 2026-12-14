@@ -160,12 +160,11 @@ macro_rules! api {
 
         impl Av {
             fn open(path:PathBuf)->Result<Self> {
-                let identity=ba_frames::file_hash(&path)
-                    .with_context(||format!("Missing edit codec bundle {} (see tools/build-edit-codecs.sh)",path.display()))?;
+                let identity=ba_frames::file_hash(&path).with_context(||bundle_error(&path))?;
                 // SAFETY: only load the application's bundled SDK, never a path
                 // from project data. Function pointers cannot outlive _lib.
                 unsafe {
-                    let lib=Library::new(path)?;
+                    let lib=Library::new(&path).with_context(||bundle_error(&path))?;
                     let av=Self {
                         $($name:*lib.get(concat!(stringify!($name),"\0").as_bytes())?,)+
                         _lib:lib, identity,
@@ -178,6 +177,25 @@ macro_rules! api {
             }
         }
     };
+}
+
+fn bundle_error(path: &std::path::Path) -> String {
+    let hint = match (std::env::consts::OS, std::env::consts::ARCH) {
+        ("linux", "x86_64") => {
+            "Reinstall the Linux x86-64 package or set BAKU_EDIT_LIB_DIR to an absolute directory containing the FFmpeg 8 edit bundle."
+        }
+        ("macos", _) => {
+            "The macOS package does not ship libba_media.dylib. Build and verify movies on Linux x86-64 or supply a matching macOS bundle via BAKU_EDIT_LIB_DIR."
+        }
+        ("windows", _) => {
+            "The Windows package does not ship ba_media.dll. Build and verify movies on Linux x86-64 or supply a matching Windows bundle via BAKU_EDIT_LIB_DIR."
+        }
+        _ => "Prebuilt edit codecs are currently available on Linux x86-64 only.",
+    };
+    format!(
+        "Cannot load Baku Edit movie codecs at {}. {hint}",
+        path.display()
+    )
 }
 
 api! {
