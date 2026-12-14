@@ -662,6 +662,11 @@ impl GltfFile {
         let mut buffers = Vec::new();
         for buffer in json["buffers"].as_array().into_iter().flatten() {
             buffers.push(match buffer["uri"].as_str() {
+                // EXT_meshopt_compression's fallback buffer holds no bytes: a loader decompresses
+                // into it. Only a GLB's first uri-less buffer is its binary chunk.
+                None if buffer["extensions"]["EXT_meshopt_compression"]["fallback"] == true => {
+                    Vec::new()
+                }
                 None => bin
                     .take()
                     .ok_or("a buffer has no uri and no GLB binary chunk")?,
@@ -1329,6 +1334,31 @@ mod tests {
                 assert_eq!(resident(&header).unwrap().2, expected, "vkFormat {format}");
             }
         }
+    }
+
+    #[test]
+    fn a_meshopt_fallback_buffer_holds_no_bytes() {
+        // EXT_meshopt_compression: buffer 0 is the GLB's binary chunk, buffer 1 the uri-less
+        // fallback a loader decompresses into, with nothing stored.
+        let json = json!({
+            "asset": {"version": "2.0"},
+            "extensionsUsed": ["EXT_meshopt_compression"],
+            "buffers": [
+                {"byteLength": 8},
+                {"byteLength": 4096, "extensions": {"EXT_meshopt_compression": {"fallback": true}}}
+            ],
+        });
+        let dir = std::env::temp_dir().join(format!("ba-gltf-fallback-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("a.glb");
+        std::fs::write(&path, glb(&json, &[0; 8])).unwrap();
+        let file = GltfFile::read(&path).unwrap();
+        assert_eq!(
+            file.buffers.iter().map(Vec::len).collect::<Vec<_>>(),
+            [8, 0]
+        );
+        assert_eq!(file.measure().unwrap().value["triangles"], 0);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
