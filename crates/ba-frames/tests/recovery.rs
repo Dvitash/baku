@@ -227,3 +227,162 @@ fn cold_replacement_retires_the_previous_delivery_proof() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn uncached_validation_releases_first_and_reports_only_public_paths() -> Result<()> {
+    use ba_frames::{Event, render_once_with_progress};
+    let root = tempfile::tempdir()?;
+    let out = root.path();
+    let mut events = Vec::new();
+    let result = render_once_with_progress(
+        out,
+        Some([8, 6]),
+        &[1, 2, 3, 4],
+        1,
+        2,
+        |run, stage| {
+            render(run, stage)?;
+            if run.contains(&4) {
+                fs::write(path(stage, 4), numbered_png(3, false))?;
+            }
+            Ok(())
+        },
+        |e| {
+            events.push(match e {
+                Event::Rendered => 0,
+                Event::Verified(f) => f,
+                _ => unreachable!(),
+            });
+            Ok(())
+        },
+    );
+    assert_eq!(events, [0, 1, 2, 3]);
+    let error = format!("{:#}", result.unwrap_err());
+    assert!(
+        error.contains(&path(out, 4).display().to_string()) && !error.contains(".ba-render-"),
+        "{error}"
+    );
+    let store = Store::new(out.join("store"));
+    let err = store
+        .resolve(&frozen(), &[4], 1, 1, Some(out), |_, _| Ok(()))
+        .unwrap_err();
+    let error = format!("{err:#}");
+    assert!(
+        error.contains(&path(out, 4).display().to_string()) && !error.contains(".ba-render-"),
+        "{error}"
+    );
+    Ok(())
+}
+
+#[test]
+fn cancelled_delivery_removes_its_stage_without_publishing() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let result = ba_frames::render_once_with_progress(
+        root.path(),
+        Some([8, 6]),
+        &[1, 2, 3, 4],
+        1,
+        2,
+        render,
+        |e| {
+            if matches!(e, ba_frames::Event::Verified(_)) {
+                bail!("cancelled")
+            } else {
+                Ok(())
+            }
+        },
+    );
+    assert!(result.is_err());
+    assert_eq!(fs::read_dir(root.path())?.count(), 0);
+    Ok(())
+}
+
+#[test]
+fn a_killed_renderer_leaves_no_live_lease_or_visible_frames() -> Result<()> {
+    use std::io::{BufRead, BufReader, Read, Write};
+    use std::process::{Command, Stdio};
+    const ROOT: &str = "BA_TEST_INTERRUPTED_FRAME_ROOT";
+    if let Some(root) = std::env::var_os(ROOT) {
+        let root = Path::new(&root);
+        let render = |frames: &[i32], stage: &Path| -> Result<()> {
+            render(frames, stage)?;
+            println!("stage ready");
+            std::io::stdout().flush()?;
+            std::io::stdin().read_exact(&mut [0])?;
+            unreachable!();
+        };
+        if std::env::var_os("BA_TEST_CACHED_STAGE").is_some() {
+            Store::new(root).resolve(&frozen(), &[1], 1, 1, None, render)?;
+        } else {
+            ba_frames::render_once(root, Some([8, 6]), &[1], 1, 1, render)?;
+        }
+        unreachable!();
+    }
+    for cached in [false, true] {
+        let root = tempfile::tempdir()?;
+        let mut cmd = Command::new(std::env::current_exe()?);
+        if cached {
+            cmd.env("BA_TEST_CACHED_STAGE", "1");
+        }
+        let mut child = cmd
+            .env(ROOT, root.path())
+            .args([
+                "--exact",
+                "a_killed_renderer_leaves_no_live_lease_or_visible_frames",
+                "--nocapture",
+            ])
+            .stdout(Stdio::piped())
+            .stdin(Stdio::piped())
+            .spawn()?;
+        let ready = BufReader::new(child.stdout.take().unwrap())
+            .lines()
+            .any(|line| line.unwrap().contains("stage ready"));
+        assert!(ready);
+        let stages = || {
+            fs::read_dir(root.path())
+                .unwrap()
+                .flatten()
+                .filter(|e| e.file_name().to_string_lossy().starts_with(".ba-render-"))
+                .count()
+        };
+        ba_frames::sweep(root.path());
+        assert_eq!(stages(), 1, "removed a live producer");
+        child.kill()?;
+        child.wait()?;
+        ba_frames::sweep(root.path());
+        assert_eq!(stages(), 0, "left killed renderer output");
+        assert!(!path(root.path(), 1).exists());
+    }
+    Ok(())
+}
+
+#[test]
+fn offline_prune_respects_pins_and_counts_shared_blobs_once() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let store = Store::new(root.path());
+    let plate = png(1);
+    let (m, _) = store.resolve(&frozen(), &[1, 2], 1, 2, None, |frames, dir| {
+        for &f in frames {
+            fs::write(path(dir, f), &plate)?;
+        }
+        Ok(())
+    })?;
+    let pin = store.pin()?;
+    assert!(store.prune(0).is_err());
+    drop(pin);
+    let mut cap = plate.len() as u64;
+    for r in &m.frames {
+        cap += fs::metadata(root.path().join(format!("frames/{}.json", r.key)))?.len();
+    }
+    let other = root.path().join("blobs/manual.png");
+    fs::write(&other, &plate)?;
+    assert_eq!(store.prune(cap)?, cap);
+    assert!(store.prune(cap - 1)? < cap);
+    assert_eq!(fs::read_dir(root.path().join("frames"))?.count(), 1);
+    assert!(store.blob(&m.frames[0])?.exists());
+    assert_eq!(store.prune(0)?, 0);
+    assert!(!store.blob(&m.frames[0])?.exists());
+    assert!(other.exists());
+    assert_eq!(fs::read_dir(root.path().join("leases"))?.count(), 0);
+    Ok(())
+}

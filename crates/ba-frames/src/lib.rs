@@ -12,6 +12,10 @@ use std::{
     path::{Path, PathBuf},
 };
 use tempfile::NamedTempFile;
+mod prune;
+mod stage;
+use stage::Stage;
+pub use stage::sweep;
 
 #[cfg(feature = "test-hooks")]
 pub static HASH_CALLS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
@@ -271,15 +275,13 @@ impl RasterStream {
 
 // A decoder can stop after the last IDAT scanline. Check all chunks including
 // CRCs and IEND so that a truncated, partially flushed PNG cannot be accepted.
-fn png_hash(data: &[u8], size: [u32; 2]) -> Result<Sha256> {
+fn check_png(data: &[u8], size: [u32; 2], mut color: impl FnMut(&[u8])) -> Result<()> {
     ensure!(
         data.starts_with(b"\x89PNG\r\n\x1a\n"),
         "empty or invalid PNG"
     );
     let mut chunks = &data[8..];
     let mut raster: Option<RasterStream> = None;
-    let mut hash = Sha256::new();
-    hash.update(b"pixels:v1");
     loop {
         ensure!(chunks.len() >= 12, "truncated PNG: missing IEND");
         let n = u32::from_be_bytes(chunks[..4].try_into()?) as usize;
@@ -301,13 +303,13 @@ fn png_hash(data: &[u8], size: [u32; 2]) -> Result<Sha256> {
                 );
                 ensure!(raster.is_none(), "duplicate PNG header");
                 raster = Some(RasterStream::new(size, chunk[16], chunk[17], chunk[20])?);
-                hash.update(&chunk[8..18]);
+                color(&chunk[8..18]);
             }
             b"IDAT" => raster
                 .as_mut()
                 .context("missing PNG header")?
                 .feed(&chunk[8..8 + n], false)?,
-            b"gAMA" | b"cHRM" | b"iCCP" | b"sRGB" | b"cICP" | b"sBIT" => hash.update(chunk),
+            b"gAMA" | b"cHRM" | b"iCCP" | b"sRGB" | b"cICP" | b"sBIT" => color(chunk),
             b"acTL" => bail!("animated PNG is not a single source frame"),
             b"IEND" => {
                 ensure!(n == 0 && chunks.len() == 12, "invalid PNG end");
@@ -315,7 +317,7 @@ fn png_hash(data: &[u8], size: [u32; 2]) -> Result<Sha256> {
                     .as_mut()
                     .context("missing PNG header")?
                     .feed(&[], true)?;
-                return Ok(hash);
+                return Ok(());
             }
             _ => {}
         }
@@ -323,23 +325,30 @@ fn png_hash(data: &[u8], size: [u32; 2]) -> Result<Sha256> {
     }
 }
 
-pub fn verify(proof: &Frozen, frame: i32, data: &[u8]) -> Result<Receipt> {
-    let mut pixels = png_hash(data, proof.size)?;
-    let decoded = image::load_from_memory_with_format(data, image::ImageFormat::Png)?;
-    let alpha = decoded.color().has_alpha();
-    pixels.update(decoded.as_bytes());
+fn stats(decoded: image::DynamicImage) -> Result<ImageStats> {
+    if !decoded.color().has_alpha() {
+        return Ok(ba_imaging::compute_image_stats_from_rgb8(
+            &decoded.into_rgb8(),
+        ));
+    }
     let rgba = decoded.into_rgba8();
-    let stats = ba_imaging::compute_image_stats_from_pixels(
+    ba_imaging::compute_image_stats_from_pixels(
         rgba.width(),
         rgba.height(),
         rgba.as_raw(),
-        if alpha {
-            PngChannels::Rgba
-        } else {
-            PngChannels::Rgb
-        },
+        PngChannels::Rgba,
     )
-    .map_err(anyhow::Error::msg)?;
+    .map_err(anyhow::Error::msg)
+}
+
+pub fn verify(proof: &Frozen, frame: i32, data: &[u8]) -> Result<Receipt> {
+    let mut pixels = Sha256::new();
+    pixels.update(b"pixels:v1");
+    check_png(data, proof.size, |bytes| pixels.update(bytes))?;
+    let decoded = image::load_from_memory_with_format(data, image::ImageFormat::Png)?;
+    let alpha = decoded.color().has_alpha();
+    pixels.update(decoded.as_bytes());
+    let stats = stats(decoded)?;
     Ok(Receipt {
         frame,
         key: proof.frame_key(frame)?,
@@ -353,12 +362,11 @@ pub fn verify(proof: &Frozen, frame: i32, data: &[u8]) -> Result<Receipt> {
 }
 
 fn read_png(file: &Path) -> Result<Vec<u8>> {
-    let mut src = File::open(file).with_context(|| format!("missing frame: {}", file.display()))?;
+    let mut src = File::open(file)?;
     let meta = src.metadata()?;
     ensure!(
         meta.is_file() && (1..=1 << 30).contains(&meta.len()),
-        "empty or oversized PNG {}",
-        file.display()
+        "empty or oversized PNG"
     );
     let mut bytes = Vec::with_capacity(meta.len() as usize);
     src.read_to_end(&mut bytes)?;
@@ -370,26 +378,59 @@ pub struct Store {
     root: PathBuf,
 }
 
-// Decode and durability are independent per file. Keep Blender on its actor;
-// bound simultaneous working sets to about 256 MiB even at delivery raster.
-fn parallel<T: Send>(proof: &Frozen, frames: &[i32], op: impl Fn(i32) -> T + Sync) -> Vec<T> {
-    let pixels = u64::from(proof.size[0]) * u64::from(proof.size[1]);
-    let width = ((16 << 20) / pixels.max(1)).clamp(1, 4) as usize;
-    if frames.len() < 4 || width == 1 {
-        return frames.iter().copied().map(op).collect();
+/// Notifications run on the calling thread, where the renderer owns its
+/// job scope and GPU slot. A retry has a new, smaller pending list.
+pub enum Event<'a> {
+    Hit(i32),
+    Pending(&'a [i32]),
+    Rendered,
+    Verified(i32),
+}
+
+// Keep Blender and progress on their actor. A bounded channel per lane
+// streams verified frames back in request order, without waiting for the
+// whole take or holding its decoded pixels in memory.
+fn parallel<T: Send>(
+    size: [u32; 2],
+    frames: &[i32],
+    op: impl Fn(i32) -> Result<T> + Sync,
+    mut accept: impl FnMut(i32, T) -> Result<()>,
+) -> Result<()> {
+    let pixels = u64::from(size[0]) * u64::from(size[1]);
+    let width = (((16 << 20) / pixels.max(1)).clamp(1, 4) as usize).min(frames.len());
+    if width <= 1 {
+        for &f in frames {
+            accept(f, op(f)?)?;
+        }
+        return Ok(());
     }
     std::thread::scope(|scope| {
-        let jobs: Vec<_> = frames
-            .chunks(frames.len().div_ceil(width))
-            .map(|batch| scope.spawn(|| batch.iter().copied().map(&op).collect::<Vec<_>>()))
+        let op = &op;
+        let lanes: Vec<_> = (0..width)
+            .map(|i| {
+                let (tx, rx) = std::sync::mpsc::sync_channel(1);
+                scope.spawn(move || {
+                    for &f in frames[i..].iter().step_by(width) {
+                        if tx.send(op(f)).is_err() {
+                            break;
+                        }
+                    }
+                });
+                rx
+            })
             .collect();
-        jobs.into_iter()
-            .flat_map(|job| job.join().expect("PNG worker panicked"))
-            .collect()
+        for (&f, lane) in frames.iter().zip(lanes.iter().cycle()) {
+            accept(f, lane.recv()??)?;
+        }
+        Ok(())
     })
 }
 
 impl Store {
+    pub fn sweep(&self) {
+        sweep(&self.root);
+    }
+
     pub fn new(root: impl Into<PathBuf>) -> Self {
         Self { root: root.into() }
     }
@@ -438,7 +479,21 @@ impl Store {
         step: i32,
         chunk: usize,
         out: Option<&Path>,
+        render: impl FnMut(&[i32], &Path) -> Result<()>,
+    ) -> Result<(Manifest, Report)> {
+        self.resolve_with_progress(proof, frames, step, chunk, out, render, |_| Ok(()))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn resolve_with_progress(
+        &self,
+        proof: &Frozen,
+        frames: &[i32],
+        step: i32,
+        chunk: usize,
+        out: Option<&Path>,
         mut render: impl FnMut(&[i32], &Path) -> Result<()>,
+        mut notify: impl FnMut(Event<'_>) -> Result<()>,
     ) -> Result<(Manifest, Report)> {
         ensure!(
             !frames.is_empty()
@@ -448,80 +503,96 @@ impl Store {
             "expected ordered unique frames, positive step and chunk size"
         );
         let id = key("take:v1", &(&proof.scene, &proof.renderer, proof.size))?;
+        let _read = self.pin()?;
         let _lease = lock(&self.root.join("leases").join(id))?;
+        sweep(&self.root);
         let mut report = Report {
             requested: frames.len(),
             ..Default::default()
         };
         let mut verified = BTreeMap::new();
         let mut missing = Vec::new();
-        let hits = parallel(proof, frames, |f| -> Result<_> {
-            let path = self.receipt(&proof.frame_key(f)?);
-            match self.hit(proof, f, &path) {
-                Ok((r, bytes)) => {
-                    let copied = match out {
-                        Some(dir) => materialize(dir, &r, &bytes)?,
-                        None => false,
-                    };
-                    Ok((Some(r), copied))
+        parallel(
+            proof.size,
+            frames,
+            |f| -> Result<_> {
+                let path = self.receipt(&proof.frame_key(f)?);
+                match self.hit(proof, f, &path) {
+                    Ok((r, bytes)) => {
+                        let copied = match out {
+                            Some(dir) => materialize(dir, &r, &bytes)?,
+                            None => false,
+                        };
+                        Ok((Some(r), copied))
+                    }
+                    Err(_) => Ok((None, path.exists())),
                 }
-                Err(_) => Ok((None, path.exists())),
-            }
-        });
-        for (&f, hit) in frames.iter().zip(hits) {
-            match hit? {
-                (Some(r), copied) => {
-                    report.rematerialized += usize::from(copied);
-                    verified.insert(f, r);
-                    report.hit_verified += 1;
+            },
+            |f, hit| {
+                match hit {
+                    (Some(r), copied) => {
+                        report.rematerialized += usize::from(copied);
+                        verified.insert(f, r);
+                        report.hit_verified += 1;
+                        notify(Event::Hit(f))?;
+                    }
+                    (None, rejected) => {
+                        report.rejected += usize::from(rejected);
+                        missing.push(f);
+                    }
                 }
-                (None, rejected) => {
-                    report.rejected += usize::from(rejected);
-                    missing.push(f);
-                }
-            }
-        }
+                Ok(())
+            },
+        )?;
         // Checkpoint every good file even when the renderer silently left
         // some empty. Give only those independent holes one fresh attempt.
         for attempt in 0..2 {
             let mut retry = Vec::new();
+            notify(Event::Pending(&missing))?;
             for run in runs(&missing, step, chunk) {
-                let dir = tempfile::Builder::new()
-                    .prefix("render-")
-                    .tempdir_in(&self.root)?;
+                let stage = Stage::new(&self.root)?;
                 report.runs.push([run[0], run[run.len() - 1], step]);
-                render(run, dir.path())?;
-                report.rendered += run.len();
-                let accepted = parallel(proof, run, |f| -> Result<Option<Receipt>> {
-                    let data = read_png(&path(dir.path(), f))
-                        .and_then(|bytes| Ok((verify(proof, f, &bytes)?, bytes)));
-                    let (r, bytes) = match data {
-                        Ok(data) => data,
-                        Err(_) if attempt == 0 => return Ok(None),
-                        Err(e) => {
-                            return Err(e).with_context(|| {
-                                format!("invalid rendered frame {f} after retry")
-                            });
-                        }
-                    };
-                    let blob = self.blob(&r)?;
-                    if file_hash(&blob).ok().as_ref() != Some(&r.blob) {
-                        atomic(&blob, &bytes)?;
-                    }
-                    json(&self.receipt(&r.key), &r)?;
-                    if let Some(out) = out {
-                        materialize(out, &r, &bytes)?;
-                    }
-                    Ok(Some(r))
-                });
-                for (&f, result) in run.iter().zip(accepted) {
-                    if let Some(receipt) = result? {
-                        verified.insert(f, receipt);
-                    } else {
-                        retry.push(f);
-                        report.rejected += 1;
-                    }
+                render(run, &stage.frames)?;
+                if run.last() == missing.last() {
+                    notify(Event::Rendered)?;
                 }
+                report.rendered += run.len();
+                parallel(
+                    proof.size,
+                    run,
+                    |f| -> Result<Option<Receipt>> {
+                        let data = read_png(&path(&stage.frames, f))
+                            .and_then(|bytes| Ok((verify(proof, f, &bytes)?, bytes)));
+                        let (r, bytes) = match data {
+                            Ok(data) => data,
+                            Err(_) if attempt == 0 => return Ok(None),
+                            Err(e) => {
+                                return Err(e).with_context(|| {
+                                    format!("{} after retry", frame_error(out, f))
+                                });
+                            }
+                        };
+                        let blob = self.blob(&r)?;
+                        if file_hash(&blob).ok().as_ref() != Some(&r.blob) {
+                            atomic(&blob, &bytes)?;
+                        }
+                        json(&self.receipt(&r.key), &r)?;
+                        if let Some(out) = out {
+                            materialize(out, &r, &bytes)?;
+                        }
+                        Ok(Some(r))
+                    },
+                    |f, result| {
+                        if let Some(receipt) = result {
+                            verified.insert(f, receipt);
+                            notify(Event::Verified(f))?;
+                        } else {
+                            retry.push(f);
+                            report.rejected += 1;
+                        }
+                        Ok(())
+                    },
+                )?;
             }
             if retry.is_empty() {
                 break;
@@ -565,42 +636,83 @@ fn retire<T: serde::de::DeserializeOwned>(dir: &Path, name: &str) -> Result<()> 
     Ok(())
 }
 
-/// Cold sequences use the same staging and validation boundary, but create
-/// neither a store nor a scene snapshot. Even a previous valid user copy
-/// cannot conceal a frame the current render failed to write.
+fn frame_error(out: Option<&Path>, f: i32) -> String {
+    match out {
+        Some(dir) => format!("invalid rendered frame {f}: {}", path(dir, f).display()),
+        None => format!("invalid rendered frame {f}"),
+    }
+}
+
+/// Uncached sequences need the raster checks and stats, but have no use
+/// for a source key, blob digest, pixel digest or persistent receipt.
 pub fn render_once(
     out: &Path,
     size: Option<[u32; 2]>,
     frames: &[i32],
     step: i32,
     chunk: usize,
+    render: impl FnMut(&[i32], &Path) -> Result<()>,
+) -> Result<Vec<ImageStats>> {
+    render_once_with_progress(out, size, frames, step, chunk, render, |_| Ok(()))
+}
+
+pub fn render_once_with_progress(
+    out: &Path,
+    size: Option<[u32; 2]>,
+    frames: &[i32],
+    step: i32,
+    chunk: usize,
     mut render: impl FnMut(&[i32], &Path) -> Result<()>,
-) -> Result<Vec<Receipt>> {
-    let mut result = Vec::with_capacity(frames.len());
+    mut notify: impl FnMut(Event<'_>) -> Result<()>,
+) -> Result<Vec<ImageStats>> {
+    ensure!(
+        !frames.is_empty() && step > 0 && chunk > 0 && frames.windows(2).all(|w| w[0] < w[1]),
+        "expected ordered unique frames, positive step and chunk size"
+    );
+    sweep(out);
+    let stage = Stage::new(out)?;
     for run in runs(frames, step, chunk) {
-        let dir = tempfile::Builder::new().prefix("render-").tempdir_in(out)?;
-        render(run, dir.path())?;
-        for &f in run {
-            let file = path(dir.path(), f);
-            let bytes = read_png(&file)?;
-            let expected = match size {
-                Some(size) => size,
-                None => {
-                    let (w, h) = image::image_dimensions(&file)?;
-                    [w, h]
-                }
+        render(run, &stage.frames)?;
+    }
+    // The owner can release GPU admission before even opening a PNG.
+    notify(Event::Rendered)?;
+    let mut result = Vec::with_capacity(frames.len());
+    parallel(
+        size.unwrap_or([4096, 4096]),
+        frames,
+        |f| {
+            let inspect = || -> Result<ImageStats> {
+                let bytes = read_png(&path(&stage.frames, f))?;
+                let expected = match size {
+                    Some(size) => size,
+                    None => {
+                        let header = bytes.get(16..24).context("missing PNG dimensions")?;
+                        [
+                            u32::from_be_bytes(header[..4].try_into()?),
+                            u32::from_be_bytes(header[4..].try_into()?),
+                        ]
+                    }
+                };
+                check_png(&bytes, expected, |_| {})?;
+                stats(image::load_from_memory_with_format(
+                    &bytes,
+                    image::ImageFormat::Png,
+                )?)
             };
-            let proof = Frozen::new(expected, &(), &())?;
-            let receipt =
-                verify(&proof, f, &bytes).with_context(|| format!("invalid rendered frame {f}"))?;
+            inspect().with_context(|| frame_error(Some(out), f))
+        },
+        |f, s| {
+            notify(Event::Verified(f))?;
             if result.is_empty() {
-                // Before the first replacement, including on a partial run.
                 retire::<Manifest>(out, "frames.json")?;
                 retire::<Report>(out, "frame-report.json")?;
             }
-            fs::rename(file, path(out, f))?;
-            result.push(receipt);
-        }
-    }
+            let public = path(out, f);
+            fs::rename(path(&stage.frames, f), &public)
+                .with_context(|| format!("publish {}", public.display()))?;
+            result.push(s);
+            Ok(())
+        },
+    )?;
     Ok(result)
 }

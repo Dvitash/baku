@@ -1,10 +1,18 @@
 //! Exercise the public dispatch, not a parallel test renderer.
-use ba_commands::{HandlerRegistry, SessionState, handlers::render};
+use ba_commands::{
+    HandlerRegistry, SessionState,
+    handlers::{jobs, render},
+};
 use ba_protocol::{BaConfig, GpuMode};
 use ba_spec::SpecRegistry;
 use blender_sys::BlenderEngine;
 use serde_json::{Value, json};
-use std::{fs, process::Command, time::Instant};
+use std::{
+    fs,
+    process::Command,
+    sync::{Arc, Mutex, atomic::AtomicBool},
+    time::Instant,
+};
 
 // Both the Rust still encoder and Blender's sequence writer must identify
 // their default display output before the first compressed scanline.
@@ -183,7 +191,34 @@ fn sequence_child() {
 
     let req = json!({"out_dir":out,"frame_start":1,"frame_end":7,"chunk_size":4,"device":device,"samples":1,"detail":true});
     let mut sequence = |req: &Value| {
-        let result = call("render.sequence", req).unwrap();
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let sink = events.clone();
+        let plans = Arc::new(Mutex::new(Vec::new()));
+        let plan = plans.clone();
+        let scope = jobs::JobScope::new("progress", Arc::new(AtomicBool::new(false)), move |e| {
+            sink.lock().unwrap().push(e)
+        })
+        .with_frame_plan(move |pending| plan.lock().unwrap().push(pending.to_vec()));
+        let result =
+            jobs::with_job_scope(Arc::new(scope), || call("render.sequence", req)).unwrap();
+        let events = events.lock().unwrap();
+        assert_eq!(events.iter().filter(|e| e.stage == "stats").count(), 7);
+        let done: Vec<_> = events
+            .iter()
+            .filter(|e| matches!(e.stage.as_str(), "render" | render::CACHE_HIT_STAGE))
+            .collect();
+        assert!(done.iter().map(|e| e.frames_done).eq(1..=7), "{done:?}");
+        assert!(done.iter().all(|e| e.total_frames == 7));
+        assert_eq!(done.last().unwrap().progress, 1.);
+        let hits = done
+            .iter()
+            .take_while(|e| e.stage == render::CACHE_HIT_STAGE)
+            .count();
+        assert_eq!(hits as u64 + result["frames_rendered"].as_u64().unwrap(), 7);
+        if hits == 4 {
+            assert_eq!(*plans.lock().unwrap(), [vec![1, 2, 5]]);
+            assert!(done[4..].iter().map(|e| e.frame).eq([1, 2, 5]));
+        }
         eprintln!(
             "verified {device} {}: {} rendered, warnings: {}",
             result["device"], result["frames_rendered"], result["warnings"]

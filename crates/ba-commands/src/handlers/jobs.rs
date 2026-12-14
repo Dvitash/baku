@@ -284,12 +284,14 @@ pub struct JobScope {
     pub job_id: String,
     pub cancel: Arc<AtomicBool>,
     emit: Arc<dyn Fn(ProgressEvent) + Send + Sync>,
+    frame_plan: Option<FramePlan>,
     frames_done: AtomicI32,
     total_frames: AtomicI32,
     last_frame: AtomicI32,
     progress_pct: AtomicU32,
     stage: Mutex<String>,
 }
+type FramePlan = Box<dyn Fn(&[i32]) + Send + Sync>;
 
 impl JobScope {
     pub fn new(
@@ -301,6 +303,7 @@ impl JobScope {
             job_id: job_id.into(),
             cancel,
             emit: Arc::new(emit),
+            frame_plan: None,
             frames_done: AtomicI32::new(0),
             total_frames: AtomicI32::new(0),
             last_frame: AtomicI32::new(0),
@@ -314,6 +317,19 @@ impl JobScope {
         self
     }
 
+    /// Private renderer link only: the author cannot derive the cache
+    /// misses from the public request. No frame list in public events.
+    pub fn with_frame_plan(mut self, send: impl Fn(&[i32]) + Send + Sync + 'static) -> Self {
+        self.frame_plan = Some(Box::new(send));
+        self
+    }
+
+    pub(crate) fn pending_frames(&self, frames: &[i32]) {
+        if let Some(send) = &self.frame_plan {
+            send(frames);
+        }
+    }
+
     pub fn set_total_frames(&self, total: i32) {
         self.total_frames.store(total.max(0), Ordering::Relaxed);
     }
@@ -324,8 +340,19 @@ impl JobScope {
 
     /// Record one rendered frame and publish it.
     pub fn record_frame(&self, frame: i32, frames_done: i32, total_frames: i32, progress: f32) {
+        self.record_frame_stage(frame, frames_done, total_frames, progress, "render");
+    }
+
+    pub fn record_frame_stage(
+        &self,
+        frame: i32,
+        frames_done: i32,
+        total_frames: i32,
+        progress: f32,
+        stage: &str,
+    ) {
         self.last_frame.store(frame, Ordering::Relaxed);
-        self.record_progress(frames_done, total_frames, progress, "render");
+        self.record_progress(frames_done, total_frames, progress, stage);
     }
 
     /// Record arbitrary unit-of-work progress (render frames, bake steps, ...).

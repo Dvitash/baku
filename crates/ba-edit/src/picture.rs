@@ -29,6 +29,8 @@ pub struct Segment {
 
 pub(crate) struct Cut<'a> {
     project: &'a Project,
+    // Plate paths must stay readable after lookup, through the last GOP.
+    _store_read: Option<fs::File>,
     timeline: &'a Timeline,
     spans: Vec<Span>,
     plates: BTreeMap<String, BTreeMap<i32, Receipt>>,
@@ -90,6 +92,9 @@ impl<'a> Cut<'a> {
             }
         }
         let mut plates = BTreeMap::new();
+        let store_read = (!needed.is_empty())
+            .then(|| project.store.pin())
+            .transpose()?;
         let mut sources = BTreeMap::new();
         for (name, times) in needed {
             let times: Vec<_> = times.into_iter().collect();
@@ -142,6 +147,7 @@ impl<'a> Cut<'a> {
         }
         Ok(Self {
             project,
+            _store_read: store_read,
             timeline: t,
             spans,
             plates,

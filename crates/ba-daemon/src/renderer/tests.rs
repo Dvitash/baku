@@ -54,15 +54,32 @@ fn peer() {
             .global,
         digest
     );
+    // A cached frame precedes the remaining write. The private plan
+    // must not appear as an answer or as an extra public progress event.
+    write_frame(
+        &mut s,
+        &Message::Progress(
+            ProgressEvent::new(
+                "local",
+                5,
+                1,
+                2,
+                ba_commands::handlers::render::CACHE_HIT_STAGE,
+            ),
+            None,
+        ),
+    )
+    .unwrap();
+    write_frame(&mut s, &Message::FramePlan(vec![2])).unwrap();
     write_frame(
         &mut s,
         &Message::Progress(
             ProgressEvent {
                 job_id: "local".into(),
                 frame: 2,
-                frames_done: 1,
+                frames_done: 2,
                 total_frames: 2,
-                progress: 0.5,
+                progress: 1.,
                 stage: "render".into(),
             },
             None,
@@ -138,15 +155,15 @@ fn resync_progress_rejection_and_capacity_cross_the_private_protocol() {
         let cfg = &mut BaConfig::default();
         let specs = SpecRegistry::load_all();
         let handlers = HandlerRegistry::new();
-        let progress = Arc::new(AtomicBool::new(false));
+        let progress = Arc::new(std::sync::Mutex::new(Vec::new()));
         let seen = progress.clone();
         let job = Arc::new(jobs::JobScope::new(
             "author",
             Arc::new(AtomicBool::new(false)),
             move |e| {
-                if e.frames_done == 1 && e.total_frames == 2 {
-                    seen.store(true, Ordering::SeqCst)
-                }
+                seen.lock()
+                    .unwrap()
+                    .push((e.stage, e.frame, e.frames_done, e.total_frames));
             },
         ));
         let run = |state: &mut SessionState, cfg: &mut BaConfig| {
@@ -161,7 +178,11 @@ fn resync_progress_rejection_and_capacity_cross_the_private_protocol() {
         };
         let err = jobs::with_job_scope(job, || run(&mut state, cfg)).unwrap_err();
         assert_eq!(err.code, ErrorCode::ValidationError, "{err:?}");
-        assert!(state.mirror.active() && progress.load(Ordering::SeqCst));
+        assert!(state.mirror.active());
+        assert_eq!(
+            *progress.lock().unwrap(),
+            [("cache_hit".into(), 5, 1, 2), ("render".into(), 2, 2, 2)]
+        );
         assert!(!state.scratch_dir.join(".render.blend").exists());
         assert_eq!(run(&mut state, cfg).unwrap()["device"], "fake");
         let err = run(&mut state, cfg).unwrap_err();

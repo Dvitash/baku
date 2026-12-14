@@ -585,9 +585,11 @@ impl ProgressSpan {
     }
 
     /// Count a finished call's frames, so the next one continues the range.
-    fn advance(&self, done: i32) {
+    fn advance(&self, done: i32) -> i32 {
         let (written, total) = PROGRESS_SPAN.get();
-        PROGRESS_SPAN.set((written + done, total));
+        let complete = (written + done).min(total);
+        PROGRESS_SPAN.set((complete, total));
+        complete
     }
 }
 
@@ -612,7 +614,8 @@ unsafe extern "C" fn on_timed_frame(
     FRAME_MARKS.with(|m| m.borrow_mut().push(Instant::now()));
     let (frames_done, total_frames, progress) = match PROGRESS_SPAN.get() {
         (written, total) if total > 0 => {
-            let done = written + frames_done;
+            // A retry can produce a second callback for a rejected write.
+            let done = (written + frames_done).min(total);
             (done, total, done as f32 / total as f32)
         }
         _ => (frames_done, total_frames, progress),
@@ -4043,6 +4046,13 @@ fn frame_rate(eng: &BlenderEngine, params: &Value) -> Result<(i32, f32), Command
     Ok((fps, base))
 }
 
+/// The stage a GPU render reports as it starts its MP4 encode, which reports nothing until it
+/// returns: a renderer's stall clock stops until the next stage.
+pub const ENCODE_STAGE: &str = "encode";
+/// The stage reported when the encode returned, restarting the stall clock.
+pub const ENCODED_STAGE: &str = "encoded";
+pub const CACHE_HIT_STAGE: &str = "cache_hit";
+
 /// Encode the frames into `video` through the library's FFmpeg (Blender's movie writer, as stock
 /// writes FFMPEG output): H.264 at CRF 20, yuv420p, at the scene's rate `fps / fps_base`. With
 /// `audio`, the file is its sound as AAC from the first frame, padded with silence or cut to last
@@ -4383,6 +4393,9 @@ pub fn handle_sequence(
     let mut total_frames = 0;
     let span = ProgressSpan::of(frames.len() as i32);
     let render = |run: &[i32], stage: &Path| -> anyhow::Result<()> {
+        if super::jobs::is_cancelled() {
+            return Err(cancelled_render().into());
+        }
         let t0 = Instant::now();
         let (res, intervals) =
             render_sequence_run(eng, run, step, [width, height, percentage, samples], stage)
@@ -4416,16 +4429,58 @@ pub fn handle_sequence(
         }
         Ok(())
     };
-    let receipts = match cache {
-        Some((store, proof)) => {
-            store
-                .resolve(&proof, &frames, step, chunk_size, Some(&out_dir), render)
-                .map_err(sequence_error)?
-                .0
-                .frames
+    let progress = |event: ba_frames::Event<'_>| -> anyhow::Result<()> {
+        use super::jobs;
+        use ba_frames::Event;
+        match event {
+            Event::Hit(frame) => {
+                let done = span.advance(1);
+                if let Some(job) = jobs::current_scope() {
+                    let total = frames.len() as i32;
+                    job.record_frame_stage(
+                        frame,
+                        done,
+                        total,
+                        done as f32 / total as f32,
+                        CACHE_HIT_STAGE,
+                    );
+                }
+                jobs::stage("stats");
+            }
+            Event::Pending(missing) => {
+                if let Some(job) = jobs::current_scope() {
+                    job.pending_frames(missing);
+                }
+            }
+            Event::Rendered => super::gpu::release_slot(),
+            Event::Verified(_) => jobs::stage("stats"),
         }
-        None => ba_frames::render_once(&out_dir, size, &frames, step, chunk_size, render)
-            .map_err(sequence_error)?,
+        if jobs::is_cancelled() {
+            return Err(cancelled_render().into());
+        }
+        Ok(())
+    };
+    let stats = match cache {
+        Some((store, proof)) => store
+            .resolve_with_progress(
+                &proof,
+                &frames,
+                step,
+                chunk_size,
+                Some(&out_dir),
+                render,
+                progress,
+            )
+            .map_err(sequence_error)?
+            .0
+            .frames
+            .into_iter()
+            .map(|r| r.stats)
+            .collect(),
+        None => ba_frames::render_once_with_progress(
+            &out_dir, size, &frames, step, chunk_size, render, progress,
+        )
+        .map_err(sequence_error)?,
     };
     drop(span);
     super::gpu::release_slot();
@@ -4433,10 +4488,16 @@ pub fn handle_sequence(
     note_gpu_backend(eng);
     let (first_frame_ms, steady_frame_ms, warmup_ms) =
         timing_fields(frame_timing(&chunk_intervals));
-    let frame_rows:Vec<_> = receipts.iter().map(|r|json!({
-        "frame":r.frame, "path":frame_png_path(&out_dir,r.frame).to_string_lossy(),
-        "mean_luma":r.stats.mean_luma, "clipped_pct":r.stats.clipped_pct, "is_blank":r.stats.is_blank,
-    })).collect();
+    let frame_rows: Vec<_> = frames
+        .iter()
+        .zip(stats)
+        .map(|(&frame, s)| {
+            json!({
+                "frame":frame, "path":frame_png_path(&out_dir,frame).to_string_lossy(),
+                "mean_luma":s.mean_luma, "clipped_pct":s.clipped_pct, "is_blank":s.is_blank,
+            })
+        })
+        .collect();
 
     let video_path = match get_str(params, "encode_mp4")? {
         None => Value::Null,
@@ -4455,7 +4516,11 @@ pub fn handle_sequence(
                     resolution[0] * resolution[2] / 100,
                     resolution[1] * resolution[2] / 100,
                 ];
-                encode_mp4(&out_dir, &frames, size, rate, audio.as_deref(), &video)?;
+                // Nothing inside the encode reports progress: it is not timed (stall clock off).
+                super::jobs::stage(ENCODE_STAGE);
+                let encoded = encode_mp4(&out_dir, &frames, size, rate, audio.as_deref(), &video);
+                super::jobs::stage(ENCODED_STAGE);
+                encoded?;
                 json!(video.to_string_lossy())
             }
         }
