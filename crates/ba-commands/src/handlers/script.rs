@@ -2363,6 +2363,10 @@ export default Object.freeze({ data: __D, context: __C, ops: __ops, path: __path
         params: &Value,
         origin: ScriptOrigin,
     ) -> Result<Value, CommandError> {
+        // The builtin modules are compiled once per process, by its first run: host work that is
+        // no run's, so it is done before the clock starts (a first run with a small timeout_ms
+        // would otherwise spend it before its first statement).
+        script_modules::compile_builtins();
         // The clock starts before the program or its imports are read: that work is the run's, and
         // a reported elapsed_ms starting after it could not show what preparation costs.
         let started = Instant::now();
