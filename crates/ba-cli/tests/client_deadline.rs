@@ -335,9 +335,28 @@ fn mcp_waits_for_a_script_longer_than_the_silence_limit() {
         reply["result"]["structuredContent"]["result"], "done",
         "{reply}"
     );
+    // The private worker's pid, asked on this connection: another caller would adopt the worker.
+    let ping = call(
+        3,
+        "tools/call",
+        json!({"name": "session_ping", "arguments": {}}),
+    );
+    let pid = ping["result"]["structuredContent"]["pid"]
+        .as_u64()
+        .unwrap_or_else(|| panic!("{ping}"));
     drop(input);
     finish(mcp);
-    // Legacy EOF closed its private worker. Shutdown must not boot a replacement.
+    // Legacy EOF asks its private worker to exit but waits for that only briefly (EOF is not
+    // held for a long wind-down), so the worker may still be ending: wait for it to be gone.
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while !ba_test_support::process_gone(pid as u32) {
+        assert!(
+            Instant::now() < deadline,
+            "the private worker {pid} never exited"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    // It closed the session: shutdown finds nothing and boots no replacement.
     let gone = error(&runtime.run(session, &["session.shutdown"], ""));
     assert_eq!(gone["code"], "NOT_FOUND", "{gone}");
 }
