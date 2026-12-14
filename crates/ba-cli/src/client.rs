@@ -166,6 +166,7 @@ pub fn ping_once(socket: &Path, token: Option<&str>, timeout: Duration) -> bool 
         params: Value::Object(serde_json::Map::new()),
         token: token.map(|value| value.to_string()),
         protocol: ba_protocol::PROTOCOL_VERSION,
+        extensions: None,
     };
     matches!(client.exchange_within(&request, timeout), Ok(response) if response.ok)
 }
@@ -185,6 +186,7 @@ pub fn call_once(
         params,
         token: token.map(|value| value.to_string()),
         protocol: ba_protocol::PROTOCOL_VERSION,
+        extensions: None,
     };
     client.call(&request)
 }

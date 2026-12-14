@@ -36,6 +36,7 @@ anyhow = "1"
 tempfile = "3"
 hound = "3.5"
 crc32fast = "1"
+ba-ext = { path = "../crates/ba-ext" }
 ba-commands = { path = "../crates/ba-commands" }
 ba-daemon = { path = "../crates/ba-daemon" }
 ba-mcp = { path = "../crates/ba-mcp" }

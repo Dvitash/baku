@@ -77,6 +77,7 @@ impl Client {
             params,
             token,
             protocol: ba_protocol::PROTOCOL_VERSION,
+            extensions: None,
         };
         write_frame(&mut self.stream, &request).expect("write request");
         Response::read(&mut self.stream, &mut |frame| {
@@ -95,6 +96,7 @@ impl Client {
             params,
             token: self.token.clone(),
             protocol: ba_protocol::PROTOCOL_VERSION,
+            extensions: None,
         };
         write_frame(&mut self.stream, &request).expect("write stream request");
         let mut events = Vec::new();

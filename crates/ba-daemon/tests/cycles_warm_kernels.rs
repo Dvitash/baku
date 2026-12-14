@@ -46,6 +46,7 @@ fn ok(stream: &mut ba_protocol::transport::Stream, cmd: &str, params: Value) -> 
         params: params.clone(),
         token: None,
         protocol: ba_protocol::PROTOCOL_VERSION,
+        extensions: None,
     };
     write_frame(stream, &request).expect("write request");
     let response = Response::read(stream, &mut |_| {})
@@ -85,6 +86,7 @@ impl Drop for ShutdownOnDrop<'_> {
                 params: json!({}),
                 token: None,
                 protocol: ba_protocol::PROTOCOL_VERSION,
+                extensions: None,
             };
             if write_frame(&mut stream, &request).is_ok() {
                 let _ = read_frame::<_, Value>(&mut stream);

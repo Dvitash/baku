@@ -29,6 +29,132 @@ fn invalid(message: String) -> CommandError {
     CommandError::new(ErrorCode::ValidationError, message)
 }
 
+/// Check whether a canonical/resolved path names `baku.extensions.lock` or lives inside `.baku/extensions`.
+fn is_extension_store_path(p: &Path) -> bool {
+    let comps: Vec<String> = p
+        .components()
+        .filter_map(|c| match c {
+            Component::Normal(s) => Some(s.to_string_lossy().to_ascii_lowercase()),
+            _ => None,
+        })
+        .collect();
+    let lock_lower = ba_ext::LOCKFILE_NAME.to_ascii_lowercase();
+    if let Some(last) = comps.last()
+        && (*last == lock_lower || last.starts_with(&format!(".{lock_lower}.")))
+    {
+        return true;
+    }
+    comps
+        .windows(2)
+        .any(|w| w[0] == ".baku" && w[1] == "extensions")
+}
+
+/// Check if `(dev, ino)` (or Windows `(vol, file_index)`) matches any file inside `dir` recursively.
+fn dir_contains_identity(dir: &Path, target_dev: u64, target_ino: u64) -> bool {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return false;
+    };
+    for entry in entries.flatten() {
+        let p = entry.path();
+        let Ok(meta) = std::fs::symlink_metadata(&p) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() {
+            continue;
+        }
+        if meta.is_dir() {
+            if dir_contains_identity(&p, target_dev, target_ino) {
+                return true;
+            }
+        } else if meta.is_file()
+            && let Some((d, i, _)) = crate::file_rollback::file_identity(&p)
+            && d == target_dev
+            && i == target_ino
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Refuse any `fs.write` targeting Baku's extension lockfile (`baku.extensions.lock`) or
+/// extension store (`.baku/extensions/...`), including through directory symlinks, file symlinks,
+/// and hard links (comparing resolved `file_key` + OS `(dev, ino)` / Windows file index).
+fn refuse_extension_store_write(
+    path: &str,
+    full: &Path,
+    root: &Path,
+    ext_project: Option<&Path>,
+) -> Result<(), CommandError> {
+    let key = crate::file_rollback::file_key(full)
+        .map_err(|e| invalid(format!("fs.write '{path}': {e}")))?;
+
+    // 1. Check both lexical path and fully resolved target path (catches directory symlinks
+    //    like `store -> .baku/extensions` and leaf symlinks to `baku.extensions.lock`).
+    if is_extension_store_path(full) || is_extension_store_path(&key) {
+        return Err(CommandError::new(
+            ErrorCode::ValidationError,
+            format!(
+                "fs.write '{path}': refused write to Baku's extension lockfile or store (.baku/extensions is read-only to scripts)"
+            ),
+        )
+        .with_hint("Manage extensions only via `ba extension install|remove|verify`."));
+    }
+
+    // 2. If the target already exists and has multiple hard links (nlink > 1), verify its OS
+    //    file identity `(dev, ino)` / `(vol, index)` does NOT alias `baku.extensions.lock` or
+    //    any file inside `.baku/extensions` under `root`, ancestor dirs up to `root`, or
+    //    the explicitly bound `ext_project`.
+    if let Some((dev, ino, nlink)) = crate::file_rollback::file_identity(&key)
+        && nlink > 1
+    {
+        let mut bases: Vec<PathBuf> = vec![root.to_path_buf()];
+        if let Some(ext_p) = ext_project {
+            let canon = std::fs::canonicalize(ext_p).unwrap_or_else(|_| ext_p.to_path_buf());
+            if !bases.contains(&canon) {
+                bases.push(canon);
+            }
+        }
+        let mut cur = key.parent();
+        while let Some(d) = cur {
+            if !bases.iter().any(|b| b == d) {
+                bases.push(d.to_path_buf());
+            }
+            if d == root {
+                break;
+            }
+            cur = d.parent();
+        }
+        for base in &bases {
+            let lock = base.join(ba_ext::LOCKFILE_NAME);
+            if let Some((ld, li, _)) = crate::file_rollback::file_identity(&lock)
+                && ld == dev
+                && li == ino
+            {
+                return Err(CommandError::new(
+                    ErrorCode::ValidationError,
+                    format!(
+                        "fs.write '{path}': refused write to hard link targeting '{}' (the extension lockfile is read-only to scripts)",
+                        ba_ext::LOCKFILE_NAME
+                    ),
+                )
+                .with_hint("Manage extensions only via `ba extension install|remove|verify`."));
+            }
+            let store = base.join(".baku").join("extensions");
+            if store.is_dir() && dir_contains_identity(&store, dev, ino) {
+                return Err(CommandError::new(
+                    ErrorCode::ValidationError,
+                    format!(
+                        "fs.write '{path}': refused write to hard link targeting '.baku/extensions' (the extension store is read-only to scripts)"
+                    ),
+                )
+                .with_hint("Manage extensions only via `ba extension install|remove|verify`."));
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Where a run's fs may read and write.
 #[derive(Clone, Debug, Default)]
 pub struct Roots {
@@ -37,6 +163,9 @@ pub struct Roots {
     /// Module paths: read only.
     pub modules: Vec<PathBuf>,
     pub max_bytes: u64,
+    /// Optional bound extensions project whose lockfile and `.baku/extensions` store are
+    /// protected against `fs.write` (including via directory symlinks and hard links).
+    pub ext_project: Option<PathBuf>,
 }
 
 impl Roots {
@@ -189,6 +318,7 @@ impl Roots {
         }
         let root = self.root.as_ref().expect("resolve checked the root");
         confined("write", path, root, &full, true).map_err(invalid)?;
+        refuse_extension_store_write(path, &full, root, self.ext_project.as_deref())?;
         before(&full)?;
         let dir = full
             .parent()
@@ -196,6 +326,7 @@ impl Roots {
         std::fs::create_dir_all(dir).map_err(|e| io_error("write", path, e))?;
         // A directory created through a symlink would have escaped: check again.
         confined("write", path, root, &full, true).map_err(invalid)?;
+        refuse_extension_store_write(path, &full, root, self.ext_project.as_deref())?;
         // A file with more than one name (hard links) is written in place, so every name sees the
         // text; a rename over this name would leave the others as they were. Not atomic: the text
         // is staged beside it first, so only the final copy into the file can be interrupted.
@@ -353,6 +484,7 @@ mod tests {
             root: Some(std::fs::canonicalize(&dir).unwrap()),
             modules: Vec::new(),
             max_bytes: 1024,
+            ext_project: None,
         };
         for name in ["NUL", "con.txt", "COM1", "aux.log"] {
             let err = roots.write(name, "x", &mut |_| Ok(())).expect_err(name);
@@ -381,6 +513,7 @@ mod tests {
             root: Some(std::fs::canonicalize(&dir).unwrap()),
             modules: Vec::new(),
             max_bytes: 1024,
+            ext_project: None,
         };
         // NTFS is case-insensitive: another spelling of the same path is the same file.
         let other_case = dir.join("data").join("x.txt");

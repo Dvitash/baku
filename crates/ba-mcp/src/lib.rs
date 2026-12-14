@@ -25,7 +25,9 @@ pub use server::{
     SUPPORTED_PROTOCOL_VERSIONS,
 };
 pub use sessions::logical_call;
-pub use stdio::{StdioOptions, run_mcp_stdio, run_mcp_stdio_with_options};
+pub use stdio::{
+    StdioOptions, run_mcp_stdio, run_mcp_stdio_with_extensions, run_mcp_stdio_with_options,
+};
 pub use tools::{ToolEntry, ToolIndex};
 
 use ba_spec::SpecRegistry;

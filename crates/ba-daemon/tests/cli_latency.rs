@@ -178,6 +178,7 @@ fn fresh_connections_and_cli_process_ping_are_answered() {
         params: json!({}),
         token: Some(token.clone()),
         protocol: ba_protocol::PROTOCOL_VERSION,
+        extensions: None,
     };
     // Warm up 2 connections.
     for _ in 0..2 {
@@ -250,6 +251,7 @@ fn fresh_connections_and_cli_process_ping_are_answered() {
         params: json!({}),
         token: Some(token),
         protocol: ba_protocol::PROTOCOL_VERSION,
+        extensions: None,
     };
     if let Ok(mut s) = ba_protocol::transport::connect(&sock_path) {
         let _ = write_frame(&mut s, &shut);
@@ -382,6 +384,7 @@ fn cli_and_mcp_submit_background_jobs() {
         params: json!({"background": true, "job_name": 3}),
         token: Some(daemon.token().to_string()),
         protocol: ba_protocol::PROTOCOL_VERSION,
+        extensions: None,
     };
     let mut s = ba_protocol::transport::connect(daemon.socket()).expect("connect");
     write_frame(&mut s, &req).expect("write");

@@ -9,6 +9,7 @@ ba-frames = { path = "../ba-frames" }
 sha2.workspace = true
 anyhow.workspace = true
 blender-sys = { path = "../blender-sys" }
+ba-ext = { path = "../ba-ext" }
 ba-protocol = { path = "../ba-protocol" }
 ba-spec = { path = "../ba-spec" }
 ba-imaging = { path = "../ba-imaging" }

@@ -159,6 +159,17 @@ Errors, jobs, config
   writes the config file, which every running daemon reads.
   Use session.shutdown when done.
 
+extensions
+  Search installed extensions before building from scratch; reuse matches.
+  Query: ba_describe {topic:"extensions", query:"<terms> [tag:x] [cap:x] [id:x]"}.
+  Returns top 3 ready-to-use cards (<=512B/card, <=2 KiB reply) with inline usage,
+  ext:<32hex> selector, import, entrypoint, minimal example and effects.
+  Invoke immediately in script_run:
+    const {submit} = await import(params.module); return await submit(params.input)
+  or: return await ba.extensions.use(params) with params: {module: hit.module, input}.
+  Optional deep help (selected hit only): ba_describe {command: hit.module, full: true}.
+  CLI: ba extension install <dir|archive>, list --query <q> --limit 3, verify, remove <id>.
+
 CLI
 ```js
 // @input: js <<'END'
@@ -238,3 +249,4 @@ MCP primer
   Save with await ba.image.save({image:im.name,path}), not im.save().
   Binary glTF: .glb path, omit format. To append:
   const got=D.libraries.load(path,{objects:[name]}); C.scene.collection.objects.link(got.objects[0]);
+  Turn 1: Search extensions first; reuse matches. ba_describe {topic:"extensions",query} → ba.extensions.use

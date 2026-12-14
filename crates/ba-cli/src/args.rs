@@ -75,6 +75,8 @@ pub enum Invocation {
     Daemon(Vec<String>),
     /// "ba session.list": the logical view (live and pending) of this runtime root.
     SessionList(Vec<String>),
+    /// "ba extension <install|list|describe|verify|remove>": generic extension host CLI.
+    Extension(Vec<String>),
     Mcp(McpArgs),
     Run {
         cmd: String,
@@ -89,10 +91,11 @@ pub struct McpArgs {
     pub no_output_schema: bool,
     /// Bind one local `edit` tool to this existing project directory.
     pub edit: Option<PathBuf>,
+    /// Optional project directory for local read-only extension search and verified import.
+    pub extensions: Option<PathBuf>,
 }
 
-const MCP_USAGE: &str =
-    "Usage: ba mcp [--session NAME] [--runtime-dir PATH] [--edit DIR] [--no-output-schema]";
+const MCP_USAGE: &str = "Usage: ba mcp [--session NAME] [--runtime-dir PATH] [--edit DIR] [--extensions DIR] [--no-output-schema]";
 
 fn parse_mcp_args(rest: &[String]) -> Result<McpArgs, CliError> {
     let mut args = McpArgs::default();
@@ -110,14 +113,28 @@ fn parse_mcp_args(rest: &[String]) -> Result<McpArgs, CliError> {
                 set_edit(&mut args, value)?;
                 i += 2;
             }
+            "--extensions" => {
+                let val = rest.get(i + 1).ok_or_else(|| {
+                    CliError::parse("--extensions expects a directory path").with_hint(MCP_USAGE)
+                })?;
+                args.extensions = Some(absolute(val));
+                i += 2;
+            }
             other => {
-                let Some(value) = other.strip_prefix("--edit=") else {
+                if let Some(val) = other.strip_prefix("--extensions=") {
+                    if val.is_empty() {
+                        return Err(CliError::parse("--extensions expects a directory path")
+                            .with_hint(MCP_USAGE));
+                    }
+                    args.extensions = Some(absolute(val));
+                } else if let Some(value) = other.strip_prefix("--edit=") {
+                    set_edit(&mut args, value)?;
+                } else {
                     return Err(
                         CliError::parse(format!("unexpected argument '{arg}' for mcp"))
                             .with_hint(MCP_USAGE),
                     );
-                };
-                set_edit(&mut args, value)?;
+                }
                 i += 1;
             }
         }
@@ -294,6 +311,7 @@ pub fn parse(argv: &[String]) -> Result<Parsed, CliError> {
         "search" => Invocation::Search(rest),
         "daemon" => Invocation::Daemon(rest),
         "session.list" => Invocation::SessionList(rest),
+        "extension" => Invocation::Extension(rest),
         "script" => script_invocation(rest)?,
         "mcp" => Invocation::Mcp(parse_mcp_args(&rest)?),
         "version" => Invocation::Version,
@@ -362,8 +380,17 @@ fn misplaced_flag(flag: &str, after: &[String]) -> CliError {
 pub fn subcommand_help(command: &str, first: Option<&String>) -> Option<&'static str> {
     let bare = first.is_none_or(|arg| arg.starts_with('-'));
     Some(match command {
+        "extension" => concat!(
+            "Usage: ba extension <install|list|describe|verify|remove> [OPTIONS]\n\n",
+            "Manage verified, BLAKE3-locked Baku extensions for a project:\n",
+            "  install <dir|archive> [--project DIR] [--grant e1,e2]  verify & lock a package\n",
+            "  list --query <q> [--limit 1..3] [--project DIR]        1-turn ranked search (max 3)\n",
+            "  describe <id|ext:sel> [--operation OP] [--full]        inspect one operation schema\n",
+            "  verify [--project DIR]                                 re-verify lock, blobs & index\n",
+            "  remove <id> [--project DIR]                            remove from lock & re-index\n"
+        ),
         "mcp" => concat!(
-            "Usage: ba mcp [--session NAME] [--edit DIR] [--no-output-schema]\n\n",
+            "Usage: ba mcp [--session NAME] [--edit DIR] [--extensions DIR] [--no-output-schema]\n\n",
             "Serve the command registry as MCP tools over stdio (scene.inspect -> scene_inspect,\n",
             "plus ba_describe). Stateless MCP: session_open/session_reset without a session\n",
             "returns a new id. Pass session on subsequent calls; session_list lists ids.\n",

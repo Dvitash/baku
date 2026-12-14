@@ -78,6 +78,7 @@ impl Client {
             params,
             token: Some(TOKEN.to_string()),
             protocol: ba_protocol::PROTOCOL_VERSION,
+            extensions: None,
         };
         write_frame(&mut self.stream, &request).expect("write request");
         let sent = Instant::now();

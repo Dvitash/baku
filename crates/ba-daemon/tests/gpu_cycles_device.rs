@@ -49,6 +49,7 @@ fn reply(stream: &mut ba_protocol::transport::Stream, cmd: &str, params: Value) 
         params: params.clone(),
         token: None,
         protocol: ba_protocol::PROTOCOL_VERSION,
+        extensions: None,
     };
     write_frame(stream, &request).expect("write request");
     Response::read(stream, &mut |_| {})
