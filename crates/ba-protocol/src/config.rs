@@ -214,6 +214,11 @@ pub struct BaConfig {
     /// The task system (`ba task`, `put`, `wait`, `status`; MCP task, put, wait, status): when
     /// false none of it is registered and daemons record no job events.
     pub tasks: bool,
+    /// Local activation bit maintained by the worker administrator. This is
+    /// never a grant and is deliberately absent from session config.set.
+    #[cfg(feature = "farm")]
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub farm: bool,
     /// Host policy, host config file only: at most this many GPU-capable workers resident
     /// machine-wide, across runtime roots. Parked sessions hold none. Positive.
     pub max_gpu_sessions: usize,
@@ -247,6 +252,8 @@ impl Default for BaConfig {
             script_module_paths: Vec::new(),
             file_rollback_max_bytes: DEFAULT_FILE_ROLLBACK_MAX_BYTES,
             tasks: true,
+            #[cfg(feature = "farm")]
+            farm: false,
             max_gpu_sessions: DEFAULT_MAX_GPU_SESSIONS,
             max_parked_bytes: DEFAULT_MAX_PARKED_BYTES,
             parked_ttl_secs: DEFAULT_PARKED_TTL_SECS,

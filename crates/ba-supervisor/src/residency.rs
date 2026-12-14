@@ -302,39 +302,44 @@ fn wait_loop(
     }
 }
 
+/// Take the already-locked permit file of `slot`, after publishing this holder's state.
+fn permit_from_file(dir: &Path, slot: usize, epoch: &str, file: File) -> Result<Permit, String> {
+    let _ = std::fs::remove_file(state_path(dir, slot));
+    let _ = std::fs::remove_file(request_path(dir, slot));
+    let state = SlotState {
+        format: FORMAT,
+        slot,
+        epoch: epoch.to_string(),
+        pid: std::process::id(),
+        idle_ms: idle_ms(),
+        eligible: false,
+        pinned: false,
+    };
+    if let Err(error) = write_state(dir, &state) {
+        unlock(&file);
+        return Err(format!(
+            "{CAPACITY}: cannot publish residency state in {}: {error}",
+            dir.display()
+        ));
+    }
+    close_fd(&file);
+    Ok(Permit {
+        file,
+        index: slot,
+        path: slot_lock_path(dir, slot),
+        dir: dir.to_path_buf(),
+        epoch: epoch.to_string(),
+        pinned: AtomicBool::new(false),
+    })
+}
+
 /// Claim a free permit, else report what this caller has to wait for.
 fn attempt(dir: &Path, limit: usize, epoch: &str) -> Result<Attempt, String> {
     let mut occupants = Vec::new();
     for slot in 1..=limit {
         match try_lock_path(&slot_lock_path(dir, slot))? {
             Some(file) => {
-                let _ = std::fs::remove_file(state_path(dir, slot));
-                let _ = std::fs::remove_file(request_path(dir, slot));
-                let state = SlotState {
-                    format: FORMAT,
-                    slot,
-                    epoch: epoch.to_string(),
-                    pid: std::process::id(),
-                    idle_ms: idle_ms(),
-                    eligible: false,
-                    pinned: false,
-                };
-                if let Err(error) = write_state(dir, &state) {
-                    unlock(&file);
-                    return Err(format!(
-                        "{CAPACITY}: cannot publish residency state in {}: {error}",
-                        dir.display()
-                    ));
-                }
-                close_fd(&file);
-                return Ok(Attempt::Permit(Permit {
-                    file,
-                    index: slot,
-                    path: slot_lock_path(dir, slot),
-                    dir: dir.to_path_buf(),
-                    epoch: epoch.to_string(),
-                    pinned: AtomicBool::new(false),
-                }));
+                return Ok(Attempt::Permit(permit_from_file(dir, slot, epoch, file)?));
             }
             None => {
                 let Some(state) = read_state(&state_path(dir, slot)) else {
@@ -1295,3 +1300,6 @@ mod tests {
         let _ = std::fs::remove_dir_all(residency_dir(&dynamic));
     }
 }
+
+#[cfg(feature = "farm")]
+mod farm;

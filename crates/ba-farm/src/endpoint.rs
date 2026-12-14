@@ -1,0 +1,136 @@
+//! QUIC transport. Discovery only supplies routes for an already pinned key.
+//! The worker never registers an ALPN and the CAS is never an iroh service.
+use anyhow::{Result, ensure};
+use iroh::{
+    Endpoint, EndpointAddr, RelayMode, SecretKey, TransportAddr,
+    address_lookup::AddrFilter,
+    endpoint::{BindOpts, Connection, QuicTransportConfig, presets},
+};
+use iroh_mdns_address_lookup::MdnsAddressLookup;
+use std::{borrow::Cow, net::IpAddr, time::Duration};
+
+pub use crate::wire::ALPN;
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Network {
+    pub relay: bool,
+    pub mdns: bool,
+    /// Isolated test domains can constrain *both* bind and dial to loopback.
+    pub loopback: bool,
+}
+
+fn lan(a: &TransportAddr) -> bool {
+    match a {
+        TransportAddr::Ip(s) => match s.ip() {
+            IpAddr::V4(v) => v.is_private() || v.is_link_local(),
+            IpAddr::V6(v) => v.is_unique_local() || v.is_unicast_link_local(),
+        },
+        _ => false,
+    }
+}
+
+impl Network {
+    pub async fn bind(self, key: SecretKey) -> Result<Endpoint> {
+        self.bind_on(key, 0).await
+    }
+
+    pub(crate) async fn bind_on(self, key: SecretKey, port: u16) -> Result<Endpoint> {
+        ensure!(
+            !self.loopback || !(self.relay || self.mdns),
+            "invalid route policy"
+        );
+        let mut builder = Endpoint::builder(presets::Minimal)
+            .secret_key(key)
+            .transport_config(
+                QuicTransportConfig::builder()
+                    .max_concurrent_bidi_streams(1u32.into())
+                    .max_concurrent_uni_streams(2u32.into())
+                    .stream_receive_window((2u32 << 20u32).into())
+                    .receive_window((5u32 << 20u32).into())
+                    .send_window(5 << 20)
+                    .datagram_receive_buffer_size(None)
+                    .build(),
+            )
+            .relay_mode(if self.relay {
+                RelayMode::Default
+            } else {
+                RelayMode::Disabled
+            });
+        if self.loopback {
+            builder = builder
+                .clear_ip_transports()
+                .bind_addr(std::net::SocketAddr::from(([127, 0, 0, 1], port)))?;
+        } else if port != 0 {
+            builder = builder
+                .clear_ip_transports()
+                .bind_addr(std::net::SocketAddr::from(([0; 4], port)))?
+                .bind_addr_with_opts(
+                    std::net::SocketAddr::from(([0; 8], port)),
+                    BindOpts::default().set_is_required(false),
+                )?;
+        }
+        if self.mdns {
+            builder = builder.address_lookup(MdnsAddressLookup::builder().addr_filter(
+                AddrFilter::new(|all| Cow::Owned(all.iter().filter(|a| lan(a)).cloned().collect())),
+            ));
+        }
+        let endpoint = builder.bind().await?;
+        if self.relay {
+            let _ = tokio::time::timeout(Duration::from_secs(2), endpoint.online()).await;
+        }
+        Ok(endpoint)
+    }
+
+    pub fn address(self, ep: &Endpoint) -> Result<EndpointAddr> {
+        let mut addr = ep.addr();
+        if self.loopback {
+            addr = EndpointAddr::from_parts(
+                ep.id(),
+                ep.bound_sockets().into_iter().map(TransportAddr::Ip),
+            );
+        }
+        addr.addrs.retain(|a| self.permitted(a));
+        addr.addrs = addr.addrs.into_iter().take(16).collect();
+        ensure!(!addr.is_empty(), "no permitted route");
+        Ok(addr)
+    }
+
+    pub(crate) fn permitted(self, a: &TransportAddr) -> bool {
+        match a {
+            TransportAddr::Relay(r) => self.relay && RelayMode::Default.relay_map().contains(r),
+            TransportAddr::Ip(s) => {
+                let ip = s.ip().to_canonical();
+                s.port() != 0
+                    && ip.is_loopback() == self.loopback
+                    && !ip.is_unspecified()
+                    && !ip.is_multicast()
+                    && !matches!(ip, IpAddr::V4(v) if v.is_broadcast() || v.is_link_local())
+            }
+            _ => false,
+        }
+    }
+
+    pub(crate) async fn connect(self, ep: &Endpoint, mut addr: EndpointAddr) -> Result<Connection> {
+        ensure!(addr.addrs.len() <= 16 && ep.id() != addr.id, "invalid home");
+        addr.addrs.retain(|a| self.permitted(a));
+        ensure!(!addr.is_empty() || self.mdns, "no permitted route");
+        let expected = addr.id;
+        // Only a completed handshake yields a Connection. No 0-RTT application data.
+        let conn = tokio::time::timeout(Duration::from_secs(15), ep.connect(addr, ALPN)).await??;
+        ensure!(
+            conn.remote_id() == expected && conn.alpn() == ALPN,
+            "wrong home"
+        );
+        Ok(conn)
+    }
+}
+
+/// Sample the selected path once: its transport and both displayed RTT
+/// units must describe the same path even during a relay handoff.
+pub(crate) fn path(conn: &Connection) -> (&'static str, Option<Duration>) {
+    conn.paths()
+        .iter()
+        .find(|p| p.is_selected())
+        .map(|p| (if p.is_ip() { "direct" } else { "relay" }, Some(p.rtt())))
+        .unwrap_or(("unknown", None))
+}

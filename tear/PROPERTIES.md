@@ -8,7 +8,7 @@ back here.
 Two layers (tear's PRINCIPLES.md):
 
 - **P-\***: native properties (`tear-pbt` under `cargo test` in `tear/`) over parsers,
-  codecs, the validator, diff algebra, imaging, config, the job queue, naming and edit invariants.
+  codecs, the validator, diff algebra, imaging, config, the job queue, naming, edit invariants and the farm stores.
   The PR profile defaults to 100 cases (`PBT_PROFILE=nightly` for 1000); expensive native edit
   trials set their own counts.
 - **M-\***: model-based tests (`tear-host`, `tear/run.sh`) that open **real** `ba-daemon`
@@ -18,6 +18,7 @@ Two layers (tear's PRINCIPLES.md):
   is a second, independent oracle next to `scene.inspect` / `snapshot.diff`.
   **M-EDIT** drives the sessionless `ba-edit` library directly under `cargo test`, with a
   shrinkable action program, a separate history model and decoded movies as its oracles.
+  **M-FARM** runs in `cargo test` so that transport faults are delivered in a reproducible order.
 
 ## Platforms
 
@@ -92,6 +93,35 @@ an error on Windows instead of an empty list, so GPU-leak properties run on Linu
   aspect kept to one pixel, never upscaled.
 - **P-IMG-3** Stats: values in their documented ranges, exact for solid images, `is_blank` agrees
   with its documented rule.
+
+### P-FARM render farm (`tests/pbt_farm.rs`)
+- **P-FARM-1** Control frames and bulk headers round-trip through the real Writer/Reader and
+  header codec with the assigned epoch and sequence; truncated, badly versioned, unknown-tag or
+  repeated-sequence frames are rejected. A Manifest encodes canonically, its chunks are
+  equal-sized except the last, and any single-byte change (in place, inserted or removed) or
+  damaged descriptor is refused.
+- **P-FARM-2** Under any interleaving of pulls, commits, renewals, expiries, releases and cancel,
+  verified work is never reissued, leases stay contiguous and bounded, and the counters partition
+  the run; only a fully verified run completes.
+- **P-FARM-3** A lease grant is usable only by its owner peer, connection epoch, attempt and
+  ordinals before its deadline; renewal extends only a still-live matching grant.
+- **P-FARM-4** Wrong peer, invite ID or token cannot consume a grant. Parking, verifying and
+  resuming a checkpoint preserve it; reuse of a destroyed name does not. Revocation cuts off
+  every grant immediately, is idempotent, survives a restart and requires explicit re-pairing.
+  Re-hosting after 65 generation rotations reclaims retired grants, without evicting any of
+  the 64 current grants or silently admitting a 65th.
+- **P-FARM-5** Signed invitations are worker-bound and single-use. Whitespace around a pasted
+  line is legal; damage, truncation, prefix/suffix junk and replay are not.
+- **P-FARM-6** The real FsStore survives a close/reopen. Every leaf must match the length,
+  BLAKE3 and SHA-256. Reassembly rejects changed, reordered, short or foreign content.
+- **P-FARM-7** A valid invitation cannot override an unknown or mismatched ABI, profile or
+  device. Checks use the same owner-relative resolver as export; an outside path or missing
+  root gives `asset_outside_root` before materializing files.
+- **P-FARM-8** Status is atomic and bounded to 64 KiB. Limit lists and text, strip secrets
+  and control characters, report stale envelopes and keep peer prefixes unique across lanes.
+- **P-FARM-9** Inactive rendering makes zero client calls even with a client installed.
+  Status creates no farm directory and ignores a leftover snapshot. Enabling the policy
+  reaches the same instrumented client and makes the snapshot visible.
 
 ### P-CFG config (`ba-protocol::config`)
 - **P-CFG-1** `save_to` then `load_file` round-trips every config.
@@ -195,9 +225,38 @@ and independent clip, take and sound parameters for each cut.
   and −7), every event placement and its exact sample on both cuts after each slip, ripple,
   retime, take swap, history change and reload.
 
+### M-FARM: deterministic broker traces (`tests/mbt_farm.rs`)
+
+Three workers pull from two independently granted sessions. A small reference table records
+membership, open attempts and expected pixels. The real broker selects the lane and ordinal,
+checks each fetch and commits canonical PNGs through its journal. Only delivery order, time
+and the pixel source are controlled: one logical tick per action, no sleep or timeout oracle.
+The test-only hooks are a dev dependency of this workspace. Real QUIC runs separately in
+`crates/ba-farm/tests/loopback.rs`, and `tools/farm-smoke.sh target/release --stress` exercises the CLI.
+
+- **M-FARM-1** Host, join, revoke and reconnect cannot disclose a scene or lease to a peer
+  without the current session grant, connection and credit. A stale fetch fails after revoke.
+- **M-FARM-2** A completion must match one outstanding ordinal and the submitted content.
+  Check the closed PNG's decoded pixels, receipt SHA-256 and monotone progress. Corrupt frames
+  and delayed duplicate returns cannot create a second receipt.
+- **M-FARM-3** Disconnects, crashes, foreground yields, revocation and cancellation leave no
+  orphaned leases. A disconnect fences immediately. A silent crash expires after a logical
+  lease period while the other lanes renew; no late heartbeat or new epoch can revive it.
+- **M-FARM-4** After faults stop, surviving lanes including home finish in a bounded number
+  of transitions. A surviving worker can retry a lost frame, and repeated foreground yields
+  leave the last attempt for home. Exhausting a mixed-profile calibration stops new offers
+  to that peer for this run, even after reconnect. A pipe rendezvous kills a real test renderer
+  mid-lease (SIGKILL on Unix, TerminateProcess on Windows) and checks that only unfinished
+  work is retried.
+
+Run both with `cargo test --manifest-path tear/Cargo.toml --locked --test pbt_farm --test mbt_farm`.
+The farm properties have fixed default seeds; `PBT_SEED` and Tear's printed replay token
+override them. Trials doing durable writes use bounded case/operation counts instead of the
+pure-code speed check, so storage latency does not determine correctness.
+
 ### Daemon models (`tear/run.sh`)
 
-Every daemon model opens fresh daemons per trial in the trial's own runtime directory and, after
+Each daemon model opens fresh daemons per trial in the trial's own runtime directory and, after
 **every** step, checks:
 
 - **M-ALL-1** The daemon still answers `session.ping`: no command, valid or not, kills it.

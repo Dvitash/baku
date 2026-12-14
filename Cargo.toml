@@ -1,6 +1,31 @@
 [workspace]
 resolver = "2"
 members = [
+    "crates/ba-farm",
+    "crates/ba-bl-ops",
+    "crates/ba-fluid",
+    "crates/blender-sys",
+    "crates/ba-freestyle",
+    "crates/ufbx-write",
+    "crates/ba-protocol",
+    "crates/ba-ext",
+    "crates/ba-spec",
+    "crates/ba-imaging",
+    "crates/ba-frames",
+    "crates/ba-edit",
+    "crates/ba-bench/fast/edit",
+    "crates/ba-supervisor",
+    "crates/ba-commands",
+    "crates/ba-daemon",
+    "crates/ba-mcp",
+    "crates/ba-cli",
+    "crates/ba-bench",
+    "crates/ba-proof",
+    "crates/ba-test-support",
+]
+
+# The daemon pulls in the transport. Its standalone tests run in the farm suite.
+default-members = [
     "crates/ba-bl-ops",
     "crates/ba-fluid",
     "crates/blender-sys",
@@ -44,3 +69,19 @@ tempfile = "3"
 blake3 = "1.8"
 flate2 = "1.1"
 unicode-normalization = "0.1"
+
+# Keep the standard executables' hot working set small. The declarative
+# registry is read at boot; networking stays in cold broker entry points.
+[profile.release.package.ba-spec]
+opt-level = "z"
+codegen-units = 1
+
+[profile.release.package.ba-farm]
+opt-level = "s"
+codegen-units = 1
+
+[profile.release.package.ba-daemon]
+codegen-units = 1
+
+[profile.release.package.ba-commands]
+codegen-units = 1

@@ -59,6 +59,8 @@
 //! cross-thread surface.
 
 mod actor;
+#[cfg(feature = "farm")]
+pub mod farm;
 mod jobs;
 pub mod renderer;
 mod server;
@@ -570,6 +572,16 @@ pub fn serve_with_setup(
     // Clean exit (session.shutdown, idle timeout): drop the session's record, then the lock.
     if !shared.parking() && result.is_ok() {
         ba_supervisor::parking::close(&runtime_root, &session_id)?;
+        #[cfg(feature = "farm")]
+        if shared
+            .config
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .is_some_and(|cfg| cfg.farm)
+        {
+            ba_supervisor::farm::rotate(&runtime_root, &session_id).map_err(|e| e.to_string())?;
+        }
     }
     ba_supervisor::session::remove_own_record(&runtime_root, &session_id);
     if let Ok(life) = Arc::try_unwrap(life) {

@@ -5,6 +5,8 @@
 
 pub mod config;
 pub mod error;
+#[cfg(feature = "farm")]
+pub mod farm;
 pub mod framing;
 pub mod messages;
 pub mod platform;

@@ -201,7 +201,7 @@ impl Rna {
             .map_err(|e| format!("cannot read collection '{name}': {}", e.message))
     }
 
-    fn optional_items(&mut self, handle: f64, name: &str) -> Result<Vec<f64>, String> {
+    pub(crate) fn optional_items(&mut self, handle: f64, name: &str) -> Result<Vec<f64>, String> {
         if !self.has_prop(handle, name)? {
             return Ok(Vec::new());
         }
@@ -476,6 +476,26 @@ impl Rna {
         }
         Ok(())
     }
+}
+
+/// The export walk reads every `bpy.data` collection, not only the ones the
+/// parking check names, and asks whether any local override exists.
+#[cfg(feature = "farm")]
+impl Rna {
+    pub(crate) fn collection_names(&mut self, handle: f64) -> Result<Vec<String>, String> {
+        self.collections(handle)
+    }
+
+    pub(crate) fn has_override(&mut self, data: f64) -> Result<bool, String> {
+        self.any_override(data)
+    }
+}
+
+/// Whether a script wrote a process-global `bpy.app` member in this worker.
+/// A sealed scene does not carry it, so the export stays local.
+#[cfg(feature = "farm")]
+pub(crate) fn process_state_changed() -> bool {
+    app_written()
 }
 
 pub(crate) fn is_simulation_node(kind: &str) -> bool {

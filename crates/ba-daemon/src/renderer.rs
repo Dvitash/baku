@@ -657,6 +657,12 @@ impl Replica {
     }
 
     fn render_lane(&mut self, task: Task) -> Result<Message, CommandError> {
+        #[cfg(feature = "farm")]
+        if task.config.farm
+            && let Some(session) = gpu::owner_session()
+        {
+            crate::farm::install(&ba_protocol::platform::runtime_dir(), session);
+        }
         self.state.scratch_dir = task.scratch;
         let dir = self.state.scratch_dir.clone();
         let (rev, changes) = match task.scene {
@@ -938,7 +944,11 @@ pub fn serve() -> Result<(), String> {
                 let cancelled = watcher.cancel_flag();
                 let schedule = output.clone();
                 let disconnected = watcher.cancel_flag();
-                let scope = jobs::JobScope::new("render", watcher.cancel_flag(), move |e| {
+                #[cfg(feature = "farm")]
+                let job = task.farm_job.as_deref().unwrap_or("render");
+                #[cfg(not(feature = "farm"))]
+                let job = "render";
+                let scope = jobs::JobScope::new(job, watcher.cancel_flag(), move |e| {
                     if sender.send(Message::Progress(e, gpu::waiting())).is_err() {
                         cancelled.store(true, Ordering::SeqCst)
                     }

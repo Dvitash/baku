@@ -1,0 +1,535 @@
+//! Trusted half of a render lane. Only this process can see the user slot
+//! domain. The sandbox waits for a typed frame until admission succeeds.
+use super::child;
+use anyhow::{Context, Result, ensure};
+use ba_farm::{
+    CancellationToken, Device, Hash, MAX_IMAGE, Recipe, Unit, broker::Cohort, sandbox,
+    wire::Reason, worker::Renderer,
+};
+use ba_protocol::BaConfig;
+use ba_supervisor::{Permit, gpu_slot};
+use sha2::{Digest, Sha256};
+use std::{
+    fs,
+    io::{Read, Write},
+    path::{Path, PathBuf},
+    process::{Command, Stdio},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Duration,
+};
+#[cfg(unix)]
+use tokio::io::AsyncWriteExt;
+
+fn fingerprint(h: &mut Sha256, path: &Path) -> Result<()> {
+    let mut file = fs::File::open(path)?;
+    let metadata = file.metadata()?;
+    ensure!(
+        metadata.is_file() && metadata.len() > 0,
+        "missing runtime resource"
+    );
+    h.update(metadata.len().to_be_bytes());
+    let mut buf = vec![0; 256 * 1024];
+    loop {
+        let n = file.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        h.update(&buf[..n]);
+    }
+    Ok(())
+}
+
+/// Common source, exact shim and colour resources bind the preview ABI.
+/// Native executables, driver and device class remain in the lane profile.
+/// Different native profiles require opt-in at BOTH ends and a paired-frame
+/// comparison on this scene before a worker can receive a production lease.
+pub(super) fn cohort(device: Device, mixed: bool) -> Result<Cohort> {
+    let mut h = Sha256::new();
+    h.update(b"baku/render/1:bundle/1:");
+    let commit = env!("BA_FARM_COMMIT");
+    h.update(commit);
+    h.update(env!("BA_BUILD_VERSION"));
+    h.update([u8::from(cfg!(feature = "script"))]);
+    let patch = blender_sys::lib_patch().context("unknown Blender shim")?;
+    ensure!(
+        patch.len() == 64 && patch.bytes().all(|b| b.is_ascii_hexdigit()),
+        "unknown shim ABI"
+    );
+    h.update(patch);
+    let lib = blender_sys::loaded_lib_path();
+    let base = lib.parent().context("library directory")?;
+    #[cfg(windows)]
+    let base = if base.join("5.3").is_dir() {
+        base.to_path_buf()
+    } else {
+        base.parent().context("install root")?.join("lib")
+    };
+    fingerprint(
+        &mut h,
+        &base.join("5.3/datafiles/colormanagement/config.ocio"),
+    )?;
+    let cross = mixed && matches!(device, Device::Metal | Device::Optix | Device::Cpu);
+    if cross {
+        ensure!(
+            commit.len() == 40
+                && commit.bytes().all(|b| b.is_ascii_hexdigit())
+                && !env!("BA_BUILD_COMMIT").ends_with("-dirty"),
+            "unknown release identity"
+        );
+        h.update(if device == Device::Cpu {
+            b"mixed-cpu/1"
+        } else {
+            b"mixed-gpu/1"
+        });
+    }
+    let common: Hash = h.clone().finalize().into();
+    h.update(std::env::consts::OS);
+    h.update(std::env::consts::ARCH);
+    fingerprint(&mut h, &std::env::current_exe()?)?;
+    fingerprint(&mut h, &lib)?;
+    let native: Hash = h.finalize().into();
+    let abi = if cross { common } else { native };
+    let mut profile = Sha256::new();
+    profile.update(native);
+    profile.update(device.backend());
+    #[cfg(target_os = "macos")]
+    for key in [c"machdep.cpu.brand_string", c"kern.osversion"] {
+        let mut value = [0u8; 256];
+        let mut n = value.len();
+        // SAFETY: the supplied read-only sysctl name and bounded destination
+        // are valid for the call, and no replacement value is passed.
+        ensure!(
+            unsafe {
+                libc::sysctlbyname(
+                    key.as_ptr(),
+                    value.as_mut_ptr().cast(),
+                    &mut n,
+                    std::ptr::null_mut(),
+                    0,
+                )
+            } == 0
+                && n <= value.len(),
+            "unknown Apple GPU profile"
+        );
+        profile.update(&value[..n]);
+    }
+    #[cfg(target_os = "linux")]
+    if device == Device::Cpu {
+        let info = fs::read_to_string("/proc/cpuinfo")?;
+        for line in info.lines().take_while(|l| !l.is_empty()).filter(|l| {
+            l.starts_with("model name") || l.starts_with("flags") || l.starts_with("Features")
+        }) {
+            profile.update(line);
+        }
+    } else if device == Device::Optix {
+        // Deliberately omit serial numbers, UUIDs and PCI addresses.
+        let driver = fs::read_to_string("/proc/driver/nvidia/version")?;
+        let mut cards = fs::read_dir("/proc/driver/nvidia/gpus")?;
+        let card = cards.next().context("no NVIDIA card")??;
+        ensure!(cards.next().is_none(), "uncertified multi-card profile");
+        let info = fs::read_to_string(card.path().join("information"))?;
+        let model = info
+            .lines()
+            .find(|l| l.starts_with("Model:"))
+            .context("unknown NVIDIA device")?;
+        profile.update(driver);
+        profile.update(model);
+    }
+    Ok(Cohort {
+        abi,
+        device,
+        profile: profile.finalize().into(),
+    })
+}
+
+pub(super) struct Launcher {
+    #[cfg(target_os = "macos")]
+    pub pool: super::metal::Pool,
+    pub exe: PathBuf,
+    pub ready: AtomicBool,
+    pub demand: fs::File,
+    pub config: BaConfig,
+    pub state: PathBuf,
+    pub device: Device,
+    pub running: Arc<AtomicBool>,
+    pub contained: bool,
+}
+
+impl Renderer for Launcher {
+    #[cfg(target_os = "macos")]
+    async fn retire(&self) {
+        if self.device == Device::Metal {
+            self.ready.store(false, Ordering::Release);
+            self.pool.retire().await;
+        }
+    }
+    async fn warmup(&self) -> Result<(), Reason> {
+        if self.ready.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        let task = child::Task::probe(self.device);
+        let stop = CancellationToken::new();
+        let _guard = stop.clone().drop_guard();
+        let result = self.launch(None, task, stop).await?;
+        ba_farm::png::validate(&result, [64, 64]).map_err(|_| Reason::Failed)?;
+        self.ready.store(true, Ordering::Release);
+        Ok(())
+    }
+
+    fn contained(&self) -> bool {
+        self.contained
+    }
+
+    fn busy(&self) -> bool {
+        #[cfg(target_os = "macos")]
+        if self.pool.pressure() {
+            return true;
+        }
+        let gpu = self.device != Device::Cpu;
+        !self.contained
+            || ba_supervisor::farm::local_priority(&self.demand)
+            || if self.running.load(Ordering::Acquire) {
+                gpu_slot::farm_pressure(&self.config, gpu)
+            } else {
+                gpu_slot::farm_busy(&self.config, gpu)
+            }
+    }
+
+    async fn render(
+        &self,
+        scene: Arc<[u8]>,
+        recipe: Recipe,
+        unit: Unit,
+        stop: CancellationToken,
+    ) -> Result<Vec<u8>, Reason> {
+        if !self.contained || self.device != recipe.device {
+            return Err(Reason::NoSandbox);
+        }
+        if !self.ready.load(Ordering::Acquire) {
+            return Err(Reason::Warming);
+        }
+        self.launch(
+            Some(scene),
+            child::Task {
+                recipe,
+                unit,
+                probe: false,
+                #[cfg(target_os = "macos")]
+                retain: self.device == Device::Metal,
+            },
+            stop,
+        )
+        .await
+    }
+}
+
+impl Launcher {
+    #[cfg(target_os = "macos")]
+    pub fn busy_during_render(&self) -> bool {
+        ba_supervisor::farm::local_priority(&self.demand)
+            || gpu_slot::farm_pressure(&self.config, true)
+    }
+    async fn launch(
+        &self,
+        scene: Option<Arc<[u8]>>,
+        task: child::Task,
+        stop: CancellationToken,
+    ) -> Result<Vec<u8>, Reason> {
+        #[cfg(target_os = "macos")]
+        if self.device == Device::Metal {
+            return self.pool.run(self, scene, task, stop).await;
+        }
+        let exe = self.exe.clone();
+        let cfg = self.config.clone();
+        let dir = self.state.clone();
+        let running = self.running.clone();
+        // A dropped connection cancels the task, but never drops its kernel
+        // admission handles while the child might still be alive.
+        let _cancel = stop.clone().drop_guard();
+        tokio::spawn(async move {
+            let result = render(&cfg, &dir, &exe, scene, task, stop, &running).await;
+            running.store(false, Ordering::Release);
+            match result {
+                Ok(Some(png)) => Ok(png),
+                Ok(None) => Err(Reason::LocalPriority),
+                Err(_) => Err(Reason::Failed),
+            }
+        })
+        .await
+        .map_err(|_| Reason::Failed)?
+    }
+}
+
+async fn render(
+    cfg: &BaConfig,
+    state: &Path,
+    exe: &Path,
+    scene: Option<Arc<[u8]>>,
+    task: child::Task,
+    stop: CancellationToken,
+    running: &AtomicBool,
+) -> Result<Option<Vec<u8>>> {
+    let scratch = tempfile::Builder::new()
+        .prefix("render-")
+        .tempdir_in(state)?;
+    let input = scratch.path().join("scene.blend");
+    let output = scratch.path().join("out");
+    tokio::fs::write(&input, scene.as_deref().unwrap_or(b"baku/reference/1")).await?;
+    let lib = blender_sys::loaded_lib_path();
+    #[cfg(unix)]
+    let command = sandbox::command(
+        exe,
+        lib.parent().context("runtime")?,
+        &input,
+        &output,
+        task.recipe.device,
+    )?;
+    let gpu = task.recipe.device != Device::Cpu;
+    let permit = if gpu {
+        let prefix = ba_supervisor::gpu_slot_prefix(cfg);
+        let Some(p) = Permit::try_acquire_idle_capacity(cfg.max_gpu_sessions, &prefix)
+            .map_err(anyhow::Error::msg)?
+        else {
+            return Ok(None);
+        };
+        Some(p)
+    } else {
+        None
+    };
+    #[cfg(windows)]
+    {
+        // Staging the private DLL tree can take seconds. Keep the control
+        // runtime free for heartbeats and cancellation. Neither the source
+        // scene nor the broker's receiving directory gets a container ACE.
+        let frame = ba_protocol::encode_frame(&task)?;
+        let daemon = exe.to_owned();
+        let destination = output.clone();
+        let mut job = tokio::task::spawn_blocking(move || {
+            fs::create_dir(&destination)?;
+            sandbox::windows::Job::spawn(
+                &daemon,
+                lib.parent().context("runtime")?,
+                &input,
+                &destination,
+                task.recipe.device,
+            )
+        })
+        .await??;
+        // Job::spawn returns a suspended process already in its kill-on-close
+        // job. Do not start it if the lease expired during staging.
+        if stop.is_cancelled() {
+            job.kill()?;
+            return Ok(None);
+        }
+        let slot = gpu_slot::farm_try_acquire(cfg, gpu, job.id()).map_err(anyhow::Error::msg)?;
+        let Some(slot) = slot else {
+            job.kill()?;
+            return Ok(None);
+        };
+        running.store(true, Ordering::Release);
+        if let Err(error) = job.start(&frame) {
+            job.kill()?;
+            return Err(error);
+        }
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(600);
+        loop {
+            if let Some(success) = job.try_wait()? {
+                ensure!(success, "render child refused unit");
+                break;
+            }
+            if stop.is_cancelled()
+                || tokio::time::Instant::now() >= deadline
+                || permit
+                    .as_ref()
+                    .is_some_and(|p| p.contended() || p.requested())
+            {
+                job.kill()?;
+                return Ok(None);
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        drop(slot);
+        drop(permit);
+        Ok(Some(sandbox::read_output(&output)?))
+    }
+    #[cfg(unix)]
+    {
+        let mut process = tokio::process::Command::from(command)
+            .kill_on_drop(true)
+            .stdin(Stdio::piped())
+            .stdout(if cfg!(target_os = "linux") {
+                Stdio::piped()
+            } else {
+                Stdio::null()
+            })
+            .stderr(if cfg!(test) {
+                Stdio::inherit()
+            } else {
+                Stdio::null()
+            })
+            .spawn()?;
+        let pid = match render_pid(&mut process).await {
+            Ok(pid) => pid,
+            Err(error) => {
+                let _ = process.kill().await;
+                return Err(error);
+            }
+        };
+        let slot = gpu_slot::farm_try_acquire(cfg, gpu, pid);
+        let Ok(Some(slot)) = slot else {
+            process.kill().await?;
+            return Ok(None);
+        };
+        running.store(true, Ordering::Release);
+        let frame = ba_protocol::encode_frame(&task)?;
+        let mut pipe = process.stdin.take().context("sandbox pipe")?;
+        if let Err(error) = pipe.write_all(&frame).await {
+            let _ = process.kill().await;
+            return Err(error.into());
+        }
+        // Darwin uses EOF to fence an orphaned renderer. The other launchers
+        // have kernel lifetime handles (PID namespace or Job Object).
+        #[cfg(not(target_os = "macos"))]
+        drop(pipe);
+        let pressure = async {
+            loop {
+                tokio::time::sleep(Duration::from_millis(250)).await;
+                if permit
+                    .as_ref()
+                    .is_some_and(|p| p.contended() || p.requested())
+                {
+                    break;
+                }
+            }
+        };
+        let success = tokio::select! {
+            biased;
+            _ = stop.cancelled() => { process.kill().await?; false }
+            _ = pressure, if gpu => { process.kill().await?; return Ok(None); }
+            _ = tokio::time::sleep(Duration::from_secs(600)) => { process.kill().await?; false }
+            result = process.wait() => result?.success(),
+        };
+        drop(slot);
+        drop(permit);
+        ensure!(success, "render child refused unit");
+        Ok(Some(sandbox::read_output(&output)?))
+    }
+}
+
+/// This stream is the installed launcher's --info-fd. The network and
+/// render payload have no access to admission or its PID selection.
+#[cfg(target_os = "linux")]
+async fn render_pid(child: &mut tokio::process::Child) -> Result<u32> {
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
+    let mut pipe = BufReader::new(child.stdout.take().context("launcher info")?.take(4096));
+    let mut header = Vec::new();
+    tokio::time::timeout(Duration::from_secs(5), pipe.read_until(b'}', &mut header)).await??;
+    #[derive(serde::Deserialize)]
+    struct Info {
+        #[serde(rename = "child-pid")]
+        pid: u32,
+    }
+    let info: Info = serde_json::from_slice(&header)?;
+    ensure!(info.pid > 1, "invalid child PID");
+    // The reported PID is the namespace reaper. Its one child is still
+    // trusted and blocked on the task pipe. Charge the actual renderer.
+    let children = format!("/proc/{0}/task/{0}/children", info.pid);
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            ensure!(
+                child.try_wait()?.is_none(),
+                "renderer stopped before admission"
+            );
+            let pids = fs::read_to_string(&children)?;
+            let mut pids = pids.split_ascii_whitespace();
+            if let Some(pid) = pids.next() {
+                let pid = pid.parse::<u32>()?;
+                ensure!(pids.next().is_none() && pid > 1, "ambiguous render process");
+                if fs::read_to_string(format!("/proc/{pid}/comm"))?.trim() == "ba-daemon" {
+                    return Ok(pid);
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+    })
+    .await?
+}
+
+#[cfg(target_os = "macos")]
+async fn render_pid(child: &mut tokio::process::Child) -> Result<u32> {
+    child.id().context("child exited before admission")
+}
+
+/// The broker doesn't decode remote containers inside a live Blender process.
+/// Only losslessly re-encoded bytes enter the journal and home finishing path.
+pub(super) fn decode(png: &[u8], dimensions: [u32; 2]) -> Result<Vec<u8>> {
+    ensure!(png.len() <= MAX_IMAGE, "oversized PNG");
+    let mut command = Command::new(std::env::current_exe()?);
+    command
+        .arg("--farm-verify")
+        .env_clear()
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    let mut process = command.spawn()?;
+    let mut input = process.stdin.take().context("decoder input")?;
+    let sent = (|| -> std::io::Result<()> {
+        for n in dimensions {
+            input.write_all(&n.to_be_bytes())?;
+        }
+        input.write_all(png)
+    })();
+    drop(input);
+    let mut out = Vec::new();
+    process
+        .stdout
+        .take()
+        .context("decoder output")?
+        .take(MAX_IMAGE as u64 + 1)
+        .read_to_end(&mut out)?;
+    let status = process.wait()?;
+    sent?;
+    ensure!(
+        status.success() && (1..=MAX_IMAGE).contains(&out.len()),
+        "invalid PNG"
+    );
+    Ok(out)
+}
+
+pub(super) fn verify() -> Result<()> {
+    #[cfg(target_os = "linux")]
+    {
+        for (kind, max) in [
+            (libc::RLIMIT_CPU, 30),
+            (libc::RLIMIT_AS, 4 << 30),
+            (libc::RLIMIT_CORE, 0),
+        ] {
+            let limit = libc::rlimit {
+                rlim_cur: max,
+                rlim_max: max,
+            };
+            // SAFETY: this single-purpose child has no other threads, and limit is initialized.
+            ensure!(
+                unsafe { libc::setrlimit(kind, &limit) } == 0,
+                "decoder limits"
+            );
+        }
+    }
+    let mut input = std::io::stdin().lock();
+    let mut dims = [0; 2];
+    for n in &mut dims {
+        let mut bytes = [0; 4];
+        input.read_exact(&mut bytes)?;
+        *n = u32::from_be_bytes(bytes);
+    }
+    let mut bytes = Vec::new();
+    input.take(MAX_IMAGE as u64 + 1).read_to_end(&mut bytes)?;
+    ensure!(bytes.len() <= MAX_IMAGE, "oversized PNG");
+    std::io::stdout()
+        .lock()
+        .write_all(&ba_farm::png::canonical(&bytes, dims)?)?;
+    Ok(())
+}

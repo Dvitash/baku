@@ -4,6 +4,9 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[features]
+farm = ["ba-protocol/farm", "ba-supervisor/farm"]
+
 [dependencies]
 ba-edit = { path = "../ba-edit" }
 ba-ext = { path = "../ba-ext" }

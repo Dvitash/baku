@@ -22,11 +22,9 @@ pub fn is_tasks_word(word: &str) -> bool {
     matches!(word, "task" | "put" | "wait" | "status")
 }
 
-/// Whether the task system is on (config `tasks`, env BAKU_TASKS), read only for its own words.
-pub fn enabled() -> Result<bool, CliError> {
-    BaConfig::load()
-        .map(|config| config.tasks)
-        .map_err(|e| CliError::validation(e.to_string()))
+/// Read host policy once, only for the task system's words.
+pub fn config() -> Result<BaConfig, CliError> {
+    BaConfig::load().map_err(|e| CliError::validation(e.to_string()))
 }
 
 fn command_error(error: CommandError) -> CliError {
@@ -116,7 +114,12 @@ fn too_many(positionals: &[String], expected: usize) -> Result<(), CliError> {
     }
 }
 
-fn run_inner(globals: &Globals, word: &str, tokens: &[String]) -> Result<Value, CliError> {
+fn run_inner(
+    globals: &Globals,
+    word: &str,
+    tokens: &[String],
+    config: &BaConfig,
+) -> Result<Value, CliError> {
     if tokens.iter().any(|t| t == "--help" || t == "-h") {
         return Ok(json!({"usage": USAGE}));
     }
@@ -221,15 +224,18 @@ fn run_inner(globals: &Globals, word: &str, tokens: &[String]) -> Result<Value, 
         _ => {
             let (positionals, _) = split(tokens, &[])?;
             too_many(&positionals, 0)?;
-            let config = BaConfig::load().map_err(|e| CliError::validation(e.to_string()))?;
-            tasks::status(&root, &config).map_err(command_error)
+            #[cfg(feature = "farm")]
+            if !config.tasks && config.farm {
+                return Ok(json!({"farm": ba_supervisor::farm::snapshot(&root, true)}));
+            }
+            tasks::status(&root, config).map_err(command_error)
         }
     }
 }
 
 /// Run `ba <word> ...` and return the exit status.
-pub fn run(globals: &Globals, word: &str, tokens: &[String]) -> i32 {
-    match run_inner(globals, word, tokens) {
+pub fn run(globals: &Globals, word: &str, tokens: &[String], config: &BaConfig) -> i32 {
+    match run_inner(globals, word, tokens, config) {
         Ok(value) => {
             out::print_json(&value, globals.pretty);
             0

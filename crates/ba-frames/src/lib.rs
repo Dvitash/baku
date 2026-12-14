@@ -636,6 +636,12 @@ fn retire<T: serde::de::DeserializeOwned>(dir: &Path, name: &str) -> Result<()> 
     Ok(())
 }
 
+/// Retire a previous cached delivery when an uncached take replaces it.
+pub fn retire_delivery(dir: &Path) -> Result<()> {
+    retire::<Manifest>(dir, "frames.json")?;
+    retire::<Report>(dir, "frame-report.json")
+}
+
 fn frame_error(out: Option<&Path>, f: i32) -> String {
     match out {
         Some(dir) => format!("invalid rendered frame {f}: {}", path(dir, f).display()),
@@ -704,8 +710,7 @@ pub fn render_once_with_progress(
         |f, s| {
             notify(Event::Verified(f))?;
             if result.is_empty() {
-                retire::<Manifest>(out, "frames.json")?;
-                retire::<Report>(out, "frame-report.json")?;
+                retire_delivery(out)?;
             }
             let public = path(out, f);
             fs::rename(path(&stage.frames, f), &public)

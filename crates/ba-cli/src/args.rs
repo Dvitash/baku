@@ -77,6 +77,10 @@ pub enum Invocation {
     SessionList(Vec<String>),
     /// "ba extension <install|list|describe|verify|remove>": generic extension host CLI.
     Extension(Vec<String>),
+    /// "ba worker join|host|revoke": the render-farm pairing verbs (feature `farm`),
+    /// answered before registry dispatch because they are not `ba-spec` commands.
+    #[cfg(feature = "farm")]
+    Worker(Vec<String>),
     Mcp(McpArgs),
     Run {
         cmd: String,
@@ -96,6 +100,22 @@ pub struct McpArgs {
 }
 
 const MCP_USAGE: &str = "Usage: ba mcp [--session NAME] [--runtime-dir PATH] [--edit DIR] [--extensions DIR] [--no-output-schema]";
+
+/// Usage of `ba worker` (feature `farm`): pairing verbs answered before registry dispatch.
+/// The ticket itself is never a command-line value, so none of these forms takes one.
+#[cfg(feature = "farm")]
+pub const WORKER_USAGE: &str = "Usage:
+  ba worker join                     print this worker's public id, then read one ticket (hidden tty)
+  ba worker join -                   the same, reading one bounded ticket line from stdin
+  ba [--session NAME] worker host <worker-id>
+                                     authorize NAME (default: the selected session) on a worker;
+                                     print its ticket, or nothing when the worker is already trusted
+  ba worker revoke <id>              remove every grant to that worker (or its home, on a worker)
+
+A worker or home id is 64 hex characters; an invite id is 32. A ticket goes only through a
+terminal or a private pipe: never argv, the environment or a log. The ba-daemon installed beside
+this ba performs the operation, in this runtime folder (--runtime-dir, BAKU_RUNTIME_DIR, ~/.baku).
+";
 
 fn parse_mcp_args(rest: &[String]) -> Result<McpArgs, CliError> {
     let mut args = McpArgs::default();
@@ -312,6 +332,8 @@ pub fn parse(argv: &[String]) -> Result<Parsed, CliError> {
         "daemon" => Invocation::Daemon(rest),
         "session.list" => Invocation::SessionList(rest),
         "extension" => Invocation::Extension(rest),
+        #[cfg(feature = "farm")]
+        "worker" => Invocation::Worker(rest),
         "script" => script_invocation(rest)?,
         "mcp" => Invocation::Mcp(parse_mcp_args(&rest)?),
         "version" => Invocation::Version,
@@ -413,6 +435,8 @@ pub fn subcommand_help(command: &str, first: Option<&String>) -> Option<&'static
             "(always; --json is accepted for symmetry), without starting Blender or pinging a\n",
             "session. 'ba daemon list' stays the physical view: pids, sockets and stale records.\n"
         ),
+        #[cfg(feature = "farm")]
+        "worker" => WORKER_USAGE,
         "script" => concat!(
             "Usage: ba script <FILE | - | --text NAME> [--params OBJ] [--module_paths DIRS] [--root DIR]\n",
             "                 [--post JSON] [--timeout_ms N]\n\n",
@@ -999,6 +1023,35 @@ mod tests {
         let value = path_value("module_paths", r"C:\kit;D:\more").unwrap();
         let paths: Vec<String> = serde_json::from_str(&value).unwrap();
         assert_eq!(paths, [r"C:\kit", r"D:\more"].map(str::to_string).to_vec());
+    }
+
+    /// `ba worker ...` is its own invocation, so its verbs never reach the registry or take a
+    /// command's typed flags; its usage is the CLI's own text.
+    #[cfg(feature = "farm")]
+    #[test]
+    fn worker_verbs_are_read_before_registry_dispatch() {
+        let parsed = parsed_for(&["worker", "join", "-"]);
+        match parsed.invocation {
+            Invocation::Worker(args) => assert_eq!(args, vec!["join", "-"]),
+            other => panic!("expected worker, got {other:?}"),
+        }
+        let parsed = parsed_for(&["--session", "film", "worker", "host", "abc"]);
+        assert_eq!(parsed.globals.session.as_deref(), Some("film"));
+        assert!(matches!(parsed.invocation, Invocation::Worker(ref a) if a == &["host", "abc"]));
+
+        match parsed_for(&["worker", "--help"]).invocation {
+            Invocation::SubHelp(text) => assert!(text.contains("ba worker join")),
+            other => panic!("expected worker help, got {other:?}"),
+        }
+        // Under feature `farm` the word stays reserved: no registry command may swallow it.
+        assert!(ba_spec::SpecRegistry::find_command("worker").is_none());
+    }
+
+    #[cfg(not(feature = "farm"))]
+    #[test]
+    fn worker_is_unknown_without_the_farm_feature() {
+        let parsed = parsed_for(&["worker", "join"]);
+        assert!(matches!(parsed.invocation, Invocation::Run { ref cmd, .. } if cmd == "worker"));
     }
 
     #[cfg(windows)]

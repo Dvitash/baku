@@ -70,6 +70,14 @@ impl Actor {
             return;
         }
         self.config_generation = generation;
+        #[cfg(feature = "farm")]
+        if next.farm != self.config.farm {
+            if next.farm {
+                crate::farm::install(&self.opts.runtime_root, &self.opts.session_id);
+            } else {
+                ba_commands::render_plan::install(None);
+            }
+        }
         if next.cycles_device != self.config.cycles_device
             && self.engine.gpu_enabled()
             && let Err(error) =
@@ -375,6 +383,10 @@ pub(crate) fn start(
         overrides.insert("log_level".to_string(), value);
     }
     let (config, status) = handlers::config::live_start(overrides);
+    #[cfg(feature = "farm")]
+    if config.farm {
+        crate::farm::install(&opts.runtime_root, &opts.session_id);
+    }
     LOG_QUIET.store(config.log_level == "error", Ordering::Relaxed);
     for line in handlers::config::status_warnings(&status) {
         log(&line);

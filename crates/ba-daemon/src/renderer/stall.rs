@@ -8,7 +8,7 @@
 //! config.render_stall_secs (default 300 s). What reports nothing until it ends is not timed:
 //! everything before the first frame (loading, kernel compiles, the frame itself, so a single
 //! frame never is: a slow 8K still and a hang look the same) and the MP4 encode. Time queued for
-//! GPU admission never counts. Heartbeats and cancel still apply throughout.
+//! GPU admission or waiting for farm commits never counts. Heartbeats and cancel still apply throughout.
 use super::worker_log::Destination;
 use ba_commands::handlers::render::{CACHE_HIT_STAGE, ENCODE_STAGE};
 use ba_protocol::{CommandError, ErrorCode, ProgressEvent};
@@ -57,6 +57,8 @@ pub(super) struct Watch {
     since: Duration,
     /// Queued for GPU admission or encoding: nothing to time until the next stage.
     paused: bool,
+    #[cfg(feature = "farm")]
+    farm_wait: Option<Duration>,
     /// The slowest interval up to a written frame, the first (with setup) included.
     slowest: Duration,
     last: Option<ProgressEvent>,
@@ -71,6 +73,8 @@ impl Watch {
             started: Duration::ZERO,
             since: Duration::ZERO,
             paused: false,
+            #[cfg(feature = "farm")]
+            farm_wait: None,
             slowest: Duration::ZERO,
             last: None,
         }
@@ -87,6 +91,22 @@ impl Watch {
     /// and the encode pause the clock; a written frame sets the pace; any other step resets the
     /// clock without changing it.
     pub(super) fn progress(&mut self, now: Duration, event: &ProgressEvent, queued: bool) {
+        #[cfg(feature = "farm")]
+        match event.stage.as_str() {
+            crate::farm::WAIT_STAGE => {
+                self.farm_wait.get_or_insert(now);
+                return;
+            }
+            crate::farm::RESUME_STAGE => {
+                if let Some(start) = self.farm_wait.take() {
+                    // Preserve local work already timed and exclude only the
+                    // broker wait, including from the slowest-frame estimate.
+                    self.since += now.saturating_sub(start);
+                }
+                return;
+            }
+            _ => {}
+        }
         if queued || event.stage == ENCODE_STAGE {
             self.paused = true;
             return;
@@ -116,6 +136,10 @@ impl Watch {
     }
     /// Whether the render, past its first frame, has gone over its limit without progress.
     pub(super) fn expired(&self, now: Duration) -> bool {
+        #[cfg(feature = "farm")]
+        if self.farm_wait.is_some() {
+            return false;
+        }
         !self.floor.is_zero()
             && self.last.is_some()
             && !self.paused
@@ -323,6 +347,21 @@ mod tests {
             "{}",
             err.message
         );
+    }
+
+    #[test]
+    #[cfg(feature = "farm")]
+    fn remote_commits_pause_only_the_wait_not_local_rendering() {
+        let mut w = Watch::new(secs(300), Some((1, 1)));
+        w.begin(secs(0));
+        w.progress(secs(5), &written(1, 1), false);
+        w.progress(secs(25), &event(crate::farm::WAIT_STAGE, 1, 1), false);
+        assert!(!w.expired(secs(86_425)));
+        w.progress(secs(86_425), &event(crate::farm::RESUME_STAGE, 1, 1), false);
+        assert!(!w.expired(secs(86_705)));
+        assert!(w.expired(secs(86_706)));
+        w.progress(secs(86_445), &written(2, 2), false);
+        assert_eq!(w.limit(), secs(400));
     }
 
     #[test]

@@ -481,6 +481,8 @@ fn render(
     frames: Option<(i32, i32)>,
 ) -> Result<Outcome, CommandError> {
     local.execute(Task {
+        #[cfg(feature = "farm")]
+        farm_job: None,
         op,
         params: json!({}),
         scene: Scene::Exact {
