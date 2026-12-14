@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # check-old-name.sh [--root DIR]: no blender-agent, blender_agent or BLENDER_AGENT (any case) in the
-# tracked files outside tools/old-name-allowlist.txt (which names them, so it is not searched);
+# tracked files outside tools/old-name-allowlist.txt (which names them, so it is not searched) and
+# third_party/ (vendored crates as published);
 # exit 1 with every line that is, else 0.
 # Allowlist lines: <path glob> :: <line regex, extended; * = any line> :: <reason>
 set -euo pipefail
@@ -25,7 +26,7 @@ while IFS= read -r hit; do
     if [ "${regexes[i]}" = '*' ] || grep -qE -- "${regexes[i]}" <<<"$text"; then ok=1; break; fi
   done
   [ $ok = 1 ] || { echo "$hit"; bad=1; }
-done < <(git -C "$root" grep -n -I -i -E 'blender[-_]agent' -- ':!tools/old-name-allowlist.txt' || true)
+done < <(git -C "$root" grep -n -I -i -E 'blender[-_]agent' -- ':!tools/old-name-allowlist.txt' ':!third_party' || true)
 if [ $bad = 1 ]; then
   echo "check-old-name: the lines above use blender-agent's name: rename them (Baku, baku, BAKU_) or allowlist them in tools/old-name-allowlist.txt with a reason" >&2
   exit 1

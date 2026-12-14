@@ -285,6 +285,7 @@ dependencies = [
  "anyhow",
  "ba-protocol",
  "blake3",
+ "futures-lite",
  "getrandom 0.4.4",
  "hex",
  "iroh",
@@ -1915,8 +1916,6 @@ dependencies = [
 [[package]]
 name = "iroh-blobs"
 version = "0.105.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b9ef502f80b48a0d87bc6b4212a9140ecc2915e2683cb3f2606b9241fec4349a"
 dependencies = [
  "bao-tree",
  "bytes",

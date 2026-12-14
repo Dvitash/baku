@@ -880,6 +880,42 @@ mod tests {
         store.close().await.expect("close");
     }
 
+    /// A chunk found corrupt is repaired by the next put even while the blob store still has the
+    /// corrupt entry loaded in memory (here an observer holds it; otherwise only scheduling decides
+    /// whether it was unloaded in between): the re-import replaces what the entry serves.
+    #[tokio::test]
+    async fn a_repair_replaces_a_corrupt_entry_still_loaded() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let data = payload(5, CHUNK_SIZE as usize);
+        let chunk = Chunk::new(&data);
+        {
+            let store = open(&temp, Config::default()).await;
+            store.put(&chunk, &data).await.expect("put");
+            store.close().await.expect("close");
+        }
+        let path = data_file(&temp, &chunk.blake3);
+        let mut corrupt = std::fs::read(&path).expect("read data file");
+        corrupt[100] ^= 0xff;
+        std::fs::write(&path, &corrupt).expect("corrupt data file");
+
+        let store = Store::open(temp.path()).await.expect("reopen");
+        // Load the entry and keep it loaded until the repair is read back.
+        let observed = store
+            .inner
+            .blobs()
+            .observe(BlobHash::from(chunk.blake3))
+            .stream()
+            .await
+            .expect("observe");
+        let mut observed = Box::pin(observed);
+        assert!(futures_lite::StreamExt::next(&mut observed).await.is_some());
+
+        assert!(store.get(&chunk).await.expect("corrupt").is_none());
+        store.put(&chunk, &data).await.expect("repair");
+        assert_eq!(store.get(&chunk).await.expect("repaired"), Some(data));
+        drop(observed);
+        store.close().await.expect("close");
+    }
     #[tokio::test]
     async fn eviction_is_bounded_and_lru() {
         let temp = tempfile::tempdir().expect("tempdir");
