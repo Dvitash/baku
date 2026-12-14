@@ -146,6 +146,7 @@ dependencies = [
  "anyhow",
  "ba-imaging",
  "crc32fast",
+ "flate2",
  "image",
  "serde",
  "serde_json",

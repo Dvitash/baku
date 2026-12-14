@@ -84,8 +84,28 @@ pub struct Frozen {
     pub scene: String,
     pub renderer: String,
     pub size: [u32; 2],
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    #[serde(
+        default,
+        skip_serializing_if = "BTreeMap::is_empty",
+        deserialize_with = "frame_map"
+    )]
     pub mapped: BTreeMap<i32, String>,
+}
+
+// Internally tagged variants buffer the object before replaying it into
+// Frozen. At that boundary the JSON keys are strings, not integer map keys.
+fn frame_map<'de, D: serde::Deserializer<'de>>(d: D) -> Result<BTreeMap<i32, String>, D::Error> {
+    use serde::de::Error;
+    BTreeMap::<String, String>::deserialize(d)?
+        .into_iter()
+        .map(|(name, hash)| {
+            let frame = name.parse::<i32>().map_err(D::Error::custom)?;
+            if name != frame.to_string() {
+                return Err(D::Error::custom("noncanonical frame number"));
+            }
+            Ok((frame, hash))
+        })
+        .collect()
 }
 
 impl Frozen {
@@ -157,6 +177,98 @@ pub fn runs(frames: &[i32], step: i32, limit: usize) -> impl Iterator<Item = &[i
         .flat_map(move |run| run.chunks(limit.max(1)))
 }
 
+// Many display decoders intentionally ignore the Adler trailer, or stop
+// after the final scanline. Feed *one* checked zlib stream across all IDAT
+// chunks and insist on stream end, even if the display decoder sees pixels.
+struct RasterStream {
+    z: flate2::Decompress,
+    expected: u64,
+    finished: bool,
+}
+
+impl RasterStream {
+    fn new([w, h]: [u32; 2], depth: u8, color: u8, interlace: u8) -> Result<Self> {
+        let channels = match color {
+            0 => 1,
+            2 => 3,
+            4 => 2,
+            6 => 4,
+            _ => bail!("unsupported PNG color"),
+        };
+        ensure!(
+            matches!(depth, 8 | 16) && interlace <= 1 && w != 0 && h != 0,
+            "invalid PNG raster"
+        );
+        let stride = channels * u64::from(depth / 8);
+        // Count the filter byte for every nonempty row, including each
+        // Adam7 pass. Bound the inflate before allocating a decoded image.
+        let [w, h] = [u64::from(w), u64::from(h)];
+        ensure!(w * h <= (1 << 30) / stride, "oversized PNG raster");
+        let pass = |x, y, dx, dy| {
+            let width = w.saturating_sub(x).div_ceil(dx);
+            if width == 0 {
+                0
+            } else {
+                (1 + width * stride) * h.saturating_sub(y).div_ceil(dy)
+            }
+        };
+        let expected = if interlace == 0 {
+            pass(0, 0, 1, 1)
+        } else {
+            [
+                (0, 0, 8, 8),
+                (4, 0, 8, 8),
+                (0, 4, 4, 8),
+                (2, 0, 4, 4),
+                (0, 2, 2, 4),
+                (1, 0, 2, 2),
+                (0, 1, 1, 2),
+            ]
+            .into_iter()
+            .map(|(x, y, dx, dy)| pass(x, y, dx, dy))
+            .sum()
+        };
+        Ok(Self {
+            z: flate2::Decompress::new(true),
+            expected,
+            finished: false,
+        })
+    }
+
+    fn feed(&mut self, mut input: &[u8], last: bool) -> Result<()> {
+        use flate2::{FlushDecompress, Status};
+        let mut buf = [0; 16384];
+        while !input.is_empty() || (last && !self.finished) {
+            ensure!(!self.finished, "trailing PNG image data");
+            let before = (self.z.total_in(), self.z.total_out());
+            let flush = if last {
+                FlushDecompress::Finish
+            } else {
+                FlushDecompress::None
+            };
+            let status = self
+                .z
+                .decompress(input, &mut buf, flush)
+                .context("bad PNG zlib stream")?;
+            input = &input[(self.z.total_in() - before.0) as usize..];
+            ensure!(
+                self.z.total_out() <= self.expected,
+                "oversized PNG image data"
+            );
+            self.finished = status == Status::StreamEnd;
+            ensure!(
+                self.finished || before != (self.z.total_in(), self.z.total_out()),
+                "incomplete PNG zlib stream"
+            );
+        }
+        ensure!(
+            !last || self.z.total_out() == self.expected,
+            "wrong PNG scanline count"
+        );
+        Ok(())
+    }
+}
+
 // A decoder can stop after the last IDAT scanline. Check all chunks including
 // CRCs and IEND so that a truncated, partially flushed PNG cannot be accepted.
 fn png_hash(data: &[u8], size: [u32; 2]) -> Result<Sha256> {
@@ -165,6 +277,7 @@ fn png_hash(data: &[u8], size: [u32; 2]) -> Result<Sha256> {
         "empty or invalid PNG"
     );
     let mut chunks = &data[8..];
+    let mut raster: Option<RasterStream> = None;
     let mut hash = Sha256::new();
     hash.update(b"pixels:v1");
     loop {
@@ -186,16 +299,22 @@ fn png_hash(data: &[u8], size: [u32; 2]) -> Result<Sha256> {
                     size[0],
                     size[1]
                 );
-                ensure!(
-                    [8, 16].contains(&chunk[16]) && [0, 2, 4, 6].contains(&chunk[17]),
-                    "expected RGB or gray 8/16-bit PNG"
-                );
+                ensure!(raster.is_none(), "duplicate PNG header");
+                raster = Some(RasterStream::new(size, chunk[16], chunk[17], chunk[20])?);
                 hash.update(&chunk[8..18]);
             }
+            b"IDAT" => raster
+                .as_mut()
+                .context("missing PNG header")?
+                .feed(&chunk[8..8 + n], false)?,
             b"gAMA" | b"cHRM" | b"iCCP" | b"sRGB" | b"cICP" | b"sBIT" => hash.update(chunk),
             b"acTL" => bail!("animated PNG is not a single source frame"),
             b"IEND" => {
                 ensure!(n == 0 && chunks.len() == 12, "invalid PNG end");
+                raster
+                    .as_mut()
+                    .context("missing PNG header")?
+                    .feed(&[], true)?;
                 return Ok(hash);
             }
             _ => {}
@@ -430,6 +549,22 @@ fn materialize(dir: &Path, r: &Receipt, bytes: &[u8]) -> Result<bool> {
     Ok(true)
 }
 
+/// Retire only our own delivery sidecars. A cold job may target a directory
+/// containing unrelated, user-authored JSON of the same name.
+fn retire<T: serde::de::DeserializeOwned>(dir: &Path, name: &str) -> Result<()> {
+    let path = dir.join(name);
+    let file = match File::open(&path) {
+        Ok(file) => file,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e.into()),
+    };
+    if serde_json::from_reader::<_, T>(std::io::BufReader::new(file)).is_ok() {
+        fs::remove_file(path)?;
+        sync_dir(dir)?;
+    }
+    Ok(())
+}
+
 /// Cold sequences use the same staging and validation boundary, but create
 /// neither a store nor a scene snapshot. Even a previous valid user copy
 /// cannot conceal a frame the current render failed to write.
@@ -458,6 +593,11 @@ pub fn render_once(
             let proof = Frozen::new(expected, &(), &())?;
             let receipt =
                 verify(&proof, f, &bytes).with_context(|| format!("invalid rendered frame {f}"))?;
+            if result.is_empty() {
+                // Before the first replacement, including on a partial run.
+                retire::<Manifest>(out, "frames.json")?;
+                retire::<Report>(out, "frame-report.json")?;
+            }
             fs::rename(file, path(out, f))?;
             result.push(receipt);
         }
