@@ -112,7 +112,7 @@ pub fn run_gpu_fluid_script(engine: &BlenderEngine, params: &Value) -> Result<Va
         ));
     };
     let action = match get(map, "action") {
-        None => "presets",
+        None => "solve",
         Some(Value::String(action)) => action.trim(),
         Some(other) => {
             return Err(validation(
@@ -142,10 +142,29 @@ pub fn run_gpu_fluid_script(engine: &BlenderEngine, params: &Value) -> Result<Va
                 Some(value) => integer(value, "frame_start")?,
             };
             let frame_end = match get(map, "frame_end") {
-                None => frame_start,
                 Some(value) => integer(value, "frame_end")?,
+                None => match get(map, "frames") {
+                    Some(value) => {
+                        let count = integer(value, "frames")?;
+                        if count < 1 {
+                            return Err(validation("'frames' must be >= 1", "Pass frames >= 1."));
+                        }
+                        frame_start + count - 1
+                    }
+                    None => frame_start,
+                },
             };
-            let gpu_fluid = get(map, "gpu_fluid").cloned().unwrap_or_else(|| json!({}));
+            let gpu_fluid = match get(map, "gpu_fluid") {
+                Some(v) => v.clone(),
+                None => {
+                    // Accept flat ba.fluid.solve({ scene, preset, resolution, output_object, ... }) directly
+                    let mut flat = map.clone();
+                    for meta in ["action", "objects", "frame_start", "frame_end", "frames"] {
+                        flat.remove(meta);
+                    }
+                    Value::Object(flat)
+                }
+            };
             run_gpu_fluid_bake(engine, &objects, frame_start, frame_end, &gpu_fluid)
         }
         other => Err(validation(

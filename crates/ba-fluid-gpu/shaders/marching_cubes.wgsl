@@ -269,7 +269,7 @@ fn extract_triangles(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num
 
   let v_need = tri_count * 3u;
   let max_v = min(params.caps.x, arrayLength(&out_vertices));
-  let max_t = min(params.caps.y, arrayLength(&out_indices));
+  let max_t = min(params.caps.y, arrayLength(&out_indices) / 3u);
 
   let v_base = atomicAdd(&counters[0], v_need);
   let t_base = atomicAdd(&counters[1], tri_count);
@@ -353,7 +353,7 @@ fn extract_triangles(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num
         vec4<f32>(normal, 0.0),
         vec4<f32>(v_tri[j].xyz, 0.0)
       );
-      out_indices[t_base + tri * 3u + j] = vi;
+      out_indices[(t_base + tri) * 3u + j] = vi;
     }
   }
 }

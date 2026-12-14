@@ -74,8 +74,8 @@ pub fn blood_wall_splat_and_crown_splash(
             enabled: true,
             anisotropic: true,
             anisotropic_kr: 4.0,
-            particle_radius_voxels: 1.45,
-            iso_level: 0.32,
+            particle_radius_voxels: 1.75,
+            iso_level: 0.28,
             // Perf Pass 2: the GPU narrow-band SDF smoothing already yields
             // smooth normals, so the CPU-side Taubin pass is disabled.
             sdf_smoothing_iters: 2,

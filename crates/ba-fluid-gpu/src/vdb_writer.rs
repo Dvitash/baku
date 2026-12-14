@@ -164,11 +164,12 @@ impl Field {
         }
     }
 
-    /// A voxel is active when at least one of its components is non-zero.
+    /// A voxel is active when it carries signal above background (and above 305 K ambient for temperature).
     fn is_active(self, value: [f32; 3]) -> bool {
         match self {
             Self::Velocity => value[0] != 0.0 || value[1] != 0.0 || value[2] != 0.0,
-            _ => value[0] != 0.0,
+            Self::Temperature => value[0] > 305.0 || (value[0] > 0.0 && value[0] < 295.0),
+            _ => value[0].abs() > 1e-4,
         }
     }
 }

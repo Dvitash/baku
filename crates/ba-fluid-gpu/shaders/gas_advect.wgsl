@@ -97,10 +97,35 @@ fn hash11_signed(x: u32, y: u32, z: u32, seed: u32) -> f32 {
   return hash01(x, y, z, seed) * 2.0 - 1.0;
 }
 
+fn smooth_hash11(x: u32, y: u32, z: u32, seed: u32) -> f32 {
+  let fx = f32(x & 3u) * 0.25;
+  let fy = f32(y & 3u) * 0.25;
+  let fz = f32(z & 3u) * 0.25;
+  let sx = fx * fx * (3.0 - 2.0 * fx);
+  let sy = fy * fy * (3.0 - 2.0 * fy);
+  let sz = fz * fz * (3.0 - 2.0 * fz);
+  let bx = x >> 2u;
+  let by = y >> 2u;
+  let bz = z >> 2u;
+  let c000 = hash11_signed(bx,      by,      bz,      seed);
+  let c100 = hash11_signed(bx + 1u, by,      bz,      seed);
+  let c010 = hash11_signed(bx,      by + 1u, bz,      seed);
+  let c110 = hash11_signed(bx + 1u, by + 1u, bz,      seed);
+  let c001 = hash11_signed(bx,      by,      bz + 1u, seed);
+  let c101 = hash11_signed(bx + 1u, by,      bz + 1u, seed);
+  let c011 = hash11_signed(bx,      by + 1u, bz + 1u, seed);
+  let c111 = hash11_signed(bx + 1u, by + 1u, bz + 1u, seed);
+  let c00 = mix(c000, c100, sx);
+  let c10 = mix(c010, c110, sx);
+  let c01 = mix(c001, c101, sx);
+  let c11 = mix(c011, c111, sx);
+  return mix(mix(c00, c10, sy), mix(c01, c11, sy), sz);
+}
+
 fn turb_vec(x: u32, y: u32, z: u32, seed: u32) -> vec3<f32> {
-  let a = hash11_signed(x, y, z, seed);
-  let b = hash11_signed(x + 17u, y + 53u, z + 97u, seed ^ 0x68bc21ebu);
-  let c = hash11_signed(x + 181u, y + 211u, z + 307u, seed ^ 0x02e5be93u);
+  let a = smooth_hash11(x, y, z, seed);
+  let b = smooth_hash11(x + 17u, y + 53u, z + 97u, seed ^ 0x68bc21ebu);
+  let c = smooth_hash11(x + 181u, y + 211u, z + 307u, seed ^ 0x02e5be93u);
   return vec3<f32>(a, b, c);
 }
 
