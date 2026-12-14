@@ -9,6 +9,7 @@
 
 mod client;
 mod edit;
+mod extension_cmd;
 mod output;
 mod registry_cmds;
 mod session;
@@ -70,6 +71,7 @@ fn run() -> i32 {
         Invocation::Search(list) => registry_cmds::search(&globals, &list),
         Invocation::Daemon(list) => run_daemon(&globals, &list),
         Invocation::SessionList(list) => run_session_list(&globals, &list),
+        Invocation::Extension(list) => extension_cmd::run(&globals, &list),
         Invocation::Mcp(args) => run_mcp(&globals, args),
         Invocation::Run { cmd, args } if cmd == "edit" => edit::run(&globals, &args),
         // The task system's words exist only while config `tasks` is on; read for them alone.
@@ -179,12 +181,14 @@ fn run_command(globals: &Globals, command: &str, tokens: &[String]) -> i32 {
             return error.exit;
         }
     };
+    let ext_dir = ba_ext::env_extensions_project().map(|p| p.display().to_string());
     let request = |session: &session::Session| Request {
         id: Some("cli".to_string()),
         cmd: command.to_string(),
         params: params.clone(),
         token: session.token.clone(),
         protocol: ba_protocol::PROTOCOL_VERSION,
+        extensions: ext_dir.clone(),
     };
     let mut result = connection.exchange(&request(&resolved));
     if globals.socket.is_none()
@@ -531,6 +535,7 @@ fn run_mcp(globals: &Globals, args: McpArgs) -> i32 {
         session_id: session,
         output_schema: !args.no_output_schema,
         edit,
+        extensions: args.extensions.or_else(ba_ext::env_extensions_project),
     })
 }
 

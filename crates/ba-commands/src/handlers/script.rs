@@ -1693,7 +1693,7 @@ export default Object.freeze({ data: __D, context: __C, ops: __ops, path: __path
     /// The builtins are module sources like a program's own modules: each run evaluates them
     /// once, so their caches (`__T`, `__WC`) start empty and nothing here clears them. Clearing
     /// them after the modules' top levels ran would orphan every wrapper a module made there.
-    pub(super) const STUB: &str = r#"import * as __ba_bpy from "bpy"; import * as __ba_mathutils from "mathutils"; for (const [__ba_name, __ba_value] of [["D", __ba_bpy.data], ["C", __ba_bpy.context], ["bpy", __ba_bpy.default], ["mathutils", __ba_mathutils.default], ["Vector", __ba_mathutils.Vector], ["Matrix", __ba_mathutils.Matrix], ["Euler", __ba_mathutils.Euler], ["Quaternion", __ba_mathutils.Quaternion], ["Color", __ba_mathutils.Color]]) { __rna.global(__ba_name, __ba_value); } __rna.global("globalThis", __rna.hi(Object.prototype, __rna.gget, __rna.gset));"#;
+    pub(super) const STUB: &str = r#"import * as __ba_bpy from "bpy"; import * as __ba_mathutils from "mathutils"; for (const [__ba_name, __ba_value] of [["D", __ba_bpy.data], ["C", __ba_bpy.context], ["bpy", __ba_bpy.default], ["mathutils", __ba_mathutils.default], ["Vector", __ba_mathutils.Vector], ["Matrix", __ba_mathutils.Matrix], ["Euler", __ba_mathutils.Euler], ["Quaternion", __ba_mathutils.Quaternion], ["Color", __ba_mathutils.Color]]) { __rna.global(__ba_name, __ba_value); } ba.extensions = Object.freeze({ list: (o) => __ext.list(o), describe: (s, o) => __ext.describe(s, o), load: async (s) => { if (typeof s !== "string" || !s.startsWith("ext:")) throw new TypeError("ba.extensions.load: expected ext:<32hex>"); return await import(s); }, use: async (p) => { if (!p || typeof p !== "object" || typeof p.module !== "string" || !p.module.startsWith("ext:")) throw new TypeError("ba.extensions.use: expected {module:'ext:<32hex>',input}"); const m = await import(p.module); return await m.submit(p.input); } }); __rna.global("globalThis", __rna.hi(Object.prototype, __rna.gget, __rna.gset));"#;
 
     /// fs, made by "bpy" (the first module a run evaluates, before any import binds fs): reading a
     /// member fs does not have throws a TypeError naming its methods, at the read, and for an append
@@ -1794,6 +1794,7 @@ export default Object.freeze({ data: __D, context: __C, ops: __ops, path: __path
         save_issues: Vec<Value>,
         /// The .blend files session.save wrote: they keep the run's state when it is rolled back.
         saved: Vec<String>,
+
         /// The run's last call that replaced the file (session.open, session.reset,
         /// snapshot.restore) and what it loaded: a rollback undoes it.
         replaced: Option<Value>,
@@ -2259,6 +2260,7 @@ export default Object.freeze({ data: __D, context: __C, ops: __ops, path: __path
                 root: root.map(std::path::Path::to_path_buf),
                 modules: Vec::new(),
                 max_bytes: u64::MAX,
+                ext_project: None,
             };
             let resolved = bases.resolve("script", path, false).map_err(refused)?;
             if !resolved.is_file() {
@@ -2511,6 +2513,17 @@ export default Object.freeze({ data: __D, context: __C, ops: __ops, path: __path
         {
             roots.0.push(dir.to_path_buf());
         }
+        // Extensions NEVER auto-bind from script.run's `root` (which may be a cloned repo
+        // or downloaded asset folder). Only explicit user opt-in (`--extensions`,
+        // `BAKU_EXTENSIONS`, or user config outside the project) binds extensions.
+        let ext_project: Option<std::path::PathBuf> = ctx.state.extensions_project.clone();
+        let unbound_lockfile: Option<std::path::PathBuf> = if ext_project.is_none() {
+            root.as_ref()
+                .filter(|r| r.join(ba_ext::LOCKFILE_NAME).is_file())
+                .cloned()
+        } else {
+            None
+        };
         let source = format!("{STUB}\n{code}");
         // The stub's bytes are the runner's, not the program's: the entry bound admits both, and
         // a module file still gets the caller's cap alone.
@@ -2522,6 +2535,8 @@ export default Object.freeze({ data: __D, context: __C, ops: __ops, path: __path
                 entry: max_source + stub_bytes,
                 module: max_source,
             },
+            ext_project.as_deref(),
+            unbound_lockfile.as_deref(),
         );
         let mut shape = Shape {
             detail: params
@@ -2554,6 +2569,7 @@ export default Object.freeze({ data: __D, context: __C, ops: __ops, path: __path
             root,
             modules: roots.0,
             max_bytes: max_source as u64,
+            ext_project: ext_project.clone(),
         });
         // What this run may reach, by its origin: the host boundary reads it (the command
         // dispatch, bpy.ops, the RNA functions and the file helpers).
@@ -2638,6 +2654,7 @@ export default Object.freeze({ data: __D, context: __C, ops: __ops, path: __path
                     limits,
                     &commands,
                     (Arc::clone(&fs), Arc::clone(&written)),
+                    (ext_project.clone(), unbound_lockfile.clone()),
                     Arc::clone(&budget),
                     Arc::clone(&policy),
                 )
@@ -3267,10 +3284,12 @@ export default Object.freeze({ data: __D, context: __C, ops: __ops, path: __path
         limits: Limits,
         commands: &[String],
         fs: (Arc<crate::handlers::script_fs::Roots>, Written),
+        ext_binding: (Option<std::path::PathBuf>, Option<std::path::PathBuf>),
         budget: Arc<Budget>,
         policy: Arc<Policy>,
     ) -> Result<Option<Outcome>, CommandError> {
         let fs = fs_object(fs.0, fs.1);
+        let ext = ext_host_object(ext_binding.0, ext_binding.1);
         let bulk = bulk();
         let mut ba = namespace("", commands);
         // Also ba.bulk: agents look for everything under ba.
@@ -3288,6 +3307,7 @@ export default Object.freeze({ data: __D, context: __C, ops: __ops, path: __path
                     ("bulk", bulk.clone()),
                     ("params", data.clone()),
                     ("__rna", rna.clone()),
+                    ("__ext", ext.clone()),
                     ("fs", fs.clone()),
                 ]
             })
@@ -3321,6 +3341,231 @@ export default Object.freeze({ data: __D, context: __C, ops: __ops, path: __path
         });
         drop(watch);
         outcome
+    }
+
+    fn unbound_lockfile_error(unbound: &std::path::Path) -> ba_ext::ExtError {
+        ba_ext::ExtError::new(
+            ba_ext::ExtErrorCode::ExtNotInstalled,
+            format!(
+                "found unbound {} in '{}'; extensions never auto-bind from script.run root",
+                ba_ext::LOCKFILE_NAME,
+                unbound.display()
+            ),
+        )
+        .with_hint(format!(
+            "Opt in explicitly with `ba mcp --extensions {}` or `BAKU_EXTENSIONS={}`.",
+            unbound.display(),
+            unbound.display()
+        ))
+        .with_details(json!({
+            "unbound_lockfile": unbound.join(ba_ext::LOCKFILE_NAME).display().to_string(),
+            "opt_in": format!("--extensions {}", unbound.display()),
+        }))
+    }
+
+    fn ext_cmd_err(err: &ba_ext::ExtError) -> CommandError {
+        let code = match err.code {
+            ba_ext::ExtErrorCode::QueryRequired
+            | ba_ext::ExtErrorCode::ValidationError
+            | ba_ext::ExtErrorCode::InvalidManifest
+            | ba_ext::ExtErrorCode::CardOversized => ErrorCode::ValidationError,
+            ba_ext::ExtErrorCode::ExtNotInstalled | ba_ext::ExtErrorCode::PackMissing => {
+                ErrorCode::NotFound
+            }
+            _ => ErrorCode::InvalidState,
+        };
+        let mut cmd_err = CommandError::new(code, format!("{}: {}", err.code, err.message))
+            .with_details(err.details_with_code());
+        if let Some(ref hint) = err.fix_hint {
+            cmd_err = cmd_err.with_hint(hint.clone());
+        }
+        cmd_err
+    }
+
+    fn ext_err_val(op: &str, err: &ba_ext::ExtError) -> HostValue {
+        let cmd_err = ext_cmd_err(err);
+        with_session(|_, stats| {
+            stats.last_error = Some((format!("{op}: {}", cmd_err.message), cmd_err.clone()));
+        });
+        error_value(op, &cmd_err)
+    }
+
+    /// Host functions backing `ba.extensions.{list,describe,load,use}` and verified `ext:` facades.
+    fn ext_host_object(
+        project_dir: Option<std::path::PathBuf>,
+        unbound_lockfile: Option<std::path::PathBuf>,
+    ) -> HostValue {
+        let proj_list = project_dir.clone();
+        let unbound_list = unbound_lockfile.clone();
+        let list_fn = HostFunction::new(move |args, _| {
+            let opts = args
+                .first()
+                .and_then(HostValue::to_json)
+                .unwrap_or_else(|| json!({}));
+            let query = opts
+                .get("query")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            let limit = opts
+                .get("k")
+                .or_else(|| opts.get("limit"))
+                .and_then(Value::as_u64)
+                .map(|n| n as usize)
+                .unwrap_or(ba_ext::MAX_SEARCH_LIMIT);
+            let reply = match &proj_list {
+                Some(dir) => ba_ext::search_project(dir, query, limit),
+                None => {
+                    if let Some(ref unbound) = unbound_list {
+                        Err(unbound_lockfile_error(unbound))
+                    } else if limit == 0 || limit > ba_ext::MAX_SEARCH_LIMIT {
+                        Err(ba_ext::ExtError::new(
+                            ba_ext::ExtErrorCode::ValidationError,
+                            format!(
+                                "search limit must be between 1 and {}",
+                                ba_ext::MAX_SEARCH_LIMIT
+                            ),
+                        ))
+                    } else {
+                        ba_ext::validate_query(query).map(|()| ba_ext::SearchReply {
+                            notice: ba_ext::UNTRUSTED_DATA_NOTICE.to_string(),
+                            items: Vec::new(),
+                            unique: false,
+                            more: false,
+                            deep: ba_ext::DEEP_HELP_HINT.to_string(),
+                        })
+                    }
+                }
+            };
+            match reply {
+                Ok(found) => Ok(HostValue::from_json(
+                    &serde_json::to_value(&found).unwrap_or_else(|_| json!({})),
+                )),
+                Err(e) => Err(ext_err_val("ba.extensions.list", &e)),
+            }
+        });
+
+        let proj_desc = project_dir.clone();
+        let unbound_desc = unbound_lockfile.clone();
+        let describe_fn = HostFunction::new(move |args, _| {
+            let selector = match args.first() {
+                Some(HostValue::String(s)) => s.to_string_lossy().into_owned(),
+                _ => String::new(),
+            };
+            let full = args
+                .get(1)
+                .and_then(HostValue::to_json)
+                .and_then(|o| o.get("full").and_then(Value::as_bool))
+                .unwrap_or(true);
+            let Some(dir) = &proj_desc else {
+                let err = match &unbound_desc {
+                    Some(unbound) => unbound_lockfile_error(unbound),
+                    None => ba_ext::ExtError::new(
+                        ba_ext::ExtErrorCode::IndexChanged,
+                        format!("cannot describe '{selector}': no extensions project bound"),
+                    ),
+                };
+                return Err(ext_err_val("ba.extensions.describe", &err));
+            };
+            match ba_ext::describe_selector(dir, &selector, full) {
+                Ok(val) => Ok(HostValue::from_json(&val)),
+                Err(e) => Err(ext_err_val("ba.extensions.describe", &e)),
+            }
+        });
+
+        let proj_val = project_dir.clone();
+        let unbound_val = unbound_lockfile.clone();
+        let validate_fn = HostFunction::new(move |args, _| {
+            let selector = match args.first() {
+                Some(HostValue::String(s)) => s.to_string_lossy().into_owned(),
+                _ => String::new(),
+            };
+            let input = args
+                .get(1)
+                .and_then(HostValue::to_json)
+                .unwrap_or(Value::Null);
+            let Some(dir) = &proj_val else {
+                let err = match &unbound_val {
+                    Some(unbound) => unbound_lockfile_error(unbound),
+                    None => ba_ext::ExtError::new(
+                        ba_ext::ExtErrorCode::ExtNotInstalled,
+                        format!("cannot invoke '{selector}': no extensions project bound"),
+                    ),
+                };
+                return Err(ext_err_val("ba.extensions.use", &err));
+            };
+            let resolved = ba_ext::resolve_selector(dir, &selector)
+                .map_err(|e| ext_err_val("ba.extensions.use", &e))?;
+            resolved
+                .validate_input(&input)
+                .map_err(|e| ext_err_val("ba.extensions.use", &e))?;
+            Ok(HostValue::from_json(&input))
+        });
+
+        let proj_plan = project_dir.clone();
+        let unbound_plan = unbound_lockfile.clone();
+        let check_plan_fn = HostFunction::new(move |args, _| {
+            let selector = match args.first() {
+                Some(HostValue::String(s)) => s.to_string_lossy().into_owned(),
+                _ => String::new(),
+            };
+            let plan = args
+                .get(1)
+                .and_then(HostValue::to_json)
+                .unwrap_or(Value::Null);
+            let Some(dir) = &proj_plan else {
+                let err = match &unbound_plan {
+                    Some(unbound) => unbound_lockfile_error(unbound),
+                    None => ba_ext::ExtError::new(
+                        ba_ext::ExtErrorCode::ExtNotInstalled,
+                        format!("cannot check plan for '{selector}': no extensions project bound"),
+                    ),
+                };
+                return Err(ext_err_val("ba.extensions.use", &err));
+            };
+            let resolved = ba_ext::resolve_selector(dir, &selector)
+                .map_err(|e| ext_err_val("ba.extensions.use", &e))?;
+            resolved
+                .check_plan(dir, &plan)
+                .map_err(|e| ext_err_val("ba.extensions.use", &e))?;
+            Ok(HostValue::Undefined)
+        });
+
+        let proj_asset = project_dir;
+        let unbound_asset = unbound_lockfile;
+        let asset_fn = HostFunction::new(move |args, _| {
+            let selector = match args.first() {
+                Some(HostValue::String(s)) => s.to_string_lossy().into_owned(),
+                _ => String::new(),
+            };
+            let name = match args.get(1) {
+                Some(HostValue::String(s)) => s.to_string_lossy().into_owned(),
+                _ => String::new(),
+            };
+            let Some(dir) = &proj_asset else {
+                let err = match &unbound_asset {
+                    Some(unbound) => unbound_lockfile_error(unbound),
+                    None => ba_ext::ExtError::new(
+                        ba_ext::ExtErrorCode::PackMissing,
+                        format!("cannot resolve asset '{name}': no extensions project bound"),
+                    ),
+                };
+                return Err(ext_err_val("ba.extensions.asset", &err));
+            };
+            let resolved = ba_ext::resolve_selector(dir, &selector)
+                .map_err(|e| ext_err_val("ba.extensions.asset", &e))?;
+            let path = resolved
+                .resolve_asset(dir, &name)
+                .map_err(|e| ext_err_val("ba.extensions.asset", &e))?;
+            Ok(HostValue::from_json(&json!(path.display().to_string())))
+        });
+
+        HostValue::Object(vec![
+            ("list".into(), HostValue::Function(list_fn)),
+            ("describe".into(), HostValue::Function(describe_fn)),
+            ("validate".into(), HostValue::Function(validate_fn)),
+            ("check_plan".into(), HostValue::Function(check_plan_fn)),
+            ("asset".into(), HostValue::Function(asset_fn)),
+        ])
     }
 
     fn specs() -> &'static ba_spec::SpecRegistry {

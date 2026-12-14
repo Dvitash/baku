@@ -46,7 +46,7 @@ use std::time::{Duration, Instant};
 pub(crate) enum ActorMsg {
     /// Run an admitted command on the actor thread and answer on `reply`.
     Dispatch {
-        req: Request,
+        req: Box<Request>,
         admitted: Admitted,
         reply: Sender<Response>,
         /// Set when the request's client disconnects before the reply.
@@ -769,7 +769,7 @@ fn connection_loop(
                 }
                 let actor_gone = tx
                     .send(ActorMsg::Dispatch {
-                        req,
+                        req: Box::new(req),
                         admitted,
                         reply: reply_tx,
                         gone: Arc::clone(&gone),
@@ -1131,6 +1131,11 @@ fn submit_job(
             kind,
             session_id: shared.session_id.clone(),
             total_frames,
+            extensions: req
+                .extensions
+                .as_ref()
+                .filter(|s| !s.is_empty())
+                .map(std::path::PathBuf::from),
         })
     };
     let wake_failed = tx.send(ActorMsg::Wake).is_err();
@@ -1747,6 +1752,7 @@ mod tests {
             },
             session_id: "test".to_string(),
             total_frames: 1,
+            extensions: None,
         });
         assert!(!shared.begin_park(), "a queued job still has work to run");
         let _ = shared.queue.cancel(&job.id);

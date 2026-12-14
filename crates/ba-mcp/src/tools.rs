@@ -764,13 +764,14 @@ fn describe_tool_definition() -> Value {
     json!({
         "name": DESCRIBE_TOOL,
         "title": "ba describe",
-        "description": "Check a signature and example before guessing. full:true adds schemas; topic selects a guide; errors:true lists codes.",
+        "description": "Signatures/examples, schemas (full), guides (topic), errors.",
         "inputSchema": {
             "type": "object",
             "properties": {
                 "command": {"type": "string"},
                 "full": {"type": "boolean"},
                 "errors": {"type": "boolean"},
+                "query": {"type": "string"},
                 "topic": {"type":"string", "enum":guide_sections().map(|(name,_)|name).collect::<Vec<_>>()}
             }
         },

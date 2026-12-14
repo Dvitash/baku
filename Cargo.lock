@@ -52,6 +52,7 @@ name = "ba-cli"
 version = "0.4.30"
 dependencies = [
  "ba-edit",
+ "ba-ext",
  "ba-mcp",
  "ba-protocol",
  "ba-spec",
@@ -70,6 +71,7 @@ dependencies = [
  "ba-bl-ops",
  "ba-commands",
  "ba-edit",
+ "ba-ext",
  "ba-fluid",
  "ba-frames",
  "ba-freestyle",
@@ -156,6 +158,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "ba-ext"
+version = "0.4.30"
+dependencies = [
+ "blake3",
+ "flate2",
+ "serde",
+ "serde_json",
+ "thiserror",
+ "unicode-normalization",
+]
+
+[[package]]
 name = "ba-fluid"
 version = "0.4.30"
 dependencies = [
@@ -203,6 +217,7 @@ name = "ba-mcp"
 version = "0.4.30"
 dependencies = [
  "ba-edit",
+ "ba-ext",
  "ba-protocol",
  "ba-spec",
  "ba-supervisor",

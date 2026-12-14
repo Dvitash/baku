@@ -20,6 +20,9 @@ pub struct StdioOptions {
     pub output_schema: bool,
     /// Canonical existing project directory for the opt-in edit tool (`--edit`).
     pub edit: Option<PathBuf>,
+    /// Explicit extensions project (`--extensions`/BAKU_EXTENSIONS), bound on this server and
+    /// forwarded with each daemon request, never through the process environment.
+    pub extensions: Option<PathBuf>,
 }
 
 impl Default for StdioOptions {
@@ -28,6 +31,7 @@ impl Default for StdioOptions {
             session_id: String::new(),
             output_schema: true,
             edit: None,
+            extensions: None,
         }
     }
 }
@@ -44,17 +48,35 @@ pub fn run_mcp_stdio(session_id: &str, output_schema: bool) -> i32 {
         session_id: session_id.to_string(),
         output_schema,
         edit: None,
+        extensions: ba_ext::env_extensions_project(),
     })
 }
 
-/// [`run_mcp_stdio`] with every binding the process may carry, including the opt-in
-/// edit tool's canonical project directory.
+/// Like [`run_mcp_stdio`], binding an explicit extensions project strictly on this MCP server
+/// and its outgoing daemon requests without mutating process environment variables.
+pub fn run_mcp_stdio_with_extensions(
+    session_id: &str,
+    output_schema: bool,
+    extensions: Option<PathBuf>,
+) -> i32 {
+    run_mcp_stdio_with_options(StdioOptions {
+        session_id: session_id.to_string(),
+        output_schema,
+        edit: None,
+        extensions,
+    })
+}
+
+/// [`run_mcp_stdio`] with every binding the process may carry: the opt-in edit tool's
+/// canonical project directory and the explicit extensions project.
 pub fn run_mcp_stdio_with_options(options: StdioOptions) -> i32 {
     let session = session_name(&options.session_id);
     let debug = env_flag("BAKU_MCP_DEBUG").unwrap_or(false);
-    let client = session_client_options(&session);
+    let mut client = session_client_options(&session);
+    client.extensions = options.extensions.clone();
     let mut server = McpServer::new(Box::new(SessionClient::new(client.clone())));
     server.set_output_schema(options.output_schema);
+    server.set_extensions_project(options.extensions);
     if let Some(project) = options.edit {
         server.enable_edit(project);
     }

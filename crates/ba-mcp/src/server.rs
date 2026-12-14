@@ -89,6 +89,9 @@ pub struct McpServer {
     /// The canonical project directory of the opt-in `edit` tool (`ba mcp --edit`), bound
     /// once at startup. `None` leaves the catalog, guide and idle paths byte-identical.
     edit: Option<PathBuf>,
+    /// Explicit project directory for installed extensions (`ba mcp --extensions <dir>`).
+    /// Never affects initialize/server/discover or tools/list (+0 tokens per extension).
+    extensions_project: Option<std::path::PathBuf>,
 }
 
 impl McpServer {
@@ -124,7 +127,14 @@ impl McpServer {
             routing: None,
             tasks: None,
             edit: None,
+            extensions_project: None,
         }
+    }
+
+    /// Bind an approved project directory for local read-only extension search and deep help.
+    /// Does not modify startup instructions or tools/list.
+    pub fn set_extensions_project(&mut self, project_dir: Option<std::path::PathBuf>) {
+        self.extensions_project = project_dir;
     }
 
     /// List and answer [`TASK_TOOLS`] over the task store of `runtime_root` (config `tasks`).
@@ -228,6 +238,7 @@ impl McpServer {
             routing: Some(options),
             tasks: self.tasks.clone(),
             edit: self.edit.clone(),
+            extensions_project: self.extensions_project.clone(),
         }
     }
 
@@ -940,7 +951,36 @@ impl McpServer {
         if arguments.and_then(|arguments| arguments.get("errors")) == Some(&Value::Bool(true)) {
             return tool_text(&error_catalog());
         }
+        let query_arg = arguments
+            .and_then(|a| a.get("query"))
+            .filter(|v| !v.is_null());
         if let Some(topic) = arguments.and_then(|a| a.get("topic")) {
+            // Dispatch extensions topic locally before normal guide selection:
+            // - no query -> static usage text only (zero disk scan)
+            // - with query -> offline inverted-index ranked search (top 3, <=512B/card, <=2KiB)
+            if topic == "extensions" {
+                if let Some(raw_q) = query_arg {
+                    let Some(q) = raw_q.as_str() else {
+                        let error = ClientError::new("VALIDATION_ERROR", "query must be a string")
+                            .with_hint(r#"Pass query as a search string, e.g. {"topic":"extensions","query":"walk"}."#);
+                        return tool_error_result(&error, Some(DESCRIBE_TOOL));
+                    };
+                    return self.describe_extensions_search(q);
+                }
+                if let Some((name, guide)) =
+                    crate::tools::guide_sections().find(|(name, _)| *name == "extensions")
+                {
+                    return tool_text(&json!({"topic": name, "guide": guide}));
+                }
+            }
+            if query_arg.is_some() {
+                let error = ClientError::new(
+                    "VALIDATION_ERROR",
+                    r#"query is only supported with topic:"extensions""#,
+                )
+                .with_hint(r#"Pass {"topic":"extensions","query":"<terms>"}."#);
+                return tool_error_result(&error, Some(DESCRIBE_TOOL));
+            }
             if let Some((name, guide)) =
                 crate::tools::guide_sections().find(|(name, _)| topic == name)
             {
@@ -949,6 +989,12 @@ impl McpServer {
             let error = ClientError::new("VALIDATION_ERROR", "Unknown guide topic")
                 .with_hint("Choose a topic from ba_describe's input schema.");
             return tool_error_result(&error, None);
+        }
+        if query_arg.is_some() {
+            let error =
+                ClientError::new("VALIDATION_ERROR", r#"query requires topic:"extensions""#)
+                    .with_hint(r#"Pass {"topic":"extensions","query":"<terms>"}."#);
+            return tool_error_result(&error, Some(DESCRIBE_TOOL));
         }
         let command = arguments
             .and_then(|arguments| arguments.get("command"))
@@ -967,6 +1013,10 @@ impl McpServer {
                     tool_error_result(&crate::edit::failure(&message), Some(crate::edit::TOOL))
                 }
             };
+        }
+        // Optional deep help for one selected extension operation (hit.module = "ext:<32hex>").
+        if command.starts_with("ext:") {
+            return self.describe_extension_selector(command, full);
         }
         let more = |name: &str| {
             format!("More: {DESCRIBE_TOOL} {{\"command\": \"{name}\", \"full\": true}}")
@@ -1004,6 +1054,46 @@ impl McpServer {
         }
     }
 
+    fn describe_extensions_search(&self, query: &str) -> Value {
+        let reply = match &self.extensions_project {
+            Some(project_dir) => {
+                ba_ext::search_project(project_dir, query, ba_ext::MAX_SEARCH_LIMIT)
+            }
+            None => ba_ext::validate_query(query).map(|()| ba_ext::SearchReply {
+                notice: ba_ext::UNTRUSTED_DATA_NOTICE.to_string(),
+                items: Vec::new(),
+                unique: false,
+                more: false,
+                deep: ba_ext::DEEP_HELP_HINT.to_string(),
+            }),
+        };
+        match reply {
+            Ok(found) => {
+                let value = serde_json::to_value(&found).unwrap_or_else(|_| json!({}));
+                tool_text(&value)
+            }
+            Err(err) => tool_error_result(&ext_error_to_client(&err), Some(DESCRIBE_TOOL)),
+        }
+    }
+
+    fn describe_extension_selector(&self, selector: &str, full: bool) -> Value {
+        let outcome = match &self.extensions_project {
+            Some(project_dir) => ba_ext::describe_selector(project_dir, selector, full),
+            None => ba_ext::validate_selector_syntax(selector).and_then(|_| {
+                Err(ba_ext::ExtError::new(
+                    ba_ext::ExtErrorCode::IndexChanged,
+                    format!(
+                        "selector '{selector}' cannot be resolved: no extensions project bound"
+                    ),
+                ))
+            }),
+        };
+        match outcome {
+            Ok(value) => tool_text(&value),
+            Err(err) => tool_error_result(&ext_error_to_client(&err), Some(DESCRIBE_TOOL)),
+        }
+    }
+
     /// UNKNOWN_COMMAND for a name no tool resolves, with same-prefix suggestions.
     fn unknown_command(&self, command: &str) -> ClientError {
         let prefix = command.split(['.', '_']).next().unwrap_or_default();
@@ -1023,6 +1113,15 @@ impl McpServer {
         )
         .with_details(json!({"command": command, "suggestions": suggestions}))
     }
+}
+
+fn ext_error_to_client(err: &ba_ext::ExtError) -> ClientError {
+    let mut client = ClientError::new(err.code.as_str(), err.message.clone())
+        .with_details(err.details_with_code());
+    if let Some(ref hint) = err.fix_hint {
+        client = client.with_hint(hint.clone());
+    }
+    client
 }
 
 fn progress_forwarder<'a>(

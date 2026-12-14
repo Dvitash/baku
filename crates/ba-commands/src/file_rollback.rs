@@ -358,6 +358,11 @@ pub fn file_key(path: &Path) -> Result<PathBuf, String> {
 }
 
 /// The file's device, inode and number of names (on Windows: volume serial, file index, links).
+pub(crate) fn file_identity(path: &Path) -> Option<(u64, u64, u64)> {
+    identity(path)
+}
+
+/// The file's device, inode and number of names (on Windows: volume serial, file index, links).
 fn identity(path: &Path) -> Option<(u64, u64, u64)> {
     #[cfg(unix)]
     {

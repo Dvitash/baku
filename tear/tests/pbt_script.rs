@@ -168,6 +168,7 @@ fn p_scr_3_fs_confinement_blocks_all_escapes_and_module_writes() {
         root: Some(fs::canonicalize(&root).unwrap()),
         modules: vec![fs::canonicalize(&mods).unwrap()],
         max_bytes: 1024 * 1024,
+        ext_project: None,
     };
 
     property(

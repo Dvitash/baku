@@ -807,6 +807,11 @@ impl SessionManager {
             .len();
 
         let mut command = Command::new(&program);
+        // Extensions bind strictly per-request from the calling client; never leak one client's
+        // env var into a shared daemon that other clients may attach to.
+        command
+            .env_remove("BAKU_EXTENSIONS")
+            .env_remove("BAKU_EXTENSIONS_PROJECT");
         command.args(&self.daemon.args);
         command
             .arg("--socket")
@@ -1887,6 +1892,7 @@ fn exchange_value(
         params,
         token: Some(token.to_string()),
         protocol: ba_protocol::PROTOCOL_VERSION,
+        extensions: None,
     };
     let response = exchange(socket_path, &request, timeout)
         .map_err(|e| SupervisorError::io(format!("call {cmd} on {}", socket_path.display()), e))?;

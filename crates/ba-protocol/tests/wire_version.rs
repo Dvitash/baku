@@ -36,6 +36,15 @@ const WIRES: &[(u32, &str)] = &[
          error: code details fix_hint message\n\
          progress: frame frames_done job_id progress stage total_frames",
     ),
+    (
+        6,
+        "codes: AUTH_ERROR PARSE_ERROR UNKNOWN_COMMAND VALIDATION_ERROR NOT_FOUND INVALID_STATE DRIVER_UNSAFE BLENDER_ERROR JOB_CANCELLED SESSION_STOPPING SESSION_CAPACITY TIMEOUT SCRIPT_ERROR INTERNAL_ERROR\n\
+         keepalive: {\"keepalive\":true}\n\
+         request: cmd extensions id params protocol token\n\
+         response: build error id ms ok result\n\
+         error: code details fix_hint message\n\
+         progress: frame frames_done job_id progress stage total_frames",
+    ),
 ];
 
 fn keys(value: Value) -> String {
@@ -56,7 +65,10 @@ fn wire() -> String {
         fix_hint: Some("h".into()),
         details: Some(json!({})),
     };
-    let request = Request::new("c", json!({})).with_id("i").with_token("t");
+    let request = Request::new("c", json!({}))
+        .with_id("i")
+        .with_token("t")
+        .with_extensions("e");
     let response = Response::ok(Some("i".into()), json!({}), 1.0).with_build("b");
     let mut response = serde_json::to_value(response).unwrap();
     response["error"] = serde_json::to_value(&error).unwrap();
