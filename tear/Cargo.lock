@@ -110,6 +110,7 @@ dependencies = [
  "anyhow",
  "ba-imaging",
  "crc32fast",
+ "flate2",
  "image",
  "serde",
  "serde_json",
@@ -177,15 +178,21 @@ dependencies = [
 name = "ba-tear"
 version = "0.1.0"
 dependencies = [
+ "anyhow",
  "ba-cli",
  "ba-commands",
  "ba-daemon",
+ "ba-edit",
+ "ba-frames",
  "ba-imaging",
  "ba-mcp",
  "ba-protocol",
  "ba-spec",
  "ba-supervisor",
  "ba-test-support",
+ "blender-sys",
+ "crc32fast",
+ "hound",
  "image",
  "libc",
  "psychoscript-std",
@@ -194,6 +201,7 @@ dependencies = [
  "serde_json",
  "tear-host",
  "tear-pbt",
+ "tempfile",
 ]
 
 [[package]]

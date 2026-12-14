@@ -7,15 +7,17 @@ back here.
 
 Two layers (tear's PRINCIPLES.md):
 
-- **P-\***: native properties (`tear-pbt` under `cargo test` in `tear/`) over pure code: parsers,
-  codecs, the validator, diff algebra, imaging, config, the job queue, naming. No shadow model of
-  a stateful system. Fast: the whole set runs in seconds at 100 cases each
-  (`PBT_PROFILE=nightly` for 1000).
+- **P-\***: native properties (`tear-pbt` under `cargo test` in `tear/`) over parsers,
+  codecs, the validator, diff algebra, imaging, config, the job queue, naming and edit invariants.
+  The PR profile defaults to 100 cases (`PBT_PROFILE=nightly` for 1000); expensive native edit
+  trials set their own counts.
 - **M-\***: model-based tests (`tear-host`, `tear/run.sh`) that open **real** `ba-daemon`
   processes with in-process Blender per trial and drive them through seeded, shrinkable action
   sequences over the real front doors (socket protocol, `ba` CLI, `ba mcp`). State is a small
   reference model of what was done; Blender itself (through `script.run` reading `bpy.data`)
   is a second, independent oracle next to `scene.inspect` / `snapshot.diff`.
+  **M-EDIT** drives the sessionless `ba-edit` library directly under `cargo test`, with a
+  shrinkable action program, a separate history model and decoded movies as its oracles.
 
 ## Platforms
 
@@ -129,9 +131,58 @@ an error on Windows instead of an empty list, so GPU-leak properties run on Linu
   a valid legacy `initialize` still negotiates without metadata, keeps metadata-free calls, and
   a malformed modern request never changes the era.
 
+### P-EDIT portable editing, frame reuse and delivery (`tests/pbt_edit.rs`)
+
+From the repository root, set `BAKU_LIB_DIR` to the matching Blender SDK and
+`BAKU_EDIT_LIB_DIR` to the private codec bundle (see [build instructions](../DESIGN-AND-BENCH.md)).
+Run `cargo test --manifest-path tear/Cargo.toml --locked`. Append `--test pbt_edit --test mbt_edit`
+for just these edit suites. They use temporary projects, CPU Cycles and real codecs. Edit trials
+disable Tear's `TooSlow` check: only case counts bound the search, never wall time. Use
+`PBT_SEED`, `PBT_MAX_RUNS` and the printed `PBT_REPLAY` token as for the other properties.
+
+- **P-EDIT-1** Valid tagged scene takes, including signed frame keys, round-trip through edits,
+  replay and relocation without the import originals. A bad path fails the entire batch.
+- **P-EDIT-2** Concurrent revision-checked writers have one winner; rolling back only the
+  document cannot rewind a sequence of committed revisions or make a slot writable again.
+- **P-EDIT-3** Truncating a PNG, damaging a CRC, or corrupting or shortening the zlib trailer
+  under a valid CRC is rejected. Splitting IDAT at any byte preserves pixel identity.
+- **P-EDIT-4** A mapped dependency changes just its own source frame. A build change invalidates
+  every frame. Verify the numbered rasters as well as the actual fill counts.
+- **P-EDIT-5** Check the real build stamp and compare warm and fresh Cycles pixels after changing
+  a binary transform map, repairing a range-driven scene, changing its step and moving an imported
+  PLY. The fixture uses direct Rust RNA, in a CPU process with its own frame store.
+- **P-EDIT-6** Forward travel time of a moving dialogue event predicts both the audible envelope
+  and pre-fader ducking across mixer block boundaries.
+- **P-EDIT-7** True peak at the last sample equals the same crest inside a longer clip; padding
+  never extends the measured presentation.
+- **P-EDIT-8** A short pulse shifted inside a fixed-length buffer has the predicted signed lag.
+- **P-EDIT-9** Single-item viewport pages include exactly the clips intersecting the dissolve
+  handles, on both sides of the cut.
+- **P-EDIT-10** At random rational frame rates, round the absolute endpoint once. Independently
+  inspect the MP4 edit list, priming and packet counts, locate an impulse in decoded AAC and
+  decode every bar-coded SDR or HDR10 picture, down to movies shorter than one AAC packet.
+- **P-EDIT-11** Substituting an equal-size asset's index cannot change the requested waveform.
+
 ## M: model-based tests of the real system
 
-Every M test opens fresh daemons per trial in the trial's own runtime directory and, after
+### M-EDIT in-process project model (`tests/mbt_edit.rs`)
+
+Seed `0xBAED17`, two fixed traces and six generated programs of 10–24 actions by default.
+Each program ends with a build. A plain model keeps two stacks, saved states, a media bin
+and independent clip, take and sound parameters for each cut.
+
+- **M-EDIT-1** After each action, including rejected actions, retries and reopen, compare the
+  revision, undo/redo targets, snapshot bindings and ordered deltas. Compare every previous
+  journal record byte for byte. Edits after undo or snapshot restore invalidate redo.
+- **M-EDIT-2** Adding media, copying/selecting cuts, swapping takes, cutting, trimming, retiming
+  and replacing/mixing a stem agree with the model for **both** cuts, including source IDs,
+  gain, bin contents and waveform references.
+- **M-EDIT-3** Every build decodes to the exact model frame IDs in order, including holds,
+  ramps and reverse playback. Inspect AAC sample count and read the master PCM at three positions.
+
+### Daemon models (`tear/run.sh`)
+
+Every daemon model opens fresh daemons per trial in the trial's own runtime directory and, after
 **every** step, checks:
 
 - **M-ALL-1** The daemon still answers `session.ping`: no command, valid or not, kills it.
