@@ -98,7 +98,7 @@ fn search_item_schema() -> Value {
             "description": {"type": "string"},
             "headless_safe": {
                 "type": "boolean",
-                "description": "Operators only: whether op.poll() succeeded in this headless session."
+                "description": "Operators only: whether the operator's poll can pass in this headless session as it stands. false means it needs a context a headless session does not provide: a GUI editor, or a screen pointer (context.asset, context.id, context.animated_id, context.nla_strip, an Asset Browser's space_data) only a caller's context override supplies."
             },
             "sockets_preview": {
                 "type": "object",
@@ -140,7 +140,7 @@ pub fn specs() -> Vec<CommandSpec> {
                     "headless_only": {
                         "type": "boolean",
                         "default": false,
-                        "description": "Drop operators whose poll() fails in this headless session; non-operator items are unaffected."
+                        "description": "Drop operators that cannot poll in a headless session as it stands (a GUI-only one, or one whose poll reads a screen pointer a caller must pass as a context override); non-operator items are unaffected. Off, an operator whose poll needs an override is still listed with headless_safe false."
                     },
                     "limit": {
                         "type": "integer",
@@ -194,7 +194,7 @@ pub fn specs() -> Vec<CommandSpec> {
             name: "schema.describe".into(),
             category: "schema".into(),
             summary: "Describes one RNA struct, operator, node, modifier or constraint: its properties or sockets with types, enums and ranges. → schema.search: find it.".into(),
-            description: "struct/modifier/constraint -> properties and functions; operator -> parameters, headless_safe, poll_error; node -> inputs/outputs.\nNode sockets are read from a temporarily instantiated node.\nUnknown id -> NOT_FOUND with close matches.\nRead before writing a property from script.run.".into(),
+            description: "struct/modifier/constraint -> properties and functions; operator -> parameters, headless_safe, poll_error; node -> inputs/outputs.\nNode sockets are read from a temporarily instantiated node.\nUnknown id -> NOT_FOUND with close matches.\nA native operator also reports dispatch, requires_file_io and the context_requirement its poll needs; poll_error names what this session lacks for it right now.\nRead before writing a property from script.run.".into(),
             side_effects: "".into(),
             cost_hint: "Cheap once the oracle index is built.".into(),
             params_schema: json!({
@@ -226,8 +226,11 @@ pub fn specs() -> Vec<CommandSpec> {
                     "properties": {"type": "array", "items": property_schema()},
                     "functions": {"type": "array", "items": function_schema()},
                     "parameters": {"type": "array", "items": property_schema(), "description": "Operator parameters."},
-                    "headless_safe": {"type": "boolean"},
-                    "poll_error": {"type": ["string", "null"]},
+                    "headless_safe": {"type": "boolean", "description": "Whether the operator's poll can pass in this headless session as it stands; false when it needs a GUI editor or a screen pointer a caller must pass as a context override (poll_error names it)."},
+                    "poll_error": {"type": ["string", "null"], "description": "For a native operator: why its poll() would fail in this session now (a missing active object, mode, selection, world, ...; or the context override it takes, e.g. 'asset browser (space_data, area)'), or null when it would pass. Never null merely because the session could not tell: an unverified requirement says so. Evaluated fresh per describe, never cached."},
+                    "dispatch": {"type": "string", "enum": ["js", "host"], "description": "Native operators: 'js' runs in the bl_ops JavaScript runtime, 'host' in ba-commands (exchange formats and file I/O)."},
+                    "requires_file_io": {"type": "boolean", "description": "Native operators: whether calling it reads or writes a file."},
+                    "context_requirement": {"type": "string", "description": "Native operators: the context its poll() needs, e.g. active_object, edit_mesh, pose_armature, sequencer, active_world."},
                     "inputs": {"type": "array", "items": socket_schema()},
                     "outputs": {"type": "array", "items": socket_schema()}
                 },

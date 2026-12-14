@@ -208,13 +208,14 @@ pub fn specs() -> Vec<CommandSpec> {
             name: "session.open".into(),
             category: "session".into(),
             summary: "Opens a .blend file, replacing the current scene data. → asset.load: add another .blend's data-blocks.".into(),
-            description: "In-memory changes that were not saved or snapshotted are lost.\nUpdates the active filepath and dirty flag.\nUse snapshot.restore for undo within this session; session.reset for an empty scene.".into(),
-            side_effects: "Replaces all scene data and the active filepath.".into(),
+            description: "In-memory changes that were not saved or snapshotted are lost.\nUpdates the active filepath and dirty flag.\nOpening never runs what Blender itself would: a file's scripts are Text datablocks, and with run_scripts: true (default off) every one marked Register (use_module) runs after the open, in datablock order, each atomic and with the default runtime caps; the result lists them in scripts_ran. A text block is compiled as Psychoscript JavaScript, not Python: Python syntax fails to compile (there is no CPython), and the failure names the block.\nThose blocks run under the closed profile of a program the file carries: in-memory scene editing (D, C, bpy.ops on scene data and the animation/bulk/camera/collection/inspect/light/material/mesh/modifier/node/object/rig/scene/schema commands), and nothing else: a refused command names it and the origin (PERMISSION_DENIED).\nrun_scripts: true is also the opt-in for the file's Freestyle style modules: opening with it allows the Psychoscript style modules the file carries to run, while a plain open keeps them fail-closed. A rollback restores the previous session's setting with it.\nThe open is one transaction. With run_scripts, the session as it stands is captured before the file is opened — an exact .blend copy plus the unsaved pixel buffers of its images, which no .blend carries — and a failing block puts all of it back: the file, its filepath, its dirty flag, its objects, its Freestyle style permission and the painted pixels of generated, packed and edited file images, with details.rolled_back true. A buffer whose pixels no longer fit is named in details.pixels_not_restored instead of being lost silently, and a failed filepath restore in details.filepath_error. If the rollback itself fails, the error says details.committed with what is open now (filepath, object_count, dirty, scripts_ran, restore_error) rather than claiming the old session is back, and keeps the prior copy at details.recovery_file so session.open can recover it.\nUse snapshot.restore for undo within this session; session.reset for an empty scene.".into(),
+            side_effects: "Replaces all scene data and the active filepath; with run_scripts, also runs the file's registered Psychoscript in its closed profile and allows its Freestyle Psychoscript style modules to run, which change whatever they change. A failed block leaves the prior session in place.".into(),
             cost_hint: "Grows with file size and datablock count.".into(),
             params_schema: json!({
                 "type": "object",
                 "properties": {
-                    "path": {"type": "string", "minLength": 1, "description": "Absolute path to a .blend file; relative paths resolve against the daemon's working directory."}
+                    "path": {"type": "string", "minLength": 1, "description": "Absolute path to a .blend file; relative paths resolve against the daemon's working directory."},
+                    "run_scripts": {"type": "boolean", "default": false, "description": "After opening, run the file's registered text blocks (Text datablocks with use_module, Blender's Register flag) in the confined VM, in datablock order, and allow the file's Freestyle Psychoscript style modules to run. Off by default: opening executes nothing and a file's styles stay fail-closed. The blocks are compiled as Psychoscript JavaScript, so Python syntax in one fails to compile and the error names it; a block that does run edits the open scene in memory only (the scene-editing command roots, no configuration, session lifecycle, asset, render, bake, snapshot or filesystem authority). The open is one transaction: a failing block restores the prior session, unsaved image pixels included."}
                 },
                 "required": ["path"],
                 "additionalProperties": false
@@ -223,12 +224,16 @@ pub fn specs() -> Vec<CommandSpec> {
                 "type": "object",
                 "properties": {
                     "path": {"type": "string"},
-                    "object_count": {"type": "integer", "description": "Objects in the opened scene."}
+                    "object_count": {"type": "integer", "description": "Objects in Main (bpy.data.objects), the count a plain open reports; with run_scripts it is read after the blocks ran, so an object one added is counted."},
+                    "dirty": {"type": "boolean", "description": "Whether the opened session has unsaved edits. false for a plain open; with run_scripts, the live flag after the blocks, so a block that changed the scene reports true."},
+                    "filepath": {"type": ["string", "null"], "description": "With run_scripts: the .blend the session is on after the blocks (a block may have saved it under another path), or null when it is a scene with no file. A plain open omits it; path is the file that was opened."},
+                    "scripts_ran": {"type": "array", "items": {"type": "string"}, "description": "Present with run_scripts: the text blocks run, in order."}
                 },
                 "required": ["path", "object_count"]
             }),
             examples: vec![
-                CommandExample { params: json!({"path": "/data/scene.blend"}), note: "Load a scene; scripts it carries never run.".into() },
+                CommandExample { params: json!({"path": "/data/scene.blend"}), note: "Load a scene; its text blocks stay text, nothing runs.".into() },
+                CommandExample { params: json!({"path": "/tmp/trusted.blend", "run_scripts": true}), note: "Load a file and run its registered Psychoscript text blocks.".into() },
             ],
             mutating: true,
             scene_write: crate::schema::SceneWrite::Always,

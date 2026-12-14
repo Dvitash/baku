@@ -150,12 +150,27 @@ struct OracleIndex {
     postings: HashMap<u32, Vec<u32>>,
 }
 
+/// Whether a ba-bl-ops operator exists in this build. Every one of them is reached through
+/// bpy.ops, and bpy.ops (the dispatcher, its host bodies and the JavaScript runtime) is compiled
+/// only with the "script" feature, so a build without it has no bl_ops operator to advertise.
+#[cfg(feature = "script")]
+fn native_operator_available(spec: &ba_bl_ops::OpSpec) -> bool {
+    match spec.dispatch {
+        ba_bl_ops::OpDispatch::Host => true,
+        ba_bl_ops::OpDispatch::Js => true,
+    }
+}
+
 fn trigram_key(window: &[u8]) -> u32 {
     ((window[0] as u32) << 16) | ((window[1] as u32) << 8) | window[2] as u32
 }
 
 impl OracleIndex {
     fn new(raw: RawIndex) -> Self {
+        // Only a "script" build rewrites the raw operator entries (it merges the native table's
+        // poll facts into them); every other build keeps the introspection as it came.
+        #[cfg(feature = "script")]
+        let mut raw = raw;
         let modifiers: BTreeSet<String> = raw.modifiers.iter().cloned().collect();
         let constraints: BTreeSet<String> = raw.constraints.iter().cloned().collect();
         let mut entries = Vec::with_capacity(raw.structs.len() + raw.operators.len());
@@ -201,6 +216,50 @@ impl OracleIndex {
                 inputs: Vec::new(),
                 outputs: Vec::new(),
             });
+        }
+
+        // The native operators (crates/ba-bl-ops) are part of the oracle on a build without
+        // Python too, but they exist only where bpy.ops does: the table, the JavaScript runtime
+        // and the host bodies all live behind the "script" feature. A --no-default-features build
+        // advertises none of them, JS and host-dispatched alike, because nothing there can run
+        // one; listing them would promise an operator that is not compiled in.
+        #[cfg(feature = "script")]
+        for spec in ba_bl_ops::all_specs() {
+            if !native_operator_available(spec) {
+                continue;
+            }
+            // Whether it runs headlessly is the table's own context requirement: a screen pointer
+            // only a caller's context override supplies, or a GUI editor, is not headless-safe;
+            // everything else runs once its context is there (schema.describe names what the live
+            // session still lacks, or which override it takes, in poll_error).
+            let headless_safe = spec.context_requirement.headless();
+            match entries
+                .iter_mut()
+                .find(|entry| entry.kind == KIND_OPERATOR && entry.id == spec.id)
+            {
+                Some(entry) => entry.headless_safe = Some(headless_safe),
+                None => entries.push(Entry {
+                    kind: KIND_OPERATOR,
+                    id: spec.id.to_string(),
+                    name: spec.label.to_string(),
+                    description: spec.description.to_string(),
+                    id_lower: spec.id.to_lowercase(),
+                    name_lower: spec.label.to_lowercase(),
+                    haystack: format!("{} {} {}", spec.id, spec.label, spec.description)
+                        .to_lowercase(),
+                    headless_safe: Some(headless_safe),
+                    inputs: Vec::new(),
+                    outputs: Vec::new(),
+                }),
+            }
+            raw.operators
+                .entry(spec.id.to_string())
+                .and_modify(|operator| operator.headless_safe = headless_safe)
+                .or_insert(RawOperator {
+                    name: spec.label.to_string(),
+                    description: spec.description.to_string(),
+                    headless_safe,
+                });
         }
 
         let mut postings: HashMap<u32, Vec<u32>> = HashMap::new();
@@ -752,6 +811,399 @@ fn struct_payload(raw: &Value, kind: &str) -> Value {
     })
 }
 
+/// A native operator's default, as the operator table holds it.
+#[cfg(feature = "script")]
+fn native_default(value: &ba_bl_ops::PropDefault) -> Value {
+    use ba_bl_ops::PropDefault;
+    match value {
+        PropDefault::Bool(value) => json!(value),
+        PropDefault::Int(value) => json!(value),
+        PropDefault::Float(value) => json!(value),
+        PropDefault::Str(value) => json!(value),
+        PropDefault::Flags(values) => json!(values.to_vec()),
+        PropDefault::Ints(values) => json!(values),
+        PropDefault::Floats(values) => json!(values),
+        PropDefault::Bools(values) => json!(values),
+        PropDefault::Strs(values) => json!(values),
+    }
+}
+
+/// What this headless session offers the operators whose poll() needs a context. Every field
+/// is read through the live RNA; `None` means "not read" and answers "cannot tell", never a
+/// made-up failure.
+#[cfg(feature = "script")]
+struct LiveContext {
+    active_name: Option<String>,
+    active_type: Option<String>,
+    active_mode: Option<String>,
+    selected: Option<usize>,
+    sequence_editor: Option<bool>,
+    active_strip: Option<bool>,
+    world: Option<bool>,
+    editable_scene: Option<bool>,
+    constraint: Option<bool>,
+    uv_layers: Option<bool>,
+    rigid_body: Option<bool>,
+    selection_sets: Option<usize>,
+    active_selection_set: Option<i64>,
+    freestyle_lineset: Option<bool>,
+}
+
+#[cfg(feature = "script")]
+fn rna_value(engine: &BlenderEngine, path: &str) -> Option<Value> {
+    crate::handlers::scene::rna_opt(engine, path)
+}
+
+#[cfg(feature = "script")]
+fn rna_bool(engine: &BlenderEngine, path: &str) -> Option<bool> {
+    rna_value(engine, path).and_then(|value| value.as_bool())
+}
+
+#[cfg(feature = "script")]
+fn rna_names(engine: &BlenderEngine, path: &str) -> Option<Vec<String>> {
+    rna_value(engine, path).and_then(|value| {
+        value.as_array().map(|items| {
+            items
+                .iter()
+                .filter_map(Value::as_str)
+                .map(str::to_string)
+                .collect()
+        })
+    })
+}
+
+#[cfg(feature = "script")]
+fn rna_pointer_present(engine: &BlenderEngine, path: &str) -> Option<bool> {
+    rna_value(engine, path).map(|value| !value.is_null())
+}
+
+#[cfg(feature = "script")]
+impl LiveContext {
+    /// The session's context, read now. A value the RNA does not answer stays `None`.
+    fn read(engine: &BlenderEngine) -> Self {
+        let mut context = Self {
+            active_name: None,
+            active_type: None,
+            active_mode: None,
+            selected: None,
+            sequence_editor: None,
+            active_strip: None,
+            world: None,
+            editable_scene: None,
+            constraint: None,
+            uv_layers: None,
+            rigid_body: None,
+            selection_sets: None,
+            active_selection_set: None,
+            freestyle_lineset: None,
+        };
+        context.editable_scene = rna_bool(engine, "scene.is_editable");
+        context.world = rna_pointer_present(engine, "scene.world");
+        context.sequence_editor = rna_pointer_present(engine, "scene.sequence_editor");
+        context.active_strip = rna_pointer_present(engine, "scene.sequence_editor.active_strip");
+        // The session's view layer is the first one, as context.view_layer is in a background
+        // session (the same path script.rs polls the active object through).
+        const LAYER: &str = "scene.view_layers[0]";
+        context.freestyle_lineset = rna_pointer_present(
+            engine,
+            &format!("{LAYER}.freestyle_settings.linesets.active"),
+        );
+        context.selected =
+            rna_names(engine, &format!("{LAYER}.objects.selected")).map(|names| names.len());
+        let active = rna_value(engine, &format!("{LAYER}.objects.active"))
+            .and_then(|value| value.as_str().map(str::to_string));
+        if let Some(active) = active {
+            let key = crate::handlers::scene::rna_key(&active);
+            context.active_type = rna_value(engine, &format!("scene.{key}.type"))
+                .and_then(|value| value.as_str().map(str::to_string));
+            context.active_mode = rna_value(engine, &format!("scene.{key}.mode"))
+                .and_then(|value| value.as_str().map(str::to_string));
+            context.constraint =
+                rna_pointer_present(engine, &format!("scene.{key}.constraints.active"));
+            context.rigid_body = rna_pointer_present(engine, &format!("scene.{key}.rigid_body"));
+            context.uv_layers = rna_names(engine, &format!("scene.{key}.data.uv_layers"))
+                .map(|names| !names.is_empty());
+            context.selection_sets =
+                rna_names(engine, &format!("scene.{key}.selection_sets")).map(|names| names.len());
+            context.active_selection_set =
+                rna_value(engine, &format!("scene.{key}.active_selection_set"))
+                    .and_then(|value| value.as_i64());
+            context.active_name = Some(active);
+        }
+        context
+    }
+
+    /// The session as a poll_error names it.
+    fn summary(&self) -> String {
+        let active = match (&self.active_name, &self.active_type, &self.active_mode) {
+            (Some(name), Some(kind), Some(mode)) => {
+                format!("the active object '{name}' is a {kind} in {mode} mode")
+            }
+            (Some(name), _, _) => format!("the active object is '{name}'"),
+            _ => "the session has no active object".to_string(),
+        };
+        let selected = match self.selected {
+            Some(0) | None => String::new(),
+            Some(count) => format!(", {count} object(s) selected"),
+        };
+        format!("{active}{selected}")
+    }
+
+    fn pose_mode(&self) -> Option<bool> {
+        match (self.active_type.as_deref(), self.active_mode.as_deref()) {
+            (Some("ARMATURE"), Some("POSE")) => Some(true),
+            (Some(_), Some(_)) => Some(false),
+            _ => None,
+        }
+    }
+
+    fn active_is(&self, kind: &str) -> Option<bool> {
+        self.active_type.as_deref().map(|found| found == kind)
+    }
+
+    fn mode_is(&self, mode: &str) -> Option<bool> {
+        self.active_mode.as_deref().map(|found| found == mode)
+    }
+}
+
+/// How a context requirement reads against the live session.
+#[cfg(feature = "script")]
+enum PollState {
+    Met,
+    Missing,
+    Unknown,
+}
+
+#[cfg(feature = "script")]
+fn evaluate(requirement: ba_bl_ops::ContextRequirement, live: &LiveContext) -> PollState {
+    use ba_bl_ops::ContextRequirement as Need;
+    fn state(value: Option<bool>) -> PollState {
+        match value {
+            Some(true) => PollState::Met,
+            Some(false) => PollState::Missing,
+            None => PollState::Unknown,
+        }
+    }
+    match requirement {
+        Need::Always => PollState::Met,
+        Need::ActiveObject => state(Some(live.active_name.is_some())),
+        Need::EditableObject => match (live.active_name.is_some(), live.active_mode.as_deref()) {
+            (false, _) => PollState::Missing,
+            (true, Some("OBJECT" | "POSE")) => PollState::Met,
+            (true, Some(_)) => PollState::Missing,
+            (true, None) => PollState::Unknown,
+        },
+        Need::ObjectMode => match live.mode_is("OBJECT") {
+            Some(found) => state(Some(found)),
+            None => PollState::Unknown,
+        },
+        Need::ActiveMesh => state(live.active_is("MESH")),
+        Need::EditMesh => match (live.active_is("MESH"), live.mode_is("EDIT")) {
+            (Some(false), _) | (_, Some(false)) => PollState::Missing,
+            (Some(true), Some(true)) => PollState::Met,
+            _ => PollState::Unknown,
+        },
+        Need::ActiveUvMesh => match (live.active_is("MESH"), live.uv_layers) {
+            (Some(false), _) | (_, Some(false)) => PollState::Missing,
+            (Some(true), Some(true)) => PollState::Met,
+            _ => PollState::Unknown,
+        },
+        Need::ActiveRigidBody => state(live.rigid_body),
+        Need::ActiveGreasePencil => state(live.active_is("GREASEPENCIL")),
+        Need::ActiveArmature => state(live.active_is("ARMATURE")),
+        Need::EditOrPoseArmature => match (live.active_is("ARMATURE"), live.active_mode.as_deref())
+        {
+            (Some(false), _) => PollState::Missing,
+            (Some(true), Some("EDIT" | "POSE")) => PollState::Met,
+            (Some(true), Some(_)) => PollState::Missing,
+            _ => PollState::Unknown,
+        },
+        Need::PoseArmature => state(live.pose_mode()),
+        Need::PoseSelectionSet => match (
+            live.pose_mode(),
+            live.selection_sets,
+            live.active_selection_set,
+        ) {
+            (Some(false), _, _) => PollState::Missing,
+            (_, Some(count), Some(index)) => state(Some(index >= 0 && (index as usize) < count)),
+            _ => PollState::Unknown,
+        },
+        Need::ActiveConstraint => state(live.constraint),
+        Need::ActiveLight => state(live.active_is("LIGHT")),
+        // A world is necessary but not sufficient: stock's poll also needs a Volume link in the
+        // world's EEVEE output node, which this probe does not read, so a world only rules the
+        // failure out.
+        Need::ActiveWorld => match live.world {
+            Some(false) => PollState::Missing,
+            _ => PollState::Unknown,
+        },
+        Need::EditableScene => state(live.editable_scene),
+        Need::Selection => state(live.selected.map(|count| count > 0)),
+        Need::Sequencer => state(live.sequence_editor),
+        Need::SequencerStrip => match (live.sequence_editor, live.active_strip) {
+            (Some(false), _) | (_, Some(false)) => PollState::Missing,
+            (Some(true), Some(true)) => PollState::Met,
+            _ => PollState::Unknown,
+        },
+        Need::FreestyleLineSet => state(live.freestyle_lineset),
+        // Screen-context pointers (context.asset, context.id, context.animated_id,
+        // context.nla_strip, the previous pose action): a headless session has no screen to set
+        // them, and only a caller's context override can, so the live session cannot say.
+        Need::AnimatedId
+        | Need::ActiveNlaStrip
+        | Need::ActiveAsset
+        | Need::AssetBrowser
+        | Need::ActionInContext
+        | Need::PoseAsset
+        | Need::PreviousPoseAction => PollState::Unknown,
+        Need::GuiOnly => PollState::Unknown,
+    }
+}
+
+/// Why the operator's poll() would fail in this session now, or null when it passes (or when
+/// the session cannot tell). Read fresh on every describe: a scene edit changes the answer, so
+/// it is never cached with the parameter metadata.
+#[cfg(feature = "script")]
+fn live_poll_error(engine: &BlenderEngine, spec: &ba_bl_ops::OpSpec) -> Value {
+    if spec.context_requirement == ba_bl_ops::ContextRequirement::Always {
+        return Value::Null;
+    }
+    let live = LiveContext::read(engine);
+    match evaluate(spec.context_requirement, &live) {
+        PollState::Missing => json!(format!(
+            "Operator '{}' poll() needs {}; {}",
+            spec.id,
+            spec.context_requirement.needs(),
+            live.summary()
+        )),
+        // "The session cannot tell" is not "the poll passes": the field is the reason the poll
+        // would fail now, or null when it would pass. A requirement only a screen pointer
+        // satisfies names the context override a caller passes; one the session could not read is
+        // named as unverified, so a client never reads a missing poll_error as a promise.
+        PollState::Unknown => match spec.context_requirement.override_needs() {
+            Some(override_needs) => json!(format!(
+                "Operator '{}' poll() needs {}; a headless session has no such context, so pass it as a context override: {}",
+                spec.id,
+                spec.context_requirement.needs(),
+                override_needs
+            )),
+            None => json!(format!(
+                "Operator '{}' poll() needs {}; this session could not verify it, so the poll may fail ({})",
+                spec.id,
+                spec.context_requirement.needs(),
+                live.summary()
+            )),
+        },
+        PollState::Met => Value::Null,
+    }
+}
+
+/// The requirement's name, as schema.describe reports it.
+#[cfg(feature = "script")]
+fn requirement_name(requirement: ba_bl_ops::ContextRequirement) -> &'static str {
+    use ba_bl_ops::ContextRequirement as Need;
+    match requirement {
+        Need::Always => "always",
+        Need::ActiveObject => "active_object",
+        Need::EditableObject => "editable_object",
+        Need::ObjectMode => "object_mode",
+        Need::ActiveMesh => "active_mesh",
+        Need::EditMesh => "edit_mesh",
+        Need::ActiveUvMesh => "active_uv_mesh",
+        Need::ActiveRigidBody => "active_rigid_body",
+        Need::ActiveGreasePencil => "active_grease_pencil",
+        Need::ActiveArmature => "active_armature",
+        Need::EditOrPoseArmature => "edit_or_pose_armature",
+        Need::PoseArmature => "pose_armature",
+        Need::PoseSelectionSet => "pose_selection_set",
+        Need::ActiveConstraint => "active_constraint",
+        Need::AnimatedId => "animated_id",
+        Need::ActiveNlaStrip => "active_nla_strip",
+        Need::ActiveAsset => "active_asset",
+        Need::AssetBrowser => "asset_browser",
+        Need::ActiveWorld => "active_world",
+        Need::ActiveLight => "active_light",
+        Need::EditableScene => "editable_scene",
+        Need::Selection => "selection",
+        Need::Sequencer => "sequencer",
+        Need::SequencerStrip => "sequencer_strip",
+        Need::FreestyleLineSet => "freestyle_line_set",
+        Need::ActionInContext => "action_in_context",
+        Need::PoseAsset => "pose_asset",
+        Need::PreviousPoseAction => "previous_pose_action",
+        Need::GuiOnly => "gui_only",
+    }
+}
+
+/// schema.describe's operator payload for a native operator, in the same shape as the C++
+/// introspection's (assemble_property): the RNA type, range, default and enum items, plus what
+/// the table owns beyond RNA (dispatch, file I/O, context requirement). poll_error is filled in
+/// from the live session at the call, not here.
+#[cfg(feature = "script")]
+fn native_operator_payload(spec: &ba_bl_ops::OpSpec) -> Value {
+    use ba_bl_ops::PropKind;
+    let parameters: Vec<Value> = spec
+        .props
+        .iter()
+        .map(|prop| {
+            let mut item = json!({
+                "name": prop.name,
+                "type": match prop.kind {
+                    PropKind::Bool => "BOOLEAN",
+                    PropKind::Int => "INT",
+                    PropKind::Float => "FLOAT",
+                    PropKind::String => "STRING",
+                    PropKind::Enum => "ENUM",
+                    PropKind::Collection => "COLLECTION",
+                },
+                "subtype": prop.subtype,
+                "description": prop.description,
+                "readonly": false,
+                "animatable": false,
+                "required": prop.is_required,
+                "inherited_from": Value::Null,
+                "default": native_default(&prop.default),
+            });
+            if prop.array_length > 1 {
+                item["array_length"] = json!(prop.array_length);
+            }
+            if let Some(value) = prop.min {
+                item["hard_min"] = json!(value);
+            }
+            if let Some(value) = prop.max {
+                item["hard_max"] = json!(value);
+            }
+            if let Some(value) = prop.soft_min {
+                item["soft_min"] = json!(value);
+            }
+            if let Some(value) = prop.soft_max {
+                item["soft_max"] = json!(value);
+            }
+            if prop.kind == PropKind::Enum {
+                item["enum"] = json!(prop.items.iter().map(|item| item.id).collect::<Vec<_>>());
+            }
+            item
+        })
+        .collect();
+    json!({
+        "kind": KIND_OPERATOR,
+        "id": spec.id,
+        "name": spec.label,
+        "description": spec.description,
+        "blender_version": ba_bl_ops::BLENDER_VERSION,
+        "base": Value::Null,
+        "headless_safe": spec.context_requirement.headless(),
+        "poll_error": Value::Null,
+        "dispatch": match spec.dispatch {
+            ba_bl_ops::OpDispatch::Js => "js",
+            ba_bl_ops::OpDispatch::Host => "host",
+        },
+        "requires_file_io": spec.requires_file_io,
+        "context_requirement": requirement_name(spec.context_requirement),
+        "parameters": parameters,
+    })
+}
+
 fn operator_payload(raw: &Value) -> Value {
     let parameters: Vec<Value> = raw
         .get("parameters")
@@ -830,6 +1282,28 @@ pub fn handle_describe(
     let Some((resolved_id, kind)) = resolve(&index, identifier, requested_kind) else {
         return Err(not_found(&index, identifier, requested_kind));
     };
+    // A native operator describes from its own table: full parameter schemas, no C++ round trip.
+    // The table is the "script" feature's (bpy.ops is where these operators run), so a build
+    // without it falls through to the C++ introspection, which has no such operator either.
+    #[cfg(feature = "script")]
+    if kind == KIND_OPERATOR
+        && let Some(spec) = ba_bl_ops::find_spec(&resolved_id)
+    {
+        let cache_key = format!("{}:{}", kind, resolved_id);
+        // Only the static parameter metadata is cached; poll_error depends on the scene, so it
+        // is evaluated against the live session on every describe.
+        let cached = lock_cache().describes.get(&cache_key).cloned();
+        let mut payload = match cached {
+            Some(payload) => payload,
+            None => {
+                let payload = native_operator_payload(spec);
+                lock_cache().describes.insert(cache_key, payload.clone());
+                payload
+            }
+        };
+        payload["poll_error"] = live_poll_error(ctx.engine, spec);
+        return Ok(payload);
+    }
     let cache_key = format!("{}:{}", kind, resolved_id);
     if let Some(payload) = lock_cache().describes.get(&cache_key).cloned() {
         return Ok(payload);

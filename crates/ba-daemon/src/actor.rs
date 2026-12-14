@@ -283,56 +283,66 @@ fn drain_jobs(actor: &mut Actor, shared: &Shared) {
 
 fn handle_msg(actor: &mut Actor, shared: &Shared, msg: ActorMsg) {
     match msg {
-        ActorMsg::Dispatch {
-            req,
-            admitted,
-            reply,
-            gone,
-            scene_replace,
-        } => {
-            actor.refresh_config(shared);
-            // It has started: a job submitted from here is queued after it (server::submit_job
-            // refuses jobs while it waits in the channel).
-            if scene_replace {
-                shared.end_scene_replace();
-            }
-            // Jobs queued before this request was accepted run first (documented order),
-            // even when their Wake is still behind other messages in the channel. A
-            // scene-replacing open/reset is the exception: it was admitted while no job was
-            // queued, so every job queued since belongs after it, never before it.
-            if !scene_replace {
-                drain_jobs(actor, shared);
-            }
-            // A stopping daemon runs nothing more; the client starts a fresh one for it.
-            if stopping(actor, shared) {
-                let _ = reply.send(refused(&req));
-                return;
-            }
-            *shared.running.lock().unwrap_or_else(|e| e.into_inner()) =
-                Some(crate::server::Running {
-                    gone: Arc::clone(&gone),
-                    command: req.cmd.clone(),
-                    since: Instant::now(),
-                });
-            // A command is work from here to its answer: `idle_seconds` reads 0 meanwhile
-            // and the idle window starts when it ends.
-            handlers::session::work_started();
-            let resp = if gone.load(Ordering::SeqCst) {
-                let error = CommandError::new(
-                    ErrorCode::JobCancelled,
-                    "Cancelled before it ran: the client disconnected",
-                );
-                Response::err(req.id.clone(), error.to_body(), 0.0)
-            } else {
-                cmd_jobs::with_request_cancel(gone, || actor.dispatch(&req, &admitted))
-            };
-            handlers::session::work_finished();
-            *shared.running.lock().unwrap_or_else(|e| e.into_inner()) = None;
-            shared.publish_config(&actor.config);
-            let _ = reply.send(resp);
-        }
+        // A wake is only a nudge to look at the queue: it changes nothing, so it is not activity.
         ActorMsg::Wake => {}
+        msg @ ActorMsg::Dispatch { .. } => {
+            // A real message ends the session's idle advertisement before any of its work runs,
+            // whether it arrived first or was drained after a Wake. A dispatch can queue and run
+            // jobs for minutes, and nothing may still tell a supervisor (and a waiting peer
+            // choosing a parking victim) that this session is idle.
+            handlers::session::work_started();
+            handle_dispatch(actor, shared, msg);
+            handlers::session::work_finished();
+        }
     }
+}
+
+fn handle_dispatch(actor: &mut Actor, shared: &Shared, msg: ActorMsg) {
+    let ActorMsg::Dispatch {
+        req,
+        admitted,
+        reply,
+        gone,
+        scene_replace,
+    } = msg
+    else {
+        return;
+    };
+    actor.refresh_config(shared);
+    // It has started: a job submitted from here is queued after it (server::submit_job
+    // refuses jobs while it waits in the channel).
+    if scene_replace {
+        shared.end_scene_replace();
+    }
+    // Jobs queued before this request was accepted run first (documented order),
+    // even when their Wake is still behind other messages in the channel. A
+    // scene-replacing open/reset is the exception: it was admitted while no job was
+    // queued, so every job queued since belongs after it, never before it.
+    if !scene_replace {
+        drain_jobs(actor, shared);
+    }
+    // A stopping daemon runs nothing more; the client starts a fresh one for it.
+    if stopping(actor, shared) {
+        let _ = reply.send(refused(&req));
+        return;
+    }
+    *shared.running.lock().unwrap_or_else(|e| e.into_inner()) = Some(crate::server::Running {
+        gone: Arc::clone(&gone),
+        command: req.cmd.clone(),
+        since: Instant::now(),
+    });
+    let resp = if gone.load(Ordering::SeqCst) {
+        let error = CommandError::new(
+            ErrorCode::JobCancelled,
+            "Cancelled before it ran: the client disconnected",
+        );
+        Response::err(req.id.clone(), error.to_body(), 0.0)
+    } else {
+        cmd_jobs::with_request_cancel(gone, || actor.dispatch(&req, &admitted))
+    };
+    *shared.running.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    shared.publish_config(&actor.config);
+    let _ = reply.send(resp);
 }
 
 /// The session's config, read once at start (with the --log-level override), and Cycles'

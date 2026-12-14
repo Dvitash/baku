@@ -193,6 +193,9 @@ fn run_stock() -> Value {
     let script = dir.join("stock.py");
     std::fs::write(&script, format!("CALLS = {}\n{STOCK_PY}", calls_json())).unwrap();
     let out = Command::new(stock_blender())
+        .env_remove("LD_LIBRARY_PATH")
+        .env_remove("DYLD_LIBRARY_PATH")
+        .env_remove("DYLD_FALLBACK_LIBRARY_PATH")
         .args([
             "-b",
             "--factory-startup",

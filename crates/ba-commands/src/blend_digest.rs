@@ -11,8 +11,9 @@
 //! the file gives). IDProperty groups are hashed with their members in any
 //! order (renders re-register add-on properties and reorder them).
 //! Fields that only cache evaluation results (Object.base_flag/base_local_view_bits, driver
-//! curval, the texture-space "evaluated" bit and auto texture-space bounds) are masked, so an unchanged scene hashes the same
-//! on every save.
+//! curval, the texture-space "evaluated" bit and auto texture-space bounds) are masked, and path
+//! members Blender's `clean_paths()` normalizes on load hash `\` and `/` as one separator (`/`),
+//! so an unchanged scene hashes the same on every save and across recovery loads.
 //!
 //! What is left out of the global hash, and why:
 //! - UI datablocks (window manager, screens, workspaces): they never reach a render.
@@ -310,6 +311,18 @@ fn c_str(b: &[u8]) -> &[u8] {
     &b[..b.iter().position(|c| *c == 0).unwrap_or(b.len())]
 }
 
+/// Normalize path separators (`\` -> `/`) up to the NUL terminator and zero any tail bytes, so
+/// Blender's `clean_paths()` rewriting separators on load leaves a datablock's digest unchanged.
+fn normalize_path_cstr(s: &mut [u8]) {
+    let end = s.iter().position(|&c| c == 0).unwrap_or(s.len());
+    for byte in &mut s[..end] {
+        if *byte == b'\\' {
+            *byte = b'/';
+        }
+    }
+    s[end..].fill(0);
+}
+
 /// Pointer members and masked fields of one struct, flattened through nested structs.
 #[derive(Default, Clone)]
 struct Layout {
@@ -321,6 +334,14 @@ struct Layout {
     /// (offset, length) of the C strings: what follows a string's terminator is not part of
     /// it (a shorter value written over a longer one leaves the longer one's tail).
     strings: Vec<(usize, usize)>,
+    /// (offset, length) of fixed `char[N]` path members visited by `clean_paths()`.
+    path_strings: Vec<(usize, usize)>,
+    /// Offsets of `char *` pointer members whose target `DATA` block is a path string visited by
+    /// `clean_paths()`.
+    path_pointers: Vec<usize>,
+    /// `bNodeSocketValueString`: `(subtype_offset, (value_offset, value_len))`, normalized only
+    /// when `subtype == PROP_FILEPATH`.
+    filepath_socket: Option<(usize, (usize, usize))>,
 }
 
 impl Sdna {
@@ -387,6 +408,14 @@ impl Sdna {
                 layout.masks.push((off, len, keep));
             }
         }
+        // FLUID_DOMAIN_FILE_LOAD (1 << 6) is set by BKE_modifier_blend_read_data as a transient
+        // load marker in byte 0 of FluidDomainSettings.flags (little-endian); keep all other bits.
+        if name == "FluidDomainSettings"
+            && let Some((off, len)) = self.member(name, &["flags"])
+            && len >= 1
+        {
+            layout.masks.push((off, 1, !(1u8 << 6)));
+        }
         // With auto texture space on, evaluation writes the computed bounds back.
         if AUTO_TEXSPACE.contains(&name)
             && let Some((flag, _)) = self.member(name, &["texflag"])
@@ -396,6 +425,28 @@ impl Sdna {
                 .filter_map(|m| self.member(name, &[m]))
                 .collect();
             layout.auto_texspace = Some((flag, bounds));
+        }
+        for (st, path) in PATH_FIELDS {
+            if st == name
+                && let Some(span) = self.member(st, path)
+            {
+                layout.path_strings.push(span);
+            }
+        }
+        for (st, member) in PATH_POINTER_FIELDS {
+            if st == name
+                && let Some((off, _)) = self.member(st, &[member])
+            {
+                layout.path_pointers.push(off);
+            }
+        }
+        if name == "bNodeSocketValueString"
+            && let (Some((subtype_off, _)), Some(value_span)) = (
+                self.member(name, &["subtype"]),
+                self.member(name, &["value"]),
+            )
+        {
+            layout.filepath_socket = Some((subtype_off, value_span));
         }
         layout
     }
@@ -425,6 +476,43 @@ const EVALUATION_FIELDS: [(&str, &str, u8); 12] = [
 ];
 /// Structs whose texture space bounds are computed when texflag has the "auto" bit (1).
 const AUTO_TEXSPACE: [&str; 3] = ["Mesh", "Curve", "MetaBall"];
+/// Fixed `char[N]` path members visited by Blender's `clean_paths()` (`BKE_bpath_foreach_path_main`
+/// plus `Scene.r.pic`), using the struct and member names stored in `.blend` SDNA (see
+/// `dna_rename_defs.h`). Hashed separator-neutrally (`\` -> `/`) on every platform.
+const PATH_FIELDS: [(&str, &[&str]); 21] = [
+    ("Image", &["name"]),
+    ("Library", &["name"]),
+    ("bSound", &["name"]),
+    ("MovieClip", &["name"]),
+    ("CacheFile", &["filepath"]),
+    ("VFont", &["name"]),
+    ("Volume", &["filepath"]),
+    ("LibraryWeakReference", &["library_filepath"]),
+    ("Camera", &["custom_filepath"]),
+    ("CustomDataExternal", &["filename"]),
+    ("PointCache", &["path"]),
+    // SDNA calls StripData `Strip`, StripData.dirpath `dir`, and StripElem.filename `name`.
+    ("Strip", &["dir"]),
+    ("StripElem", &["name"]),
+    ("FluidDomainSettings", &["cache_directory"]),
+    ("FluidsimSettings", &["surfdataPath"]),
+    ("MeshCacheModifierData", &["filepath"]),
+    ("OceanModifierData", &["cachepath"]),
+    ("NodeShaderTexIES", &["filepath"]),
+    ("NodeShaderScript", &["filepath"]),
+    ("Scene", &["r", "pic"]),
+    ("RenderData", &["pic"]),
+];
+/// Heap-allocated `char *` path members visited by `clean_paths()` via
+/// `BKE_bpath_foreach_path_allocated_process`, using `.blend` SDNA names.
+const PATH_POINTER_FIELDS: [(&str, &str); 4] = [
+    ("Text", "name"),
+    ("NodesModifierData", "simulation_bake_directory"),
+    ("NodesModifierData", "bake_directory"),
+    ("NodesModifierBake", "directory"),
+];
+/// `PropertySubType::PROP_FILEPATH` in Blender's `RNA_types.hh`.
+const PROP_FILEPATH: u32 = 1;
 
 /// What a pointer refers to, as a stable value: never a saved address, which follows allocation
 /// order rather than content.
@@ -781,6 +869,7 @@ impl<'a> Canon<'a> {
         h.write(&g.code);
         h.write(g.name.as_bytes());
         let mut seen: BTreeSet<usize> = BTreeSet::new();
+        let mut path_blocks: BTreeSet<usize> = BTreeSet::new();
         for bi in g.blocks.clone() {
             if seen.contains(&bi) {
                 continue;
@@ -794,11 +883,23 @@ impl<'a> Canon<'a> {
             h.write(st.as_bytes());
             h.write_usize(b.nr);
             h.write_usize(b.data.len());
+            if path_blocks.contains(&bi) {
+                let mut data = b.data.to_vec();
+                normalize_path_cstr(&mut data);
+                h.write(&data);
+                continue;
+            }
             let size = self.dna.struct_size(st).unwrap_or(0);
             let layout = self.layout(b.sdna).clone();
             let (pointers, masks) = (&layout.pointers, &layout.masks);
             let is_struct = size > 0 && b.data.len() == size * b.nr && st != "raw_data";
-            if !is_struct || (pointers.is_empty() && masks.is_empty() && layout.strings.is_empty())
+            if !is_struct
+                || (pointers.is_empty()
+                    && masks.is_empty()
+                    && layout.strings.is_empty()
+                    && layout.path_strings.is_empty()
+                    && layout.path_pointers.is_empty()
+                    && layout.filepath_socket.is_none())
             {
                 h.write(&b.data);
                 continue;
@@ -810,6 +911,13 @@ impl<'a> Canon<'a> {
             let mut slots: Vec<(usize, Slot<'_, M::Hash>)> = Vec::new();
             for k in 0..b.nr {
                 let base = k * size;
+                for &p in &layout.path_pointers {
+                    if let Some(v) = read_u64(&data, base + p)
+                        && let Some(t) = self.local_block(gi, v)
+                    {
+                        path_blocks.insert(t);
+                    }
+                }
                 for p in pointers {
                     if st == "Scene"
                         && self
@@ -851,6 +959,17 @@ impl<'a> Canon<'a> {
                     {
                         s[end..].fill(0);
                     }
+                }
+                for (off, len) in &layout.path_strings {
+                    if let Some(s) = data.get_mut(base + off..base + off + len) {
+                        normalize_path_cstr(s);
+                    }
+                }
+                if let Some((subtype_off, (off, len))) = layout.filepath_socket
+                    && read_u32(&data, base + subtype_off) == Some(PROP_FILEPATH)
+                    && let Some(s) = data.get_mut(base + off..base + off + len)
+                {
+                    normalize_path_cstr(s);
                 }
                 if let Some((flag, bounds)) = &layout.auto_texspace
                     && data.get(base + flag).is_some_and(|f| f & 1 != 0)
@@ -1592,5 +1711,200 @@ mod tests {
     fn rejects_files_that_are_not_blend_files() {
         assert!(digest_blend(b"not a blend file at all", &[]).is_err());
         assert!(digest_blend(b"BLENDER_v503xxxxxxxxxxxxxxxxxxxx", &[]).is_err());
+    }
+
+    #[test]
+    fn normalize_path_cstr_folds_slashes_and_zeroes_tail() {
+        let mut a = *b"//tex\\sub\\a.png\0tail";
+        let mut b = *b"//tex/sub/a.png\0\0\0\0\0";
+        normalize_path_cstr(&mut a);
+        normalize_path_cstr(&mut b);
+        assert_eq!(a, b);
+        assert_eq!(&a[..16], b"//tex/sub/a.png\0");
+        assert_eq!(&a[16..], &[0, 0, 0, 0]);
+    }
+
+    /// Build a minimal legacy 64-bit little-endian `.blend` containing one SDNA block and the
+    /// given `(code, sdna_index, old_addr, nr, payload)` blocks, for pure-Rust digest unit tests.
+    type SynthBlock<'a> = ([u8; 4], usize, u64, usize, &'a [u8]);
+
+    fn synthetic_blend(
+        types: &[(&str, u16)],
+        structs: &[(usize, &[(&str, usize)])],
+        blocks: &[SynthBlock<'_>],
+    ) -> Vec<u8> {
+        let mut names: Vec<&str> = Vec::new();
+        for (_, members) in structs {
+            for (name, _) in *members {
+                if !names.contains(name) {
+                    names.push(name);
+                }
+            }
+        }
+        let mut dna = Vec::new();
+        dna.extend_from_slice(b"SDNA");
+        let push_names = |buf: &mut Vec<u8>, tag: &[u8; 4], items: &[&str]| {
+            buf.extend_from_slice(tag);
+            buf.extend_from_slice(&(items.len() as u32).to_le_bytes());
+            for item in items {
+                buf.extend_from_slice(item.as_bytes());
+                buf.push(0);
+            }
+            while !buf.len().is_multiple_of(4) {
+                buf.push(0);
+            }
+        };
+        push_names(&mut dna, b"NAME", &names);
+        let type_names: Vec<&str> = types.iter().map(|(n, _)| *n).collect();
+        push_names(&mut dna, b"TYPE", &type_names);
+        dna.extend_from_slice(b"TLEN");
+        for (_, sz) in types {
+            dna.extend_from_slice(&sz.to_le_bytes());
+        }
+        while dna.len() % 4 != 0 {
+            dna.push(0);
+        }
+        dna.extend_from_slice(b"STRC");
+        dna.extend_from_slice(&(structs.len() as u32).to_le_bytes());
+        for (ti, members) in structs {
+            dna.extend_from_slice(&(*ti as u16).to_le_bytes());
+            dna.extend_from_slice(&(members.len() as u16).to_le_bytes());
+            for (mname, mt) in *members {
+                let ni = names.iter().position(|n| n == mname).unwrap();
+                dna.extend_from_slice(&(*mt as u16).to_le_bytes());
+                dna.extend_from_slice(&(ni as u16).to_le_bytes());
+            }
+        }
+
+        let mut out = Vec::new();
+        out.extend_from_slice(b"BLENDER-v503");
+        let push_block =
+            |buf: &mut Vec<u8>, code: [u8; 4], sdna: usize, old: u64, nr: usize, data: &[u8]| {
+                buf.extend_from_slice(&code);
+                buf.extend_from_slice(&(data.len() as u32).to_le_bytes());
+                buf.extend_from_slice(&old.to_le_bytes());
+                buf.extend_from_slice(&(sdna as u32).to_le_bytes());
+                buf.extend_from_slice(&(nr as u32).to_le_bytes());
+                buf.extend_from_slice(data);
+            };
+        for &(code, sdna, old, nr, data) in blocks {
+            push_block(&mut out, code, sdna, old, nr, data);
+        }
+        push_block(&mut out, *b"DNA1", 0, 0, 1, &dna);
+        push_block(&mut out, *b"ENDB", 0, 0, 0, &[]);
+        out
+    }
+
+    fn fixed_str(text: &[u8], cap: usize) -> Vec<u8> {
+        let mut v = vec![0u8; cap];
+        v[..text.len()].copy_from_slice(text);
+        v
+    }
+
+    #[test]
+    fn path_fields_and_allocated_paths_hash_separator_neutrally() {
+        // Types: 0=char(1), 1=short(2), 2=int(4), 3=raw_data(0), 4=ID(26),
+        // 5=Image(58), 6=Text(34), 7=Strip(32), 8=StripElem(32),
+        // 9=bNodeSocketValueString(36), 10=RenderData(32), 11=Scene(58)
+        let types = [
+            ("char", 1),
+            ("short", 2),
+            ("int", 4),
+            ("raw_data", 0),
+            ("ID", 26),
+            ("Image", 58),
+            ("Text", 34),
+            ("Strip", 32),
+            ("StripElem", 32),
+            ("bNodeSocketValueString", 36),
+            ("RenderData", 32),
+            ("Scene", 58),
+        ];
+        let structs: &[(usize, &[(&str, usize)])] = &[
+            (3, &[]),
+            // 1: ID { name[16], short flag, void *lib } = 16 + 2 + 8 = 26
+            (4, &[("name[16]", 0), ("flag", 1), ("*lib", 0)]),
+            // 2: Image { ID id, char name[32] } = 26 + 32 = 58
+            (5, &[("id", 4), ("name[32]", 0)]),
+            // 3: Text { ID id, char *name } = 26 + 8 = 34
+            (6, &[("id", 4), ("*name", 0)]),
+            // 4: Strip { char dir[32] } = 32
+            (7, &[("dir[32]", 0)]),
+            // 5: StripElem { char name[32] } = 32
+            (8, &[("name[32]", 0)]),
+            // 6: bNodeSocketValueString { int subtype, char value[32] } = 4 + 32 = 36
+            (9, &[("subtype", 2), ("value[32]", 0)]),
+            // 7: RenderData { char pic[32] } = 32
+            (10, &[("pic[32]", 0)]),
+            // 8: Scene { ID id, RenderData r } = 26 + 32 = 58
+            (11, &[("id", 4), ("r", 10)]),
+        ];
+
+        let make_id = |name: &[u8]| -> Vec<u8> {
+            let mut v = fixed_str(name, 16);
+            v.extend_from_slice(&0u16.to_le_bytes());
+            v.extend_from_slice(&0u64.to_le_bytes());
+            v
+        };
+
+        let build = |sep: u8, plain_sock_sep: u8| -> Vec<u8> {
+            let with_sep = |s: &str, ch: u8| -> Vec<u8> {
+                s.bytes().map(|b| if b == b'/' { ch } else { b }).collect()
+            };
+            let mut img = make_id(b"IMImg");
+            img.extend_from_slice(&fixed_str(&with_sep("tex/a.png", sep), 32));
+
+            let mut txt = make_id(b"TXNote");
+            let txt_ptr = 0x2000u64;
+            txt.extend_from_slice(&txt_ptr.to_le_bytes());
+            let mut txt_path = with_sep("dir/note.txt", sep);
+            txt_path.push(0);
+
+            let mut sc = make_id(b"SCScene");
+            sc.extend_from_slice(&fixed_str(&with_sep("out/frame_", sep), 32));
+            let strip = fixed_str(&with_sep("seq/dir/", sep), 32);
+            let elem = fixed_str(&with_sep("sub/f.png", sep), 32);
+
+            let mut fp_sock = PROP_FILEPATH.to_le_bytes().to_vec();
+            fp_sock.extend_from_slice(&fixed_str(&with_sep("gn/file.obj", sep), 32));
+
+            let mut str_sock = 0u32.to_le_bytes().to_vec();
+            str_sock.extend_from_slice(&fixed_str(&with_sep("plain/text", plain_sock_sep), 32));
+
+            synthetic_blend(
+                &types,
+                structs,
+                &[
+                    (*b"IM\0\0", 2, 0x1000, 1, &img),
+                    (*b"TX\0\0", 3, 0x1100, 1, &txt),
+                    (*b"DATA", 0, txt_ptr, txt_path.len(), &txt_path),
+                    (*b"SC\0\0", 8, 0x1200, 1, &sc),
+                    (*b"DATA", 4, 0x2100, 1, &strip),
+                    (*b"DATA", 5, 0x2200, 1, &elem),
+                    (*b"DATA", 6, 0x2300, 1, &fp_sock),
+                    (*b"DATA", 6, 0x2400, 1, &str_sock),
+                ],
+            )
+        };
+
+        let slash = build(b'/', b'/');
+        let backslash = build(b'\\', b'/');
+        assert_eq!(
+            digest_blend_ids(&slash).unwrap(),
+            digest_blend_ids(&backslash).unwrap(),
+            "all path fields, allocated paths, and PROP_FILEPATH sockets must hash separator-neutrally"
+        );
+        assert_eq!(
+            digest_blend(&slash, &[]).unwrap().global,
+            digest_blend(&backslash, &[]).unwrap().global
+        );
+
+        // Non-filepath bNodeSocketValueString (subtype=0) must STILL distinguish `\` from `/`.
+        let plain_diff = build(b'/', b'\\');
+        assert_ne!(
+            digest_blend_ids(&slash).unwrap(),
+            digest_blend_ids(&plain_diff).unwrap(),
+            "non-filepath string socket must keep `\\` distinct from `/`"
+        );
     }
 }

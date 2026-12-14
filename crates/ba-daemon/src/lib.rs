@@ -466,6 +466,11 @@ pub fn serve_with_setup(
             .and_then(|()| queue.restore(&meta["job_history"]))
             .and_then(|()| state.inputs.rebase(&engine).map_err(|e| e.message))
             .map_err(retained)?;
+    } else {
+        // A fresh session serves the scene Blender started with, which is the caller's own: its
+        // Freestyle styles are caller work, trusted as such. (A restored session applied the bit
+        // it recorded, which is false for a file that was merely opened.)
+        engine.freestyle_set_allow_scripts(state.freestyle_scripts_trusted);
     }
     boot::enter(Stage::Socket);
     let (listener, identity) = bind_socket(&socket_path)?;
@@ -508,6 +513,7 @@ pub fn serve_with_setup(
     ba_commands::handlers::jobs::install_backend(Arc::new(DaemonBackend::new(queue)));
 
     let (tx, rx) = mpsc::channel::<ActorMsg>();
+    let _ = shared.actor_wake.set(tx.clone());
     let accept_shared = Arc::clone(&shared);
     let accept_tx = tx.clone();
     let accept_opts = Arc::new(opts.clone());

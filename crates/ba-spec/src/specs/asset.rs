@@ -61,6 +61,42 @@ fn catalog_entry() -> Value {
     })
 }
 
+fn loaded() -> Value {
+    json!({
+        "type": "object",
+        "properties": {
+            "path": {"type": "string", "description": "Absolute path read."},
+            "link": {"type": "boolean"},
+            "override": {"type": "boolean"},
+            "datablocks": {
+                "type": "object",
+                "additionalProperties": {"type": "array", "items": {"type": "string"}},
+                "description": "Final names per bpy.data collection (Blender suffixes a name already in use), or the overrides' names with override."
+            },
+            "loaded_count": {"type": "integer", "minimum": 0},
+            "shadowed": {
+                "type": "array",
+                "items": datablock_ref(),
+                "description": "Loaded data-blocks whose name another data-block of that type also uses, so a lookup by name may find the other one."
+            },
+            "not_in_scene": {
+                "type": "array",
+                "items": datablock_ref(),
+                "description": "Loaded collections and objects that no scene references, so they are in the file but would not render; link them into a collection. Absent when everything loaded is in a scene."
+            },
+            "libraries": {"type": "array", "items": {"type": "string"}, "description": "Absolute paths of the libraries this session links data from."},
+            "warnings": {
+                "type": "array",
+                "items": {"type": "string"},
+                "description": "Non-fatal import warnings (e.g. unreachable nodes, optional BasisU fallback)."
+            },
+            "elapsed_ms": {"type": "number"}
+        },
+        "required": ["path", "link", "override", "datablocks", "loaded_count", "shadowed", "libraries", "elapsed_ms"],
+        "additionalProperties": false
+    })
+}
+
 pub fn specs() -> Vec<CommandSpec> {
     vec![
         CommandSpec {
@@ -76,7 +112,7 @@ pub fn specs() -> Vec<CommandSpec> {
                     "path": {
                         "type": "string",
                         "minLength": 1,
-                        "description": "Absolute or session-relative path of the library .blend."
+                        "description": "Absolute or session-relative path of a .blend library."
                     },
                     "assets_only": {
                         "type": "boolean",
@@ -129,8 +165,8 @@ pub fn specs() -> Vec<CommandSpec> {
         CommandSpec {
             name: "asset.load".into(),
             category: "asset".into(),
-            summary: "Appends or links named data-blocks from a library .blend, optionally as an editable override. → asset.library: what it offers.".into(),
-            description: "datablocks names what to load per bpy.data collection: {\"collections\": [\"Hero\"], \"materials\": [\"Skin\"]}.\nDependencies come along once, so a rigged character keeps its armature, meshes, actions, drivers, constraints, modifiers, materials and custom properties.\nNothing is instantiated: loaded data is file-level, so link it into a scene collection to see or render it (C.scene.collection.children.link / .objects.link), as bpy.data.libraries.load does, and what no scene references comes back in not_in_scene.\nA name the library has not got raises NotFound and loads nothing.\nLinked data is read-only; override: true (link only) creates a fully editable library override of each named data-block's hierarchy, puts it in the scene collection and returns the overrides instead.\nIn a script: D.libraries.load(path, {collections: ['Hero'], link: true, override: true}).".into(),
+            summary: "Loads a glTF scene or appends or links named data-blocks from a .blend. → asset.library: what it offers.".into(),
+            description: "For .glb and .gltf, pass only path to import into the current scene. For a .blend, datablocks names what to load per bpy.data collection: {\"collections\": [\"Hero\"], \"materials\": [\"Skin\"]}.\nDependencies come along once, so a rigged character keeps its armature, meshes, actions, drivers, constraints, modifiers, materials and custom properties.\nFor .blend libraries, nothing is instantiated: loaded data is file-level, so link it into a scene collection to see or render it (C.scene.collection.children.link / .objects.link), as bpy.data.libraries.load does, and what no scene references comes back in not_in_scene.\nA name the library has not got raises NotFound and loads nothing.\nLinked data is read-only; override: true (link only) creates a fully editable library override of each named data-block's hierarchy, puts it in the scene collection and returns the overrides instead.\nIn a script: D.libraries.load(path, {collections: ['Hero'], link: true, override: true}).".into(),
             side_effects: "Adds the data-blocks and their dependencies; link adds a Library entry; override adds local override data-blocks to the scene collection. Marks the scene dirty. An override Blender refuses for a data-block type leaves the linked data loaded and names it in the error.".into(),
             cost_hint: "Grows with the data-blocks loaded and their dependencies; one file read.".into(),
             params_schema: json!({
@@ -139,7 +175,7 @@ pub fn specs() -> Vec<CommandSpec> {
                     "path": {
                         "type": "string",
                         "minLength": 1,
-                        "description": "Absolute or session-relative path of the library .blend."
+                        "description": "Absolute or session-relative path of a .blend library or glTF scene."
                     },
                     "datablocks": {
                         "title": "{collection: [names]}, as asset.library lists them",
@@ -178,37 +214,10 @@ pub fn specs() -> Vec<CommandSpec> {
                         "description": "Append: reuse an unmodified data-block appended from the same library before instead of appending a second copy."
                     }
                 },
-                "required": ["path", "datablocks"],
+                "required": ["path"],
                 "additionalProperties": false
             }),
-            result_schema: json!({
-                "type": "object",
-                "properties": {
-                    "path": {"type": "string", "description": "Absolute path read."},
-                    "link": {"type": "boolean"},
-                    "override": {"type": "boolean"},
-                    "datablocks": {
-                        "type": "object",
-                        "additionalProperties": {"type": "array", "items": {"type": "string"}},
-                        "description": "Final names per bpy.data collection (Blender suffixes a name already in use), or the overrides' names with override."
-                    },
-                    "loaded_count": {"type": "integer", "minimum": 0},
-                    "shadowed": {
-                        "type": "array",
-                        "items": datablock_ref(),
-                        "description": "Loaded data-blocks whose name another data-block of that type also uses, so a lookup by name may find the other one."
-                    },
-                    "not_in_scene": {
-                        "type": "array",
-                        "items": datablock_ref(),
-                        "description": "Loaded collections and objects that no scene references, so they are in the file but would not render; link them into a collection. Absent when everything loaded is in a scene."
-                    },
-                    "libraries": {"type": "array", "items": {"type": "string"}, "description": "Absolute paths of the libraries this session links data from."},
-                    "elapsed_ms": {"type": "number"}
-                },
-                "required": ["path", "link", "override", "datablocks", "loaded_count", "shadowed", "libraries", "elapsed_ms"],
-                "additionalProperties": false
-            }),
+            result_schema:loaded(),
             examples: vec![
                 CommandExample {
                     params: json!({"path": "/assets/characters.blend", "datablocks": {"collections": ["Hero"]}}),
@@ -221,6 +230,63 @@ pub fn specs() -> Vec<CommandSpec> {
                 CommandExample {
                     params: json!({"path": "/assets/looks.blend", "datablocks": {"materials": ["Skin"], "objects": ["KeyLight"]}}),
                     note: "Append a material and a light preset by name".into()
+                }
+            ],
+            mutating: true,
+            scene_write: crate::schema::SceneWrite::Always,
+            returns_image: false,
+            plane: CommandPlane::Scene,
+        },
+        CommandSpec {
+            name: "asset.import".into(),
+            category: "asset".into(),
+            summary: "Imports a glTF 2.0 scene (.glb or .gltf) into the current scene. → asset.library: what a .blend holds.".into(),
+            description: "Creates editable objects with their meshes, materials, textures, cameras, lights and animation, and selects the objects it created. Non-fatal problems (a node the reader cannot build, a texture it must decode) come back in warnings; they do not fail the import.
+For .blend libraries use asset.load with datablocks; for the stock operator's full option set (export_scene.gltf, import_scene.gltf in script.run) see schema.describe.
+Like asset.export this may be submitted as a background job: background: true returns {job_id} at once and job.wait blocks for the result.".into(),
+            side_effects: "Reads the asset and its local resources (buffers, images) and adds data-blocks; marks the scene dirty and selects the imported objects.".into(),
+            cost_hint: "Grows with geometry, textures, image decoding and keyframes.".into(),
+            params_schema: json!({
+                "type": "object",
+                "properties": {
+                    "path": {
+                        "type": "string",
+                        "minLength": 1,
+                        "description": "Absolute or session-relative file path to a .glb or .gltf."
+                    },
+                    "import_point_as_pointcloud": {
+                        "type": "boolean",
+                        "default": false,
+                        "description": "Import mesh primitives with only POINTS as Blender point clouds instead of mesh vertices."
+                    },
+                    "import_merge_material_slots": {
+                        "type": "boolean",
+                        "default": true,
+                        "description": "Reuse one material slot for primitives that share a material. Slots are not merged when the file carries KHR_materials_variants: each variant needs its own slot, so a merged slot would lose the per-primitive material mapping."
+                    },
+                    "import_pack_images": {
+                        "type": "boolean",
+                        "default": true,
+                        "description": "Pack the images the file references into the .blend, so it opens without the source texture files. false leaves them as external files, which a later save or export must still find."
+                    },
+                    "merge_vertices": {
+                        "type": "boolean",
+                        "default": false,
+                        "description": "Merge vertices that share a position (glTF's per-vertex indexing) into one vertex, which rewrites the mesh topology: off, a mesh keeps glTF's split vertices and its imported normals/UVs exactly."
+                    }
+                },
+                "required": ["path"],
+                "additionalProperties": false
+            }),
+            result_schema: loaded(),
+            examples: vec![
+                CommandExample {
+                    params: json!({"path": "/assets/hero.glb"}),
+                    note: "Import an editable model into the scene".into()
+                },
+                CommandExample {
+                    params: json!({"path": "/assets/set.glb", "import_point_as_pointcloud": true, "background": true}),
+                    note: "Import a large set as a background job and wait for it".into()
                 }
             ],
             mutating: true,
@@ -282,7 +348,7 @@ pub fn specs() -> Vec<CommandSpec> {
             name: "asset.export".into(),
             category: "asset".into(),
             summary: "Exports objects to glTF/GLB, USD, Alembic, OBJ, STL or FBX for another tool. → session.save: a .blend.".into(),
-            description: "The path's extension sets the format; an explicit format must match it.\nExporter animation default when export_animations is omitted: on for GLB, GLTF, FBX, ALEMBIC; off for USD, OBJ. OBJ writes one file per frame.\nExporter warnings (unsupported nodes, missing images) are surfaced, not dropped.\nNothing reads these formats back: asset.load brings in .blend data-blocks.".into(),
+            description: "The path's extension sets the format; an explicit format must match it.\nExporter animation default when export_animations is omitted: on for GLB, GLTF, FBX, ALEMBIC; off for USD, OBJ. OBJ writes one file per frame.\nExporter warnings (unsupported nodes, missing images) are surfaced, not dropped.\nasset.import reads glTF and GLB. asset.load also reads .blend data-blocks.\nLike asset.import this may be submitted as a background job: background: true returns {job_id} at once and job.wait blocks for the result.".into(),
             side_effects: "Writes or overwrites the destination file plus sidecars (.bin, textures directory, .mtl). glTF is written in a hidden .ba-export-<stem>-<hex> directory beside it and moved into place; a crash while a multi-file .gltf moves in can leave that directory, whose .ba-previous holds the replaced files under their names to move back.".into(),
             cost_hint: "Grows with geometry, animation length and format.".into(),
             params_schema: json!({
@@ -291,23 +357,29 @@ pub fn specs() -> Vec<CommandSpec> {
                     "path": {
                         "type": "string",
                         "minLength": 1,
-                        "description": "Destination file path; parent directories must exist. Its extension sets the format: .glb, .gltf, .usd, .usda, .usdc, .usdz, .abc, .obj, .stl or .fbx."
+                        "description": "Destination file path; missing parent directories are created. Its extension sets the format: .glb, .gltf, .usd, .usda, .usdc, .usdz, .abc, .obj, .stl or .fbx."
                     },
                     "format": format_description(),
+                    "gltf_compression": {
+                        "type": "string",
+                        "enum": ["none", "meshopt", "draco"],
+                        "default": "none",
+                        "description": "Mesh compression for .glb and .gltf: EXT_meshopt_compression or KHR_draco_mesh_compression. The reader must support the chosen extension."
+                    },
                     "objects": {
                         "type": "array",
                         "items": {"type": "string", "minLength": 1},
-                        "description": "Object names to export; they are selected for the export and the previous selection is restored. Omit to export every renderable object in the scene."
+                        "description": "Object names to export. The previous selection is preserved; a name the scene has not got is refused before anything is written. Omit (with selected_only off) to export every object in the scene except the bone custom shapes an armature uses for display; hidden-in-render objects are included unless the exporter's own use_renderable option is on."
                     },
                     "selected_only": {
                         "type": "boolean",
                         "default": false,
-                        "description": "Export the current object selection; not usable together with objects."
+                        "description": "Export the objects selected in the view layer (including hidden-in-render ones); not usable together with objects."
                     },
                     "apply_modifiers": {
                         "type": "boolean",
                         "default": true,
-                        "description": "Write modifier results instead of the base meshes, for GLTF, FBX, OBJ and STL; USD and Alembic always write them and reject false."
+                        "description": "Write modifier results instead of the base meshes, for GLTF, FBX, OBJ and STL. Set false to keep glTF and FBX shape keys; USD and Alembic always write them and reject false."
                     },
                     "export_animations": {
                         "type": "boolean",
@@ -335,6 +407,7 @@ pub fn specs() -> Vec<CommandSpec> {
                     "path": {"type": "string"},
                     "format": {"type": "string"},
                     "bytes": {"type": "integer"},
+                    "warnings": {"type": "array", "items": {"type": "string"}},
                     "objects": {"type": "array", "items": {"type": "string"}, "description": "Objects written to the file."},
                     "apply_modifiers": {"type": "boolean"},
                     "gltf": {

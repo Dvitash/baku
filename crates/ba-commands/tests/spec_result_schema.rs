@@ -34,6 +34,7 @@ use std::fs;
 const SIDE_EFFECTING: &[&str] = &[
     "asset.catalog",
     "asset.export",
+    "asset.import",
     "asset.library",
     "asset.load",
     "bake.physics",
@@ -340,6 +341,74 @@ return "built";
         );
         results += 1;
     }
+
+    // asset.import is listed as side-effecting because its documented example names an external
+    // file. A real .glb must produce a result that matches both the published result_schema and
+    // the MCP outputSchema, with the semantic fields the contract promises.
+    let glb = dir.join("imported.glb");
+    handlers
+        .dispatch(
+            "script.run",
+            &json!({
+                "code": r#"
+const me = D.meshes.new("ImportTriMe");
+me.from_pydata([[0,0,0],[1,0,0],[0,1,0]], [], [[0,1,2]]);
+C.scene.collection.objects.link(D.objects.new("ImportTri", me));
+await ba.asset.export({path: params.path, objects: ["ImportTri"], apply_modifiers: false});
+return 1;
+"#,
+                "params": {"path": glb},
+            }),
+            &engine,
+            &mut state,
+            &mut cfg,
+            &specs,
+        )
+        .expect("export the import fixture");
+    reset_scene(&engine);
+    let spec = specs.get("asset.import").expect("asset.import spec");
+    let imported = handlers
+        .dispatch(
+            "asset.import",
+            &json!({"path": glb}),
+            &engine,
+            &mut state,
+            &mut cfg,
+            &specs,
+        )
+        .unwrap_or_else(|error| {
+            panic!(
+                "asset.import of {}: {} ({:?})",
+                glb.display(),
+                error.message,
+                error.code
+            )
+        });
+    let errs = schema_errors(spec, &imported);
+    assert!(
+        errs.is_empty(),
+        "asset.import result does not match its result_schema: {}
+  result: {}",
+        errs.join("; "),
+        truncate(&imported)
+    );
+    assert_eq!(
+        imported["path"],
+        json!(glb.canonicalize().unwrap().to_string_lossy())
+    );
+    assert!(
+        imported["loaded_count"].as_u64().unwrap_or(0) >= 1,
+        "{imported}"
+    );
+    assert!(
+        imported["datablocks"]["objects"]
+            .as_array()
+            .is_some_and(|names| names.iter().any(|name| name.as_str() == Some("ImportTri"))),
+        "{imported}"
+    );
+    assert_eq!(imported["libraries"], json!([]));
+    assert!(imported["elapsed_ms"].as_f64().unwrap_or(-1.0) >= 0.0);
+    results += 1;
 
     set_config_path_override(None);
     let _ = fs::remove_dir_all(&dir);

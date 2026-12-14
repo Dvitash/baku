@@ -143,6 +143,7 @@ impl Roots {
     }
 
     pub fn read(&self, path: &str) -> Result<String, CommandError> {
+        use std::io::Read;
         let full = self.resolve("read", path, false).map_err(invalid)?;
         let meta = std::fs::metadata(&full).map_err(|e| io_error("read", path, e))?;
         if !meta.is_file() {
@@ -155,7 +156,20 @@ impl Roots {
                 self.max_bytes
             )));
         }
-        let bytes = std::fs::read(&full).map_err(|e| io_error("read", path, e))?;
+        // The metadata check bounds the normal case; the stream bounds the file that grows between
+        // the check and the read (or whose size is not what it reports), so no read can allocate
+        // past the cap before the byte check.
+        let file = std::fs::File::open(&full).map_err(|e| io_error("read", path, e))?;
+        let mut bytes = Vec::new();
+        file.take(self.max_bytes + 1)
+            .read_to_end(&mut bytes)
+            .map_err(|e| io_error("read", path, e))?;
+        if bytes.len() as u64 > self.max_bytes {
+            return Err(invalid(format!(
+                "fs.read '{path}' is over config.script_max_source_bytes ({} bytes)",
+                self.max_bytes
+            )));
+        }
         String::from_utf8(bytes).map_err(|_| {
             invalid(format!(
                 "fs.read '{path}' is not UTF-8 text: fs reads and writes text files only. Open a .blend with session.open; fs.list and fs.exists work for any file."
