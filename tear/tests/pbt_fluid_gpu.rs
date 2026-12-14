@@ -615,6 +615,7 @@ struct EmitterCase {
     frame: u32,
     end_frame: Option<u32>,
     velocity: [f32; 3],
+    max_speed: f32,
 }
 
 fn emitter_case() -> Gen<EmitterCase> {
@@ -627,6 +628,9 @@ fn emitter_case() -> Gen<EmitterCase> {
             r#gen::usize_range(0..=2_000),
             r#gen::u32_range(1..=4),
             f32_in(0.0..=1.0),
+            // Far below every shape's natural seed speed, so the emitter speed
+            // clamp in `emit_particles` is genuinely exercised.
+            f32_in(0.2..=2.5),
         )),
         r#gen::tuple((
             r#gen::bool(),
@@ -639,7 +643,7 @@ fn emitter_case() -> Gen<EmitterCase> {
     ))
     .map(
         |(
-            (shape_index, a, b, seed, max_to_emit, particles_per_cell, jitter),
+            (shape_index, a, b, seed, max_to_emit, particles_per_cell, jitter, max_speed),
             (continuous, start_frame, frame, vx, vy, bounded),
         )| {
             EmitterCase {
@@ -655,6 +659,7 @@ fn emitter_case() -> Gen<EmitterCase> {
                 frame,
                 end_frame: bounded.then_some(start_frame + 1 + (seed as u32 % 4)),
                 velocity: [vx, vy, 0.0],
+                max_speed,
             }
         },
     )
@@ -762,13 +767,38 @@ fn particle_bits(particle: &GpuParticle) -> [u32; 20] {
     bits
 }
 
+/// Mean world-Z of the particles whose c2_flags bit 0 marks them active.
+///
+/// Returns (active_count, mean_z); inactive slots left over from the emitter
+/// budget keep their default zero position and must not dilute the statistic.
+fn active_mean_z(particles: &[GpuParticle]) -> (usize, f64) {
+    let mut active = 0usize;
+    let mut sum = 0.0f64;
+    for particle in particles {
+        if particle.c2_flags[3].to_bits() & 1 == 1 {
+            active += 1;
+            sum += f64::from(particle.pos_mass[2]);
+        }
+    }
+    let mean = if active == 0 {
+        0.0
+    } else {
+        sum / active as f64
+    };
+    (active, mean)
+}
+
 #[tear_pbt::test]
 fn p_fluid_emitter_conservation_and_determinism() {
     property(emitter_case(), |cx, case| {
-        let domain = emitter_domain();
+        let mut domain = emitter_domain();
+        // A per-case cap inside [0.2, 2.5] m/s, below every shape's natural
+        // seed speed, so the clamp branch in emit_particles is truly reached.
+        domain.max_speed = case.max_speed;
         let emitter = case.emitter();
         prop_assert!(emitter.validate().is_ok());
         cx.collect(&format!("shape{}", case.shape_index));
+        cx.collect(&format!("max_speed{:.1}", case.max_speed));
 
         let particles = emitter
             .emit_particles(&domain, case.frame, case.seed, case.max_to_emit)
@@ -946,20 +976,32 @@ fn bfluid_case() -> Gen<BfluidCase> {
             let positions = positions_outer.clone();
             let triangles = triangles.clone();
             r#gen::tuple((
-                r#gen::vec(whitewater_case(), 0..=6),
                 mutation_gen(),
                 r#gen::usize_range(0..=16),
                 r#gen::bytes_len(0..=256),
                 r#gen::u32_range(0..=1_000_000),
             ))
-            .map(move |(whitewater, mutation, cut, junk, frame)| BfluidCase {
-                frame,
-                positions: positions.clone(),
-                triangles: triangles.clone(),
-                whitewater,
-                mutation,
-                cut,
-                junk,
+            .flat_map(move |(mutation, cut, junk, frame)| {
+                // BadKind rewrites the kind lane of the last whitewater record, so
+                // it must have one. An empty vector would silently fall back to a
+                // Version mutation and leave the whitewater kind check untested.
+                let lengths = if matches!(mutation, Mutation::BadKind) {
+                    1..=6
+                } else {
+                    0..=6
+                };
+                let positions = positions.clone();
+                let triangles = triangles.clone();
+                let junk = junk.clone();
+                r#gen::vec(whitewater_case(), lengths).map(move |whitewater| BfluidCase {
+                    frame,
+                    positions: positions.clone(),
+                    triangles: triangles.clone(),
+                    whitewater,
+                    mutation,
+                    cut,
+                    junk: junk.clone(),
+                })
             })
         })
     })
@@ -1014,13 +1056,15 @@ impl BfluidCase {
                 hostile[24..28].copy_from_slice(&f32::NAN.to_bits().to_le_bytes());
             }
             Mutation::BadKind => {
-                if self.whitewater.is_empty() {
-                    hostile[4..8].copy_from_slice(&0u32.to_le_bytes());
-                } else {
-                    // vel_kind.w is the 8th float of the last 48-byte record.
-                    let kind_at = hostile.len() - 20;
-                    hostile[kind_at..kind_at + 4].copy_from_slice(&7.0f32.to_bits().to_le_bytes());
-                }
+                // The generator guarantees a record exists whenever this mutation
+                // is drawn, so this always reaches the whitewater kind validator.
+                assert!(
+                    !self.whitewater.is_empty(),
+                    "BadKind is generated only with a non-empty whitewater payload"
+                );
+                // vel_kind.w is the 8th float of the last 48-byte record.
+                let kind_at = hostile.len() - 20;
+                hostile[kind_at..kind_at + 4].copy_from_slice(&7.0f32.to_bits().to_le_bytes());
             }
             Mutation::HugeCounts => {
                 hostile[12..16].copy_from_slice(&0x0010_0000u32.to_le_bytes());
@@ -1455,14 +1499,21 @@ fn p_fluid_gpu_physics_invariants() {
     let mut executed = 0usize;
     let pending = AtomicUsize::new(0);
     property(gpu_case(), |cx, case| {
+        // Both arms of the probe: the sticky wall and an otherwise identical
+        // non-adhesive baseline. Comparing against the baseline keeps the adhesion
+        // oracle falsifiable instead of tautological.
         let (mut domain, emitters, colliders) = vertical_wall_adhesion_probe(true);
-        domain.resolution = [case.resolution; 3];
-        domain.liquid.max_particles = 12_000;
-        domain.liquid.pressure_iters = 10;
-        domain.liquid.viscosity_iters = 3;
-        domain.meshing.max_vertices = 200_000;
-        domain.meshing.max_triangles = 200_000;
-        prop_assert!(domain.validate().is_ok(), "GPU config must validate");
+        let (mut slip_domain, slip_emitters, slip_colliders) =
+            vertical_wall_adhesion_probe(false);
+        for probe in [&mut domain, &mut slip_domain] {
+            probe.resolution = [case.resolution; 3];
+            probe.liquid.max_particles = 12_000;
+            probe.liquid.pressure_iters = 10;
+            probe.liquid.viscosity_iters = 3;
+            probe.meshing.max_vertices = 200_000;
+            probe.meshing.max_triangles = 200_000;
+            prop_assert!(probe.validate().is_ok(), "GPU config must validate");
+        }
         cx.collect(&format!("res{}", case.resolution));
         executed += 1;
 
@@ -1470,6 +1521,8 @@ fn p_fluid_gpu_physics_invariants() {
             .expect("GPU liquid run must succeed");
         let second = run_gpu_scene(&domain, &emitters, &colliders, case.frames)
             .expect("GPU liquid replay must succeed");
+        let slip = run_gpu_scene(&slip_domain, &slip_emitters, &slip_colliders, case.frames)
+            .expect("non-adhesive baseline run must succeed");
 
         prop_assert!(!first.particles.is_empty(), "the burst must seed particles");
         prop_assert_eq!(first.particle_counts.len(), case.frames as usize);
@@ -1544,6 +1597,27 @@ fn p_fluid_gpu_physics_invariants() {
             );
         }
         prop_assert_eq!(second.particle_counts, first.particle_counts);
+
+        // Adhesion must change the outcome: the closed domain conserves the same
+        // active particles in both arms, so the sticky wall has to retain more of
+        // them (telemetry stuck peak) and hold the centre of mass higher (mean Z).
+        prop_assert_eq!(slip.particle_counts.len(), case.frames as usize);
+        prop_assert!(!slip.particles.is_empty(), "the baseline must seed particles");
+        let (sticky_active, sticky_mean_z) = active_mean_z(&first.particles);
+        let (slip_active, slip_mean_z) = active_mean_z(&slip.particles);
+        prop_assert_eq!(sticky_active, slip_active);
+        prop_assert!(sticky_active > 0, "no active particles in the sticky run");
+        prop_assert!(
+            first.stuck_peak > slip.stuck_peak,
+            "adhesion oracle is vacuous: sticky stuck_peak={} must exceed non-sticky {}",
+            first.stuck_peak,
+            slip.stuck_peak
+        );
+        prop_assert!(
+            sticky_mean_z > slip_mean_z,
+            "sticky wall must retain fluid higher: mean_z sticky={sticky_mean_z:.4}m vs non-sticky {slip_mean_z:.4}m"
+        );
+
         pending.fetch_add(1, Ordering::Relaxed);
     })
     .property_id("P-FLUID-GPU-6")

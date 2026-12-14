@@ -89,6 +89,46 @@ fn fetch_mass(x: i32, y: i32, z: i32, nx: i32, ny: i32, nz: i32) -> f32 {
   return f32(grid_fixed[idx * 4u + 3u]) / FIXED_POINT_MASS_SCALE;
 }
 
+// Full symmetric strain-rate accumulator for grid_viscosity_rb. Every neighbour
+// fetch feeds all three velocity components into the derivative taken along that
+// neighbour's axis, so the off-diagonal (shear) terms are kept instead of being
+// dropped, and vertical wall films shear / creep realistically.
+struct StrainAccum {
+  du_dx: f32,
+  dv_dy: f32,
+  dw_dz: f32,
+  du_dy: f32,
+  du_dz: f32,
+  dv_dx: f32,
+  dv_dz: f32,
+  dw_dx: f32,
+  dw_dy: f32,
+};
+
+fn strain_zero() -> StrainAccum {
+  return StrainAccum(
+    0.0, 0.0, 0.0,
+    0.0, 0.0, 0.0,
+    0.0, 0.0, 0.0
+  );
+}
+
+// Signed neighbour contribution: sx/sy/sz carry +1 for the high side, -1 for the
+// low side and 0 for the axes the neighbour does not move along.
+fn strain_add(acc: StrainAccum, nv: vec3<f32>, sx: f32, sy: f32, sz: f32) -> StrainAccum {
+  var s: StrainAccum = acc;
+  s.du_dx = s.du_dx + nv.x * sx;
+  s.dv_dx = s.dv_dx + nv.y * sx;
+  s.dw_dx = s.dw_dx + nv.z * sx;
+  s.du_dy = s.du_dy + nv.x * sy;
+  s.dv_dy = s.dv_dy + nv.y * sy;
+  s.dw_dy = s.dw_dy + nv.z * sy;
+  s.du_dz = s.du_dz + nv.x * sz;
+  s.dv_dz = s.dv_dz + nv.y * sz;
+  s.dw_dz = s.dw_dz + nv.z * sz;
+  return s;
+}
+
 // ---------------------------------------------------------------------------
 // Entry 1: normalize fixed point grid, apply forces / tension / adhesion /
 //          obstacles / boundaries / velocity clamp.
@@ -298,9 +338,12 @@ fn grid_normalize_and_forces(@builtin(global_invocation_id) gid: vec3<u32>) {
       // CREEP: kinetic friction reduces tangential slip.
       let tau_k: f32 = tau_y_clamped * clamp(kinetic_ratio, 0.0, 1.0);
       let dv_k: f32 = tau_k * dt / max(rho * dx, 1e-4);
-      let speed_t: f32 = length(v_t_eff);
+      // Kinetic friction acts on the TRUE tangential velocity. The anisotropic
+      // v_t_eff above only gates the static yield test; scaling it back into
+      // momentum fabricated energy along the rivulet axis.
+      let speed_t: f32 = length(v_t);
       let new_speed: f32 = max(speed_t - dv_k, 0.0);
-      let dir_t: vec3<f32> = v_t_eff / max(speed_t, 1e-12);
+      let dir_t: vec3<f32> = v_t / max(speed_t, 1e-12);
       v_t = dir_t * new_speed;
     }
 
@@ -380,15 +423,13 @@ fn grid_normalize_and_forces(@builtin(global_invocation_id) gid: vec3<u32>) {
   grid_vel[idx] = vec4<f32>(vel, mass);
   grid_vel_prev[idx] = vec4<f32>(vel, mass);
 
-  // ---- Counters: max speed (fixed point) and stuck particles ----
+  // ---- Counter: max speed (fixed point) ----
+  // counters[7] (stuck particles) is owned by liquid_g2p.wgsl only: adding a
+  // per-cell count here double-counted every wall cell and drowned the real
+  // per-particle sticking statistic.
   let speed: f32 = length(vel);
   let speed_fixed: u32 = u32(clamp(speed * FIXED_POINT_VEL_SCALE, 0.0, 4294967040.0));
   atomicMax(&counters[6], speed_fixed);
-
-  // A particle stuck at a wall with essentially no motion and adhesion pressure.
-  if (hit_wall && speed < max(0.05 * max_speed, 1e-4)) {
-    atomicAdd(&counters[7], 1u);
-  }
 }
 
 // ---------------------------------------------------------------------------
@@ -456,17 +497,15 @@ fn grid_viscosity_rb(@builtin(global_invocation_id) gid: vec3<u32>) {
   var vel_sum: vec3<f32> = vec3<f32>(0.0);
   var active_count: f32 = 0.0;
 
-  // used for strain-rate magnitude
-  var cx: f32 = 0.0;
-  var cy: f32 = 0.0;
-  var cz: f32 = 0.0;
+  // used for the full strain-rate tensor (diagonal + shear terms)
+  var strain: StrainAccum = strain_zero();
 
   if (oL >= 0) {
     let ni: u32 = idx - 1u;
     let nv: vec4<f32> = grid_vel[ni];
     if (nv.w > MASS_EPS && grid_obs_sdf[ni].w > 0.0) {
       vel_sum = vel_sum + nv.xyz;
-      cx = cx + nv.x;
+      strain = strain_add(strain, nv.xyz, -1.0, 0.0, 0.0);
       active_count = active_count + 1.0;
     }
   }
@@ -475,7 +514,7 @@ fn grid_viscosity_rb(@builtin(global_invocation_id) gid: vec3<u32>) {
     let nv: vec4<f32> = grid_vel[ni];
     if (nv.w > MASS_EPS && grid_obs_sdf[ni].w > 0.0) {
       vel_sum = vel_sum + nv.xyz;
-      cx = cx - nv.x;
+      strain = strain_add(strain, nv.xyz, 1.0, 0.0, 0.0);
       active_count = active_count + 1.0;
     }
   }
@@ -484,7 +523,7 @@ fn grid_viscosity_rb(@builtin(global_invocation_id) gid: vec3<u32>) {
     let nv: vec4<f32> = grid_vel[ni];
     if (nv.w > MASS_EPS && grid_obs_sdf[ni].w > 0.0) {
       vel_sum = vel_sum + nv.xyz;
-      cy = cy + nv.y;
+      strain = strain_add(strain, nv.xyz, 0.0, -1.0, 0.0);
       active_count = active_count + 1.0;
     }
   }
@@ -493,7 +532,7 @@ fn grid_viscosity_rb(@builtin(global_invocation_id) gid: vec3<u32>) {
     let nv: vec4<f32> = grid_vel[ni];
     if (nv.w > MASS_EPS && grid_obs_sdf[ni].w > 0.0) {
       vel_sum = vel_sum + nv.xyz;
-      cy = cy - nv.y;
+      strain = strain_add(strain, nv.xyz, 0.0, 1.0, 0.0);
       active_count = active_count + 1.0;
     }
   }
@@ -502,7 +541,7 @@ fn grid_viscosity_rb(@builtin(global_invocation_id) gid: vec3<u32>) {
     let nv: vec4<f32> = grid_vel[ni];
     if (nv.w > MASS_EPS && grid_obs_sdf[ni].w > 0.0) {
       vel_sum = vel_sum + nv.xyz;
-      cz = cz + nv.z;
+      strain = strain_add(strain, nv.xyz, 0.0, 0.0, -1.0);
       active_count = active_count + 1.0;
     }
   }
@@ -511,7 +550,7 @@ fn grid_viscosity_rb(@builtin(global_invocation_id) gid: vec3<u32>) {
     let nv: vec4<f32> = grid_vel[ni];
     if (nv.w > MASS_EPS && grid_obs_sdf[ni].w > 0.0) {
       vel_sum = vel_sum + nv.xyz;
-      cz = cz - nv.z;
+      strain = strain_add(strain, nv.xyz, 0.0, 0.0, 1.0);
       active_count = active_count + 1.0;
     }
   }
@@ -523,15 +562,29 @@ fn grid_viscosity_rb(@builtin(global_invocation_id) gid: vec3<u32>) {
 
   let inv_2dx: f32 = 1.0 / max(2.0 * dx, 1e-6);
 
-  // ---- strain-rate magnitude (engineering shear rate) ----
-  let du_dx: f32 = cx * inv_2dx;
-  let dv_dy: f32 = cy * inv_2dx;
-  let dw_dz: f32 = cz * inv_2dx;
+  // ---- full symmetric strain-rate tensor (central differences) ----
+  let du_dx: f32 = strain.du_dx * inv_2dx;
+  let dv_dy: f32 = strain.dv_dy * inv_2dx;
+  let dw_dz: f32 = strain.dw_dz * inv_2dx;
+  let du_dy: f32 = strain.du_dy * inv_2dx;
+  let du_dz: f32 = strain.du_dz * inv_2dx;
+  let dv_dx: f32 = strain.dv_dx * inv_2dx;
+  let dv_dz: f32 = strain.dv_dz * inv_2dx;
+  let dw_dx: f32 = strain.dw_dx * inv_2dx;
+  let dw_dy: f32 = strain.dw_dy * inv_2dx;
+
+  // Frobenius magnitude of the symmetric strain-rate tensor, i.e. the second
+  // invariant written with engineering shear rates:
+  //   gamma_dot^2 = du_dx^2 + dv_dy^2 + dw_dz^2
+  //               + 0.5 * ((du_dy + dv_dx)^2 + (du_dz + dw_dx)^2 + (dv_dz + dw_dy)^2)
+  let shear_xy: f32 = du_dy + dv_dx;
+  let shear_xz: f32 = du_dz + dw_dx;
+  let shear_yz: f32 = dv_dz + dw_dy;
   let gamma_dot: f32 = sqrt(
-    dx * 0.0 +
     du_dx * du_dx +
     dv_dy * dv_dy +
-    dw_dz * dw_dz
+    dw_dz * dw_dz +
+    0.5 * (shear_xy * shear_xy + shear_xz * shear_xz + shear_yz * shear_yz)
   );
 
   // ---- power-law shear thinning + Bingham yield ----

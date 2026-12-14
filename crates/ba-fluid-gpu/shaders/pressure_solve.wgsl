@@ -20,10 +20,17 @@
 //
 // Boundary conditions
 // -------------------
-//   solid       (grid_obs_sdf[idx].w <= 0.0) -> Neumann   p_nb = p_self, not in diag
+//   solid       (grid_obs_sdf[idx].w <= 0.0) -> Neumann   p_nb = 0.0, not in diag
 //   air         (liquid mode only)           -> Dirichlet p_nb = 0.0,   in diag
 //   open domain face                         -> Dirichlet p_nb = 0.0,   in diag
-//   closed domain face                       -> Neumann   p_nb = p_self, not in diag
+//   closed domain face                       -> Neumann   p_nb = 0.0, not in diag
+//
+// A Neumann (solid / closed wall) neighbour contributes NOTHING: 0.0 to sum_p and
+// 0.0 to diag. Mirroring p_self into sum_p without incrementing diag is NOT a
+// Neumann BC: it multiplies the row's effective gain by the number of wall faces
+// and geometrically amplifies pressure in 1-voxel cracks. A row whose six
+// neighbours are all Neumann has diag == 0 and no Dirichlet anchor, so SOR parks
+// it at p = 0 instead of dividing by a degenerate diagonal.
 //
 // Portability: pure WGSL 1.0. No vendor extensions, no 64-bit integers, no
 // float atomics, no #include, no vec3<f32> inside any struct or array.
@@ -143,7 +150,6 @@ struct Pnb {
 fn sample_p_nb(
   x: i32, y: i32, z: i32,
   d: Dims,
-  p_self: f32,
   axis: u32,
   high_side: bool,
 ) -> Pnb {
@@ -154,14 +160,14 @@ fn sample_p_nb(
       s.value = 0.0;      // Dirichlet, open domain face
       s.contributes = true;
     } else {
-      s.value = p_self;   // Neumann, closed domain wall
+      s.value = 0.0;      // Neumann, closed domain wall: no flux, no diag term
       s.contributes = false;
     }
     return s;
   }
   let nidx = cell_idx(u32(x), u32(y), u32(z), d);
   if (is_solid(nidx)) {
-    s.value = p_self;     // Neumann against solid obstacle
+    s.value = 0.0;        // Neumann against solid obstacle: no flux, no diag term
     s.contributes = false;
     return s;
   }
@@ -287,34 +293,40 @@ fn sor_update(idx: u32, ix: i32, iy: i32, iz: i32, d: Dims) {
   var sum_p = 0.0;
   var diag = 0.0;
 
-  var s = sample_p_nb(ix - 1, iy, iz, d, p_self, 0u, false);
+  var s = sample_p_nb(ix - 1, iy, iz, d, 0u, false);
   sum_p = sum_p + s.value;
   diag = diag + select(0.0, 1.0, s.contributes);
 
-  s = sample_p_nb(ix + 1, iy, iz, d, p_self, 0u, true);
+  s = sample_p_nb(ix + 1, iy, iz, d, 0u, true);
   sum_p = sum_p + s.value;
   diag = diag + select(0.0, 1.0, s.contributes);
 
-  s = sample_p_nb(ix, iy - 1, iz, d, p_self, 1u, false);
+  s = sample_p_nb(ix, iy - 1, iz, d, 1u, false);
   sum_p = sum_p + s.value;
   diag = diag + select(0.0, 1.0, s.contributes);
 
-  s = sample_p_nb(ix, iy + 1, iz, d, p_self, 1u, true);
+  s = sample_p_nb(ix, iy + 1, iz, d, 1u, true);
   sum_p = sum_p + s.value;
   diag = diag + select(0.0, 1.0, s.contributes);
 
-  s = sample_p_nb(ix, iy, iz - 1, d, p_self, 2u, false);
+  s = sample_p_nb(ix, iy, iz - 1, d, 2u, false);
   sum_p = sum_p + s.value;
   diag = diag + select(0.0, 1.0, s.contributes);
 
-  s = sample_p_nb(ix, iy, iz + 1, d, p_self, 2u, true);
+  s = sample_p_nb(ix, iy, iz + 1, d, 2u, true);
   sum_p = sum_p + s.value;
   diag = diag + select(0.0, 1.0, s.contributes);
+
+  // No Dirichlet neighbour at all: the row is structurally singular (all six
+  // faces are solid / closed walls), so park the pressure at 0.
+  if (diag < 0.5) {
+    grid_pressure[idx] = 0.0;
+    return;
+  }
 
   // (sum_nb p_nb - diag * p_self) / dx^2 = rhs
   // => p_new = (sum_p - rhs * dx^2) / diag
-  let d_safe = max(diag, 1.0);
-  let p_new = clamp((sum_p - rhs * dx * dx) / d_safe, P_CLAMP_LO, P_CLAMP_HI);
+  let p_new = clamp((sum_p - rhs * dx * dx) / diag, P_CLAMP_LO, P_CLAMP_HI);
   let p_mixed = clamp(mix(p_self, p_new, omega), P_CLAMP_LO, P_CLAMP_HI);
 
   grid_pressure[idx] = p_mixed;
@@ -393,8 +405,8 @@ fn grad_component(
     mz = iz - 1;
   }
 
-  let sp = sample_p_nb(px, py, pz, d, p_self, axis, true);
-  let sm = sample_p_nb(mx, my, mz, d, p_self, axis, false);
+  let sp = sample_p_nb(px, py, pz, d, axis, true);
+  let sm = sample_p_nb(mx, my, mz, d, axis, false);
 
   if (sp.contributes && sm.contributes) {
     return (sp.value - sm.value) * (0.5 * inv_dx);

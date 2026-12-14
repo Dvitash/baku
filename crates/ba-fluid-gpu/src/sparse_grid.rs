@@ -146,6 +146,11 @@ pub struct SparseBrickGrid {
     total_bricks: u32,
     /// Capacity of `active_bricks[]` (always `>= 1`).
     max_active_bricks: u32,
+    /// `max_compute_workgroups_per_dimension` of the device, `>= 1`.
+    ///
+    /// The brick kernels linearize a two-dimensional dispatch, so this is the
+    /// per-axis ceiling of the `(x, y, 1)` split of every dispatch.
+    max_workgroups: u32,
     /// World-space AABB minimum corner.
     domain_min: [f32; 3],
     /// Reciprocal of the uniform voxel size.
@@ -212,6 +217,31 @@ impl SparseBrickGrid {
         let device = &ctx.device;
         let limits = device.limits();
         let max_binding = limits.max_storage_buffer_binding_size;
+        let max_workgroups = limits.max_compute_workgroups_per_dimension.max(1);
+
+        // Every entry point linearizes `gid.x + gid.y * (num_workgroups.x * 64)`,
+        // so a pass may span `max_workgroups` rows of `max_workgroups`
+        // workgroups. Both dimensions are checked here: 512^3 voxels need about
+        // 2.1M workgroups, far inside 65535^2, while an absurd resolution fails
+        // loudly instead of silently dropping the tail of the grid.
+        let dispatch_slots = u64::from(max_workgroups) * u64::from(max_workgroups);
+        let gas_cells = u64::from(layout.voxels[0])
+            .saturating_mul(u64::from(layout.voxels[1]))
+            .saturating_mul(u64::from(layout.voxels[2]));
+        for (what, elements) in [
+            ("page table", u64::from(layout.total_bricks)),
+            ("gas grid", gas_cells),
+            ("liquid particle", u64::from(domain.liquid.max_particles)),
+        ] {
+            let groups = u64::from(workgroups(elements));
+            if groups > dispatch_slots {
+                return Err(FluidError::InvalidConfig(format!(
+                    "sparse brick grid: the {what} pass needs {groups} workgroups, but the device \
+                     allows only {max_workgroups} per dispatch dimension ({dispatch_slots} in a \
+                     2D split)"
+                )));
+            }
+        }
 
         let table_bytes = u64::from(layout.total_bricks) * 4;
         if table_bytes > max_binding || table_bytes > limits.max_buffer_size {
@@ -329,6 +359,7 @@ impl SparseBrickGrid {
             brick_dims: layout.brick_dims,
             total_bricks: layout.total_bricks,
             max_active_bricks,
+            max_workgroups,
             domain_min: domain.domain_min,
             inv_dx: 1.0 / dx,
         };
@@ -595,19 +626,24 @@ impl SparseBrickGrid {
         });
         pass.set_bind_group(0, bind_group, &[]);
 
-        let brick_groups = workgroups(u64::from(self.total_bricks));
+        // A grid above 64 * 65535 bricks or elements needs more workgroups than
+        // one dispatch dimension allows, so every stage is split over Y and
+        // packed along X; the shaders linearize the id the same way.
+        let (brick_x, brick_y) =
+            split_workgroups_2d(u64::from(self.total_bricks), self.max_workgroups);
         pass.set_pipeline(&self.clear_pipeline);
-        pass.dispatch_workgroups(brick_groups, 1, 1);
+        pass.dispatch_workgroups(brick_x, brick_y, 1);
 
         if let Some((pipeline, elements)) = mark
             && elements > 0
         {
+            let (x, y) = split_workgroups_2d(u64::from(elements), self.max_workgroups);
             pass.set_pipeline(pipeline);
-            pass.dispatch_workgroups(workgroups(u64::from(elements)), 1, 1);
+            pass.dispatch_workgroups(x, y, 1);
         }
 
         pass.set_pipeline(&self.compact_pipeline);
-        pass.dispatch_workgroups(brick_groups, 1, 1);
+        pass.dispatch_workgroups(brick_x, brick_y, 1);
 
         pass.set_pipeline(&self.dispatch_args_pipeline);
         pass.dispatch_workgroups(1, 1, 1);
@@ -801,6 +837,27 @@ fn workgroups(elements: u64) -> u32 {
     u32::try_from(elements.div_ceil(u64::from(WORKGROUP_SIZE)).max(1)).unwrap_or(u32::MAX)
 }
 
+/// Splits `elements` into a checked `(x, y)` dispatch of `(x, y, 1)`.
+///
+/// `clear_bricks`, `mark_liquid_bricks`, `mark_gas_bricks` and
+/// `compact_bricks` all linearize `gid.x + gid.y * (num_workgroups.x * 64)`,
+/// so each axis must stay at or below the device's
+/// `max_compute_workgroups_per_dimension` (65535 on every current backend,
+/// i.e. a single dimension covers only 4.2M elements). Grids above that, such
+/// as 512^3 (134M voxels), are split over Y and packed tight along X.
+/// `SparseBrickGrid::new` rejects a grid that would not fit in
+/// `max_workgroups^2` workgroups at all, so the clamp below never drops work.
+fn split_workgroups_2d(elements: u64, max_workgroups: u32) -> (u32, u32) {
+    let limit = max_workgroups.max(1);
+    let groups = workgroups(elements);
+    if groups <= limit {
+        return (groups, 1);
+    }
+    let y = groups.div_ceil(limit).clamp(1, limit);
+    let x = groups.div_ceil(y).clamp(1, limit);
+    (x, y)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -886,6 +943,36 @@ mod tests {
         assert_eq!(workgroups(65), 2);
         assert_eq!(workgroups(4096), 64);
         assert_eq!(workgroups(u64::MAX), u32::MAX);
+    }
+
+    #[test]
+    fn two_dimensional_split_keeps_every_axis_under_the_limit() {
+        // Small counts stay one-dimensional.
+        assert_eq!(split_workgroups_2d(0, 65_535), (1, 1));
+        assert_eq!(split_workgroups_2d(4096, 65_535), (64, 1));
+        assert_eq!(split_workgroups_2d(64 * 65_535, 65_535), (65_535, 1));
+
+        // One element over the 1D ceiling moves into a second row.
+        assert_eq!(split_workgroups_2d(64 * 65_535 + 1, 65_535), (32_768, 2));
+
+        for (cells, limit) in [
+            (512u64 * 512 * 512, 65_535u32), // 134M voxels, 2.1M workgroups
+            (1000u64 * 1000 * 1000, 65_535), // 1G voxels, 15.6M workgroups
+            (1u64 << 34, 65_535),            // 17.2G voxels, still one Y row of 4097
+            (64 * 65_535 * 2, 65_535),
+        ] {
+            let (x, y) = split_workgroups_2d(cells, limit);
+            assert!(x >= 1 && y >= 1);
+            assert!(x <= limit, "x {x} exceeds the limit {limit}");
+            assert!(y <= limit, "y {y} exceeds the limit {limit}");
+            let groups = u64::from(workgroups(cells));
+            assert!(
+                u64::from(x) * u64::from(y) >= groups,
+                "{x}x{y} does not cover {groups} workgroups"
+            );
+            // Packed tight: no row may be dropped and X stays full.
+            assert!(u64::from(x) * u64::from(y) < groups + u64::from(y).max(1));
+        }
     }
 
     #[test]

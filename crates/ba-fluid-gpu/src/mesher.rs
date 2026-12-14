@@ -100,7 +100,7 @@ const COUNTER_TRIANGLE_OVERFLOW: u32 = 4;
 ///
 /// It reads the active-cell count that `classify_active_cells` just wrote
 /// (`counters[2]`, i.e. `GpuCounters::active_cell_count`) and stores
-/// `ceil(min(count, capacity) / 128)` workgroups
+/// `ceil(min(count, capacity) / 128)` workgroups split over two dimensions
 /// (never zero, so the indirect dispatch is always legal) into a 16-byte
 /// `INDIRECT | STORAGE` buffer. `extract_triangles` is then launched with
 /// `dispatch_workgroups_indirect` from that buffer, inside the same compute
@@ -120,14 +120,22 @@ struct GpuDispatchArgs {
 @group(0) @binding(2) var<storage, read> active_cells: array<vec2<u32>>;
 
 const WORKGROUP_SIZE: u32 = 128u;
+// max_compute_workgroups_per_dimension on every backend wgpu targets; a grid
+// above 128 * 65535 active cells is split over Y and packed along X, which
+// extract_triangles linearizes as gid.x + gid.y * (num_workgroups.x * 128).
+const MC_MAX_WORKGROUPS: u32 = 65535u;
 
 @compute @workgroup_size(1)
 fn build_mc_dispatch() {
   // counters[2] is the active cell count written by classify_active_cells.
   let capacity = arrayLength(&active_cells);
   let live = min(atomicLoad(&counters[2]), capacity);
-  dispatch_args.x = max((live + WORKGROUP_SIZE - 1u) / WORKGROUP_SIZE, 1u);
-  dispatch_args.y = 1u;
+  let groups = max((live + WORKGROUP_SIZE - 1u) / WORKGROUP_SIZE, 1u);
+  let lim = MC_MAX_WORKGROUPS;
+  let y = max((groups + lim - 1u) / lim, 1u);
+  let x = max((groups + y - 1u) / y, 1u);
+  dispatch_args.x = x;
+  dispatch_args.y = y;
   dispatch_args.z = 1u;
 }
 "#;

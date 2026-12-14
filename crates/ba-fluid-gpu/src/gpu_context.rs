@@ -319,13 +319,29 @@ impl GpuContext {
             // channel only means the caller already gave up.
             let _ = sender.send(result);
         });
-        self.device
-            .poll(wgpu::PollType::wait_indefinitely())
-            .map_err(|error| {
-                FluidError::GpuExecution(format!(
+        // Never wait forever: a wedged or lost GPU must surface as an error instead of
+        // hanging the caller (which may be a Bake render or a script run) indefinitely.
+        match self.device.poll(wgpu::PollType::Wait {
+            submission_index: None,
+            timeout: Some(READBACK_TIMEOUT),
+        }) {
+            Ok(status) if status.wait_finished() => {}
+            Ok(status) => {
+                return Err(FluidError::GpuExecution(format!(
+                    "device poll did not complete the {copy_size}-byte GPU read-back ({status:?})"
+                )));
+            }
+            Err(wgpu::PollError::Timeout) => {
+                return Err(FluidError::GpuExecution(format!(
+                    "timed out after {READBACK_TIMEOUT:?} waiting for the GPU to finish a {copy_size}-byte read-back"
+                )));
+            }
+            Err(error) => {
+                return Err(FluidError::GpuExecution(format!(
                     "device poll failed during read-back of {copy_size} bytes: {error}"
-                ))
-            })?;
+                )));
+            }
+        }
 
         match receiver.recv_timeout(READBACK_TIMEOUT) {
             Ok(Ok(())) => {}

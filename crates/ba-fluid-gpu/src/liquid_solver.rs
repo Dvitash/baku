@@ -1367,11 +1367,22 @@ impl GpuLiquidSolver {
             for y in 0..ny {
                 let src = (z * ny + y) * nx;
                 let dst = (z * ny + y) * pad_x;
-                if src + nx > real_cells || dst + nx > total {
+                if src + nx > real_cells || dst + pad_x > total {
                     continue;
                 }
                 padded_sdf[dst..dst + nx].copy_from_slice(&sdf[src..src + nx]);
                 padded_vel[dst..dst + nx].copy_from_slice(&velocity[src..src + nx]);
+                // Ghost columns edge-clamp the last real column. Leaving them
+                // at `SDF_FAR` would let the shader's trilinear / min reads at
+                // the +X seam see empty space and push fluid out of the grid.
+                let edge_sdf = sdf[src + nx - 1];
+                let edge_vel = velocity[src + nx - 1];
+                for cell in &mut padded_sdf[dst + nx..dst + pad_x] {
+                    *cell = edge_sdf;
+                }
+                for cell in &mut padded_vel[dst + nx..dst + pad_x] {
+                    *cell = edge_vel;
+                }
             }
         }
         self.queue()

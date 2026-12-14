@@ -391,7 +391,7 @@ impl LiquidEmitter {
         max_to_emit: usize,
     ) -> FluidResult<Vec<GpuParticle>> {
         self.validate()?;
-        let geometry = DomainGeometry::new(domain)?;
+        let geometry = DomainGeometry::new(domain, self.particles_per_cell)?;
         if max_to_emit == 0 || !self.is_active(frame) {
             return Ok(Vec::new());
         }
@@ -980,6 +980,15 @@ fn finite_or(value: f32, fallback: f32) -> f32 {
     if value.is_finite() { value } else { fallback }
 }
 
+/// Narrow a positive `f64` quantity into a strictly positive, finite `f32`.
+fn positive_f32(value: f64) -> f32 {
+    if value.is_finite() && value >= f64::from(f32::MIN_POSITIVE) {
+        value.min(f64::from(f32::MAX)) as f32
+    } else {
+        f32::MIN_POSITIVE
+    }
+}
+
 fn frame_in_window(start: u32, end: Option<u32>, frame: u32) -> bool {
     frame >= start && end.is_none_or(|last| frame <= last)
 }
@@ -1216,12 +1225,16 @@ struct DomainGeometry {
     half_cell: f32,
     up: [f32; 3],
     rest_density: f32,
+    /// Rest volume of one seeded particle in m^3 (`dx^3 / particles_per_cell`).
+    rest_volume: f32,
     max_speed: f32,
     capacity: usize,
 }
 
 impl DomainGeometry {
-    fn new(domain: &DomainConfig) -> FluidResult<Self> {
+    /// Validate `domain` for seeding and derive the true rest volume of one
+    /// particle when `particles_per_cell` particles share a voxel.
+    fn new(domain: &DomainConfig, particles_per_cell: u32) -> FluidResult<Self> {
         if matches!(domain.mode, SolverMode::Gas) {
             return Err(FluidError::InvalidConfig(
                 "liquid emitters require SolverMode::Liquid or SolverMode::Coupled".into(),
@@ -1247,6 +1260,12 @@ impl DomainGeometry {
                 "derived voxel size {dx} must be finite and positive"
             )));
         }
+        // True rest volume of one seeded particle (m^3): the mass below is
+        // `rest_density * dx^3 / particles_per_cell`, so the Tait weak-compressibility
+        // EOS in `liquid_p2g.wgsl` (`(mass / volume) / rest_density`) sees exactly 1.0
+        // at rest instead of a hardcoded 1.0 m^3 that disabled the EOS.
+        let rest_volume =
+            positive_f32(f64::from(dx).powi(3) / f64::from(particles_per_cell.max(1)));
         let density = domain.liquid.rest_density;
         if !density.is_finite() || density <= 0.0 {
             return Err(FluidError::InvalidConfig(format!(
@@ -1271,6 +1290,7 @@ impl DomainGeometry {
             half_cell: 0.5 * dx,
             up: up_direction(domain),
             rest_density: density,
+            rest_volume,
             max_speed: domain.max_speed,
             capacity: domain.liquid.max_particles as usize,
         })
@@ -1279,13 +1299,9 @@ impl DomainGeometry {
     /// Mass per seeded particle so that `particles_per_cell` particles fill one voxel at rest density.
     fn mass_for(&self, particles_per_cell: u32) -> f32 {
         let cell_volume = f64::from(self.dx).powi(3);
-        let mass =
-            f64::from(self.rest_density) * cell_volume / f64::from(particles_per_cell.max(1));
-        if mass.is_finite() && mass >= f64::from(f32::MIN_POSITIVE) {
-            mass.min(f64::from(f32::MAX)) as f32
-        } else {
-            f32::MIN_POSITIVE
-        }
+        positive_f32(
+            f64::from(self.rest_density) * cell_volume / f64::from(particles_per_cell.max(1)),
+        )
     }
 
     /// Clamp a sample into the domain AABB, rejecting anything more than half a voxel outside.
@@ -1335,7 +1351,7 @@ fn push_particle(
     let velocity = geometry.limit_velocity(velocity);
     out.push(GpuParticle {
         pos_mass: [point[0], point[1], point[2], mass],
-        vel_vol: [velocity[0], velocity[1], velocity[2], 1.0],
+        vel_vol: [velocity[0], velocity[1], velocity[2], geometry.rest_volume],
         c0_wet: [0.0, 0.0, 0.0, 0.0],
         c1_age: [0.0, 0.0, 0.0, 0.0],
         c2_flags: [0.0, 0.0, 0.0, f32::from_bits(PARTICLE_FLAG_ACTIVE)],
@@ -1472,7 +1488,8 @@ mod tests {
             }
             let mass = f64::from(particle.pos_mass[3]);
             assert!((mass - expected_mass).abs() <= expected_mass * 1.0e-6);
-            assert!((particle.vel_vol[3] - 1.0).abs() < 1.0e-6);
+            let expected_vol = domain.voxel_size().powi(3) / 4.0;
+            assert!((particle.vel_vol[3] - expected_vol).abs() < 1.0e-6);
         }
     }
 

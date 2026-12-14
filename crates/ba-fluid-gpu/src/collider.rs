@@ -998,6 +998,24 @@ impl RigidMotion {
     }
 }
 
+/// One voxelized mesh: its rigid motion and the adhesion stamped on its band.
+#[derive(Debug, Clone, Copy)]
+struct MeshState {
+    motion: RigidMotion,
+    adhesion: f32,
+}
+
+/// Mutable voxel grids the narrow-band rasterizer writes.
+struct VoxelGrids<'a> {
+    /// `(normal.xyz, signed_distance)` per cell.
+    sdf: &'a mut [[f32; 4]],
+    /// `(surface_velocity.xyz, adhesion)` per cell.
+    vel: &'a mut [[f32; 4]],
+    /// Mesh that owns the cell's closest surface, or `u32::MAX` when the cell
+    /// has no band value yet.
+    owner: &'a mut [u32],
+}
+
 /// Regular voxel lattice description matching `GpuColliderParams`.
 #[derive(Debug, Clone, Copy)]
 struct GridSpec {
@@ -1058,8 +1076,8 @@ impl GridSpec {
         accel: &MeshAccel,
         motion: &RigidMotion,
         adhesion: f32,
-        sdf: &mut [[f32; 4]],
-        vel: &mut [[f32; 4]],
+        mesh: u32,
+        grids: &mut VoxelGrids<'_>,
     ) {
         for (t, tri) in accel.indices.iter().enumerate() {
             let (ia, ib, ic) = (tri[0] as usize, tri[1] as usize, tri[2] as usize);
@@ -1107,20 +1125,193 @@ impl GridSpec {
                         let pseudo = accel.feature_normal(t, feature);
                         let signed = if dot(rel, pseudo) >= 0.0 { dist } else { -dist };
                         let slot = self.index(i, j, k);
-                        if slot >= sdf.len() || slot >= vel.len() {
+                        if slot >= grids.sdf.len()
+                            || slot >= grids.vel.len()
+                            || slot >= grids.owner.len()
+                        {
                             continue;
                         }
                         // Strictly closer surfaces win; equal distances keep the
                         // first collider, matching the shader's union order.
-                        if signed.abs() < sdf[slot][3].abs() {
+                        if signed.abs() < grids.sdf[slot][3].abs() {
                             let n = normalize_or(pseudo, accel.face_normals[t]);
-                            sdf[slot] = [n[0], n[1], n[2], signed];
+                            grids.sdf[slot] = [n[0], n[1], n[2], signed];
                             let v = motion.velocity(p);
-                            vel[slot] = [v[0], v[1], v[2], adhesion];
+                            grids.vel[slot] = [v[0], v[1], v[2], adhesion];
+                            grids.owner[slot] = mesh;
                         }
                     }
                 }
             }
+        }
+    }
+
+    /// Exterior flood fill, solid interior marking and interior velocity fill.
+    ///
+    /// The triangle narrow band only tags cells within `band` metres of a
+    /// surface. The interior of a mesh that is much thicker than the band stays
+    /// at [`SDF_FAR`] and the shader reads it as empty space, so fluid drains
+    /// into solid bodies. A 3D BFS from every free domain-boundary cell walks
+    /// only cells the shader considers empty (`sdf.w > 0.0`, i.e. the
+    /// untouched [`SDF_FAR`] and the positive side of the band) and therefore
+    /// reaches exactly the connected exterior. Every untouched cell it cannot
+    /// reach is enclosed by the mesh: those cells become solid
+    /// (`sdf = [0, 0, 1, -SDF_FAR]`) and take the rigid velocity of the
+    /// closest enclosing mesh, propagated inwards from the band cells.
+    ///
+    /// An open or leaky mesh floods completely, so nothing is marked solid and
+    /// the previous band-only behaviour is preserved.
+    fn flood_solid_interior(&self, grids: &mut VoxelGrids<'_>, meshes: &[MeshState]) {
+        let nx = self.dims[0] as usize;
+        let ny = self.dims[1] as usize;
+        let nz = self.dims[2] as usize;
+        let Some(cells) = nx.checked_mul(ny).and_then(|v| v.checked_mul(nz)) else {
+            return;
+        };
+        if cells == 0
+            || grids.sdf.len() < cells
+            || grids.vel.len() < cells
+            || grids.owner.len() < cells
+        {
+            return;
+        }
+        let sdf = &mut *grids.sdf;
+        let vel = &mut *grids.vel;
+        let owner = &mut *grids.owner;
+        // Untouched cells carry exactly SDF_FAR and the positive side of the
+        // band carries a small positive distance, so "empty" is simply `> 0.0`
+        // (NaN compares false and is treated as blocked).
+        let is_free = |w: f32| w > 0.0;
+
+        // 1) Exterior flood: seed from every free cell on the domain boundary.
+        let stride_y = nx;
+        let stride_z = nx * ny;
+        let mut exterior = vec![false; cells];
+        let mut stack: Vec<usize> = Vec::new();
+        for slot in 0..cells {
+            let x = slot % nx;
+            let y = (slot / nx) % ny;
+            let z = slot / stride_z;
+            let on_boundary =
+                x == 0 || y == 0 || z == 0 || x + 1 == nx || y + 1 == ny || z + 1 == nz;
+            if !on_boundary || !is_free(sdf[slot][3]) {
+                continue;
+            }
+            exterior[slot] = true;
+            stack.push(slot);
+        }
+        while let Some(slot) = stack.pop() {
+            let x = slot % nx;
+            let y = (slot / nx) % ny;
+            let z = slot / stride_z;
+            for (dx, dy, dz) in [
+                (-1i64, 0i64, 0i64),
+                (1, 0, 0),
+                (0, -1, 0),
+                (0, 1, 0),
+                (0, 0, -1),
+                (0, 0, 1),
+            ] {
+                let xi = x as i64 + dx;
+                let yi = y as i64 + dy;
+                let zi = z as i64 + dz;
+                if xi < 0
+                    || yi < 0
+                    || zi < 0
+                    || xi >= nx as i64
+                    || yi >= ny as i64
+                    || zi >= nz as i64
+                {
+                    continue;
+                }
+                let next = xi as usize + yi as usize * stride_y + zi as usize * stride_z;
+                if exterior[next] || !is_free(sdf[next][3]) {
+                    continue;
+                }
+                exterior[next] = true;
+                stack.push(next);
+            }
+        }
+
+        // 2) Enclosed untouched cells are solid.
+        let solid_threshold = SDF_FAR * 0.5;
+        let mut solid_count = 0usize;
+        for slot in 0..cells {
+            if exterior[slot] || sdf[slot][3] < solid_threshold {
+                continue;
+            }
+            sdf[slot] = [0.0, 0.0, 1.0, -SDF_FAR];
+            solid_count += 1;
+        }
+        if solid_count == 0 {
+            return;
+        }
+
+        // 3) Propagate the enclosing mesh inwards from the band cells: the
+        // band already stores the closest surface's owner, so a 6-connected
+        // flood over the solid core attributes every interior cell to the same
+        // mesh without a point-to-mesh query.
+        stack.clear();
+        for (slot, &mesh) in owner[..cells].iter().enumerate() {
+            if mesh != u32::MAX {
+                stack.push(slot);
+            }
+        }
+        while let Some(slot) = stack.pop() {
+            let mesh = owner[slot];
+            let x = slot % nx;
+            let y = (slot / nx) % ny;
+            let z = slot / stride_z;
+            for (dx, dy, dz) in [
+                (-1i64, 0i64, 0i64),
+                (1, 0, 0),
+                (0, -1, 0),
+                (0, 1, 0),
+                (0, 0, -1),
+                (0, 0, 1),
+            ] {
+                let xi = x as i64 + dx;
+                let yi = y as i64 + dy;
+                let zi = z as i64 + dz;
+                if xi < 0
+                    || yi < 0
+                    || zi < 0
+                    || xi >= nx as i64
+                    || yi >= ny as i64
+                    || zi >= nz as i64
+                {
+                    continue;
+                }
+                let next = xi as usize + yi as usize * stride_y + zi as usize * stride_z;
+                if owner[next] != u32::MAX || sdf[next][3] > -solid_threshold {
+                    continue;
+                }
+                owner[next] = mesh;
+                stack.push(next);
+            }
+        }
+
+        // 4) Solid cells move with their enclosing rigid body.
+        for slot in 0..cells {
+            if sdf[slot][3] > -solid_threshold {
+                continue;
+            }
+            let mesh = owner[slot];
+            if mesh == u32::MAX {
+                continue;
+            }
+            let Some(state) = meshes.get(mesh as usize) else {
+                continue;
+            };
+            let x = slot % nx;
+            let y = (slot / nx) % ny;
+            let z = slot / stride_z;
+            let v = state.motion.velocity(self.center(
+                u32::try_from(x).unwrap_or(0),
+                u32::try_from(y).unwrap_or(0),
+                u32::try_from(z).unwrap_or(0),
+            ));
+            vel[slot] = [v[0], v[1], v[2], state.adhesion];
         }
     }
 }
@@ -1132,7 +1323,10 @@ impl GridSpec {
 ///
 /// * `sdf` — `nx * ny * nz` RGBA cells `(normal.xyz, signed_distance)`, with
 ///   `SDF_FAR` outside the narrow band (exactly the `grid_obs_sdf` layout of
-///   `collider_sdf.wgsl`).
+///   `collider_sdf.wgsl`). Cells enclosed by a closed mesh that is much
+///   thicker than the band are solid: they hold `(0, 0, 1, -SDF_FAR)` after
+///   the exterior flood fill of `GridSpec::flood_solid_interior`, so the
+///   interior of a hollow-looking band never reads as empty space.
 /// * `velocity` — parallel RGBA cells `(surface_velocity.xyz, adhesion)`, where
 ///   `.w` is the collider's [`Collider::adhesion_override`] (`0.0` = use the
 ///   domain default) and the velocity is the rigid-body value
@@ -1166,6 +1360,8 @@ pub fn voxelize_triangle_meshes_cpu(
 
     let mut sdf = vec![[0.0f32, 0.0, 1.0, SDF_FAR]; cell_count as usize];
     let mut vel = vec![[0.0f32; 4]; cell_count as usize];
+    // Mesh index of each cell's closest surface; `u32::MAX` = no band value.
+    let mut owner = vec![u32::MAX; cell_count as usize];
 
     let raw_band = domain.liquid.adhesion.band_voxels + 1.5;
     let band_cells = if raw_band.is_finite() {
@@ -1182,6 +1378,7 @@ pub fn voxelize_triangle_meshes_cpu(
     };
 
     let mut any_mesh = false;
+    let mut meshes: Vec<MeshState> = Vec::new();
     for collider in colliders {
         if !collider.enabled {
             continue;
@@ -1203,7 +1400,34 @@ pub fn voxelize_triangle_meshes_cpu(
             pivot: accel.centroid,
         };
         let adhesion = collider.adhesion_override.unwrap_or(0.0);
-        grid.rasterize_mesh(&accel, &motion, adhesion, &mut sdf, &mut vel);
+        let Ok(mesh_index) = u32::try_from(meshes.len()) else {
+            break;
+        };
+        meshes.push(MeshState { motion, adhesion });
+        grid.rasterize_mesh(
+            &accel,
+            &motion,
+            adhesion,
+            mesh_index,
+            &mut VoxelGrids {
+                sdf: &mut sdf,
+                vel: &mut vel,
+                owner: &mut owner,
+            },
+        );
+    }
+
+    // Only a closed mesh creates an interior, and only a rasterized band can
+    // seed the inward velocity fill.
+    if any_mesh {
+        grid.flood_solid_interior(
+            &mut VoxelGrids {
+                sdf: &mut sdf,
+                vel: &mut vel,
+                owner: &mut owner,
+            },
+            &meshes,
+        );
     }
 
     (sdf, vel, any_mesh)
@@ -1803,5 +2027,60 @@ mod tests {
             [0.0, 0.0, 1.0],
             1e-4,
         );
+    }
+
+    #[test]
+    fn voxelize_thick_closed_mesh_is_solid_inside() {
+        // A closed cube whose interior is much thicker than the narrow band
+        // (3 voxels = 0.1875 m at 32^3, while the untouched core around the
+        // centre is ~9 voxels across). Without the exterior flood fill the
+        // centre would stay `SDF_FAR`, i.e. read as empty space, and fluid
+        // would drain into the solid body.
+        let domain = test_domain(32);
+        let dx = domain.voxel_size();
+        let nx = domain.resolution[0] as usize;
+        let ny = domain.resolution[1] as usize;
+
+        let mut collider = base_collider(ColliderShape::TriangleMesh(cube_mesh(0.5)));
+        collider.linear_velocity = [0.5, 0.0, 0.0];
+        collider.angular_velocity = [0.0, 0.0, 1.0];
+        collider.adhesion_override = Some(0.25);
+
+        let (sdf, vel, any_mesh) = voxelize_triangle_meshes_cpu(&domain, &[collider]);
+        assert!(any_mesh);
+
+        let index = |i: usize, j: usize, k: usize| i + j * nx + k * nx * ny;
+
+        // The centre is 0.47 m from the nearest face, far outside the band: it
+        // must be solid, NOT hollow.
+        let centre = index(16, 16, 16);
+        assert!(
+            sdf[centre][3] < 0.0,
+            "cube centre must be solid, got {}",
+            sdf[centre][3]
+        );
+        near3(
+            [sdf[centre][0], sdf[centre][1], sdf[centre][2]],
+            [0.0, 0.0, 1.0],
+            1e-6,
+        );
+
+        // Solid cells move with the enclosing rigid body and keep its adhesion
+        // (v = v_lin + omega x (p - centroid), centroid = origin).
+        let p = [
+            domain.domain_min[0] + (16.0 + 0.5) * dx,
+            domain.domain_min[1] + (16.0 + 0.5) * dx,
+            domain.domain_min[2] + (16.0 + 0.5) * dx,
+        ];
+        let v = vel[centre];
+        near(v[0], 0.5 - p[1], 1e-4);
+        near(v[1], p[0], 1e-4);
+        near(v[2], 0.0, 1e-6);
+        near(v[3], 0.25, 1e-6);
+
+        // The flood fill never leaks: cells outside the cube stay empty.
+        let outside = index(2, 16, 16);
+        assert_eq!(sdf[outside][3], SDF_FAR);
+        assert_eq!(vel[outside], [0.0; 4]);
     }
 }

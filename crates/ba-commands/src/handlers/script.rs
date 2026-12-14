@@ -3601,16 +3601,30 @@ export default Object.freeze({ data: __D, context: __C, ops: __ops, path: __path
             // mesh into the scene, so it gets the pre-run state a write gets. Which of the two it
             // did is what the result says (the frames it uploaded), so a bake that only wrote
             // caches and VDB files leaves the scene clean like an export does.
+            //
+            // Only the introspection actions are exempt: a solve with no `action` (the common
+            // `ba.fluid.solve({scene: "blood"})`) is a bake, so it takes the write preparation
+            // (mirror invalidation, the rollback image, the `changed` digest) and rolls the scene
+            // back atomically if it fails.
             let action = params.get("action").and_then(Value::as_str);
             let bake = !matches!(
                 action,
-                None | Some("presets" | "list_presets" | "shader_preset" | "preset" | "material")
+                Some("presets" | "list_presets" | "shader_preset" | "preset" | "material")
             );
+            // The host object is not a ba command, so the dispatch boundary above JavaScript never
+            // sees it: the closed profile of a program a .blend carries is enforced here instead.
+            // A solve is exactly the bake authority that profile does not have — it reaches the GPU
+            // solver, writes cache directories and publishes the surface — so it is refused with
+            // the same SCRIPT_ERROR the `bake` command root gets.
+            let refused = fluid_solve_refusal(&params, bake);
             // Not inside with_session: prepare reaches the run the same way.
             let ready = if run_stopped() {
                 Err(cancelled())
             } else {
-                prepare(bake)
+                match refused {
+                    Some(error) => Err(error),
+                    None => prepare(bake),
+                }
             };
             let result = with_session(|ctx, stats| {
                 let started = Instant::now();
@@ -3645,6 +3659,39 @@ export default Object.freeze({ data: __D, context: __C, ops: __ops, path: __path
             ("presets".into(), HostValue::Function(presets)),
             ("shaderPreset".into(), HostValue::Function(shader_preset)),
         ])
+    }
+
+    /// Why the program may not make this `ba.fluid.solve` call, if it may not.
+    ///
+    /// `fluid.solve` is a host object rather than a ba command, so `Policy::permits_command` —
+    /// the dispatch boundary that gives a program the .blend carries its closed profile — never
+    /// sees it, and it has to be held to the same profile here: a solve is the `bake` authority,
+    /// reaching the GPU solver, writing cache directories and publishing the surface.
+    ///
+    /// The cache directories are filesystem writes as well, so a run that has an fs root keeps
+    /// them inside it (and one that has none for a file's program writes none); a caller's program
+    /// without a root keeps the session's own path handling, as its ba calls do.
+    fn fluid_solve_refusal(params: &Value, bake: bool) -> Option<CommandError> {
+        let policy = policy()?;
+        if bake && policy.confined() {
+            return Some(super::denied(
+                "run ba.fluid.solve",
+                policy.origin,
+                "a solve bakes the simulation: it runs the GPU solver, writes the vdb_dir and bfluid_dir caches and publishes the surface into the scene, which is outside the closed profile of in-memory scene editing (no configuration, session lifecycle, file, render, bake or snapshot authority)",
+            ));
+        }
+        if !policy.confined() && policy.fs.root.is_none() {
+            return None;
+        }
+        for key in ["vdb_dir", "bfluid_dir"] {
+            let Some(dir) = params.get(key).and_then(Value::as_str) else {
+                continue;
+            };
+            if let Err(error) = policy.permits_path(&format!("write {key} '{dir}'"), dir, true) {
+                return Some(error);
+            }
+        }
+        None
     }
 
     /// Whether a fluid solve published a mesh into the scene: the frames it uploaded, which a

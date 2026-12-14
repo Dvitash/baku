@@ -353,7 +353,9 @@ fn extract_triangles(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num
         vec4<f32>(normal, 0.0),
         vec4<f32>(v_tri[j].xyz, 0.0)
       );
-      out_indices[(t_base + tri) * 3u + j] = vi;
+      // Reverse winding so geometric face winding matches the outward
+      // sdf_gradient normal for all 254 MC cases (front-face / cull correct).
+      out_indices[(t_base + tri) * 3u + (2u - j)] = vi;
     }
   }
 }

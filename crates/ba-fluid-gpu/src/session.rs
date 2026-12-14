@@ -267,6 +267,11 @@ impl FluidSession {
     }
 
     /// Advance the simulation by one frame (`frame_dt = time_scale / fps`).
+    ///
+    /// A frame is committed all-or-nothing: cancellation is only observed at the top of
+    /// the call, before any particle or grid buffer is mutated. Once emission has begun
+    /// the liquid and gas phases always run to completion, so a cancelled session never
+    /// leaves partial particles behind or a desynced `Coupled` liquid/gas frame.
     pub fn step_frame(&mut self) -> FluidResult<FrameTelemetry> {
         if self.is_cancelled() {
             return Err(FluidError::Cancelled);
@@ -304,9 +309,10 @@ impl FluidSession {
                     remaining = remaining.saturating_sub(appended as usize);
                 }
             }
-            if self.cancelled.load(Ordering::SeqCst) {
-                return Err(FluidError::Cancelled);
-            }
+            // No cancellation check between the emitter append above and the liquid
+            // step below: a frame is all-or-nothing, so once particles have been
+            // appended the step must run to completion to avoid committing a partial
+            // particle set (and desyncing a Coupled liquid/gas frame).
             let stats = solver.step_frame(frame_idx, time_s, &self.colliders)?;
             liquid_tel = Some(LiquidTelemetry {
                 substeps: stats.substeps,
@@ -320,9 +326,9 @@ impl FluidSession {
         }
 
         if matches!(domain.mode, SolverMode::Gas | SolverMode::Coupled) {
-            if self.is_cancelled() {
-                return Err(FluidError::Cancelled);
-            }
+            // Likewise, the gas phase always completes once the liquid phase has
+            // advanced: bailing out here would advance liquid without gas and
+            // desync the coupled frame.
             let solver = self
                 .gas
                 .as_mut()

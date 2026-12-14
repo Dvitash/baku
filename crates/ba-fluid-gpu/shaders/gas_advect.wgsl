@@ -161,12 +161,12 @@ fn curl_mag_clamped(xi: i32, yi: i32, zi: i32, nx: i32, ny: i32, nz: i32, inv2dx
   let vzp = sample_vel_clamped(xi, yi, zi + 1, nx, ny, nz);
   let vzm = sample_vel_clamped(xi, yi, zi - 1, nx, ny, nz);
 
-  let dvy_dx = (vyp.x - vym.x) * inv2dx;
-  let dvz_dx = (vzp.x - vzm.x) * inv2dx;
-  let dvx_dy = (vxp.y - vxm.y) * inv2dx;
-  let dvz_dy = (vzp.y - vzm.y) * inv2dx;
-  let dvx_dz = (vxp.z - vxm.z) * inv2dx;
-  let dvy_dz = (vyp.z - vym.z) * inv2dx;
+  let dvy_dx = (vxp.y - vxm.y) * inv2dx;
+  let dvz_dx = (vxp.z - vxm.z) * inv2dx;
+  let dvx_dy = (vyp.x - vym.x) * inv2dx;
+  let dvz_dy = (vyp.z - vym.z) * inv2dx;
+  let dvx_dz = (vzp.x - vzm.x) * inv2dx;
+  let dvy_dz = (vzp.y - vzm.y) * inv2dx;
 
   let omega = vec3<f32>(
     dvz_dy - dvy_dz,
@@ -304,8 +304,10 @@ fn resolve_obstacle(p: vec3<f32>, nx: u32, ny: u32, nz: u32) -> vec3<f32> {
     return q;
   }
   let n = safe_normalize(sdf.xyz, vec3<f32>(0.0, 1.0, 0.0));
-  // Step out of the solid: surface distance plus one cell of clearance.
-  q = q + n * (max(-sdf.w, 0.0) + 1.0);
+  // Step out of the solid: surface distance (world meters converted to grid
+  // cells) plus one cell of clearance.
+  let inv_dx = 1.0 / max(params.domain_min_dx.w, EPS);
+  q = q + n * ((max(-sdf.w, 0.0) * inv_dx) + 1.0);
   return clamp(q, vec3<f32>(0.0), hi_bound);
 }
 
@@ -400,20 +402,29 @@ fn gas_emit_and_forces(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(n
       continue;
     }
 
-    // Billowing turbulence: two octaves of hashed swirl plus a puffiness field.
+    // Multi-octave coherent billowing turbulence + patchy FBM fuel/smoke pockets
+    // (produces organic EmberGen tendrils instead of uniform spherical balloons).
     let tv = turb_vec(c.x, c.y, c.z, em_seed);
-    let t2 = turb_vec(c.x + 7u, c.y + 13u, c.z + 29u, em_seed ^ 0x2545f491u);
-    let swirl = tv * 0.7 + t2 * 0.3;
-    let puff = 0.55 + 0.45 * (
-      hash01(c.x + 3u, c.y + 5u, c.z + 11u, em_seed) *
-      hash01(c.x + 19u, c.y + 23u, c.z + 31u, em_seed ^ 0x94d049bbu)
-    );
+    let t2 = turb_vec(c.x * 2u + 7u, c.y * 2u + 13u, c.z * 2u + 29u, em_seed ^ 0x2545f491u);
+    let swirl = tv * 0.65 + t2 * 0.35;
+    let fbm_n = 0.5 + 0.5 * (0.65 * smooth_hash11(c.x, c.y, c.z, em_seed ^ 0x94d049bbu)
+                           + 0.35 * smooth_hash11(c.x * 2u + 19u, c.y * 2u + 23u, c.z * 2u + 31u, em_seed ^ 0x51ed270bu));
+    let puff = smoothstep(0.28, 0.85, fbm_n);
 
     let strength = w * rate * dt;
     inject_density = inject_density + em.fields.x * strength * puff;
     inject_temp = max(inject_temp, em.fields.y * w);
     inject_fuel = inject_fuel + em.fields.z * strength * puff;
     inject_vel = inject_vel + (up * em.fields.w * w + swirl * (em.fields.w * 0.25) * w) * (rate * dt);
+
+    // Spherical blasts also get a radial explosive kick plus two-scale coherent
+    // swirl, so the fireball erupts outward and upward into turbulent mushroom
+    // plumes instead of a narrow candle pencil.
+    if (shape == 0u) {
+      let radial = safe_normalize(rel, up);
+      let t3 = turb_vec(c.x * 2u + 41u, c.y * 2u + 79u, c.z * 2u + 131u, em_seed ^ 0x7f4a7c15u);
+      inject_vel = inject_vel + (radial * (em.fields.w * 0.22 * w * puff) + (swirl * 0.6 + t3 * 0.4) * (em.fields.w * 1.45 * w)) * (rate * dt);
+    }
   }
 
   scal.x = scal.x + inject_density;
@@ -468,6 +479,14 @@ fn gas_emit_and_forces(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(n
 
   // --- Wind ---
   force = force + params.expansion_wind.yzw;
+
+  // --- Plume-wide coherent curl turbulence: hot/dense cells keep rolling into
+  // crisp Kelvin-Helmholtz billows instead of rising as a smooth column. ---
+  if (scal.x > 0.04 || scal.w > 0.04) {
+    let p1 = turb_vec(c.x + 11u, c.y + 29u, c.z + 47u, 0x51ed270bu);
+    let p2 = turb_vec(c.x * 2u + 5u, c.y * 2u + 17u, c.z * 2u + 37u, 0x9e3779b9u);
+    force = force + (p1 * 0.7 + p2 * 0.3) * (params.buoyancy_vort.w * 0.35);
+  }
 
   // --- Integrate forces, inject emitter momentum, damp. ---
   vel = vel + force * dt + inject_vel;
@@ -545,12 +564,12 @@ fn gas_vorticity(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_wor
   let vzp = sample_vel_clamped(xi, yi, zi + 1, nxi, nyi, nzi);
   let vzm = sample_vel_clamped(xi, yi, zi - 1, nxi, nyi, nzi);
 
-  let dvy_dx = (vyp.x - vym.x) * inv2dx;
-  let dvz_dx = (vzp.x - vzm.x) * inv2dx;
-  let dvx_dy = (vxp.y - vxm.y) * inv2dx;
-  let dvz_dy = (vzp.y - vym.y) * inv2dx;
-  let dvx_dz = (vxp.z - vxm.z) * inv2dx;
-  let dvy_dz = (vyp.z - vym.z) * inv2dx;
+  let dvy_dx = (vxp.y - vxm.y) * inv2dx;
+  let dvz_dx = (vxp.z - vxm.z) * inv2dx;
+  let dvx_dy = (vyp.x - vym.x) * inv2dx;
+  let dvz_dy = (vyp.z - vym.z) * inv2dx;
+  let dvx_dz = (vzp.x - vzm.x) * inv2dx;
+  let dvy_dz = (vzp.y - vzm.y) * inv2dx;
 
   let omega = vec3<f32>(
     dvz_dy - dvy_dz,

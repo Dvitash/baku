@@ -58,14 +58,23 @@
 //
 // ---------------------------------------------------------------------------
 // Dispatch order (single command encoder)
-//   1. clear_bricks           ceil(total_bricks / 64) workgroups
-//                             (one invocation per brick index)
+//   1. clear_bricks           a 2D split of ceil(total_bricks / 64) workgroups
+//                             (one invocation per brick index; see the note
+//                             below on 2D dispatch linearization)
 //   2. mark_liquid_bricks  or mark_gas_bricks
 //                             ceil(particle_count / 64) resp.
 //                             ceil(nx*ny*nz / 64) workgroups
 //   3. compact_bricks         ceil(total_bricks / 64) workgroups
 //   4. write_dispatch_args    exactly 1 workgroup of 1 invocation
 //   5. indirect dispatch of brick consumers from dispatch_args
+//
+// Every brick/element entry point linearizes the global id as
+//
+//     linear = gid.x + gid.y * (num_workgroups.x * 64)
+//
+// so the host may split a dispatch wider than
+// max_compute_workgroups_per_dimension over Y without dropping work: 64 * 65535
+// elements per workgroup row and up to 65535 rows cover 512^3 voxels.
 //
 // counters[] slots used here: [4] active_brick_count, [5] overflow_flags.
 // ---------------------------------------------------------------------------
@@ -170,10 +179,11 @@ fn mark_brick(c: vec3<i32>, counts: vec3<u32>, hi: vec3<i32>) {
 // ---------------------------------------------------------------------------
 // 1) clear_bricks
 //    brick_flags[b] = 0 and page_table[b] = 0 for every brick b < total_bricks.
-//    Invocation 0 also zeroes counters[4], the active brick count.
+//    The invocation that owns brick 0 also zeroes counters[4], the active brick
+//    count.
 // ---------------------------------------------------------------------------
 @compute @workgroup_size(64)
-fn clear_bricks(@builtin(global_invocation_id) gid: vec3<u32>) {
+fn clear_bricks(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>) {
     let counts = brick_counts();
     if ((counts.x == 0u) | (counts.y == 0u) | (counts.z == 0u)) {
         return;
@@ -182,7 +192,7 @@ fn clear_bricks(@builtin(global_invocation_id) gid: vec3<u32>) {
     let n = total_brick_count();
     let flags_len = min(n, arrayLength(&brick_flags));
     let table_len = min(n, arrayLength(&page_table));
-    let b = gid.x;
+    let b = gid.x + gid.y * (nwg.x * 64u);
     if (b < n) {
         if (b < flags_len) {
             atomicStore(&brick_flags[b], 0u);
@@ -192,7 +202,7 @@ fn clear_bricks(@builtin(global_invocation_id) gid: vec3<u32>) {
         }
     }
 
-    if (gid.x == 0u) {
+    if (b == 0u) {
         if (arrayLength(&counters) > 4u) {
             atomicStore(&counters[4], 0u);
         }
@@ -207,7 +217,7 @@ fn clear_bricks(@builtin(global_invocation_id) gid: vec3<u32>) {
 //     neighbour lookups.
 // ---------------------------------------------------------------------------
 @compute @workgroup_size(64)
-fn mark_liquid_bricks(@builtin(global_invocation_id) gid: vec3<u32>) {
+fn mark_liquid_bricks(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>) {
     let stride = liquid_stride();
     let count = liquid_element_count(stride);
     if (count == 0u) { return; }
@@ -221,7 +231,7 @@ fn mark_liquid_bricks(@builtin(global_invocation_id) gid: vec3<u32>) {
     let hi = vec3<i32>(counts) - vec3<i32>(1);
     let data_len = arrayLength(&data_in);
 
-    let pid = gid.x;
+    let pid = gid.x + gid.y * (nwg.x * 64u);
     if (pid < count) {
         let base = pid * stride;
         if (base + 4u < data_len) {
@@ -311,7 +321,7 @@ fn mark_gas_bricks(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_w
 //     instead of writing out of bounds.
 // ---------------------------------------------------------------------------
 @compute @workgroup_size(64)
-fn compact_bricks(@builtin(global_invocation_id) gid: vec3<u32>) {
+fn compact_bricks(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>) {
     let counts = brick_counts();
     if ((counts.x == 0u) | (counts.y == 0u) | (counts.z == 0u)) { return; }
 
@@ -320,7 +330,7 @@ fn compact_bricks(@builtin(global_invocation_id) gid: vec3<u32>) {
     let table_len = arrayLength(&page_table);
     let cap = max_active_bricks();
 
-    let b = gid.x;
+    let b = gid.x + gid.y * (nwg.x * 64u);
     if (b < n) {
         if (atomicLoad(&brick_flags[b]) != 0u) {
             let slot = atomicAdd(&counters[4], 1u);

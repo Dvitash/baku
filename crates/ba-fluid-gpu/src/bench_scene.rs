@@ -54,6 +54,12 @@ pub fn blood_wall_splat_and_crown_splash(
     // air cells early-exit before any integer div/mod or neighbour traffic.
     liquid.pressure_iters = 16;
     liquid.viscosity_iters = 4;
+    // Cohesive crimson film: high surface tension plus viscous blood and a strong
+    // wetting band keep the impact a glossy connected sheet with thick rivulets.
+    liquid.surface_tension = 0.16;
+    liquid.viscosity = 0.055;
+    liquid.adhesion.strength = 26.0;
+    liquid.adhesion.yield_stress = 8.0;
 
     let domain = DomainConfig {
         mode: SolverMode::Liquid,
@@ -74,11 +80,11 @@ pub fn blood_wall_splat_and_crown_splash(
             enabled: true,
             anisotropic: true,
             anisotropic_kr: 4.0,
-            particle_radius_voxels: 1.75,
-            iso_level: 0.28,
+            particle_radius_voxels: 2.2,
+            iso_level: 0.16,
             // Perf Pass 2: the GPU narrow-band SDF smoothing already yields
             // smooth normals, so the CPU-side Taubin pass is disabled.
-            sdf_smoothing_iters: 2,
+            sdf_smoothing_iters: 3,
             taubin_iters: 0,
             max_vertices: 3_000_000,
             max_triangles: 2_000_000,
@@ -103,21 +109,21 @@ pub fn blood_wall_splat_and_crown_splash(
             jitter: 0.35,
             enabled: true,
         },
-        // 2. Arterial blood wall-splat jet slamming into vertical glass wall at x = 0.55
+        // 2. Dense arterial blood jet slamming cohesively into the backlit vertical
+        //    glass wall at x = 0.55: one solid sheet across the impact window
+        //    instead of a hollow spread ring, so it drips as connected rivulets.
         LiquidEmitter {
             id: "wall_splat_burst".into(),
-            shape: LiquidEmitterShape::WallSplat {
-                origin: [-0.15, 0.0, 1.25],
-                target_normal: [1.0, 0.0, 0.08],
-                radius: 0.26,
-                speed: 7.5,
-                spread_angle_rad: 0.28,
+            shape: LiquidEmitterShape::Jet {
+                origin: [0.05, 0.0, 1.25],
+                direction: [1.0, 0.0, 0.06],
+                radius: 0.24,
             },
-            initial_velocity: [0.0, 0.0, 0.0],
+            initial_velocity: [6.8, 0.0, 0.5],
             continuous: true,
             particles_per_cell: 3,
             start_frame: 0,
-            end_frame: Some(14),
+            end_frame: Some(12),
             jitter: 0.4,
             enabled: true,
         },
@@ -242,6 +248,18 @@ pub fn fireball_explosion_smoke(
 ) -> (DomainConfig, Vec<GasEmitter>, Vec<Collider>) {
     let mut gas = GasConfig::from_preset(GasPreset::Explosion);
     gas.pressure_iters = 20;
+    // EmberGen-class blast: tighter vorticity confinement, longer-lived soot and a
+    // hotter, faster-burning core that erupts into a turbulent mushroom plume.
+    gas.vorticity = 18.0;
+    gas.buoyancy_beta = 0.011;
+    gas.buoyancy_alpha = 0.06;
+    gas.burn_rate = 3.8;
+    gas.heat_release_k = 2100.0;
+    gas.soot_rate = 2.4;
+    gas.expansion_rate = 0.55;
+    gas.density_dissipation = 0.16;
+    gas.flame_dissipation = 2.6;
+    gas.temp_cooling = 0.72;
 
     let domain = DomainConfig {
         mode: SolverMode::Gas,
@@ -267,16 +285,16 @@ pub fn fireball_explosion_smoke(
     let emitters = vec![GasEmitter {
         id: "fireball_core".into(),
         shape: GasEmitterShape::Sphere {
-            center: [0.0, 0.0, 0.42],
-            radius: 0.34,
+            center: [0.0, 0.0, 0.44],
+            radius: 0.32,
         },
-        density: 1.6,
-        temperature_k: 2600.0,
-        fuel: 1.2,
-        speed: 4.5,
-        emission_rate: 8.0,
+        density: 1.4,
+        temperature_k: 2400.0,
+        fuel: 1.4,
+        speed: 3.2,
+        emission_rate: 5.0,
         start_frame: 0,
-        end_frame: Some(36),
+        end_frame: Some(12),
         enabled: true,
     }];
 

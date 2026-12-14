@@ -11,6 +11,10 @@
 //   * bubble: buoyant rise (-0.6 * g) + fluid drag
 //   * obstacle SDF push-out with sticky damping or 0.25 restitution bounce
 //   * speed clamping, domain exit deactivation, non-finite guards
+//
+// counters[3] is the per-frame whitewater ring cursor owned by liquid_g2p.wgsl.
+// Nothing in this pass may decrement it: a mid-frame decrement lets the next
+// emission overwrite droplets that are still alive.
 
 const FIXED_POINT_MASS_SCALE: f32 = 65536.0;
 const FIXED_POINT_VEL_SCALE: f32 = 4096.0;
@@ -74,24 +78,6 @@ fn ww_cell_index(c: vec3<i32>, dims: vec3<u32>) -> u32 {
   return cx + cy * nx + cz * nx * ny;
 }
 
-// Saturating decrement of counters[3] (active whitewater count); never wraps.
-fn ww_deactivate_active_count() {
-  if (arrayLength(&counters) <= 3u) {
-    return;
-  }
-  var cur = atomicLoad(&counters[3]);
-  loop {
-    if (cur == 0u) {
-      break;
-    }
-    let res = atomicCompareExchangeWeak(&counters[3], cur, cur - 1u);
-    if (res.exchanged) {
-      break;
-    }
-    cur = res.old_value;
-  }
-}
-
 // counters[6] = max_speed_fixed (fixed point, FIXED_POINT_VEL_SCALE units).
 fn ww_bump_max_speed_fixed(speed: f32, scale: f32) {
   if (arrayLength(&counters) > 6u) {
@@ -116,7 +102,7 @@ fn step_whitewater(@builtin(global_invocation_id) gid: vec3<u32>) {
 
   var w = whitewater[idx];
 
-  // Already dead: nothing to integrate, nothing to count down.
+  // Already dead: nothing to integrate.
   if (!(w.pos_life.w > 0.0)) {
     return;
   }
@@ -132,7 +118,6 @@ fn step_whitewater(@builtin(global_invocation_id) gid: vec3<u32>) {
     w.pos_life = vec4<f32>(w.pos_life.xyz, 0.0);
     w.vel_kind = vec4<f32>(vec3<f32>(0.0), w.vel_kind.w);
     whitewater[idx] = w;
-    ww_deactivate_active_count();
     return;
   }
 
@@ -234,7 +219,6 @@ fn step_whitewater(@builtin(global_invocation_id) gid: vec3<u32>) {
     w.pos_life = vec4<f32>(w.pos_life.xyz, 0.0);
     w.vel_kind = vec4<f32>(vec3<f32>(0.0), kind);
     whitewater[idx] = w;
-    ww_deactivate_active_count();
     return;
   }
 
@@ -244,7 +228,6 @@ fn step_whitewater(@builtin(global_invocation_id) gid: vec3<u32>) {
     w.pos_life = vec4<f32>(pos, 0.0);
     w.vel_kind = vec4<f32>(vel, kind);
     whitewater[idx] = w;
-    ww_deactivate_active_count();
     return;
   }
 

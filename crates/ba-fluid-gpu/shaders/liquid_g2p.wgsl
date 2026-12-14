@@ -515,7 +515,9 @@ fn g2p_advect(@builtin(global_invocation_id) gid: vec3<u32>) {
 
   // -------------------------------------------------------- speed statistics
   let speed_meas = length(v_new);
-  let speed_fixed = u32(clamp(speed_meas * 1000.0, 0.0, 1.0e8));
+  // counters[6] is fixed point in FIXED_POINT_VEL_SCALE (4096) units, the same
+  // encoding grid_normalize_and_forces publishes and sanitize_speed decodes.
+  let speed_fixed = u32(clamp(speed_meas * 4096.0, 0.0, 1.0e8));
   atomicMax(&counters[6], speed_fixed);
 
   // ------------------------------------------------- secondary whitewater
@@ -543,7 +545,14 @@ fn g2p_advect(@builtin(global_invocation_id) gid: vec3<u32>) {
       let emit_gate = (seed & 1u) == 0u;
 
       if (spd_w > emit_vel && (near_surface || high_diff) && emit_gate && (spd_w > 1.0e-4)) {
-        let is_foam = spd_w < crest_vel;
+        // Foam fills the low-speed tail of the emission window on a wet or
+        // near-surface body; faster fragments stay spray (kind 0.0). The old test
+        // (`spd_w < crest_vel` inside a `spd_w > emit_vel` guard) was dead whenever
+        // crest_vel <= emit_vel, so kind 1.0 droplets were never emitted.
+        let is_foam: bool =
+          (spd_w < emit_vel * 1.45) &&
+          (crest_vel > 0.0) &&
+          (wetness > 0.1 || near_surface);
         let slot = atomicAdd(&counters[3], 1u);
         if (slot < cap) {
           let jx = f32(seed & 255u) * (1.0 / 255.0) - 0.5;
