@@ -26,28 +26,45 @@ const KEPT: usize = 8;
 const QUEUE: usize = 64;
 const CHUNK: usize = 8192;
 
-/// Start copying `pipe` (renderer `pid` of `session`) into its log under `dir`, and return the
-/// log's path. Without a usable file the writer puts the lines in the daemon log, prefixed with
-/// the pid.
+/// Where a renderer's stderr goes.
+#[derive(Clone, Debug, PartialEq)]
+pub(super) enum Destination {
+    /// Its own log file.
+    File(PathBuf),
+    /// The daemon log, each line prefixed `renderer <pid>:`, when its file could not be made.
+    DaemonLog,
+}
+
+/// Start copying `pipe` (renderer `pid` of `session`) into its log under `dir`, and say where
+/// its lines go: the file, or the daemon log when the file can't be created. Only creating the
+/// file happens here, once at spawn; the threads do the rest.
 pub(super) fn capture(
     pipe: impl Read + Send + 'static,
     dir: &Path,
     session: &str,
     pid: u32,
-) -> PathBuf {
+) -> Destination {
     let path = dir.join(format!("{session}.renderer-{pid}.log"));
+    let (file, destination) = match std::fs::create_dir_all(dir).and_then(|()| open(&path)) {
+        Ok(file) => {
+            crate::actor::log(&format!("renderer {pid}: stderr in {}", path.display()));
+            (Some(file), Destination::File(path.clone()))
+        }
+        Err(e) => {
+            crate::actor::log(&format!(
+                "renderer {pid}: cannot create {}: {e}; its stderr goes to this log",
+                path.display()
+            ));
+            (None, Destination::DaemonLog)
+        }
+    };
     let (tx, rx) = mpsc::sync_channel(QUEUE);
     let dropped = Arc::new(AtomicU64::new(0));
     let writer = {
-        let (dir, session, path, dropped) = (
-            dir.to_owned(),
-            session.to_owned(),
-            path.clone(),
-            dropped.clone(),
-        );
+        let (dir, session, dropped) = (dir.to_owned(), session.to_owned(), dropped.clone());
         thread::Builder::new()
             .name("renderer-log".into())
-            .spawn(move || write(rx, &dir, &session, &path, pid, &dropped))
+            .spawn(move || write(rx, file, &dir, &session, &path, pid, &dropped))
     };
     if let Err(e) = writer {
         crate::actor::log(&format!("renderer {pid} log writer: {e}"));
@@ -59,8 +76,7 @@ pub(super) fn capture(
     if let Err(e) = reader {
         crate::actor::log(&format!("renderer {pid} stderr reader: {e}"));
     }
-    crate::actor::log(&format!("renderer {pid}: stderr in {}", path.display()));
-    path
+    destination
 }
 
 /// Drain `pipe` into `tx` until it closes. Never blocks on anything but the pipe: a read the
@@ -99,25 +115,21 @@ fn rotated(path: &Path) -> PathBuf {
     PathBuf::from(name)
 }
 
+/// Write what `rx` brings into `file` (rotating it at [`CAP`]), or without one into the daemon
+/// log.
 fn write(
     rx: Receiver<Vec<u8>>,
+    mut file: Option<File>,
     dir: &Path,
     session: &str,
     path: &Path,
     pid: u32,
     dropped: &AtomicU64,
 ) {
-    let mut file = match std::fs::create_dir_all(dir).and_then(|()| open(path)) {
-        Ok(file) => {
-            prune(dir, session, path);
-            Some(file)
-        }
-        Err(e) => {
-            crate::actor::log(&format!("renderer {pid} log {}: {e}", path.display()));
-            None
-        }
-    };
     let logged = file.is_some();
+    if logged {
+        prune(dir, session, path);
+    }
     let mut size = 0u64;
     let mut emit = |bytes: &[u8], file: &mut Option<File>| {
         if !logged {
@@ -209,15 +221,47 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("ba-worker-note-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let path = dir.join("s.renderer-1.log");
+        std::fs::create_dir_all(&dir).unwrap();
         let (tx, rx) = mpsc::sync_channel(4);
         let dropped = AtomicU64::new(3);
         tx.send(b"after\n".to_vec()).unwrap();
         drop(tx);
-        write(rx, &dir, "s", &path, 1, &dropped);
+        write(
+            rx,
+            Some(open(&path).unwrap()),
+            &dir,
+            "s",
+            &path,
+            1,
+            &dropped,
+        );
         assert_eq!(
             std::fs::read_to_string(&path).unwrap(),
             "[baku] 3 stderr line(s) dropped: the log could not keep up\nafter\n"
         );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn capture_names_the_file_only_when_it_could_create_it() {
+        let dir = std::env::temp_dir().join(format!("ba-worker-dest-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("s.renderer-7.log");
+        assert_eq!(
+            capture(io::empty(), &dir, "s", 7),
+            Destination::File(file.clone())
+        );
+        assert!(file.is_file());
+        // A logs "directory" that is a file: nothing can be created, the daemon log takes the
+        // lines.
+        let blocked = dir.join("not-a-dir");
+        std::fs::write(&blocked, b"x").unwrap();
+        assert_eq!(
+            capture(io::empty(), &blocked, "s", 8),
+            Destination::DaemonLog
+        );
+        assert!(!blocked.join("s.renderer-8.log").exists());
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

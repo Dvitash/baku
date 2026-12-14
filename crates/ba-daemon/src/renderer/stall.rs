@@ -9,9 +9,10 @@
 //! config.render_stall_secs (default 300 s). Nothing before the first frame is timed (loading,
 //! kernel compiles, the frame itself), so a single frame never is: a slow 8K still and a hang
 //! look the same. Time queued for GPU admission never counts.
+use super::worker_log::Destination;
 use ba_protocol::{CommandError, ErrorCode, ProgressEvent};
 use serde_json::json;
-use std::{path::Path, time::Duration};
+use std::time::Duration;
 
 /// A frame may take this many times the slowest one before it: frames of one shot differ, a
 /// close-up or heavy motion blur can cost several times a wide shot.
@@ -107,7 +108,12 @@ impl Watch {
         Some(last.frame.saturating_add(step))
     }
     /// The TIMEOUT a stalled render ends with.
-    pub(super) fn stalled(&self, now: Duration, pid: u32, log: Option<&Path>) -> CommandError {
+    pub(super) fn stalled(
+        &self,
+        now: Duration,
+        pid: u32,
+        log: Option<&Destination>,
+    ) -> CommandError {
         let secs = |d: Duration| (d.as_secs_f64() * 10.0).round() / 10.0;
         let quiet = now.saturating_sub(self.since);
         let frame = self.frame();
@@ -135,9 +141,19 @@ impl Watch {
             ", {} s into the render. Stopped renderer {pid}",
             secs(now.saturating_sub(self.started))
         );
-        if let Some(log) = log {
-            message += &format!("; its log: {}", log.display());
-        }
+        let file = match log {
+            Some(Destination::File(path)) => {
+                message += &format!("; its log: {}", path.display());
+                Some(path)
+            }
+            Some(Destination::DaemonLog) => {
+                message += &format!(
+                    "; its stderr lines went to the daemon log, prefixed \"renderer {pid}:\""
+                );
+                None
+            }
+            None => None,
+        };
         CommandError::new(ErrorCode::Timeout, message)
             .with_hint("The authoring scene is intact; a retry starts a fresh renderer. If its frames need longer, raise config render_stall_secs (0 disables).")
             .with_details(json!({
@@ -150,7 +166,12 @@ impl Watch {
                 "limit_secs": secs(self.limit()),
                 "elapsed_secs": secs(now.saturating_sub(self.started)),
                 "worker_pid": pid,
-                "worker_log": log,
+                "worker_log": file,
+                "stderr": match log {
+                    Some(Destination::File(_)) => "worker_log",
+                    Some(Destination::DaemonLog) => "daemon_log",
+                    None => "inherited",
+                },
             }))
     }
 }
@@ -158,6 +179,7 @@ impl Watch {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::Value;
 
     fn secs(s: u64) -> Duration {
         Duration::from_secs(s)
@@ -203,7 +225,7 @@ mod tests {
         let err = w.stalled(
             secs(now + 1001),
             42,
-            Some(Path::new("/logs/s.renderer-42.log")),
+            Some(&Destination::File("/logs/s.renderer-42.log".into())),
         );
         assert_eq!(err.code, ErrorCode::Timeout);
         assert!(
@@ -221,6 +243,18 @@ mod tests {
         assert_eq!(details["frame"], 264);
         assert_eq!(details["worker_pid"], 42);
         assert_eq!(details["limit_secs"], 1000.0);
+        assert_eq!(details["stderr"], "worker_log");
+        // Its file could not be made: the message says where the lines went instead.
+        let err = w.stalled(secs(now + 1001), 42, Some(&Destination::DaemonLog));
+        assert!(
+            err.message
+                .ends_with("its stderr lines went to the daemon log, prefixed \"renderer 42:\""),
+            "{}",
+            err.message
+        );
+        let details = err.details.unwrap();
+        assert_eq!(details["worker_log"], Value::Null);
+        assert_eq!(details["stderr"], "daemon_log");
         // Cheap frames give the floor.
         let mut fast = Watch::new(secs(300), Some((1, 1)));
         fast.begin(secs(0));

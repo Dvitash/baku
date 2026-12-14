@@ -4074,6 +4074,18 @@ fn frame_rate(eng: &BlenderEngine, params: &Value) -> Result<(i32, f32), Command
     Ok((fps, base))
 }
 
+/// Frames per movie append, whatever the core count. The encode reports progress per append,
+/// and a renderer's stall deadline is at least render_stall_secs (300 s) between reports: 16
+/// frames is seconds even for 8K H.264. The shim still decodes each append's frames in
+/// parallel; what an append costs is its first decode, which the next frames' encode can't
+/// overlap (about 1 ms a frame at 1080p against one append of everything).
+const ENCODE_BATCH: usize = 16;
+
+/// The appends of an encode, in order.
+fn encode_batches(frames: &[i32]) -> std::slice::Chunks<'_, i32> {
+    frames.chunks(ENCODE_BATCH)
+}
+
 /// Encode the frames into `video` through the library's FFmpeg (Blender's movie writer, as stock
 /// writes FFMPEG output): H.264 at CRF 20, yuv420p, at the scene's rate `fps / fps_base`. With
 /// `audio`, the file is its sound as AAC from the first frame, padded with silence or cut to last
@@ -4096,10 +4108,8 @@ fn encode_mp4(
         .with_hint("Check that the output path is writable and the audio file is a sound file.")
     };
     blender_sys::movie::begin(video, size, rate, frames.len() as i32, audio).map_err(movie_err)?;
-    // A batch per core count (the shim decodes one frame per core), each reported: a long
-    // encode is progress, not a stall.
-    let batch = std::thread::available_parallelism().map_or(1, std::num::NonZero::get);
-    let appended = frames.chunks(batch).try_for_each(|batch| {
+    // Batches, each reported: a long encode is progress, not a stall.
+    let appended = encode_batches(frames).try_for_each(|batch| {
         super::jobs::stage("encode");
         let images: Vec<PathBuf> = batch
             .iter()
@@ -4553,6 +4563,21 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    #[test]
+    fn an_encode_batch_is_bounded_whatever_the_core_count() {
+        // Nothing here reads the machine: a 192-core host appends the same 16 frames at a time.
+        for count in [0, 1, 15, 16, 17, 1000] {
+            let frames: Vec<i32> = (1..=count).collect();
+            let batches: Vec<&[i32]> = encode_batches(&frames).collect();
+            assert!(
+                batches.iter().all(|b| !b.is_empty() && b.len() <= 16),
+                "{count}"
+            );
+            assert_eq!(batches.concat(), frames, "every frame, in order");
+        }
+        assert_eq!(encode_batches(&[0; 1000]).len(), 63);
     }
 
     #[test]

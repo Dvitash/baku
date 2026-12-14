@@ -106,7 +106,7 @@ struct Lane {
     timeout: Duration,
     clock: Clock,
     /// Where this renderer's stderr goes ([`worker_log`]).
-    log: Option<std::path::PathBuf>,
+    log: Option<worker_log::Destination>,
 }
 impl Lane {
     fn start(logs: &Logs) -> Result<Self, CommandError> {
@@ -194,7 +194,7 @@ impl Lane {
             if let Some(watch) = watch.as_deref()
                 && watch.expired(self.clock.now())
             {
-                let error = watch.stalled(self.clock.now(), self.child.id(), self.log.as_deref());
+                let error = watch.stalled(self.clock.now(), self.child.id(), self.log.as_ref());
                 crate::actor::log(&error.message);
                 self.terminate();
                 return Err(error);

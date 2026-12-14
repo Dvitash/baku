@@ -453,8 +453,8 @@ fn a_heartbeating_renderer_that_writes_no_frame_is_stopped_as_stalled() {
         let mut local = Local::new(&Default::default());
         let stuck = stall_lane(NAME, "stuck", Some(&logs));
         let pid = stuck.child.id();
-        let log = stuck.log.clone().expect("a renderer log");
-        assert_eq!(log, dir.join(format!("shot.renderer-{pid}.log")));
+        let log = dir.join(format!("shot.renderer-{pid}.log"));
+        assert_eq!(stuck.log, Some(worker_log::Destination::File(log.clone())));
         local.lane = Some(stuck);
         // Another session's renderer, alive through all of this.
         let mut other = Local::new(&Default::default());
