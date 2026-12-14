@@ -10,8 +10,8 @@ independently against the broker's accepted receipt. No relay was used.
 **72 verified frames in two calls.** The release binaries on Linux (RTX
 5090, OptiX) and macOS (M4 Max, Metal) came from the same source revision
 `20f56f28af8061173480377c61a1ea9085a882af`. Its base was
-`75485a1ca924a4e1306bb8f0bc8a5a2e0d34972e`, the latest `origin/dev` after
-the published `v0.6.1` tag and #185. Both runs used the `crosscheck`
+`75485a1ca924a4e1306bb8f0bc8a5a2e0d34972e`, `origin/dev` at the time of
+measurement, after the published `v0.6.1` tag and #185. Both runs used the `crosscheck`
 session, the same 36-frame animated scene and the same settings as the
 first trial below. The home held one `team-gpu.sh` token. Both sides
 enabled mixed previews; neither enabled relay or mDNS. A distinct private
@@ -345,18 +345,52 @@ previous ad hoc binary's item was not verified.
 Graphics. The installed 0.6.0 runtime had the same OCIO hash as the
 Linux and Apple machines. The Windows CLI passed 27 library tests and
 eight worker-command tests, including the private-stdin invitation path.
-The compute lane under test is CPU.
+The certified Windows lane is Cycles CPU.
 
-## Post-v0.6.1 gates
+On the clean `e74cb47` checkout, **142 native tests passed**: 90 farm
+unit tests, 12 QUIC loopbacks, 37 daemon unit tests and all three
+`farm_child` integration tests. The two ignored entries are child-only
+sentinels invoked by the native tests. Strict MSVC Clippy passed for the
+same targets. The application linked against the installed 0.6.0
+`baku.dll` using a local import library made from its 103 shim exports.
 
-Linux ran the unmodified `pr-gate.sh` on clean revision `20f56f2` with
-the matched `pr163` library, isolated home and the team's shared locks.
-The runner returned `GATES_RC=0` and `GATE4_RC=0`.
+The renderer starts suspended in a zero-capability AppContainer, using
+a restricted LUA token and a unique package SID. Windows puts it in the
+kill-on-close Job Object at process creation. The tests checked the actual
+token, low integrity, job membership, memory/CPU/process limits, permitted
+handles and environment, read-only input and runtime, own output, denied
+sibling access, denied loopback network and an inaccessible parent-only
+named object. A child and a live grandchild were reaped both by explicit
+termination and by dropping the only Job Object handle. The pairing
+loopbacks exercised user-scoped DPAPI, including reopening an identity.
+
+The first real renderer exited before `main` with `0xc0000142`. In service
+session 0 the Blender DLL's dependency on USER32 needed a window station.
+The launcher now supplies a private noninteractive station and desktop per
+job. The renderer verifies their names against its package SID. No grant
+is added to the service's or user's desktop. The contained factory probe
+then passed, followed by the sealed CPU sequence frame and sheet tile:
+both matched the home lane's canonical PNGs. A desktop process without
+containment refused the same probe. The trial scratch tree was empty after
+the tests. These checks do not certify Windows GPU drivers.
+
+```sh
+cargo test --locked -p ba-daemon -p ba-farm --lib --test loopback --test farm_child
+cargo clippy --locked -p ba-daemon -p ba-farm --lib --test loopback --test farm_child -- -D warnings
+```
+
+## Final gates after v0.6.1
+
+Linux ran the unmodified `pr-gate.sh` on clean code revision `e74cb47`,
+rebased onto `origin/dev` at `b73dda8`. It used the matched `pr163`
+library, isolated home and the team's shared locks. The runner returned
+`GATES_RC=0` and `GATE4_RC=0`. Both pass records use gate key
+`k1-31634143882589916b0621e3606d72a302483e0f`.
 
 | Check | Result |
 |---|---|
 | Workspace and Tear formatting, strict Clippy, old-name check | Pass |
-| Workspace suite | 1,316 passed, 0 failed, 43 ignored |
+| Workspace suite | 1,336 passed, 0 failed, 43 ignored |
 | Tear test binaries (includes the farm model) | 85 passed, 0 failed |
 | Tear daemon models | 8/8 passed |
 | Gate 4, including the physical OptiX sequence | 37/37 passed |
@@ -391,11 +425,29 @@ The scheduler also stops a multi-frame worker slice before a frame reserved
 for that last attempt. The ordinary daemon dependency graph includes no
 `ba-farm/test-hooks`; real QUIC and native containment run separately.
 
+## Rebase through #187
+
+The change was rebased again onto `b73dda8e34f7756368a76840b7d2da8c32cbad3f`
+(#186 and #187). The reviewed code revision is
+`e74cb4724d4fafbaf9da6fe1e88b93fb40f98644`. With the new base's contact-sheet
+alpha option, a three-node CPU smoke run passed twice at 24/24 frames with
+MP4/AAC. The 12-tile Cycles sheet used `film_transparent=true`, `alpha:true`
+and `label_position:"none"`. FFprobe reported RGBA and FFmpeg's decoded
+alpha plane contained 326,872 fully transparent and 122,232 fully opaque
+pixels. Foreground priority, SIGKILL (24/24, one retry), resume, cancellation
+and revocation also passed. The full locked Tear run repeated at 85/85.
+
 ## Post-rebase MCP comparison
 
-The 0.6.1 changes include their own edits to the tool descriptions. To
-isolate the worker feature's contribution, the Rust `tools/farm-idle.rs`
-harness compared real `tools/list` replies from a fresh release build of
+After #187, the fresh `b73dda8` baseline and the default `e74cb47` build
+both returned **49,956 bytes** (SHA-256
+`56fa4fa161e648bd245c18bee86e418830c3c5ffe1fa8208b037634b737fdad1`).
+The Rust harness compared bytes directly, not just hashes. **Zero additional
+tools or tokens.** Disabling the farm also matched the new base's normal
+CLI/daemon dependency set (138 distinct package/version pairs).
+
+The 0.6.1 changes included their own edits to the tool descriptions. The
+earlier Rust `tools/farm-idle.rs` comparison used real `tools/list` replies from
 `v0.6.1` at `6f66abc` against the default feature build at `20f56f2`.
 Both responses were **49,566 bytes**, byte-for-byte identical (SHA-256
 `eb99caf2b8c241810f5076527041f5815c32be0618d58fb11b861c37176154bc`).
