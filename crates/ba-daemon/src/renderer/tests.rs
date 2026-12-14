@@ -365,6 +365,38 @@ fn stall_peer(role: &str) {
     let mut s = inherited().unwrap();
     assert!(matches!(next(&mut s), Request::Execute(..)));
     match role {
+        "sparse" | "all_hits" => {
+            let cached = if role == "sparse" { 6 } else { 9 };
+            write_frame(
+                &mut s,
+                &Message::Progress(
+                    ProgressEvent::new(
+                        "job",
+                        15,
+                        cached,
+                        9,
+                        ba_commands::handlers::render::CACHE_HIT_STAGE,
+                    ),
+                    None,
+                ),
+            )
+            .unwrap();
+            let plan = if role == "sparse" {
+                vec![7, 12, 14]
+            } else {
+                vec![]
+            };
+            write_frame(&mut s, &Message::FramePlan(plan)).unwrap();
+            if role == "sparse" {
+                // The first actual frame can still take arbitrarily long.
+                beats(&mut s, GIVE_UP).unwrap();
+                write_frame(&mut s, &written(7, 7)).unwrap();
+            }
+            if beats(&mut s, GIVE_UP * 11).is_ok() {
+                done(&mut s);
+            }
+            let _: Result<Option<Request>, _> = read_frame(&mut s);
+        }
         "stuck" => {
             eprintln!("stuck renderer: waiting for a pipeline nobody builds");
             // One frame after a beat, then only heartbeats: alive, never progressing.
@@ -598,6 +630,43 @@ fn a_single_frame_without_progress_is_never_timed() {
             Ok(Outcome::Rendered(_))
         ));
         assert!(local.lane.is_some());
+    });
+}
+
+#[test]
+fn watchdog_tracks_sparse_repairs_and_fully_cached_jobs() {
+    const NAME: &str = "renderer::tests::watchdog_tracks_sparse_repairs_and_fully_cached_jobs";
+    stall_test(NAME, || {
+        for role in ["sparse", "all_hits"] {
+            let mut local = Local::new(&Default::default());
+            local.lane = Some(stall_lane(NAME, role, None));
+            let Err(error) = render(&mut local, Operation::Sequence, Some((7, 1))) else {
+                panic!("missed {role} stall")
+            };
+            assert_eq!(error.code, ErrorCode::Timeout);
+            let details = error.details.unwrap();
+            if role == "sparse" {
+                assert!(
+                    error.message.starts_with("GPU render stalled on frame 12:"),
+                    "{}",
+                    error.message
+                );
+                assert_eq!(details["frame"], 12);
+                assert_eq!(details["last_frame"], 7);
+                assert_eq!(details["frames_done"], 7);
+            } else {
+                assert!(
+                    error
+                        .message
+                        .starts_with("GPU render stalled after its last frame:"),
+                    "{}",
+                    error.message
+                );
+                assert_eq!(details["frame"], Value::Null);
+                assert_eq!(details["frames_done"], 9);
+            }
+            assert!(local.lane.is_none());
+        }
     });
 }
 
