@@ -23,7 +23,10 @@ use std::{
 use ba_protocol::transport::Stream;
 mod output;
 mod parent;
+mod stall;
+mod worker_log;
 use output::Output;
+use stall::{Clock, Watch};
 #[cfg(test)]
 mod tests;
 const CANCEL_POLL_MS: i32 = 20;
@@ -101,18 +104,25 @@ struct Lane {
     #[cfg(windows)]
     _job: windows::Job,
     timeout: Duration,
+    clock: Clock,
+    /// Where this renderer's stderr goes ([`worker_log`]).
+    log: Option<worker_log::Destination>,
 }
 impl Lane {
-    fn start() -> Result<Self, CommandError> {
+    fn start(logs: &Logs) -> Result<Self, CommandError> {
         let mut cmd = Command::new(std::env::current_exe().map_err(failure)?);
         cmd.env("BAKU_CONFIG", config::config_path());
         cmd.arg("--render-worker")
             .env_remove("BAKU_TOKEN")
             .env_remove("BAKU_REQUIRE_CHECKPOINT")
             .stdout(Stdio::null());
-        Self::spawn(cmd)
+        Self::spawn(cmd, Some(logs))
     }
-    fn spawn(mut cmd: Command) -> Result<Self, CommandError> {
+    /// Spawn a renderer; with `logs` its stderr goes to a log of its own.
+    fn spawn(mut cmd: Command, logs: Option<&Logs>) -> Result<Self, CommandError> {
+        if logs.is_some() {
+            cmd.stderr(Stdio::piped());
+        }
         #[cfg(target_os = "linux")]
         {
             let parent = std::process::id();
@@ -130,7 +140,7 @@ impl Lane {
             }
         }
         #[cfg(unix)]
-        let (child, socket) = {
+        let (mut child, socket) = {
             let (socket, peer) = ba_protocol::transport::pair().map_err(failure)?;
             let child = cmd
                 .stdin(Stdio::from(OwnedFd::from(peer)))
@@ -139,16 +149,29 @@ impl Lane {
             (child, socket)
         };
         #[cfg(windows)]
-        let (child, socket, job) = windows::spawn(&mut cmd).map_err(failure)?;
+        let (mut child, socket, job) = windows::spawn(&mut cmd).map_err(failure)?;
+        let log = logs.and_then(|logs| {
+            let pipe = child.stderr.take()?;
+            Some(worker_log::capture(
+                pipe,
+                &logs.dir,
+                &logs.session,
+                child.id(),
+            ))
+        });
         Ok(Self {
             child,
             socket,
             #[cfg(windows)]
             _job: job,
             timeout: ba_protocol::silence_limit(),
+            clock: Clock::wall(),
+            log,
         })
     }
-    fn receive(&mut self) -> Result<Message, CommandError> {
+    /// The next answer. Heartbeats prove the process lives; with `watch` (a render) written
+    /// frames must also keep coming, or the render is stalled and the renderer is stopped.
+    fn receive(&mut self, mut watch: Option<&mut Watch>) -> Result<Message, CommandError> {
         let mut admission = gpu::RendererWait::default();
         let mut activity = Instant::now();
         loop {
@@ -168,6 +191,14 @@ impl Lane {
                     "script.run exhausted its budget during GPU rendering",
                 ));
             }
+            if let Some(watch) = watch.as_deref()
+                && watch.expired(self.clock.now())
+            {
+                let error = watch.stalled(self.clock.now(), self.child.id(), self.log.as_ref());
+                crate::actor::log(&error.message);
+                self.terminate();
+                return Err(error);
+            }
             if !readable(&self.socket, CANCEL_POLL_MS).map_err(failure)? {
                 if activity.elapsed() < self.timeout {
                     continue;
@@ -183,9 +214,12 @@ impl Lane {
                 .ok_or_else(|| failure("process exited before replying"))?;
             activity = Instant::now();
             match msg {
-                Message::Heartbeat => continue,
+                Message::Heartbeat => self.clock.beat(),
                 Message::Status(status) => gpu::renderer_state(status, Some(self.child.id())),
                 Message::Progress(e, queue) => {
+                    if let Some(watch) = watch.as_deref_mut() {
+                        watch.progress(self.clock.now(), &e, queue.is_some());
+                    }
                     admission.update(queue);
                     if let Some(scope) = jobs::current_scope() {
                         if e.stage == "render" {
@@ -214,14 +248,21 @@ impl Lane {
             crate::actor::log(&format!("reap renderer: {e}"))
         }
     }
-    fn call(&mut self, req: Request) -> Result<Message, CommandError> {
+    fn call(
+        &mut self,
+        req: Request,
+        mut watch: Option<&mut Watch>,
+    ) -> Result<Message, CommandError> {
+        if let Some(watch) = watch.as_deref_mut() {
+            watch.begin(self.clock.now());
+        }
         write_frame(&mut self.socket, &req).map_err(failure)?;
         if let Request::Execute(task, _) = &req
             && let Scene::Patch(delta) = &task.scene
         {
             delta.write_buffers(&mut self.socket).map_err(failure)?;
         }
-        self.receive()
+        self.receive(watch)
     }
 }
 fn shutdown(s: &Stream, how: std::net::Shutdown) {
@@ -250,6 +291,12 @@ impl Drop for Lane {
     }
 }
 
+/// Where renderers' stderr logs go: the session's log directory.
+struct Logs {
+    dir: std::path::PathBuf,
+    session: String,
+}
+
 pub struct Local {
     owner: Owner,
     lane: Option<Lane>,
@@ -257,6 +304,7 @@ pub struct Local {
     working: bool,
     /// The identity the last renderer that ran a task reported; kept when its lane retires.
     identity: Option<Value>,
+    logs: Logs,
 }
 
 impl Local {
@@ -271,6 +319,10 @@ impl Local {
             cycles: String::new(),
             working: false,
             identity: None,
+            logs: Logs {
+                dir: ba_supervisor::logs_dir(&opts.runtime_root),
+                session: opts.session_id.clone(),
+            },
         }
     }
     fn retire(&mut self) {
@@ -285,11 +337,15 @@ impl Local {
         self.retire();
         failure(why)
     }
-    fn send(&mut self, request: Request) -> Result<Message, CommandError> {
+    fn send(
+        &mut self,
+        request: Request,
+        watch: Option<&mut Watch>,
+    ) -> Result<Message, CommandError> {
         let Some(lane) = self.lane.as_mut() else {
             return Err(failure("lane not reserved"));
         };
-        match lane.call(request) {
+        match lane.call(request, watch) {
             // An answered error is not a broken connection.
             Ok(Message::Failed(e)) => Err(remote(e)),
             Ok(msg) => Ok(msg),
@@ -313,7 +369,7 @@ impl RenderExecutor for Local {
         if let Some(lane) = &mut self.lane {
             // Idle eviction can race the handshake. No render has been
             // submitted; only a lost reservation may reconnect.
-            match lane.call(Request::Reserve) {
+            match lane.call(Request::Reserve, None) {
                 Ok(Message::Ready(status)) => {
                     self.working = true;
                     self.status(status);
@@ -328,11 +384,11 @@ impl RenderExecutor for Local {
                 Err(_) => self.retire(),
             }
         }
-        let mut lane = Lane::start()?;
-        match lane.call(Request::Start(
-            self.owner.clone(),
-            config.cycles_device.clone(),
-        ))? {
+        let mut lane = Lane::start(&self.logs)?;
+        match lane.call(
+            Request::Start(self.owner.clone(), config.cycles_device.clone()),
+            None,
+        )? {
             Message::Ready(status) => {
                 self.lane = Some(lane);
                 self.working = true;
@@ -368,7 +424,7 @@ impl RenderExecutor for Local {
             return Ok(());
         }
         self.working = true;
-        match self.send(Request::Device(device.into()))? {
+        match self.send(Request::Device(device.into()), None)? {
             Message::Ready(status) => {
                 self.status(status);
                 self.cycles = device.into();
@@ -378,10 +434,20 @@ impl RenderExecutor for Local {
         }
     }
     fn execute(&mut self, task: Task) -> Result<Outcome, CommandError> {
-        let result = self.send(Request::Execute(
-            Box::new(task),
-            config::session_overrides(),
-        ));
+        let mut watch = matches!(
+            task.op,
+            Operation::Frame | Operation::Sequence | Operation::Sheet
+        )
+        .then(|| {
+            Watch::new(
+                Duration::from_secs(task.config.render_stall_secs),
+                task.frames,
+            )
+        });
+        let result = self.send(
+            Request::Execute(Box::new(task), config::session_overrides()),
+            watch.as_mut(),
+        );
         match result? {
             Message::Done(value, status) => {
                 self.identity = Some(status["identity"].clone());

@@ -1,20 +1,21 @@
 use crate::schema::{CommandExample, CommandPlane, CommandSpec};
 use ba_protocol::config::{
     CYCLES_DEVICES, DEFAULT_FILE_ROLLBACK_MAX_BYTES, DEFAULT_GPU_SLOTS, DEFAULT_MAX_GPU_SESSIONS,
-    DEFAULT_MAX_PARKED_BYTES, DEFAULT_PARKED_TTL_SECS, DEFAULT_SCRIPT_MAX_SOURCE_BYTES,
-    DEFAULT_SHADER_CACHE_SIZE, FILE_ROLLBACK_MAX_BYTES_CEILING, HOST_POLICY_KEYS,
-    MAX_GPU_SESSIONS_CEILING, MAX_PARKED_BYTES_CEILING, PARKED_TTL_SECS_CEILING,
+    DEFAULT_MAX_PARKED_BYTES, DEFAULT_PARKED_TTL_SECS, DEFAULT_RENDER_STALL_SECS,
+    DEFAULT_SCRIPT_MAX_SOURCE_BYTES, DEFAULT_SHADER_CACHE_SIZE, FILE_ROLLBACK_MAX_BYTES_CEILING,
+    HOST_POLICY_KEYS, MAX_GPU_SESSIONS_CEILING, MAX_PARKED_BYTES_CEILING, PARKED_TTL_SECS_CEILING,
     SCRIPT_MAX_SOURCE_BYTES_CEILING, SHADER_CACHE_SIZE_CEILING,
 };
 use serde_json::{Value, json};
 
-const CONFIG_KEYS: [&str; 20] = [
+const CONFIG_KEYS: [&str; 21] = [
     "gpu",
     "default_engine",
     "cycles_device",
     "cache_dir",
     "default_timeout_ms",
     "idle_shutdown_secs",
+    "render_stall_secs",
     "log_level",
     "shader_cache_size",
     "gpu_slots",
@@ -74,6 +75,13 @@ fn config_properties() -> Value {
             "minimum": 0,
             "maximum": 604800,
             "description": "Idle deadline, excluding status probes. Eligible GPU-enabled sessions park and exit; others shut down. Save first. 0 disables both."
+        },
+        "render_stall_secs": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 86400,
+            "default": DEFAULT_RENDER_STALL_SECS,
+            "description": "Stops a multi-frame GPU render that writes no frame for this long (or 10x its slowest frame, if longer) after its first, frame stats included; a single frame and the MP4 encode aren't timed. Ends with TIMEOUT; the scene stays open. GPU admission waits don't count. 0 disables."
         },
         "log_level": {
             "type": "string",
@@ -249,7 +257,10 @@ pub fn specs() -> Vec<CommandSpec> {
                 },
                 "required": ["updated", "config"]
             }),
+            // The first example's keys lead the short signature: 23 parameters don't all fit,
+            // and script_module_paths is the one an agent most needs to know about.
             examples: vec![
+                CommandExample { params: json!({"script_module_paths": []}), note: "No module directories for script.run imports.".into() },
                 CommandExample { params: json!({"log_level": "debug"}), note: "Verbose logs.".into() },
                 CommandExample { params: json!({"default_timeout_ms": 1800000, "idle_shutdown_secs": 0}), note: "Allow 30-minute commands and keep the daemon alive.".into() },
             ],

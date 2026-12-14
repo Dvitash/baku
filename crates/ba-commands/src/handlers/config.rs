@@ -37,6 +37,7 @@ pub const KEYS: &[&str] = &[
     "cache_dir",
     "default_timeout_ms",
     "idle_shutdown_secs",
+    "render_stall_secs",
     "log_level",
     "shader_cache_size",
     "gpu_slots",
@@ -63,6 +64,7 @@ pub const ENV_KEYS: &[(&str, &str)] = &[
     ("BAKU_CACHE_DIR", "cache_dir"),
     ("BAKU_DEFAULT_TIMEOUT_MS", "default_timeout_ms"),
     ("BAKU_IDLE_SHUTDOWN_SECS", "idle_shutdown_secs"),
+    ("BAKU_RENDER_STALL_SECS", "render_stall_secs"),
     ("BAKU_LOG_LEVEL", "log_level"),
     ("BAKU_SHADER_CACHE_SIZE", "shader_cache_size"),
     ("BAKU_GPU_SLOTS", "gpu_slots"),
@@ -228,6 +230,7 @@ fn parse_env_value(key: &str, raw: &str) -> Option<Value> {
         )),
         "default_timeout_ms"
         | "idle_shutdown_secs"
+        | "render_stall_secs"
         | "shader_cache_size"
         | "gpu_slots"
         | "gpu_min_free_mib"
@@ -330,6 +333,7 @@ pub fn apply_update(cfg: &mut BaConfig, key: &str, value: &Value) -> Result<(), 
         }
         "default_timeout_ms" => cfg.default_timeout_ms = as_number(key, value, 1, 86_400_000)?,
         "idle_shutdown_secs" => cfg.idle_shutdown_secs = as_number(key, value, 0, 604_800)?,
+        "render_stall_secs" => cfg.render_stall_secs = as_number(key, value, 0, 86_400)?,
         "log_level" => {
             cfg.log_level = as_choice(key, value, &["trace", "debug", "info", "warn", "error"])?
         }
