@@ -255,7 +255,8 @@ class __Matrix {
   static Scale(factor, size, axis) {
     const n = size === undefined ? 4 : size | 0, m = __arr(n * n); for (let i = 0; i < n; i++) m[n * i + i] = 1;
     if (axis === undefined || axis === null) {
-      if (typeof factor === "number") { for (let i = 0; i < n; i++) m[n * i + i] = factor; }
+      // A 4x4 scale leaves the homogeneous coordinate at 1.
+      if (typeof factor === "number") { for (let i = 0; i < Math.min(n, 3); i++) m[n * i + i] = factor; }
       else { const s = __seq(factor); for (let i = 0; i < n && i < s.length; i++) m[n * i + i] = s[i]; }
     } else { const i = typeof axis === "string" ? __AXES[axis.toUpperCase()] : axis | 0; if (i === undefined) throw new TypeError("mathutils: Matrix.Scale(): bad axis '" + axis + "'"); m[n * i + i] = typeof factor === "number" ? factor : __seq(factor)[i]; }
     return __Matrix.of(m, n);

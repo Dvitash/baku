@@ -262,6 +262,7 @@ const c = Color([0.5, 0.25, 0.125]);
 const hsv = [c.h, c.s, c.v];
 const linear = c.from_srgb_to_scene_linear();
 const scaled = Matrix.Scale([2, 3, 4], 4).toFlat();
+const uniform = Matrix.Translation([1, 2, 3]).matmul(Matrix.Scale(2, 4));
 return {
   lrs_translation: lrs.translation.toArray(),
   lrs_scale: [lrs.col(0).length, lrs.col(1).length, lrs.col(2).length],
@@ -275,11 +276,13 @@ return {
   hsv: hsv,
   linear: linear.toArray(),
   scaled: scaled,
+  uniform: uniform.toFlat(),
   rotation_3x3: Matrix.Rotation(Math.PI / 2, 3, 'X').to_3x3().toFlat(),
 };"#,
         );
         assert_floats(&out, "lrs_translation", &[1.0, 2.0, 3.0], 1e-6);
         assert_floats(&out, "lrs_scale", &[2.0, 2.0, 2.0], 1e-6);
+        assert_floats(&out, "uniform", &floats(&out["lrs_flat"]), 0.0);
         // An Euler and a Quaternion of no rotation place the same matrix.
         assert_floats(&out, "lrs_q_flat", &floats(&out["lrs_flat"]), 0.0);
         assert_floats(&out, "basis", &[4.0, 0.0, 0.0], 1e-5);
