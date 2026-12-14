@@ -19,6 +19,9 @@
 //               4=(0,0,1) 5=(1,0,1) 6=(1,1,1) 7=(0,1,1)
 // Grid index:   cell_idx(x,y,z) = x + y*nx + z*nx*ny
 // Dispatch:     both entry points use a flat 1D global_invocation_id.x
+//               stride of 128 (num_workgroups.x * 128) and 128 threads per
+//               workgroup; extract_triangles is sized on the GPU by
+//               build_mc_dispatch (see mesher.rs) and launched indirectly.
 // ============================================================================
 
 struct GpuSurfaceParams {
@@ -190,7 +193,7 @@ fn sdf_gradient(p: vec3<f32>) -> vec3<f32> {
 // Pass 1: active-cell classification and compaction
 // ---------------------------------------------------------------------------
 
-@compute @workgroup_size(64)
+@compute @workgroup_size(128)
 fn classify_active_cells(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>) {
   let nx = params.grid_dims.x;
   let ny = params.grid_dims.y;
@@ -201,7 +204,7 @@ fn classify_active_cells(@builtin(global_invocation_id) gid: vec3<u32>, @builtin
   let nym = ny - 1u;
   let nzm = nz - 1u;
   let total = nxm * nym * nzm;
-  let linear = gid.x + gid.y * (nwg.x * 64u);
+  let linear = gid.x + gid.y * (nwg.x * 128u);
   if (linear >= total) { return; }
 
   let x = linear % nxm;
@@ -230,9 +233,9 @@ fn classify_active_cells(@builtin(global_invocation_id) gid: vec3<u32>, @builtin
 // Pass 2: triangle extraction with smooth normals + motion-blur velocities
 // ---------------------------------------------------------------------------
 
-@compute @workgroup_size(64)
+@compute @workgroup_size(128)
 fn extract_triangles(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>) {
-  let idx = gid.x + gid.y * (nwg.x * 64u);
+  let idx = gid.x + gid.y * (nwg.x * 128u);
   let active_n = min(atomicLoad(&counters[2]), arrayLength(&active_cells));
   if (idx >= active_n) { return; }
 

@@ -411,17 +411,20 @@ fn grid_viscosity_rb(@builtin(global_invocation_id) gid: vec3<u32>) {
     return;
   }
 
+  // Empty-cell fast-path: an air cell has no liquid to diffuse, so bail out
+  // before the obstacle SDF fetch and the 6-neighbour velocity gather.
+  let v: vec4<f32> = grid_vel[idx];
+  if (v.w <= MASS_EPS) {
+    return;
+  }
+
   // Red-black parity gate.
   let parity: u32 = (gid.x + gid.y + gid.z) & 1u;
   if (parity != (params.bounds_flags.y & 1u)) {
     return;
   }
 
-  let cur: vec4<f32> = grid_vel[idx];
-  let mass: f32 = cur.w;
-  if (mass <= MASS_EPS) {
-    return;
-  }
+  let mass: f32 = v.w;
 
   let obs: vec4<f32> = grid_obs_sdf[idx];
   if (obs.w <= 0.0) {

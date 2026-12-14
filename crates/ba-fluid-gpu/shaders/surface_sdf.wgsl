@@ -10,13 +10,18 @@
 //   * one uniform + five storage bindings (well below the 8-per-stage limit)
 //   * no vec3 inside any struct; every GPU struct is explicit vec4 packed
 //
-// Pipeline (the host runs one 1-D dispatch per pass, in this order):
-//   1. clear_surface           dispatch(ceil(cell_count   / 64))
-//   2. splat_particles_sdf     dispatch(ceil(particle_cnt / 64))
-//   3. finalize_sdf            dispatch(ceil(cell_count   / 64))
-//   4. smooth_sdf_narrow_band  dispatch(ceil(cell_count   / 64))  optional,
+// Pipeline (one 128-thread 1-D dispatch per pass, all recorded into a single
+// compute pass, in this order):
+//   1. clear_surface           dispatch(ceil(cell_count   / 128))
+//   2. splat_particles_sdf     dispatch(ceil(particle_cnt / 128))
+//   3. finalize_sdf            dispatch(ceil(cell_count   / 128))
+//   4. smooth_sdf_narrow_band  dispatch(ceil(cell_count   / 128))  optional,
 //      run N times with sdf_a / sdf_b ping-ponged by the host (one Jacobi step
 //      per dispatch, so the host controls the iteration count explicitly).
+//
+// Every entry point declares 128 threads per workgroup, so each dispatch is half
+// the workgroups (and half the scheduling overhead) of the earlier 64-thread
+// layout. The smoothing pass exits immediately on cells outside the +/-2 band.
 //
 // Grid indexing follows the shared contract form:
 //   cell_idx(x, y, z) = x + y * nx + z * nx * ny
@@ -249,7 +254,7 @@ fn principal_stretch_axis(strain: mat3x3<f32>, seed: vec3<f32>) -> vec4<f32> {
 // Zeroes the fixed-point accumulation, seeds both SDF buffers with the cleared
 // out-of-fluid value and zeroes the surface velocity field.
 // -----------------------------------------------------------------------------
-@compute @workgroup_size(64)
+@compute @workgroup_size(128)
 fn clear_surface(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>) {
   let nx: u32 = params.grid_dims.x;
   let ny: u32 = params.grid_dims.y;
@@ -258,7 +263,7 @@ fn clear_surface(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_wor
     return;
   }
 
-  let idx: u32 = gid.x + gid.y * (nwg.x * 64u);
+  let idx: u32 = gid.x + gid.y * (nwg.x * 128u);
   let cell_count: u32 = surface_cell_count(nx, ny, nz);
   if (idx >= cell_count) {
     return;
@@ -289,7 +294,7 @@ fn clear_surface(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_wor
 // Weight goes to sdf_fixed[cell*4 + 0] (65536 = 1.0); velocity * weight goes to
 // sdf_fixed[cell*4 + 1..3] (4096 = 1.0).
 // -----------------------------------------------------------------------------
-@compute @workgroup_size(64)
+@compute @workgroup_size(128)
 fn splat_particles_sdf(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>) {
   let nx: u32 = params.grid_dims.x;
   let ny: u32 = params.grid_dims.y;
@@ -298,7 +303,7 @@ fn splat_particles_sdf(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(n
     return;
   }
 
-  let pid: u32 = gid.x + gid.y * (nwg.x * 64u);
+  let pid: u32 = gid.x + gid.y * (nwg.x * 128u);
   let active_count: u32 = min(params.grid_dims.w, arrayLength(&particles));
   if (pid >= active_count) {
     return;
@@ -418,7 +423,7 @@ fn splat_particles_sdf(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(n
 // positive OUTSIDE, exactly zero on the isosurface), plus the weight-normalized
 // surface velocity (mean particle velocity over the local kernel support).
 // -----------------------------------------------------------------------------
-@compute @workgroup_size(64)
+@compute @workgroup_size(128)
 fn finalize_sdf(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>) {
   let nx: u32 = params.grid_dims.x;
   let ny: u32 = params.grid_dims.y;
@@ -427,7 +432,7 @@ fn finalize_sdf(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_work
     return;
   }
 
-  let idx: u32 = gid.x + gid.y * (nwg.x * 64u);
+  let idx: u32 = gid.x + gid.y * (nwg.x * 128u);
   let cell_count: u32 = surface_cell_count(nx, ny, nz);
   if (idx >= cell_count) {
     return;
@@ -479,6 +484,12 @@ fn neighbor_weight(centre: f32, sample_value: f32, centre_vel: vec3<f32>, sample
 // field is copied verbatim, so glossy pools smooth cleanly while thin tendrils
 // and droplets keep their volume.
 //
+// Fast path first: a cell whose |phi| is already beyond 2.0 (>= 95% of a liquid
+// grid is empty air and deep bulk) is copied through before any neighbour
+// lookup, coordinate decode, velocity fetch or gradient evaluation. Those cells
+// only cost one load and one store, which is what makes extra Jacobi iterations
+// affordable at 128 threads per workgroup.
+//
 // The isotropic 7-point stencil is a bilateral Laplacian:
 //   acc_d / acc_w  ~  (1/6) * laplacian(phi)      (range/velocity weighted)
 // and the result is divided by |grad phi| before it is applied. That turns plain
@@ -488,7 +499,7 @@ fn neighbor_weight(centre: f32, sample_value: f32, centre_vel: vec3<f32>, sample
 // step cap, 50% of |phi|, smooth_weight) and the |phi| taper at the band edge
 // hides the transition into the copied far field.
 // -----------------------------------------------------------------------------
-@compute @workgroup_size(64)
+@compute @workgroup_size(128)
 fn smooth_sdf_narrow_band(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>) {
   let nx: u32 = params.grid_dims.x;
   let ny: u32 = params.grid_dims.y;
@@ -497,16 +508,26 @@ fn smooth_sdf_narrow_band(@builtin(global_invocation_id) gid: vec3<u32>, @builti
     return;
   }
 
-  let idx: u32 = gid.x + gid.y * (nwg.x * 64u);
+  let idx: u32 = gid.x + gid.y * (nwg.x * 128u);
   let cell_count: u32 = surface_cell_count(nx, ny, nz);
   if (idx >= cell_count) {
     return;
   }
 
-  let centre: f32 = sdf_a[idx];
+  // Immediate early exit for the bulk of the volume: one load, one store and no
+  // neighbour lookup, so ~95% of the grid (empty air and deep bulk) costs
+  // nothing. A NaN centre fails the comparison and falls through to the guarded
+  // path below, which copies it through unchanged.
+  let c: f32 = sdf_a[idx];
+  if (abs(c) > 2.0) {
+    sdf_b[idx] = c;
+    return;
+  }
+
+  let centre: f32 = c;
   let smooth_weight: f32 = clamp(params.kernel.w, 0.0, 1.0);
 
-  // Far field (and NaN garbage): copy through untouched.
+  // Remaining far field (and NaN garbage): copy through untouched.
   if (!(abs(centre) < NARROW_BAND_HALF_WIDTH) || !(smooth_weight > 0.0)) {
     sdf_b[idx] = centre;
     return;

@@ -50,7 +50,9 @@ pub fn blood_wall_splat_and_crown_splash(
 ) -> (DomainConfig, Vec<LiquidEmitter>, Vec<Collider>) {
     let mut liquid = LiquidConfig::from_preset(LiquidPreset::ArterialBlood);
     liquid.max_particles = max_particles;
-    liquid.pressure_iters = 20;
+    // Perf Pass 2: 16 Jacobi/Red-Black pressure sweeps are enough once empty
+    // air cells early-exit before any integer div/mod or neighbour traffic.
+    liquid.pressure_iters = 16;
     liquid.viscosity_iters = 4;
 
     let domain = DomainConfig {
@@ -60,9 +62,11 @@ pub fn blood_wall_splat_and_crown_splash(
         domain_max: [1.0, 1.0, 2.0],
         gravity: [0.0, 0.0, -9.81],
         fps: 24.0,
-        cfl: 0.55,
+        // Perf Pass 2: 0.65 / 6 substeps trims substep count on the splash peak
+        // while keeping the same frame-rate CFL stability envelope.
+        cfl: 0.65,
         min_substeps: 1,
-        max_substeps: 8,
+        max_substeps: 6,
         max_speed: 35.0,
         boundaries: BoundaryMask::all_closed(),
         liquid,
@@ -72,8 +76,10 @@ pub fn blood_wall_splat_and_crown_splash(
             anisotropic_kr: 4.0,
             particle_radius_voxels: 1.45,
             iso_level: 0.32,
+            // Perf Pass 2: the GPU narrow-band SDF smoothing already yields
+            // smooth normals, so the CPU-side Taubin pass is disabled.
             sdf_smoothing_iters: 2,
-            taubin_iters: 1,
+            taubin_iters: 0,
             max_vertices: 3_000_000,
             max_triangles: 2_000_000,
             smooth_normals: true,

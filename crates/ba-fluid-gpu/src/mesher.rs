@@ -25,18 +25,27 @@
 //! - `@binding(7)` read-write `array<atomic<u32>>` (8 counters)
 //! - entry points: `classify_active_cells`, `extract_triangles`
 //!
-//! Host pipeline per [`GpuMesher::extract`] call: `clear_surface` ->
-//! `splat_particles_sdf` -> `finalize_sdf` -> `smooth_sdf_narrow_band` x
-//! `meshing.sdf_smoothing_iters` with `sdf_a` / `sdf_b` ping-ponged ->
-//! `classify_active_cells` -> active-cell counter readback ->
-//! `extract_triangles` -> exact-slice mesh readback -> [`FluidMesh::taubin_smooth`].
+//! Host pipeline per [`GpuMesher::extract`] call, recorded into **one
+//! `CommandEncoder` and one `queue.submit()` with zero mid-pipeline CPU
+//! stalls**: `clear_surface` -> `splat_particles_sdf` -> `finalize_sdf` ->
+//! `smooth_sdf_narrow_band` x `meshing.sdf_smoothing_iters` (with `sdf_a` /
+//! `sdf_b` ping-ponged) -> `classify_active_cells` -> `build_mc_dispatch` ->
+//! `dispatch_workgroups_indirect(extract_triangles)` -> one 32-byte counter
+//! read-back -> exact vertex/index byte copy (second submit) ->
+//! [`FluidMesh::taubin_smooth`].
 //!
-//! Both shaders take a flat one-dimensional `global_invocation_id.x` dispatch, so
-//! a single pass covers at most `64 * max_compute_workgroups_per_dimension`
+//! The classifier and the triangle extractor used to be separated by a
+//! blocking counter read-back. They now share a single compute pass, and a
+//! one-thread private kernel (`MC_DISPATCH_WGSL`) turns `counters[2]` into
+//! [`GpuDispatchArgs`] inside an `INDIRECT | STORAGE` buffer, so the GPU sizes
+//! its own Marching Cubes dispatch while the CPU is still recording.
+//!
+//! Both standalone shaders take a flat one-dimensional
+//! `global_invocation_id.x` dispatch of 128 threads (`WORKGROUP_SIZE`), so a
+//! single pass covers at most `128 * max_compute_workgroups_per_dimension`
 //! items. [`GpuMesher::new`] rejects grids that would not fit, and every
 //! dispatch is bounds-checked, so work is never silently dropped.
 
-use std::collections::{HashMap, HashSet};
 use std::mem::size_of;
 use std::sync::Arc;
 use std::sync::mpsc;
@@ -47,10 +56,13 @@ use bytemuck::{bytes_of, pod_read_unaligned};
 use crate::config::DomainConfig;
 use crate::error::{FluidError, FluidResult};
 use crate::gpu_context::GpuContext;
-use crate::types::{GpuCounters, GpuMeshVertex, GpuParticle, GpuSurfaceParams};
+use crate::types::{GpuCounters, GpuDispatchArgs, GpuMeshVertex, GpuParticle, GpuSurfaceParams};
 
 /// Compute workgroup size declared by every entry point of both meshing shaders.
-const WORKGROUP_SIZE: u32 = 64;
+///
+/// It is mirrored by `MC_DISPATCH_WGSL`, which divides the active-cell count by
+/// this value to size the indirect Marching Cubes dispatch.
+const WORKGROUP_SIZE: u32 = 128;
 
 /// Bytes per [`GpuMeshVertex`] (48).
 const VERTEX_STRIDE: u64 = size_of::<GpuMeshVertex>() as u64;
@@ -60,8 +72,8 @@ const INDEX_STRIDE: u64 = size_of::<u32>() as u64;
 const PARTICLE_STRIDE: u64 = size_of::<GpuParticle>() as u64;
 /// Bytes per [`GpuCounters`] (32).
 const COUNTERS_BYTES: u64 = size_of::<GpuCounters>() as u64;
-/// Bytes per Marching Cubes triangle row (3 corners x 4 bytes).
-const TRIANGLE_BYTES: usize = 3 * size_of::<u32>();
+/// Bytes per [`GpuDispatchArgs`] (16; the hardware reads the first 12).
+const DISPATCH_ARGS_BYTES: u64 = size_of::<GpuDispatchArgs>() as u64;
 /// Entries in the flattened Marching Cubes triangle table (256 cases x 16).
 const TRI_TABLE_ENTRIES: u64 = 256 * 16;
 
@@ -83,6 +95,43 @@ const COUNTER_ACTIVE_OVERFLOW: u32 = 1;
 const COUNTER_VERTEX_OVERFLOW: u32 = 2;
 /// Counter bit set by `extract_triangles` when the index buffer is full.
 const COUNTER_TRIANGLE_OVERFLOW: u32 = 4;
+
+/// Private one-thread kernel that sizes the Marching Cubes dispatch on the GPU.
+///
+/// It reads the active-cell count that `classify_active_cells` just wrote
+/// (`counters[2]`, i.e. `GpuCounters::active_cell_count`) and stores
+/// `ceil(min(count, capacity) / 128)` workgroups
+/// (never zero, so the indirect dispatch is always legal) into a 16-byte
+/// `INDIRECT | STORAGE` buffer. `extract_triangles` is then launched with
+/// `dispatch_workgroups_indirect` from that buffer, inside the same compute
+/// pass: no counter read-back, no CPU round trip, no stall between
+/// classification and triangle extraction.
+const MC_DISPATCH_WGSL: &str = r#"
+// ba-fluid-gpu Marching Cubes dispatch builder (private to mesher.rs).
+struct GpuDispatchArgs {
+  x: u32,   // workgroups along the flat cell-index axis
+  y: u32,
+  z: u32,
+  pad: u32,
+};
+
+@group(0) @binding(0) var<storage, read_write> counters: array<atomic<u32>>;
+@group(0) @binding(1) var<storage, read_write> dispatch_args: GpuDispatchArgs;
+@group(0) @binding(2) var<storage, read> active_cells: array<vec2<u32>>;
+
+const WORKGROUP_SIZE: u32 = 128u;
+
+@compute @workgroup_size(1)
+fn build_mc_dispatch() {
+  // counters[2] is the active cell count written by classify_active_cells.
+  let capacity = arrayLength(&active_cells);
+  let live = min(atomicLoad(&counters[2]), capacity);
+  dispatch_args.x = max((live + WORKGROUP_SIZE - 1u) / WORKGROUP_SIZE, 1u);
+  dispatch_args.y = 1u;
+  dispatch_args.z = 1u;
+}
+"#;
+
 /// CPU-side fluid surface mesh produced by [`GpuMesher::extract`].
 ///
 /// Positions, normals, velocities and indices are parallel CPU arrays; indices
@@ -137,7 +186,9 @@ impl FluidMesh {
     /// expansion), which removes voxel stair-stepping while preserving volume.
     ///
     /// `iters` is clamped to 64; non-finite factors fall back to the classical
-    /// `lambda = 0.5` / `mu = -0.53` and are clamped to `[-1.5, 1.5]`.
+    /// `lambda = 0.5` / `mu = -0.53` and are clamped to `[-1.5, 1.5]`. `iters ==
+    /// 0` returns right after welding and the normal rebuild, so a caller that
+    /// disables smoothing pays no adjacency or stencil cost at all.
     pub fn taubin_smooth(&mut self, iters: u32, lambda: f32, mu: f32) {
         self.weld();
 
@@ -147,15 +198,20 @@ impl FluidMesh {
         }
 
         let iterations = iters.min(64);
-        if iterations > 0 && !self.indices.is_empty() {
-            let lambda = sanitize_factor(lambda, 0.5);
-            let mu = sanitize_factor(mu, -0.53);
-            let adjacency = self.adjacency();
-            let mut scratch: Vec<[f32; 3]> = Vec::with_capacity(self.positions.len());
-            for _ in 0..iterations {
-                laplacian_step(&self.positions, &adjacency, lambda, &mut scratch);
-                laplacian_step(&scratch, &adjacency, mu, &mut self.positions);
-            }
+        // `iters == 0` is the common still-frame path: weld and rebuild normals,
+        // but never build the adjacency or touch the Laplacian loop.
+        if iterations == 0 || self.indices.is_empty() {
+            self.recompute_normals();
+            return;
+        }
+
+        let lambda = sanitize_factor(lambda, 0.5);
+        let mu = sanitize_factor(mu, -0.53);
+        let adjacency = self.adjacency();
+        let mut scratch: Vec<[f32; 3]> = Vec::with_capacity(self.positions.len());
+        for _ in 0..iterations {
+            laplacian_step(&self.positions, &adjacency, lambda, &mut scratch);
+            laplacian_step(&scratch, &adjacency, mu, &mut self.positions);
         }
 
         self.recompute_normals();
@@ -195,21 +251,21 @@ impl FluidMesh {
         let source_count = self.positions.len();
         let has_velocity = self.velocities.len() == source_count;
 
-        let mut lookup: HashMap<(i64, i64, i64), u32> = HashMap::with_capacity(source_count);
+        // One open-addressing probe per vertex instead of a SipHash `HashMap`
+        // entry: welding is otherwise the slowest CPU stage of a frame.
+        let mut lattice = WeldTable::with_capacity(source_count);
         let mut remap: Vec<u32> = vec![0; source_count];
         let mut position_sums: Vec<[f64; 3]> = Vec::with_capacity(source_count);
         let mut velocity_sums: Vec<[f64; 3]> = Vec::with_capacity(source_count);
         let mut weights: Vec<u32> = Vec::with_capacity(source_count);
 
         for (i, p) in self.positions.iter().enumerate() {
-            let key = quantized_key(*p, inv_quantum);
-            let slot = *lookup.entry(key).or_insert_with(|| {
-                let slot = position_sums.len() as u32;
+            let (slot, inserted) = lattice.slot_for(quantized_key(*p, inv_quantum));
+            if inserted {
                 position_sums.push([0.0; 3]);
                 velocity_sums.push([0.0; 3]);
                 weights.push(0);
-                slot
-            });
+            }
 
             remap[i] = slot;
             let target = slot as usize;
@@ -275,10 +331,12 @@ impl FluidMesh {
     }
 
     /// Unique undirected vertex adjacency derived from the index buffer.
+    ///
+    /// Duplicates are removed with a short linear scan instead of hashing every
+    /// edge into a `HashSet`: a welded Marching Cubes vertex has a handful of
+    /// neighbours, so the scan is both faster and allocation free.
     fn adjacency(&self) -> Vec<Vec<u32>> {
-        let vertex_count = self.positions.len();
-        let mut adjacency: Vec<Vec<u32>> = vec![Vec::new(); vertex_count];
-        let mut seen: HashSet<(u32, u32)> = HashSet::with_capacity(self.indices.len());
+        let mut adjacency: Vec<Vec<u32>> = vec![Vec::new(); self.positions.len()];
 
         for triangle in self.indices.as_chunks::<3>().0 {
             let corners = [
@@ -290,14 +348,15 @@ impl FluidMesh {
                 if a == b {
                     continue;
                 }
-                let key = if a < b { (a, b) } else { (b, a) };
-                if seen.insert(key) {
-                    if let Some(first) = adjacency.get_mut(a as usize) {
-                        first.push(b);
-                    }
-                    if let Some(second) = adjacency.get_mut(b as usize) {
-                        second.push(a);
-                    }
+                if let Some(first) = adjacency.get_mut(a as usize)
+                    && !first.contains(&b)
+                {
+                    first.push(b);
+                }
+                if let Some(second) = adjacency.get_mut(b as usize)
+                    && !second.contains(&a)
+                {
+                    second.push(a);
                 }
             }
         }
@@ -357,6 +416,98 @@ fn quantized_key(p: [f32; 3], inv_quantum: f32) -> (i64, i64, i64) {
         }
     };
     (axis(p[0]), axis(p[1]), axis(p[2]))
+}
+
+/// Open-addressing lattice table used by [`FluidMesh::weld`].
+///
+/// Marching Cubes emits one vertex per triangle corner, so welding hashes every
+/// vertex position. A `std::collections::HashMap` spends most of that time in
+/// SipHash and in growing a per-key allocation; this table mixes the three
+/// lattice coordinates with an FxHash-style multiply/xor and linearly probes one
+/// power-of-two array that is sized from the vertex count up front, so a frame
+/// never reallocates here.
+struct WeldTable {
+    /// `keys.len() - 1`, since the table size is always a power of two.
+    mask: usize,
+    /// Lattice key of every occupied probe slot.
+    keys: Vec<(i64, i64, i64)>,
+    /// Welded vertex slot of every occupied probe slot (`u32::MAX` = empty).
+    slots: Vec<u32>,
+    /// Number of occupied probe slots, which is also the next welded slot id.
+    filled: usize,
+}
+
+impl WeldTable {
+    /// Empty table sized for `capacity` distinct keys at a 50% load factor.
+    fn with_capacity(capacity: usize) -> Self {
+        let size = capacity.saturating_mul(2).max(16).next_power_of_two();
+        Self {
+            mask: size - 1,
+            keys: vec![(0, 0, 0); size],
+            slots: vec![u32::MAX; size],
+            filled: 0,
+        }
+    }
+
+    /// FxHash-style 64-bit mix of the three lattice coordinates.
+    fn hash(key: (i64, i64, i64)) -> usize {
+        const PRIME: u64 = 0x517c_c1b7_2722_0a95;
+        let mut mixed = (key.0 as u64).wrapping_mul(PRIME);
+        mixed = (mixed ^ (key.1 as u64)).wrapping_mul(PRIME);
+        mixed = (mixed ^ (key.2 as u64)).wrapping_mul(PRIME);
+        // Fold the high half down: linear probing reads the low bits.
+        ((mixed >> 32) ^ mixed) as usize
+    }
+
+    /// Welded slot of `key`, inserting it (as the next slot id) when new.
+    ///
+    /// Returns the slot and whether this call created it, so the caller can
+    /// grow its parallel accumulation arrays in lockstep.
+    fn slot_for(&mut self, key: (i64, i64, i64)) -> (u32, bool) {
+        if (self.filled + 1) * 2 > self.keys.len() {
+            self.grow();
+        }
+
+        let mut probe = Self::hash(key) & self.mask;
+        loop {
+            let slot = self.slots[probe];
+            if slot == u32::MAX {
+                let assigned = self.filled as u32;
+                self.keys[probe] = key;
+                self.slots[probe] = assigned;
+                self.filled += 1;
+                return (assigned, true);
+            }
+            if self.keys[probe] == key {
+                return (slot, false);
+            }
+            probe = (probe + 1) & self.mask;
+        }
+    }
+
+    /// Double the table and rehash in place.
+    ///
+    /// Normal welding never gets here (`with_capacity` reserves two slots per
+    /// vertex), so this is the safety net that keeps `slot_for` terminating for
+    /// any future caller.
+    fn grow(&mut self) {
+        let size = self.keys.len() * 2;
+        let old_keys = std::mem::replace(&mut self.keys, vec![(0, 0, 0); size]);
+        let old_slots = std::mem::replace(&mut self.slots, vec![u32::MAX; size]);
+        self.mask = size - 1;
+
+        for (key, slot) in old_keys.into_iter().zip(old_slots) {
+            if slot == u32::MAX {
+                continue;
+            }
+            let mut probe = Self::hash(key) & self.mask;
+            while self.slots[probe] != u32::MAX {
+                probe = (probe + 1) & self.mask;
+            }
+            self.keys[probe] = key;
+            self.slots[probe] = slot;
+        }
+    }
 }
 
 /// Clamp a Taubin step factor to a stable range, replacing non-finite values.
@@ -523,6 +674,21 @@ fn map_and_read(device: &wgpu::Device, buffer: &wgpu::Buffer, size: u64) -> Flui
     buffer.unmap();
     Ok(bytes)
 }
+
+/// Surface SDF bind groups cached across frames, keyed by the particle buffer.
+///
+/// `wgpu::Buffer` compares by value (its wgpu handle), so the mesher rebuilds
+/// these two groups only when the caller passes a different particle buffer and
+/// every other frame costs no bind-group creation at all.
+struct CachedSurfaceGroups {
+    /// The particle buffer both groups were built against.
+    particles: wgpu::Buffer,
+    /// `sdf_a` -> `sdf_b` direction (clear, splat, finalize, even smoothing).
+    forward: wgpu::BindGroup,
+    /// `sdf_b` -> `sdf_a` direction (odd smoothing iterations).
+    reverse: wgpu::BindGroup,
+}
+
 /// GPU Marching Cubes surface extractor bound to one [`DomainConfig`].
 pub struct GpuMesher {
     ctx: Arc<GpuContext>,
@@ -548,16 +714,29 @@ pub struct GpuMesher {
     params_buf: wgpu::Buffer,
     mc_params_buf: wgpu::Buffer,
     counters_staging: wgpu::Buffer,
+    /// `INDIRECT | STORAGE` workgroup counts written by `build_mc_dispatch`.
+    mc_dispatch_args: wgpu::Buffer,
     readback: Option<wgpu::Buffer>,
     readback_capacity: u64,
     surface_layout: wgpu::BindGroupLayout,
     mc_layout: wgpu::BindGroupLayout,
+    /// Bind group that feeds `counters` + `mc_dispatch_args` to the 1-thread
+    /// dispatch builder; its buffers never change, so it is built once.
+    dispatch_group: wgpu::BindGroup,
+    /// Surface `clear`/`splat`/`finalize`/`smooth` groups, rebuilt only when the
+    /// caller hands in a different particle buffer.
+    surface_groups: Option<CachedSurfaceGroups>,
+    /// Marching Cubes group over `sdf_a` (even smoothing iteration count).
+    mc_field_a: Option<wgpu::BindGroup>,
+    /// Marching Cubes group over `sdf_b` (odd smoothing iteration count).
+    mc_field_b: Option<wgpu::BindGroup>,
     clear_pipeline: wgpu::ComputePipeline,
     splat_pipeline: wgpu::ComputePipeline,
     finalize_pipeline: wgpu::ComputePipeline,
     smooth_pipeline: wgpu::ComputePipeline,
     classify_pipeline: wgpu::ComputePipeline,
     extract_pipeline: wgpu::ComputePipeline,
+    dispatch_pipeline: wgpu::ComputePipeline,
 }
 
 impl GpuMesher {
@@ -618,6 +797,7 @@ impl GpuMesher {
             + index_bytes
             + tri_table_bytes
             + COUNTERS_BYTES
+            + DISPATCH_ARGS_BYTES
             + readback_bytes;
 
         let budget_bytes = config.memory_budget.max_vram_bytes;
@@ -685,6 +865,17 @@ impl GpuMesher {
         let out_vertices = make_buffer("fluid-mesher-vertices", vertex_bytes, storage_usage);
         let out_indices = make_buffer("fluid-mesher-indices", index_bytes, storage_usage);
         let counters = make_buffer("fluid-mesher-counters", COUNTERS_BYTES, storage_usage);
+        // Written by `build_mc_dispatch`, then read back by the driver as the
+        // argument block of `dispatch_workgroups_indirect`, all inside one pass.
+        let mc_dispatch_args = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("fluid-mesher-dispatch-args"),
+            size: DISPATCH_ARGS_BYTES,
+            usage: wgpu::BufferUsages::STORAGE
+                | wgpu::BufferUsages::INDIRECT
+                | wgpu::BufferUsages::COPY_DST
+                | wgpu::BufferUsages::COPY_SRC,
+            mapped_at_creation: false,
+        });
         let params_buf = make_buffer(
             "fluid-mesher-surface-params",
             size_of::<GpuSurfaceParams>() as u64,
@@ -714,6 +905,17 @@ impl GpuMesher {
             .write_buffer(&tri_table, 0, bytemuck::cast_slice(tri_table_slice));
         ctx.queue
             .write_buffer(&counters, 0, bytes_of(&GpuCounters::default()));
+        // One legal workgroup until the first `build_mc_dispatch` overwrites it.
+        ctx.queue.write_buffer(
+            &mc_dispatch_args,
+            0,
+            bytes_of(&GpuDispatchArgs {
+                x: 1,
+                y: 1,
+                z: 1,
+                _pad: 0,
+            }),
+        );
 
         let surface_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("fluid-mesher-surface-layout"),
@@ -740,6 +942,15 @@ impl GpuMesher {
             ],
         });
 
+        let dispatch_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("fluid-mesher-dispatch-layout"),
+            entries: &[
+                storage_entry(0, false),
+                storage_entry(1, false),
+                storage_entry(2, true),
+            ],
+        });
+
         let surface_module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("surface_sdf.wgsl"),
             source: wgpu::ShaderSource::Wgsl(include_str!("../shaders/surface_sdf.wgsl").into()),
@@ -747,6 +958,10 @@ impl GpuMesher {
         let mc_module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("marching_cubes.wgsl"),
             source: wgpu::ShaderSource::Wgsl(include_str!("../shaders/marching_cubes.wgsl").into()),
+        });
+        let dispatch_module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("mc_dispatch.wgsl"),
+            source: wgpu::ShaderSource::Wgsl(MC_DISPATCH_WGSL.into()),
         });
 
         let surface_pipeline_layout =
@@ -760,6 +975,12 @@ impl GpuMesher {
             bind_group_layouts: &[Some(&mc_layout)],
             immediate_size: 0,
         });
+        let dispatch_pipeline_layout =
+            device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("fluid-mesher-dispatch-pipeline-layout"),
+                bind_group_layouts: &[Some(&dispatch_layout)],
+                immediate_size: 0,
+            });
 
         let make_pipeline = |label: &'static str,
                              layout: &wgpu::PipelineLayout,
@@ -811,6 +1032,22 @@ impl GpuMesher {
             &mc_module,
             "extract_triangles",
         );
+        let dispatch_pipeline = make_pipeline(
+            "fluid-mesher-build-mc-dispatch",
+            &dispatch_pipeline_layout,
+            &dispatch_module,
+            "build_mc_dispatch",
+        );
+
+        let dispatch_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("fluid-mesher-dispatch"),
+            layout: &dispatch_layout,
+            entries: &[
+                buffer_entry(0, &counters),
+                buffer_entry(1, &mc_dispatch_args),
+                buffer_entry(2, &active_cells),
+            ],
+        });
 
         Ok(Self {
             ctx,
@@ -836,16 +1073,22 @@ impl GpuMesher {
             params_buf,
             mc_params_buf,
             counters_staging,
+            mc_dispatch_args,
             readback: None,
             readback_capacity: 0,
             surface_layout,
             mc_layout,
+            dispatch_group,
+            surface_groups: None,
+            mc_field_a: None,
+            mc_field_b: None,
             clear_pipeline,
             splat_pipeline,
             finalize_pipeline,
             smooth_pipeline,
             classify_pipeline,
             extract_pipeline,
+            dispatch_pipeline,
         })
     }
     /// The configuration this mesher was built for.
@@ -856,6 +1099,15 @@ impl GpuMesher {
 
     /// Extract the isosurface of `particles_buf` (holding `particle_count`
     /// [`GpuParticle`] elements) into a CPU [`FluidMesh`].
+    ///
+    /// The entire GPU pipeline - SDF clear, particle splat, finalize, `N`
+    /// smoothing iterations, cell classification, dispatch building and indirect
+    /// triangle extraction - is recorded into **one `CommandEncoder` and one
+    /// `queue.submit()`**. The CPU never waits between classification and
+    /// extraction, because the GPU sizes that dispatch itself from
+    /// `counters[2]`; one 32-byte counter read-back then decides how many mesh
+    /// bytes to fetch, and a second submit copies exactly those bytes into the
+    /// reused staging buffer.
     ///
     /// `particle_count == 0` returns an empty mesh in O(1) without touching the
     /// GPU. Vertex and triangle buffer exhaustion never faults: the counter
@@ -898,47 +1150,57 @@ impl GpuMesher {
         let classify_groups =
             self.check_workgroups_2d(self.active_capacity, "cell classification")?;
 
-        let forward = self.surface_bind_group(particles_buf, false);
-        let reverse = self.surface_bind_group(particles_buf, true);
-
+        self.ensure_bind_groups(particles_buf);
+        let Some(surface_groups) = self.surface_groups.as_ref() else {
+            return Err(FluidError::InvalidState(
+                "surface bind groups were not created".into(),
+            ));
+        };
         let smooth_iters = self.config.meshing.sdf_smoothing_iters;
-        let final_field = if smooth_iters.is_multiple_of(2) {
-            self.mc_bind_group(&self.sdf_a)
+        // An even iteration count leaves the final field in `sdf_a`, an odd one
+        // in `sdf_b` (the classifier and the extractor read the same buffer).
+        let mc_field = if smooth_iters.is_multiple_of(2) {
+            self.mc_field_a.as_ref()
         } else {
-            self.mc_bind_group(&self.sdf_b)
+            self.mc_field_b.as_ref()
+        };
+        let Some(mc_field) = mc_field else {
+            return Err(FluidError::InvalidState(
+                "marching cubes bind group was not created".into(),
+            ));
         };
 
         let mut encoder = self
             .ctx
             .device
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                label: Some("fluid-mesher-sdf"),
+                label: Some("fluid-mesher"),
             });
         {
             let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                label: Some("fluid-mesher-sdf"),
+                label: Some("fluid-mesher"),
                 timestamp_writes: None,
             });
 
             pass.set_pipeline(&self.clear_pipeline);
-            pass.set_bind_group(0, &forward, &[]);
+            pass.set_bind_group(0, &surface_groups.forward, &[]);
             pass.dispatch_workgroups(cell_groups.0, cell_groups.1, 1);
 
             pass.set_pipeline(&self.splat_pipeline);
-            pass.set_bind_group(0, &forward, &[]);
+            pass.set_bind_group(0, &surface_groups.forward, &[]);
             pass.dispatch_workgroups(splat_groups.0, splat_groups.1, 1);
 
             pass.set_pipeline(&self.finalize_pipeline);
-            pass.set_bind_group(0, &forward, &[]);
+            pass.set_bind_group(0, &surface_groups.forward, &[]);
             pass.dispatch_workgroups(cell_groups.0, cell_groups.1, 1);
 
             if smooth_iters > 0 {
                 pass.set_pipeline(&self.smooth_pipeline);
                 for iteration in 0..smooth_iters {
                     let group = if iteration.is_multiple_of(2) {
-                        &forward
+                        &surface_groups.forward
                     } else {
-                        &reverse
+                        &surface_groups.reverse
                     };
                     pass.set_bind_group(0, group, &[]);
                     pass.dispatch_workgroups(cell_groups.0, cell_groups.1, 1);
@@ -946,22 +1208,35 @@ impl GpuMesher {
             }
 
             pass.set_pipeline(&self.classify_pipeline);
-            pass.set_bind_group(0, &final_field, &[]);
+            pass.set_bind_group(0, mc_field, &[]);
             pass.dispatch_workgroups(classify_groups.0, classify_groups.1, 1);
+
+            // 1 thread turns `counters[2]` into the indirect argument block, then
+            // the extractor is launched straight from that block: the pass runs
+            // through on the GPU without a single CPU wait.
+            pass.set_pipeline(&self.dispatch_pipeline);
+            pass.set_bind_group(0, &self.dispatch_group, &[]);
+            pass.dispatch_workgroups(1, 1, 1);
+
+            pass.set_pipeline(&self.extract_pipeline);
+            pass.set_bind_group(0, mc_field, &[]);
+            pass.dispatch_workgroups_indirect(&self.mc_dispatch_args, 0);
         }
         encoder.copy_buffer_to_buffer(&self.counters, 0, &self.counters_staging, 0, COUNTERS_BYTES);
         self.ctx.queue.submit(Some(encoder.finish()));
 
-        let classified = self.read_counters()?;
-        if classified.overflow_flags & COUNTER_ACTIVE_OVERFLOW != 0 {
+        // The only counter read-back of the frame: 32 bytes carry the active
+        // cell, vertex and triangle counts together.
+        let extracted = self.read_counters()?;
+        if extracted.overflow_flags & COUNTER_ACTIVE_OVERFLOW != 0 {
             return Err(FluidError::BufferOverflow {
                 kind: "marching cubes active cells",
-                needed: u64::from(classified.active_cell_count),
+                needed: u64::from(extracted.active_cell_count),
                 capacity: self.active_capacity,
             });
         }
         let active_limit = u32::try_from(self.active_capacity).unwrap_or(u32::MAX);
-        let active_cells = classified.active_cell_count.min(active_limit);
+        let active_cells = extracted.active_cell_count.min(active_limit);
         if active_cells == 0 {
             return Ok(FluidMesh {
                 active_cells: 0,
@@ -969,27 +1244,7 @@ impl GpuMesher {
                 ..FluidMesh::default()
             });
         }
-        let extract_groups =
-            self.check_workgroups_2d(u64::from(active_cells), "triangle extraction")?;
-        let mut encoder = self
-            .ctx
-            .device
-            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                label: Some("fluid-mesher-triangles"),
-            });
-        {
-            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                label: Some("fluid-mesher-triangles"),
-                timestamp_writes: None,
-            });
-            pass.set_pipeline(&self.extract_pipeline);
-            pass.set_bind_group(0, &final_field, &[]);
-            pass.dispatch_workgroups(extract_groups.0, extract_groups.1, 1);
-        }
-        encoder.copy_buffer_to_buffer(&self.counters, 0, &self.counters_staging, 0, COUNTERS_BYTES);
-        self.ctx.queue.submit(Some(encoder.finish()));
 
-        let extracted = self.read_counters()?;
         let vertex_overflow = extracted.overflow_flags & COUNTER_VERTEX_OVERFLOW != 0;
         let triangle_overflow = extracted.overflow_flags & COUNTER_TRIANGLE_OVERFLOW != 0;
 
@@ -1008,10 +1263,10 @@ impl GpuMesher {
             });
         }
 
-        let vertex_bytes = vertex_count * VERTEX_STRIDE;
-        let index_bytes = triangle_count * 3 * INDEX_STRIDE;
-        let total_bytes = vertex_bytes + index_bytes;
-        let staging = self.ensure_readback(total_bytes)?;
+        let vertex_read_bytes = vertex_count * VERTEX_STRIDE;
+        let index_read_bytes = triangle_count * 3 * INDEX_STRIDE;
+        let total_read_bytes = vertex_read_bytes + index_read_bytes;
+        let staging = self.ensure_readback(total_read_bytes)?;
 
         let mut encoder = self
             .ctx
@@ -1019,22 +1274,40 @@ impl GpuMesher {
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
                 label: Some("fluid-mesher-readback"),
             });
-        encoder.copy_buffer_to_buffer(&self.out_vertices, 0, &staging, 0, vertex_bytes);
-        encoder.copy_buffer_to_buffer(&self.out_indices, 0, &staging, vertex_bytes, index_bytes);
+        encoder.copy_buffer_to_buffer(&self.out_vertices, 0, &staging, 0, vertex_read_bytes);
+        encoder.copy_buffer_to_buffer(
+            &self.out_indices,
+            0,
+            &staging,
+            vertex_read_bytes,
+            index_read_bytes,
+        );
         self.ctx.queue.submit(Some(encoder.finish()));
 
-        let raw = map_and_read(&self.ctx.device, &staging, total_bytes)?;
-        let split = usize::try_from(vertex_bytes).map_err(|_| {
+        let raw = map_and_read(&self.ctx.device, &staging, total_read_bytes)?;
+        let split = usize::try_from(vertex_read_bytes).map_err(|_| {
             FluidError::GpuExecution("mesh read-back exceeds the host address space".into())
         })?;
-        let vertex_data = &raw[..split];
-        let index_data = &raw[split..];
+        let (vertex_data, index_data) = raw.split_at(split.min(raw.len()));
 
-        let mut positions: Vec<[f32; 3]> = Vec::with_capacity(vertex_count as usize);
-        let mut normals: Vec<[f32; 3]> = Vec::with_capacity(vertex_count as usize);
-        let mut velocities: Vec<[f32; 3]> = Vec::with_capacity(vertex_count as usize);
-        for chunk in vertex_data.as_chunks::<{ size_of::<GpuMeshVertex>() }>().0 {
-            let vertex = pod_read_unaligned::<GpuMeshVertex>(chunk);
+        // Zero-copy slice decode: `bytemuck` reinterprets the mapped bytes in
+        // place when the allocation is aligned (the common case) and copies once
+        // into an aligned scratch only when it is not, so the old per-vertex
+        // `pod_read_unaligned` byte-by-byte copy is gone.
+        let mut aligned_vertices: Vec<GpuMeshVertex> = Vec::new();
+        if bytemuck::try_cast_slice::<u8, GpuMeshVertex>(vertex_data).is_err() {
+            let count = vertex_data.len() / size_of::<GpuMeshVertex>();
+            aligned_vertices = vec![GpuMeshVertex::default(); count];
+            bytemuck::cast_slice_mut::<GpuMeshVertex, u8>(&mut aligned_vertices)
+                .copy_from_slice(&vertex_data[..count * size_of::<GpuMeshVertex>()]);
+        }
+        let vertices: &[GpuMeshVertex] = bytemuck::try_cast_slice::<u8, GpuMeshVertex>(vertex_data)
+            .unwrap_or(aligned_vertices.as_slice());
+
+        let mut positions: Vec<[f32; 3]> = Vec::with_capacity(vertices.len());
+        let mut normals: Vec<[f32; 3]> = Vec::with_capacity(vertices.len());
+        let mut velocities: Vec<[f32; 3]> = Vec::with_capacity(vertices.len());
+        for vertex in vertices {
             positions.push([
                 finite_or_zero(vertex.pos[0]),
                 finite_or_zero(vertex.pos[1]),
@@ -1052,16 +1325,21 @@ impl GpuMesher {
             ]);
         }
 
+        let mut aligned_indices: Vec<u32> = Vec::new();
+        if bytemuck::try_cast_slice::<u8, u32>(index_data).is_err() {
+            let count = index_data.len() / size_of::<u32>();
+            aligned_indices = vec![0; count];
+            bytemuck::cast_slice_mut::<u32, u8>(&mut aligned_indices)
+                .copy_from_slice(&index_data[..count * size_of::<u32>()]);
+        }
+        let raw_indices: &[u32] =
+            bytemuck::try_cast_slice::<u8, u32>(index_data).unwrap_or(aligned_indices.as_slice());
+
         let index_limit = u32::try_from(vertex_count).unwrap_or(u32::MAX);
         let mut indices: Vec<u32> = Vec::with_capacity(triangle_count as usize * 3);
-        for chunk in index_data.as_chunks::<TRIANGLE_BYTES>().0 {
-            let a = pod_read_unaligned::<u32>(&chunk[0..4]);
-            let b = pod_read_unaligned::<u32>(&chunk[4..8]);
-            let c = pod_read_unaligned::<u32>(&chunk[8..12]);
-            if a < index_limit && b < index_limit && c < index_limit {
-                indices.push(a);
-                indices.push(b);
-                indices.push(c);
+        for triangle in raw_indices.as_chunks::<3>().0 {
+            if triangle[0] < index_limit && triangle[1] < index_limit && triangle[2] < index_limit {
+                indices.extend_from_slice(triangle);
             }
         }
 
@@ -1130,8 +1408,32 @@ impl GpuMesher {
         }
     }
 
+    /// Build (or reuse) the bind groups the SDF and Marching Cubes passes need.
+    ///
+    /// The two surface groups embed the caller's particle buffer, so they are
+    /// rebuilt only when that buffer changes (`wgpu::Buffer` compares by its
+    /// handle); the Marching Cubes groups only reference the mesher's own
+    /// `sdf_a` / `sdf_b` fields and are therefore built once, on first use.
+    /// A steady-state frame therefore allocates no bind group at all.
+    fn ensure_bind_groups(&mut self, particles: &wgpu::Buffer) {
+        let reused = matches!(&self.surface_groups, Some(cached) if &cached.particles == particles);
+        if !reused {
+            self.surface_groups = Some(CachedSurfaceGroups {
+                particles: particles.clone(),
+                forward: self.build_surface_bind_group(particles, false),
+                reverse: self.build_surface_bind_group(particles, true),
+            });
+        }
+        if self.mc_field_a.is_none() {
+            self.mc_field_a = Some(self.build_mc_bind_group(&self.sdf_a));
+        }
+        if self.mc_field_b.is_none() {
+            self.mc_field_b = Some(self.build_mc_bind_group(&self.sdf_b));
+        }
+    }
+
     /// Surface bind group; `reverse` swaps the `sdf_a` / `sdf_b` ping-pong roles.
-    fn surface_bind_group(&self, particles: &wgpu::Buffer, reverse: bool) -> wgpu::BindGroup {
+    fn build_surface_bind_group(&self, particles: &wgpu::Buffer, reverse: bool) -> wgpu::BindGroup {
         let (read_field, write_field) = if reverse {
             (&self.sdf_b, &self.sdf_a)
         } else {
@@ -1158,7 +1460,7 @@ impl GpuMesher {
     }
 
     /// Marching Cubes bind group over `field` (the post-smoothing SDF).
-    fn mc_bind_group(&self, field: &wgpu::Buffer) -> wgpu::BindGroup {
+    fn build_mc_bind_group(&self, field: &wgpu::Buffer) -> wgpu::BindGroup {
         self.ctx
             .device
             .create_bind_group(&wgpu::BindGroupDescriptor {
@@ -1294,5 +1596,53 @@ mod tests {
         };
         mesh.taubin_smooth(1, 0.5, -0.53);
         assert!(mesh.indices.is_empty());
+    }
+
+    /// Marching Cubes triangle soup with duplicated corners: welding must merge
+    /// the duplicates, keep every remapped index in range and (with `iters == 0`)
+    /// leave the lattice positions untouched.
+    #[test]
+    fn welding_dedupes_sites_and_keeps_slots_consistent() {
+        let mut positions: Vec<[f32; 3]> = Vec::new();
+        let mut indices: Vec<u32> = Vec::new();
+
+        // 600 unique sites (12 x 10 x 5 lattice), each emitted twice.
+        for i in 0..600_u32 {
+            let site = [
+                (i % 12) as f32 * 0.25,
+                ((i / 12) % 10) as f32 * 0.25,
+                (i / 120) as f32 * 0.25,
+            ];
+            positions.push(site);
+            positions.push(site);
+            if i % 3 == 0 && i >= 2 {
+                indices.extend([2 * i, 2 * i - 1, 2 * i - 3]);
+            }
+        }
+
+        let corners = positions.len();
+        let mut mesh = FluidMesh {
+            positions,
+            indices,
+            velocities: vec![[0.0; 3]; corners],
+            ..FluidMesh::default()
+        };
+        // `iters == 0` must weld and rebuild normals without moving a vertex.
+        mesh.taubin_smooth(0, 0.5, -0.53);
+
+        assert_eq!(mesh.vertex_count(), 600);
+        assert_eq!(mesh.normals.len(), 600);
+        assert_eq!(mesh.velocities.len(), 600);
+        assert!(
+            mesh.indices
+                .iter()
+                .all(|&i| (i as usize) < mesh.vertex_count())
+        );
+        for position in &mesh.positions {
+            for axis in position {
+                let steps = axis / 0.25;
+                assert!((steps - steps.round()).abs() < 1e-4, "{position:?}");
+            }
+        }
     }
 }

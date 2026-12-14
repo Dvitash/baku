@@ -209,6 +209,16 @@ fn compute_divergence(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(nu
     return;
   }
 
+  // --- Air-cell fast-path (liquid mode): an empty cell needs no projection, so
+  // bail out before ANY integer div/mod or neighbour gather. On a 128^3 grid
+  // most cells are empty air, so this removes ~90% of the idiv work and all of
+  // the stencil's global traffic for them.
+  if (params.grid_dims.w == 0u && grid_vel[idx].w <= 1e-6) {
+    grid_div[idx] = 0.0;
+    grid_pressure[idx] = 0.0;
+    return;
+  }
+
   let ix = i32(idx % d.nx);
   let iy = i32((idx / d.nx) % d.ny);
   let iz = i32(idx / d.nxy);
@@ -228,13 +238,6 @@ fn compute_divergence(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(nu
     grid_pressure[idx] = 0.0;
   } else {
     grid_pressure[idx] = clamp(grid_pressure[idx] * WARM_DAMP, P_CLAMP_LO, P_CLAMP_HI);
-  }
-
-  // --- Liquid mode air cells: zero divergence and pressure. ---
-  if (d.mode == 0u && grid_vel[idx].w <= AIR_EPS) {
-    grid_div[idx] = 0.0;
-    grid_pressure[idx] = 0.0;
-    return;
   }
 
   // --- Central-difference divergence, obstacle faces honored. ---
@@ -324,6 +327,12 @@ fn pressure_sor_red(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_
   if (idx >= d.count) {
     return;
   }
+  // Air-cell fast-path (liquid mode): empty cells stay at p = 0 (the divergence
+  // pass already wrote it), so skip the div/mod index decode and the whole
+  // 6-neighbour stencil before touching them.
+  if (params.grid_dims.w == 0u && grid_vel[idx].w <= 1e-6) {
+    return;
+  }
   let ix = i32(idx % d.nx);
   let iy = i32((idx / d.nx) % d.ny);
   let iz = i32(idx / d.nxy);
@@ -338,6 +347,10 @@ fn pressure_sor_black(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(nu
   let d = get_dims();
   let idx = gid.x + gid.y * (nwg.x * 128u);
   if (idx >= d.count) {
+    return;
+  }
+  // Air-cell fast-path (liquid mode): see pressure_sor_red.
+  if (params.grid_dims.w == 0u && grid_vel[idx].w <= 1e-6) {
     return;
   }
   let ix = i32(idx % d.nx);
@@ -465,11 +478,14 @@ fn subtract_pressure_gradient(@builtin(global_invocation_id) gid: vec3<u32>, @bu
     return;
   }
 
-  // Solid cells carry obstacle velocity; they are never projected.
-  if (is_solid(idx)) {
+  // Air-cell fast-path (liquid mode): empty cells keep their velocity and hold
+  // p = 0, so skip the div/mod decode, the 6-neighbour gather and the BC work.
+  if (params.grid_dims.w == 0u && grid_vel[idx].w <= 1e-6) {
     return;
   }
-  if (is_air(idx, d)) {
+
+  // Solid cells carry obstacle velocity; they are never projected.
+  if (is_solid(idx)) {
     return;
   }
 
