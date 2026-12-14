@@ -10,7 +10,7 @@
 //! frame never is: a slow 8K still and a hang look the same) and the MP4 encode. Time queued for
 //! GPU admission never counts. Heartbeats and cancel still apply throughout.
 use super::worker_log::Destination;
-use ba_commands::handlers::render::ENCODE_STAGE;
+use ba_commands::handlers::render::{CACHE_HIT_STAGE, ENCODE_STAGE};
 use ba_protocol::{CommandError, ErrorCode, ProgressEvent};
 use serde_json::json;
 use std::time::Duration;
@@ -50,6 +50,9 @@ impl Clock {
 pub(super) struct Watch {
     floor: Duration,
     frames: Option<(i32, i32)>,
+    /// After source lookup the renderer, not the author, knows which
+    /// frames remain. A fresh list replaces the first one on a retry.
+    pending: Option<std::vec::IntoIter<i32>>,
     started: Duration,
     since: Duration,
     /// Queued for GPU admission or encoding: nothing to time until the next stage.
@@ -64,6 +67,7 @@ impl Watch {
         Self {
             floor,
             frames,
+            pending: None,
             started: Duration::ZERO,
             since: Duration::ZERO,
             paused: false,
@@ -76,6 +80,9 @@ impl Watch {
         self.started = now;
         self.since = now;
     }
+    pub(super) fn plan(&mut self, frames: Vec<i32>) {
+        self.pending = Some(frames.into_iter());
+    }
     /// A progress event from the renderer; `queued` while it waits for GPU admission. Admission
     /// and the encode pause the clock; a written frame sets the pace; any other step resets the
     /// clock without changing it.
@@ -86,7 +93,20 @@ impl Watch {
         }
         self.paused = false;
         if event.stage == "render" {
+            if let Some(plan) = self.pending.as_mut()
+                && let Ok(i) = plan.as_slice().binary_search(&event.frame)
+            {
+                // A failed native write may have skipped a callback.
+                plan.nth(i);
+            }
             self.slowest = self.slowest.max(now.saturating_sub(self.since));
+            self.last = Some(event.clone());
+        } else if event.stage == CACHE_HIT_STAGE
+            && event.total_frames > 0
+            && event.frames_done >= event.total_frames
+        {
+            // A hit cannot start the first real frame's deadline or set its
+            // pace. A fully cached job can still stall in post-processing.
             self.last = Some(event.clone());
         }
         self.since = now;
@@ -101,8 +121,11 @@ impl Watch {
             && !self.paused
             && now.saturating_sub(self.since) > self.limit()
     }
-    /// The frame the render is stuck on, when the range is regular and frames remain.
-    fn frame(&self) -> Option<i32> {
+    /// Prefer the actual pending list, including a known-empty one.
+    pub(super) fn frame(&self) -> Option<i32> {
+        if let Some(plan) = &self.pending {
+            return plan.as_slice().first().copied();
+        }
         let last = self.last.as_ref()?;
         if last.total_frames > 0 && last.frames_done >= last.total_frames {
             return None;
@@ -135,8 +158,13 @@ impl Watch {
             secs(self.limit())
         );
         if let Some(last) = &self.last {
+            let action = if last.stage == CACHE_HIT_STAGE {
+                "verified"
+            } else {
+                "written"
+            };
             message += &format!(
-                "; last frame written: {} ({} of {})",
+                "; last frame {action}: {} ({} of {})",
                 last.frame, last.frames_done, last.total_frames
             );
         }
