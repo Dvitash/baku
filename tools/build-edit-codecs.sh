@@ -50,7 +50,7 @@ case $os in
     for sym in "${symbols[@]}"; do flags+=("-Wl,-u,_$sym"); done
     "${CC:-cc}" -dynamiclib -o "$tmp/$name" -Wl,-install_name,@rpath/$name \
       "${flags[@]}" -Wl,-exported_symbols_list,"$tmp/api" \
-      "${libs[@]}" -lz -lc++ -framework CoreFoundation -framework VideoToolbox -framework CoreMedia \
+      "${libs[@]}" -lz -liconv -lc++ -framework CoreFoundation -framework VideoToolbox -framework CoreMedia \
       -framework CoreVideo -framework AudioToolbox -framework Security
     ;;
   *) echo "Unsupported host" >&2; exit 1 ;;

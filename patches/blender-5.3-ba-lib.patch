@@ -11781,7 +11781,7 @@ index 2c262d52..f9f7a90b 100644
    const char *imports[] = {"bpy", nullptr};
    BPY_run_string_eval(C, imports, "bpy.utils.load_scripts_extensions()");
 diff --git a/source/creator/CMakeLists.txt b/source/creator/CMakeLists.txt
-index 75b66379..e7228143 100644
+index 75b66379..9c1edd57 100644
 --- a/source/creator/CMakeLists.txt
 +++ b/source/creator/CMakeLists.txt
 @@ -11,10 +11,22 @@ set(INC
@@ -12382,7 +12382,7 @@ index 75b66379..e7228143 100644
 -if(WIN32 AND NOT WITH_PYTHON_MODULE)
 +if(WIN32 AND WITH_BAKU_LIB)
 +  install(TARGETS blender RUNTIME DESTINATION "." ARCHIVE DESTINATION ".")
-+  install(FILES ${CMAKE_CURRENT_SOURCE_DIR}/ba_shim.h DESTINATION "include")
++  install(FILES ${CMAKE_CURRENT_SOURCE_DIR}/ba_shim.h ${CMAKE_CURRENT_SOURCE_DIR}/ba_shim_freestyle.h DESTINATION "include")
 +elseif(WIN32 AND NOT WITH_PYTHON_MODULE)
    set(BLENDER_BIN "blender.exe")
    install(
