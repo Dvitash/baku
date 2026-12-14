@@ -250,7 +250,7 @@ MCP primer
   Compare post.preview.reference.guide (inline: result.reference.guide), stats.mean_luma,
   stats.clipped_pct and detail8 [render,target]. Check samples vs texture.
   Trials: await ba.render.frame({reference:params.target,attach:"none"}); attach:"full" shows the diff.
-  Use render_contact_sheet for grids, render_sequence for animation.
+  Before Cycles, check geometry/motion with preset:"workbench" or render_contact_sheet; render_sequence for animation.
   Pose: camera_fit points. Refine a close view before edits:
   await ba.camera.fit({reference:target, render:lastPng, apply:true}); verify the render, not just rms_px.
   Reuse: root=dir, module_paths=[dir], fs.write('h.js',src) once, then import {f} from './h.js'.

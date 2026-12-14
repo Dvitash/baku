@@ -19,6 +19,7 @@ fn the_instructions_carry_the_primer_recipes() {
         "Blender 5.3 itself",
         "Actions, slots, keys",
         "render_contact_sheet",
+        r#"Before Cycles, check geometry/motion with preset:"workbench" or render_contact_sheet"#,
         "render_sequence",
         "new name each round",
         "existing paths are refused",
