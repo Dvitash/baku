@@ -130,7 +130,8 @@ pub struct Shot {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Take {
-    /// All available frames, including head and tail handles.
+    /// Signed source coordinates, including handles. Native picture zero is
+    /// always available[0], including after sealing a directory into a reel.
     pub available: [i32; 2],
     pub source: Source,
     /// A stable scene name and the precise registration consumed at add time.
@@ -138,11 +139,72 @@ pub struct Take {
     pub scene: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scene_hash: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub events: Vec<SourceEvent>,
+}
+
+/// A trigger belongs to the picture, not to any particular placement.
+/// Integral units keep the take's serialized identity exact.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SourceEvent {
+    pub id: String,
+    pub kind: String,
+    pub source_frame: i32,
+    /// Phase within the source picture, in millionths, for ordering.
+    #[serde(default)]
+    pub sub_frame_ppm: u32,
+    /// Authoritative signed offset from each displayed frame's 48 kHz
+    /// boundary. Do not add the source phase a second time.
+    #[serde(default)]
+    pub sample_offset: i32,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tags: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub world_pos_mm: Option<[i64; 3]>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub uv_ppm: Option<[u32; 2]>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub intensity_ppm: Option<u32>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ResolvedEvent {
+    pub clip_id: String,
+    pub event_id: String,
+    pub kind: String,
+    pub source_frame: i32,
+    pub record_frame: u32,
+    pub sample: i64,
 }
 
 impl Take {
     pub fn digest(&self) -> Result<String> {
         crate::blob::content_id(&("take:v1", self))
+    }
+
+    fn validate_events(&self) -> Result<()> {
+        let [a, b] = self.available;
+        let mut ids = BTreeSet::new();
+        for e in &self.events {
+            ensure!(
+                !e.id.trim().is_empty() && !e.kind.trim().is_empty() && ids.insert(&e.id),
+                "duplicate or empty event ID or empty kind: {}",
+                e.id
+            );
+            ensure!(
+                (a..b).contains(&e.source_frame) && e.sub_frame_ppm < 1_000_000,
+                "invalid source time for event {}",
+                e.id
+            );
+        }
+        ensure!(
+            self.events
+                .is_sorted_by(|x, y| (x.source_frame, x.sub_frame_ppm, &x.id)
+                    <= (y.source_frame, y.sub_frame_ppm, &y.id)),
+            "take events must be ordered by source_frame, sub_frame_ppm, id"
+        );
+        Ok(())
     }
 }
 
@@ -235,6 +297,19 @@ pub struct Note {
 }
 
 impl Clip {
+    /// Exact inverse over the clip's half-open record span. Unlike a
+    /// continuous inverse this can return zero, one or many frame numbers,
+    /// including disjoint visits to a picture on a non-monotone ramp.
+    pub fn record_frames_for(&self, source_frame: i32) -> Result<Vec<u32>> {
+        let mut frames = Vec::new();
+        for f in self.at[0]..self.at[1] {
+            if self.source_at(f)? == source_frame {
+                frames.push(f);
+            }
+        }
+        Ok(frames)
+    }
+
     /// Evaluate at an absolute record frame, extending the end slopes into
     /// transition handles. A negative slope and an explicit zero are legal.
     pub fn source_at(&self, frame: u32) -> Result<i32> {
@@ -277,6 +352,47 @@ impl Timeline {
         s.takes
             .get(&s.pick)
             .with_context(|| format!("unknown pick {} for {shot}", s.pick))
+    }
+
+    /// Project selected takes' events into record order. Scan a placement
+    /// once regardless of event count; use the exact forward sampler so a
+    /// skipped picture never gets a trigger and every held picture does.
+    pub fn resolve_events(&self, clip_id: Option<&str>) -> Result<Vec<ResolvedEvent>> {
+        self.validate()?;
+        let clips = match clip_id {
+            Some(id) => std::slice::from_ref(
+                self.clips
+                    .iter()
+                    .find(|c| c.id == id)
+                    .with_context(|| format!("unknown clip {id}"))?,
+            ),
+            None => self.clips.as_slice(),
+        };
+        let mut result = Vec::new();
+        for clip in clips {
+            let events = &self.selected(&clip.shot)?.events;
+            if events.is_empty() {
+                continue;
+            }
+            for f in clip.at[0]..clip.at[1] {
+                let source = clip.source_at(f)?;
+                let first = events.partition_point(|e| e.source_frame < source);
+                for e in events[first..]
+                    .iter()
+                    .take_while(|e| e.source_frame == source)
+                {
+                    result.push(ResolvedEvent {
+                        clip_id: clip.id.clone(),
+                        event_id: e.id.clone(),
+                        kind: e.kind.clone(),
+                        source_frame: source,
+                        record_frame: f,
+                        sample: self.rate.sample(i64::from(f))? + i64::from(e.sample_offset),
+                    });
+                }
+            }
+        }
+        Ok(result)
     }
 
     pub fn validate(&self) -> Result<()> {
@@ -350,6 +466,8 @@ impl Timeline {
             for (name, take) in &shot.takes {
                 let [a, b] = take.available;
                 ensure!(!name.is_empty() && a < b, "invalid take {id}/{name}");
+                take.validate_events()
+                    .with_context(|| format!("events in take {id}/{name}"))?;
                 ensure!(
                     take.scene.is_some() == take.scene_hash.is_some()
                         && take.scene_hash.as_deref().is_none_or(digest),

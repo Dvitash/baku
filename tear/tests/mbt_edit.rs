@@ -12,6 +12,8 @@ use tear_pbt::prelude::*;
 
 const NAMES: [&str; 2] = ["main", "alt"];
 const LEVELS: [f32; 3] = [0.03125, 0.125, 0.25];
+const HERO_ORIGIN: i32 = 3086;
+const TAIL_ORIGIN: i32 = -7;
 
 #[derive(Debug, Clone)]
 enum Action {
@@ -21,6 +23,7 @@ enum Action {
     Cut(u8),
     Trim(u8),
     Retime(u8),
+    Slip,
     MixStem(u8, u8),
     Save(u8),
     Restore(u8),
@@ -49,6 +52,7 @@ fn generate() -> Gen<Action> {
         12 => BranchAfterUndo,
         13 => BranchAfterRestore(x % 2),
         14 => Reload,
+        15 => Slip,
         _ => Build,
     })
 }
@@ -59,6 +63,7 @@ struct Cut {
     split: u8,
     end: u8,
     timing: u8,
+    slip: u8,
     voice: u8,
     quarter_gain: u8,
 }
@@ -76,12 +81,12 @@ impl Cut {
             4 => 12 - f,
             _ => unreachable!(),
         };
-        if self.alt { 64 + source } else { 16 + source }
+        (if self.alt { 64 } else { 16 }) + source + self.slip
     }
 
     fn clips(self) -> Vec<Op> {
         let n = self.split;
-        let (origin, knots) = match self.timing {
+        let (start, knots) = match self.timing {
             0 => (0, vec![]),
             1 => (0, vec![[0, 0], [n, n.div_ceil(2)]]),
             2 => (0, vec![[0, 0], [n, 2 * n]]),
@@ -89,9 +94,14 @@ impl Cut {
             4 => (12, vec![[0, 12], [n, 12 - n]]),
             _ => unreachable!(),
         };
+        let origin = HERO_ORIGIN + i32::from(self.slip);
+        let knots: Vec<_> = knots
+            .into_iter()
+            .map(|[t, f]| [i32::from(t), origin + i32::from(f)])
+            .collect();
         serde_json::from_value(json!([
-            {"op":"clip.set","clip":{"id":"A","shot":"hero","at":[0,n],"source_in":origin,"ramp":knots}},
-            {"op":"clip.set","clip":{"id":"B","shot":"tail","at":[n,self.end]}}
+            {"op":"clip.set","clip":{"id":"A","shot":"hero","at":[0,n],"source_in":origin+start,"ramp":knots}},
+            {"op":"clip.set","clip":{"id":"B","shot":"tail","at":[n,self.end],"source_in":TAIL_ORIGIN}}
         ])).unwrap()
     }
 }
@@ -123,23 +133,31 @@ impl Machine {
         let p = open(root)?;
         // IDs are visible in eight large black/white luma bars. This also
         // exercises frame-numbered ingestion, handles and immutable blobs.
-        for (name, base) in [("a", 16), ("b", 64), ("c", 160)] {
+        let reel = |name: &str, base: u8, origin: i32| -> Result<serde_json::Value> {
             let dir = root.join(name);
             fs::create_dir(&dir)?;
+            let mut events = vec![];
             for i in 0..14 {
-                edit::bars(base + i).save(ba_frames::path(&dir, i.into()))?;
+                let source = origin + i32::from(i);
+                let id = base + i;
+                edit::bars(id).save(ba_frames::path(&dir, source))?;
+                // One trigger per source picture. Its identity can be
+                // compared directly with the ID decoded from the movie.
+                events.push(json!({"id":format!("hit{id}"),"kind":"contact",
+                    "source_frame":source,"sample_offset":i32::from(id)-80}));
             }
-        }
+            Ok(json!({"available":[origin,origin+14],"events":events,
+                "source":{"kind":"frames","directory":name}}))
+        };
         for (i, a) in LEVELS.iter().enumerate() {
             edit::wave(&root.join(format!("v{i}.wav")), *a, 30_000);
         }
-        let reel =
-            |dir: &str| json!({"available":[0,14],"source":{"kind":"frames","directory":dir}});
         let t: Timeline = serde_json::from_value(json!({
             "schema":"baku.edit/1","canvas":edit::SIZE,"rate":[24,1],
-            "shots":{"hero":{"pick":"a","takes":{"a":reel("a"),"b":reel("b")}},
-                     "tail":{"pick":"c","takes":{"c":reel("c")}}},
-            "clips":[{"id":"A","shot":"hero","at":[0,5]},{"id":"B","shot":"tail","at":[5,10]}],
+            "shots":{"hero":{"pick":"a","takes":{"a":reel("a",16,HERO_ORIGIN)?,"b":reel("b",64,HERO_ORIGIN)?}},
+                     "tail":{"pick":"c","takes":{"c":reel("c",160,TAIL_ORIGIN)?}}},
+            "clips":[{"id":"A","shot":"hero","at":[0,5],"source_in":HERO_ORIGIN},
+                     {"id":"B","shot":"tail","at":[5,10],"source_in":TAIL_ORIGIN}],
             "stems":[{"id":"vox","source":"v0.wav","role":"dialogue"}]
         }))?;
         p.init(t)?;
@@ -148,6 +166,7 @@ impl Machine {
             split: 5,
             end: 10,
             timing: 0,
+            slip: 0,
             voice: 0,
             quarter_gain: 4,
         };
@@ -243,11 +262,36 @@ impl Machine {
                 pick == if cut.alt { "b" } else { "a" },
                 "M-EDIT-2: {name} pick"
             );
-            let source = if cut.alt { 64 } else { 16 };
-            for f in 0..cut.split {
+            // M-EDIT-4: preserve signed origins through sealing and reload.
+            // A change of time map or selected take remaps every event.
+            let events = t.resolve_events(None)?;
+            ensure!(
+                events.len() == usize::from(cut.end),
+                "M-EDIT-4: missing or extra events"
+            );
+            for f in 0..cut.end {
+                let (i, start, base) = if f < cut.split {
+                    (0, HERO_ORIGIN, if cut.alt { 64 } else { 16 })
+                } else {
+                    (1, TAIL_ORIGIN, 160)
+                };
+                let clip = &t.clips[i];
+                let id = cut.frame(f);
+                let source = start + i32::from(id - base);
                 ensure!(
-                    t.clips[0].source_at(f.into())? + source == i32::from(cut.frame(f)),
+                    t.selected(&clip.shot)?.available == [start, start + 14]
+                        && clip.source_at(f.into())? == source,
                     "M-EDIT-2: {name} map {f}"
+                );
+                let e = &events[usize::from(f)];
+                ensure!(
+                    e.record_frame == u32::from(f)
+                        && e.clip_id == clip.id
+                        && e.source_frame == source
+                        && e.event_id == format!("hit{id}")
+                        && e.kind == "contact"
+                        && e.sample == i64::from(f) * 2000 + i64::from(id) - 80,
+                    "M-EDIT-4: {name} frame {f} expected ID {id}, got {e:?}"
                 );
             }
             let window = t.window(None, None, None, 8)?;
@@ -424,6 +468,13 @@ impl Machine {
                         cut.timing = n;
                         cut.clips()
                     }
+                    Slip => {
+                        cut.slip ^= 1;
+                        vec![Op::Slip {
+                            clip: "A".into(),
+                            delta: if cut.slip == 1 { 1 } else { -1 },
+                        }]
+                    }
                     MixStem(k, g) => {
                         cut.voice = k;
                         cut.quarter_gain = g;
@@ -449,7 +500,7 @@ impl Machine {
     }
 }
 
-/// M-EDIT-1/2/3. The explicit traces keep all transition types covered
+/// M-EDIT-1/2/3/4. The explicit traces keep all transition types covered
 /// even at one generated case. Shrink programs as ordinary vectors. Bound
 /// trial counts rather than the time spent on durable writes and codecs.
 #[tear_pbt::test(profile = "pr")]
@@ -473,10 +524,12 @@ fn m_edit_project_history_and_presentation() {
     .example(vec![
         Retime(1),
         Cut(7),
+        Slip,
         Build,
         Retime(2),
         Build,
         Retime(4),
+        Slip,
         Trim(9),
         Build,
         Undo,

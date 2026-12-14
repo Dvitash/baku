@@ -6,6 +6,26 @@ use blender_sys::BlenderEngine;
 use serde_json::{Value, json};
 use std::{fs, process::Command, time::Instant};
 
+// Both the Rust still encoder and Blender's sequence writer must identify
+// their default display output before the first compressed scanline.
+fn assert_srgb(path: &std::path::Path) {
+    let bytes = fs::read(path).unwrap();
+    let mut chunks = &bytes[8..];
+    let mut intents = Vec::new();
+    while &chunks[4..8] != b"IDAT" {
+        let n = u32::from_be_bytes(chunks[..4].try_into().unwrap()) as usize;
+        if &chunks[4..8] == b"sRGB" {
+            assert_eq!(n, 1);
+            intents.push(chunks[8]);
+        }
+        chunks = &chunks[12 + n..];
+    }
+    assert!(
+        matches!(intents.as_slice(), [0..=3]),
+        "{path:?}: {intents:?}"
+    );
+}
+
 #[test]
 fn still_path_has_no_sequence_work() {
     let src = include_str!("../src/handlers/render.rs");
@@ -171,6 +191,8 @@ fn sequence_child() {
         result
     };
     assert_eq!(sequence(&req)["frames_rendered"], 7);
+    assert_srgb(&root.join("one.png"));
+    assert_srgb(&ba_frames::path(&out, 1));
     let frozen = || {
         serde_json::from_slice::<ba_frames::Manifest>(&fs::read(out.join("frames.json")).unwrap())
             .unwrap()
@@ -225,6 +247,7 @@ fn sequence_child() {
         fs::remove_file(blend).unwrap();
         let sealed = edit.scene("set").unwrap();
         let take = edit.snapshot().unwrap().selected("cube").unwrap().clone();
+        assert_eq!(take.available, [1, 8]);
         let pins = edit.take_frames(&take, [2, 5]).unwrap();
         assert_eq!(pins.len(), 3);
         assert_eq!(pins[0].receipt.frame, 2);

@@ -199,6 +199,7 @@ fn mapped_scene_take_round_trips_through_tagged_history() -> anyhow::Result<()> 
         source: Source::Scene { frozen },
         scene: None,
         scene_hash: None,
+        events: vec![],
     };
     let check = media.digest()?;
     p.apply(
@@ -230,6 +231,106 @@ fn mapped_scene_take_round_trips_through_tagged_history() -> anyhow::Result<()> 
     p.apply(0, "select", pick("mapped"))?;
     assert_eq!(p.snapshot()?.selected("s")?.digest()?, check);
     Ok(())
+}
+
+#[test]
+fn source_events_preserve_old_take_hashes_and_resolve_every_placement() -> anyhow::Result<()> {
+    let legacy = r#"{"available":[1,301],"source":{"kind":"solid","rgb":[0,0,0]}}"#;
+    let mut take: ba_edit::Take = serde_json::from_str(legacy)?;
+    let original = take.digest()?;
+    assert_eq!(serde_json::to_string(&take)?, legacy);
+    assert_eq!(
+        original,
+        blake3::hash(format!(r#"["take:v1",{legacy}]"#).as_bytes())
+            .to_hex()
+            .as_str()
+    );
+
+    // Blood Motion picture 270 is Blender frame 271, including the head handle.
+    take.events = serde_json::from_value(json!([{
+        "id":"cup_impact_01", "kind":"contact", "source_frame":271,
+        "sub_frame_ppm":250000, "sample_offset":500, "tags":["rigidbody","wood"],
+        "world_pos_mm":[120,-40,0], "uv_ppm":[520000,610000], "intensity_ppm":850000
+    }]))?;
+    let pinned = take.digest()?;
+    assert_ne!(original, pinned);
+    let (dir, p) = init();
+    let ops = serde_json::from_value(json!([
+        {"op":"take.add","shot":"s","take":"impact","media":take},
+        {"op":"take.pick","shot":"s","take":"impact"},
+        {"op":"clip.set","clip":{"id":"c1","shot":"s","at":[0,4],"source_in":270}},
+        {"op":"clip.set","clip":{"id":"c2","shot":"s","at":[4,7],"source_in":271,
+            "ramp":[[0,271],[3,271]]}}
+    ]))?;
+    p.apply(0, "impact", ops)?;
+    let p = Project::open(dir.path().join("project.json"))?;
+    let t = p.snapshot()?;
+    let sealed = t.selected("s")?;
+    assert_eq!(sealed.events, take.events);
+    assert_eq!(sealed.digest()?, pinned);
+    assert_eq!(sealed.events[0].source_frame - sealed.available[0], 270);
+    let all = t.resolve_events(None)?;
+    assert_eq!(
+        all.iter()
+            .map(|e| (e.record_frame, e.sample))
+            .collect::<Vec<_>>(),
+        [(1, 2500), (4, 8500), (5, 10500), (6, 12500)]
+    );
+    assert_eq!(t.resolve_events(Some("c2"))?, all[1..]);
+    assert_eq!(t.clips[1].record_frames_for(271)?, [4, 5, 6]);
+    assert!(t.resolve_events(Some("missing")).is_err());
+    p.apply(
+        1,
+        "slip",
+        vec![Op::Slip {
+            clip: "c1".into(),
+            delta: 1,
+        }],
+    )?;
+    assert_eq!(p.snapshot()?.resolve_events(None)?[0].sample, 500);
+    p.undo(2, "undo-slip")?;
+    assert_eq!(p.snapshot()?.resolve_events(None)?, all);
+    Ok(())
+}
+
+#[test]
+fn invalid_event_time_identity_or_order_cannot_enter_the_catalog() {
+    use ba_edit::SourceEvent;
+    let event = |id: &str, f, phase| SourceEvent {
+        id: id.into(),
+        kind: "contact".into(),
+        source_frame: f,
+        sub_frame_ppm: phase,
+        ..Default::default()
+    };
+    let (dir, p) = init();
+    let before = doc(&dir);
+    for events in [
+        vec![event("bad", -3, 0)],
+        vec![event("bad", 60, 0)],
+        vec![event("bad", 0, 1_000_000)],
+        vec![event("x", 0, 0), event("x", 1, 1)],
+        vec![event("a", 1, 0), event("b", 0, 0)],
+        vec![event("a", 0, 2), event("b", 0, 1)],
+        vec![event("b", 0, 0), event("a", 0, 0)],
+    ] {
+        let mut media = timeline().selected("s").unwrap().clone();
+        media.events = events;
+        // Also validate unpicked takes.
+        assert!(
+            p.apply(
+                0,
+                "bad",
+                vec![Op::Add {
+                    shot: "s".into(),
+                    take: "unpicked".into(),
+                    media
+                }]
+            )
+            .is_err()
+        );
+        assert_eq!(doc(&dir), before);
+    }
 }
 
 #[test]

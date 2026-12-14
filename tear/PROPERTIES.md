@@ -144,8 +144,9 @@ disable Tear's `TooSlow` check: only case counts bound the search, never wall ti
   replay and relocation without the import originals. A bad path fails the entire batch.
 - **P-EDIT-2** Concurrent revision-checked writers have one winner; rolling back only the
   document cannot rewind a sequence of committed revisions or make a slot writable again.
-- **P-EDIT-3** Truncating a PNG, damaging a CRC, or corrupting or shortening the zlib trailer
-  under a valid CRC is rejected. Splitting IDAT at any byte preserves pixel identity.
+- **P-EDIT-3** Display PNGs carry an explicit `sRGB` chunk. Truncating a PNG, damaging a CRC,
+  or corrupting or shortening the zlib trailer under a valid CRC is rejected. Splitting IDAT
+  at any byte preserves pixel identity.
 - **P-EDIT-4** A mapped dependency changes just its own source frame. A build change invalidates
   every frame. Verify the numbered rasters as well as the actual fill counts.
 - **P-EDIT-5** Check the real build stamp and compare warm and fresh Cycles pixels after changing
@@ -162,6 +163,9 @@ disable Tear's `TooSlow` check: only case counts bound the search, never wall ti
   inspect the MP4 edit list, priming and packet counts, locate an impulse in decoded AAC and
   decode every bar-coded SDR or HDR10 picture, down to movies shorter than one AAC packet.
 - **P-EDIT-11** Substituting an equal-size asset's index cannot change the requested waveform.
+- **P-EDIT-12** Project native pictures onto two placements and mixed-direction ramps, using
+  an independent sampler in zero-based picture ordinals. Check the inverse frame list, clip
+  filter, ordering, signed sample offsets and rational 48 kHz boundaries.
 
 ## M: model-based tests of the real system
 
@@ -179,6 +183,9 @@ and independent clip, take and sound parameters for each cut.
   gain, bin contents and waveform references.
 - **M-EDIT-3** Every build decodes to the exact model frame IDs in order, including holds,
   ramps and reverse playback. Inspect AAC sample count and read the master PCM at three positions.
+- **M-EDIT-4** The same IDs identify source-picture triggers. Check signed reel origins (3086
+  and −7), every event placement and its exact sample on both cuts after each slip, ripple,
+  retime, take swap, history change and reload.
 
 ### Daemon models (`tear/run.sh`)
 

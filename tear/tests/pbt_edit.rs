@@ -28,6 +28,7 @@ fn take(source: Source) -> Take {
         source,
         scene: None,
         scene_hash: None,
+        events: vec![],
     }
 }
 
@@ -230,6 +231,7 @@ fn p_edit_3_png_integrity() {
             let proof = Frozen::new(edit::SIZE, &"bars", &"test").unwrap();
             let mut png = ba_imaging::encode_png_rgb8(&edit::bars(id)).unwrap();
             let clean = verify(&proof, 0, &png).unwrap();
+            assert_eq!(&png[37..41], b"sRGB", "P-EDIT-3: untagged display PNG");
             let len = png.len();
             let cut = pos % len;
             cx.collect(if cut < len / 2 { "early" } else { "late" });
@@ -700,5 +702,126 @@ fn p_edit_11_index_identity() {
     .property_id("P-EDIT-11")
     .title("Waveform evidence belongs to the requested bytes")
     .runs(6)
+    .check();
+}
+
+/// P-EDIT-12. Reference sampler works in zero-based picture ordinals.
+/// Weighted endpoint sums stay nonnegative even on negative source frames,
+/// so ordinary integer division is independent of Clip's signed floor map.
+#[tear_pbt::test(profile = "pr")]
+fn p_edit_12_source_picture_events() {
+    use ba_edit::{ResolvedEvent, SourceEvent};
+    let piece = r#gen::tuple((r#gen::i32_range(1..=9), r#gen::i32_range(0..=11)));
+    let cases = r#gen::tuple((
+        r#gen::i32_range(-4000..=4000),
+        r#gen::i32_range(0..=11),
+        r#gen::i32_range(-4800..=4800),
+        r#gen::u32_range(1..=12),
+        r#gen::vec(piece, 1..=7),
+        r#gen::constant_from(vec![
+            (24, 1),
+            (24000, 1001),
+            (30000, 1001),
+            (60000, 1001),
+            (256, 5),
+        ]),
+    ));
+    property(
+        cases,
+        |cx, (origin, picture, offset, lead, pieces, (num, den))| {
+            let source_frame = origin + picture;
+            let mut media = take(Source::Solid { rgb: [8, 16, 32] });
+            media.available = [origin, origin + 12];
+            media.events = vec![SourceEvent {
+                id: "impact".into(),
+                kind: "contact".into(),
+                source_frame,
+                sub_frame_ppm: 250_000,
+                sample_offset: offset,
+                ..Default::default()
+            }];
+            let mut t = Timeline {
+                rate: Rate::new(num, den).unwrap(),
+                ..Default::default()
+            };
+            t.shots.insert(
+                "s".into(),
+                Shot {
+                    pick: "a".into(),
+                    takes: BTreeMap::from([("a".into(), media)]),
+                },
+            );
+            let mut pictures: Vec<_> = (0..lead as i32).collect();
+            let mut x = 1;
+            let mut ramp = vec![[0, origin + x]];
+            for (n, y) in pieces {
+                pictures.extend((0..n).map(|k| (x * (n - k) + y * k) / n));
+                ramp.push([pictures.len() as i32 - lead as i32, origin + y]);
+                x = y;
+            }
+            t.clips = vec![
+                Clip {
+                    id: "head".into(),
+                    shot: "s".into(),
+                    at: [0, lead],
+                    source_in: origin,
+                    ..Default::default()
+                },
+                Clip {
+                    id: "again".into(),
+                    shot: "s".into(),
+                    at: [lead, pictures.len() as u32],
+                    source_in: origin + 1,
+                    ramp,
+                    ..Default::default()
+                },
+            ];
+            let mut all = Vec::new();
+            for c in &t.clips {
+                let frames: Vec<_> = (c.at[0]..c.at[1])
+                    .filter(|&f| pictures[f as usize] == picture)
+                    .collect();
+                assert_eq!(
+                    c.record_frames_for(source_frame).unwrap(),
+                    frames,
+                    "P-EDIT-12: picture {picture}"
+                );
+                let events: Vec<_> = frames
+                    .into_iter()
+                    .map(|f| ResolvedEvent {
+                        clip_id: c.id.clone(),
+                        event_id: "impact".into(),
+                        kind: "contact".into(),
+                        source_frame,
+                        record_frame: f,
+                        sample: edit::samples(f as usize, num, den) as i64 + i64::from(offset),
+                    })
+                    .collect();
+                assert_eq!(
+                    t.resolve_events(Some(&c.id)).unwrap(),
+                    events,
+                    "P-EDIT-12: clip {}",
+                    c.id
+                );
+                all.extend(events);
+            }
+            cx.collect(match all.len() {
+                0 => "skipped",
+                1 => "once",
+                _ => "repeated",
+            });
+            assert_eq!(
+                t.resolve_events(None).unwrap(),
+                all,
+                "P-EDIT-12: record order"
+            );
+        },
+    )
+    .suppress_health_check(HealthCheck::TooSlow)
+    .property_id("P-EDIT-12")
+    .title("Every use of a native picture yields its exact signed 48 kHz event")
+    .example((3086, 1, 500, 3, vec![(4, 1), (3, 6), (5, 0)], (30000, 1001)))
+    .example((-10, 0, -257, 1, vec![(4, 0), (2, 0), (2, 9)], (256, 5)))
+    .example((1, 4, 0, 2, vec![(1, 9), (1, 2)], (24, 1)))
     .check();
 }

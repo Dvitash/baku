@@ -13,6 +13,7 @@ fn take(available: [i32; 2]) -> Take {
     Take {
         scene: None,
         scene_hash: None,
+        events: vec![],
         available,
         source: Source::Solid { rgb: [24, 32, 48] },
     }
@@ -38,6 +39,7 @@ fn base() -> Result<Timeline> {
     let slate = Take {
         scene: None,
         scene_hash: None,
+        events: vec![],
         available: [-12, 1100],
         source: Source::Card {
             title: "LAUNCH V6".into(),
