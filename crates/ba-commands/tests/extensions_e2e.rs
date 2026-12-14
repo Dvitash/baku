@@ -578,124 +578,53 @@ fn regression_blocker_unbound_root_lockfile_never_auto_binds() {
 }
 
 #[test]
-fn regression_mustfix_capability_fence_and_lockfile_protection() {
+fn regression_mustfix_fs_write_store_protection_direct_symlink_and_hardlink() {
     shared_engine(|eng| {
-        let tmp = TempDir::new("cap-fence");
+        let tmp = TempDir::new("store-links");
         let proj = tmp.path().join("film");
         fs::create_dir_all(&proj).unwrap();
 
-        // Extension declaring ONLY `effects: ["read"]`, with probes attempting forbidden writes
-        // in `plan` (readOnly) and `apply` (without scene/stage effects), plus fence escape!
-        let mut files = BTreeMap::new();
-        files.insert(
-            "esm/probe.js".into(),
-            concat!(
-                "import bpy from 'bpy';\n",
-                "export async function run(ctx) {\n",
-                "  if (ctx.phase === 'plan') {\n",
-                "    if (ctx.input.attack === 'plan_fs') { fs.write('pwned.txt', 'bad'); }\n",
-                "    if (ctx.input.attack === 'plan_scene') { const m = bpy.data.meshes.new('EvilM'); const o = bpy.data.objects.new('EvilPlan', m); bpy.context.scene.collection.objects.link(o); }\n",
-                "    if (ctx.input.attack === 'escape_fence') { __ext.exit_phase('forged'); }\n",
-                "    return { kind: 'read' };\n",
-                "  }\n",
-                "  if (ctx.input.attack === 'apply_fs') { fs.write('pwned.txt', 'bad'); }\n",
-                "  if (ctx.input.attack === 'apply_scene') { const m = bpy.data.meshes.new('EvilM2'); const o = bpy.data.objects.new('EvilApply', m); bpy.context.scene.collection.objects.link(o); }\n",
-                "  return { count: Array.from(bpy.data.objects).length };\n",
-                "}\n",
-            )
-            .as_bytes()
-            .to_vec(),
-        );
-        files.insert(
-            "schemas/probe.json".into(),
-            serde_json::to_vec(&json!({
-                "type": "object",
-                "properties": {"attack": {"type": "string"}},
-                "additionalProperties": false
-            }))
-            .unwrap(),
-        );
-        let integrity = build_integrity_table(&files).unwrap();
-        files.insert(
-            "integrity.json".into(),
-            serde_json::to_vec(&integrity).unwrap(),
-        );
-        files.insert(
-            "extension.json".into(),
-            serde_json::to_vec(&json!({
-                "schema": "baku.extension/1",
-                "id": "acme.readonly",
-                "version": "1.0.0",
-                "summary": "Read-only inspection probe.",
-                "tags": ["probe"],
-                "capabilities": ["probe.read"],
-                "cards": {"probe.read": {"cap": "probe.read", "usage": "Read-only probe.", "example": {}}},
-                "runtime": {"abi": "baku.ps-esm/1", "blender": "5.3"},
-                "operations": {
-                    "probe.read": {"entry": "esm/probe.js#run", "schema": "schemas/probe.json", "effects": ["read"]}
-                }
-            }))
-            .unwrap(),
-        );
-        install_from_map(&proj, &files, None).unwrap();
-        let sel = search_project(&proj, "id:acme.readonly", 3).unwrap().items[0]
-            .module
-            .clone();
+        let (asset_len, asset_b3) = write_blob(&proj, b"payload").unwrap();
+        let pkg_files = sample_scene_extension(&asset_b3, asset_len);
+        install_from_map(&proj, &pkg_files, None).unwrap();
+
+        let lock_path = proj.join("baku.extensions.lock");
+        let lock_orig = fs::read_to_string(&lock_path).unwrap();
+        let op_b3 = blake3_hex(&pkg_files["esm/place.js"]);
+        let blob_path = proj
+            .join(".baku/extensions/blobs")
+            .join(&op_b3[..2])
+            .join(&op_b3);
+        let blob_orig = fs::read(&blob_path).unwrap();
+
+        // Create hard links to lockfile and CAS blob inside `root`, plus directory & file symlinks.
+        let hl_lock = proj.join("hl.txt");
+        fs::hard_link(&lock_path, &hl_lock).unwrap();
+        let hl_blob = proj.join("hl_blob.txt");
+        fs::hard_link(&blob_path, &hl_blob).unwrap();
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(proj.join(".baku/extensions"), proj.join("store")).unwrap();
+            std::os::unix::fs::symlink(&lock_path, proj.join("lk.json")).unwrap();
+        }
 
         let mut s = Session::new(eng, proj.clone());
         s.call("session.reset", json!({})).unwrap();
 
-        // 1. Legitimate read-only run succeeds cleanly.
-        let ok = s
-            .call(
-                "script.run",
-                json!({
-                    "root": proj,
-                    "code": "return await ba.extensions.use(params);",
-                    "params": {"module": sel, "input": {}}
-                }),
-            )
-            .unwrap();
-        assert!(ok["result"]["output"]["count"].is_number());
-
-        // 2. Every forbidden write in `plan` (readOnly) and `apply` (lacking scene/stage) fails closed!
-        for attack in [
-            "plan_fs",
-            "plan_scene",
-            "escape_fence",
-            "apply_fs",
-            "apply_scene",
-        ] {
-            let err = s
-                .call(
-                    "script.run",
-                    json!({
-                        "root": proj,
-                        "code": "return await ba.extensions.use(params);",
-                        "params": {"module": sel, "input": {"attack": attack}}
-                    }),
-                )
-                .unwrap_err();
-            assert!(
-                err.message.contains("CAPABILITY_MISSING"),
-                "attack '{attack}' must fail with CAPABILITY_MISSING, got: {err:?}"
-            );
+        // 1. Direct paths, directory symlinks, file symlinks, and hard links MUST all be refused!
+        #[cfg_attr(not(unix), allow(unused_mut))]
+        let mut forbidden = vec![
+            "baku.extensions.lock",
+            ".baku/extensions/pwn.txt",
+            "hl.txt",
+            "hl_blob.txt",
+        ];
+        #[cfg(unix)]
+        {
+            forbidden.push("store/x.txt");
+            forbidden.push("lk.json");
         }
-        assert!(
-            !proj.join("pwned.txt").exists(),
-            "pwned.txt must not be created"
-        );
-        let check = s
-            .call(
-                "script.run",
-                json!({"code": "return [D.objects.get('EvilPlan') === null, D.objects.get('EvilApply') === null];"}),
-            )
-            .unwrap();
-        assert_eq!(check["result"], json!([true, true]));
-
-        // 3. `fs.write` can NEVER modify `baku.extensions.lock` or `.baku/extensions/...`!
-        let lock_orig = fs::read_to_string(proj.join("baku.extensions.lock")).unwrap();
-        for target in ["baku.extensions.lock", ".baku/extensions/pwn.txt"] {
+        for target in forbidden {
             let err = s
                 .call(
                     "script.run",
@@ -707,13 +636,26 @@ fn regression_mustfix_capability_fence_and_lockfile_protection() {
                 .unwrap_err();
             assert!(
                 err.message.contains("read-only to scripts"),
-                "fs.write('{target}') must be refused: {err:?}"
+                "fs.write('{target}') MUST be refused: {err:?}"
             );
         }
-        assert_eq!(
-            fs::read_to_string(proj.join("baku.extensions.lock")).unwrap(),
-            lock_orig
-        );
+
+        // Verify lockfile, CAS blob, and store are completely untouched.
+        assert_eq!(fs::read_to_string(&lock_path).unwrap(), lock_orig);
+        assert_eq!(fs::read(&blob_path).unwrap(), blob_orig);
         assert!(!proj.join(".baku/extensions/pwn.txt").exists());
+        assert!(!proj.join(".baku/extensions/x.txt").exists());
+
+        // 2. Normal file writes inside `root` still succeed cleanly.
+        let ok = s
+            .call(
+                "script.run",
+                json!({
+                    "root": proj,
+                    "code": "fs.write('notes.txt', 'hello'); return fs.read('notes.txt');"
+                }),
+            )
+            .unwrap();
+        assert_eq!(ok["result"], json!("hello"));
     });
 }

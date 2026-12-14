@@ -517,9 +517,7 @@ fn run_mcp(globals: &Globals, args: McpArgs) -> i32 {
         if let Some(runtime_dir) = &globals.runtime_dir {
             std::env::set_var("BAKU_RUNTIME_DIR", runtime_dir);
         }
-        if let Some(ext_dir) = &args.extensions {
-            std::env::set_var(ba_ext::ENV_EXTENSIONS_PROJECT, ext_dir);
-        }
     }
-    ba_mcp::run_mcp_stdio(&session, !args.no_output_schema)
+    let extensions = args.extensions.or_else(ba_ext::env_extensions_project);
+    ba_mcp::run_mcp_stdio_with_extensions(&session, !args.no_output_schema, extensions)
 }

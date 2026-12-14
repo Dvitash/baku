@@ -131,12 +131,13 @@ impl Actor {
     /// again.
     fn dispatch(&mut self, req: &Request, admitted: &Admitted) -> Response {
         let started = Instant::now();
-        let prev_ext = self.state.extensions_project.clone();
-        if let Some(ref ext_dir) = req.extensions
-            && !ext_dir.is_empty()
-        {
-            self.state.extensions_project = Some(std::path::PathBuf::from(ext_dir));
-        }
+        let prev_ext = std::mem::replace(
+            &mut self.state.extensions_project,
+            req.extensions
+                .as_ref()
+                .filter(|s| !s.is_empty())
+                .map(std::path::PathBuf::from),
+        );
         let result = if handlers::config::is_control(admitted.cmd()) {
             // Config commands may consult scene state: evaluate what is pending first.
             if let Err(error) = ba_commands::eval::flush(&self.engine, &mut self.state) {

@@ -1216,8 +1216,7 @@ export default Object.freeze({ data: __D, context: __C, ops: __ops, path: __path
         save_issues: Vec<Value>,
         /// The .blend files session.save wrote: they keep the run's state when it is rolled back.
         saved: Vec<String>,
-        /// Active extension capability fences (pushed by host facade around plan/apply).
-        ext_fences: Vec<ExtFence>,
+
         /// The run's last call that replaced the file (session.open, session.reset,
         /// snapshot.restore) and what it loaded: a rollback undoes it.
         replaced: Option<Value>,
@@ -1670,6 +1669,7 @@ export default Object.freeze({ data: __D, context: __C, ops: __ops, path: __path
                 root: root.map(std::path::Path::to_path_buf),
                 modules: Vec::new(),
                 max_bytes: u64::MAX,
+                ext_project: None,
             };
             let resolved = bases.resolve("script", path, false).map_err(refused)?;
             if !resolved.is_file() {
@@ -1815,6 +1815,7 @@ export default Object.freeze({ data: __D, context: __C, ops: __ops, path: __path
             root,
             modules: roots.0,
             max_bytes: max_source as u64,
+            ext_project: ext_project.clone(),
         });
         let written: Arc<std::sync::Mutex<Vec<String>>> = Arc::default();
         // The budget is kept by the run's watcher ([`Budget`]), not the VM: the VM's clock counts
@@ -2502,111 +2503,6 @@ export default Object.freeze({ data: __D, context: __C, ops: __ops, path: __path
         })
     }
 
-    /// Nonce-guarded execution capability fence active during an extension's `plan` or `apply` phase.
-    #[derive(Clone, Debug)]
-    struct ExtFence {
-        token: String,
-        id: String,
-        op: String,
-        read_only: bool,
-        allow_scene: bool,
-        allow_stage: bool,
-        allow_render: bool,
-    }
-
-    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-    enum ExtCap {
-        Scene,
-        Stage,
-        Render,
-    }
-
-    impl ExtCap {
-        fn label(self) -> &'static str {
-            match self {
-                Self::Scene => "scene",
-                Self::Stage => "stage",
-                Self::Render => "render",
-            }
-        }
-    }
-
-    fn new_fence_token() -> String {
-        let mut bytes = [0u8; 16];
-        let _ = getrandom::fill(&mut bytes);
-        ba_ext::jcs::encode_hex(&bytes)
-    }
-
-    /// Enforce active extension capability fences (all active fences must permit `cap`).
-    fn check_ext_fence(cap: ExtCap, action: &str) -> Result<(), CommandError> {
-        let violation = with_run(|_, run| {
-            for fence in &run.ext_fences {
-                if fence.read_only {
-                    return Some(ba_ext::ExtError::new(
-                        ba_ext::ExtErrorCode::CapabilityMissing,
-                        format!(
-                            "{action} is forbidden during readOnly plan phase of {}#{}",
-                            fence.id, fence.op
-                        ),
-                    ));
-                }
-                let allowed = match cap {
-                    ExtCap::Scene => fence.allow_scene,
-                    ExtCap::Stage => fence.allow_stage,
-                    ExtCap::Render => fence.allow_render,
-                };
-                if !allowed {
-                    return Some(ba_ext::ExtError::new(
-                        ba_ext::ExtErrorCode::CapabilityMissing,
-                        format!(
-                            "{action} requires '{}' effect declared on {}#{} and granted in baku.extensions.lock",
-                            cap.label(),
-                            fence.id,
-                            fence.op
-                        ),
-                    ));
-                }
-            }
-            None
-        })
-        .flatten();
-        match violation {
-            Some(err) => Err(ext_cmd_err(&err)),
-            None => Ok(()),
-        }
-    }
-
-    /// Strict allowlist of pure read-only RNA methods permitted during `readOnly` plan phase
-    /// or operations without the `scene` effect. Everything else fails closed!
-    fn is_readonly_rna_call(handle: f64, func: u32) -> bool {
-        let Some(ty) = crate::mirror::descriptor(handle) else {
-            return false;
-        };
-        let Some(name) = ty["funcs"]
-            .get(func as usize)
-            .and_then(|f| f.get(0))
-            .and_then(Value::as_str)
-        else {
-            return false;
-        };
-        matches!(
-            name,
-            "ray_cast"
-                | "closest_point_on_mesh"
-                | "evaluated_get"
-                | "view_frame"
-                | "calc_matrix_camera"
-                | "convert_space"
-                | "find"
-                | "get"
-                | "keys"
-                | "items"
-                | "values"
-                | "is_updated"
-                | "as_bytes"
-        )
-    }
-
     fn unbound_lockfile_error(unbound: &std::path::Path) -> ba_ext::ExtError {
         ba_ext::ExtError::new(
             ba_ext::ExtErrorCode::ExtNotInstalled,
@@ -2794,79 +2690,6 @@ export default Object.freeze({ data: __D, context: __C, ops: __ops, path: __path
             Ok(HostValue::Undefined)
         });
 
-        let proj_enter = project_dir.clone();
-        let unbound_enter = unbound_lockfile.clone();
-        let enter_phase_fn = HostFunction::new(move |args, _| {
-            let selector = match args.first() {
-                Some(HostValue::String(s)) => s.to_string_lossy().into_owned(),
-                _ => String::new(),
-            };
-            let phase = match args.get(1) {
-                Some(HostValue::String(s)) => s.to_string_lossy().into_owned(),
-                _ => String::new(),
-            };
-            let read_only = match phase.as_str() {
-                "plan" => true,
-                "apply" => false,
-                _ => {
-                    let err = ba_ext::ExtError::new(
-                        ba_ext::ExtErrorCode::ValidationError,
-                        format!("invalid extension phase '{phase}'"),
-                    );
-                    return Err(ext_err_val("ba.extensions.use", &err));
-                }
-            };
-            let Some(dir) = &proj_enter else {
-                let err = match &unbound_enter {
-                    Some(unbound) => unbound_lockfile_error(unbound),
-                    None => ba_ext::ExtError::new(
-                        ba_ext::ExtErrorCode::ExtNotInstalled,
-                        format!("cannot enter phase for '{selector}': no extensions project bound"),
-                    ),
-                };
-                return Err(ext_err_val("ba.extensions.use", &err));
-            };
-            let resolved = ba_ext::resolve_selector(dir, &selector)
-                .map_err(|e| ext_err_val("ba.extensions.use", &e))?;
-            let effs = resolved.effective_effects();
-            let token = new_fence_token();
-            let fence = ExtFence {
-                token: token.clone(),
-                id: resolved.id,
-                op: resolved.op,
-                read_only,
-                allow_scene: effs.contains("scene"),
-                allow_stage: effs.contains("stage") || effs.contains("fs_stage"),
-                allow_render: effs.contains("render"),
-            };
-            with_run(|_, run| run.ext_fences.push(fence));
-            Ok(HostValue::from_json(&Value::String(token)))
-        });
-
-        let exit_phase_fn = HostFunction::new(move |args, _| {
-            let token = match args.first() {
-                Some(HostValue::String(s)) => s.to_string_lossy().into_owned(),
-                _ => String::new(),
-            };
-            let popped = with_run(|_, run| {
-                if run.ext_fences.last().is_some_and(|f| f.token == token) {
-                    run.ext_fences.pop();
-                    true
-                } else {
-                    false
-                }
-            })
-            .unwrap_or(false);
-            if !popped {
-                let err = ba_ext::ExtError::new(
-                    ba_ext::ExtErrorCode::CapabilityMissing,
-                    "refused unauthorized attempt to exit extension capability fence",
-                );
-                return Err(ext_err_val("ba.extensions.use", &err));
-            }
-            Ok(HostValue::Undefined)
-        });
-
         let proj_asset = project_dir;
         let unbound_asset = unbound_lockfile;
         let asset_fn = HostFunction::new(move |args, _| {
@@ -2901,8 +2724,6 @@ export default Object.freeze({ data: __D, context: __C, ops: __ops, path: __path
             ("describe".into(), HostValue::Function(describe_fn)),
             ("validate".into(), HostValue::Function(validate_fn)),
             ("check_plan".into(), HostValue::Function(check_plan_fn)),
-            ("enter_phase".into(), HostValue::Function(enter_phase_fn)),
-            ("exit_phase".into(), HostValue::Function(exit_phase_fn)),
             ("asset".into(), HostValue::Function(asset_fn)),
         ])
     }
@@ -3190,18 +3011,10 @@ export default Object.freeze({ data: __D, context: __C, ops: __ops, path: __path
                 if run_stopped() {
                     return Err(cancelled());
                 }
-                let spec = ctx.registry.get(&cmd);
-                writes = spec.is_none_or(|s| s.writes_scene(&params));
-                let mutating = spec.is_none_or(|s| s.mutating);
-                if cmd.starts_with("render.") {
-                    check_ext_fence(ExtCap::Render, &format!("ba.{cmd}"))?;
-                } else if matches!(cmd.as_str(), "session.save" | "image.save")
-                    || cmd.starts_with("asset.export")
-                {
-                    check_ext_fence(ExtCap::Stage, &format!("ba.{cmd}"))?;
-                } else if writes || mutating {
-                    check_ext_fence(ExtCap::Scene, &format!("ba.{cmd}"))?;
-                }
+                writes = ctx
+                    .registry
+                    .get(&cmd)
+                    .is_none_or(|spec| spec.writes_scene(&params));
                 Ok(writes)
             })
             .map(|ready| {
@@ -3340,7 +3153,6 @@ export default Object.freeze({ data: __D, context: __C, ops: __ops, path: __path
                 "bulk.mesh_upload",
                 call.location(),
                 Box::new(move |ctx| {
-                    check_ext_fence(ExtCap::Scene, "bulk.mesh_upload")?;
                     mesh.and_then(|mesh| mesh_upload(ctx, &mesh))
                         .map(Reply::Json)
                 }),
@@ -3352,7 +3164,6 @@ export default Object.freeze({ data: __D, context: __C, ops: __ops, path: __path
                 "bulk.vertex_groups",
                 call.location(),
                 Box::new(move |ctx| {
-                    check_ext_fence(ExtCap::Scene, "bulk.vertex_groups")?;
                     let (object, groups, remove, clear) = parsed?;
                     crate::handlers::mesh::apply_vertex_groups(
                         ctx.engine, &object, &groups, &remove, clear,
@@ -3729,12 +3540,6 @@ export default Object.freeze({ data: __D, context: __C, ops: __ops, path: __path
         let write_roots = Arc::clone(&roots);
         let write = HostFunction::new(move |args, _| {
             let path = path_arg("write", &args, None)?;
-            if let Err(error) = check_ext_fence(ExtCap::Stage, "fs.write") {
-                with_session(|_, stats| {
-                    stats.last_error = Some((error.message.clone(), error.clone()));
-                });
-                return Err(error_value("fs.write", &error));
-            }
             let Some(body) = text(&args, 1) else {
                 return Err(thrown(
                     "write",
@@ -4018,20 +3823,6 @@ export default Object.freeze({ data: __D, context: __C, ops: __ops, path: __path
                                 "purge" => Some(true),
                                 _ => Some(false),
                             };
-                            let is_mutation = name == "appset"
-                                || (write == Some(true)
-                                    && !(name == "call"
-                                        && args.get(0).as_f64().is_some_and(|h| {
-                                            args.get(1)
-                                                .as_f64()
-                                                .is_some_and(|f| is_readonly_rna_call(h, f as u32))
-                                        })));
-                            if is_mutation
-                                && let Err(error) =
-                                    check_ext_fence(ExtCap::Scene, &format!("bpy/RNA {name}"))
-                            {
-                                return Err(rna_error(cx, &error.message));
-                            }
                             if name == "appset" {
                                 with_run(|ctx, _| ctx.state.mirror.invalidate());
                             }

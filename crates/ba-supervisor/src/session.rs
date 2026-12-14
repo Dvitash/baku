@@ -807,6 +807,11 @@ impl SessionManager {
             .len();
 
         let mut command = Command::new(&program);
+        // Extensions bind strictly per-request from the calling client; never leak one client's
+        // env var into a shared daemon that other clients may attach to.
+        command
+            .env_remove("BAKU_EXTENSIONS")
+            .env_remove("BAKU_EXTENSIONS_PROJECT");
         command.args(&self.daemon.args);
         command
             .arg("--socket")

@@ -22,7 +22,7 @@ pub use server::{
     SUPPORTED_PROTOCOL_VERSIONS,
 };
 pub use sessions::logical_call;
-pub use stdio::run_mcp_stdio;
+pub use stdio::{run_mcp_stdio, run_mcp_stdio_with_extensions};
 pub use tools::{ToolEntry, ToolIndex};
 
 use ba_spec::SpecRegistry;

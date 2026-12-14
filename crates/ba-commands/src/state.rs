@@ -116,7 +116,7 @@ impl SessionState {
             eval_pending: None,
             files: Default::default(),
             file_run: None,
-            extensions_project: ba_ext::env_extensions_project(),
+            extensions_project: None,
         }
     }
 

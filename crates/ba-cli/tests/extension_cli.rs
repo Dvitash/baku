@@ -385,3 +385,176 @@ fn cli_mcp_extensions_propagates_to_preexisting_daemon() {
         lines[2]
     );
 }
+
+#[test]
+fn cli_mcp_extensions_does_not_leak_to_other_clients_on_same_daemon() {
+    let tmp = TempDir::new("no-env-leak");
+    let proj = tmp.path().join("project");
+    let runtime = tmp.path().join("runtime");
+    fs::create_dir_all(&proj).unwrap();
+    fs::create_dir_all(&runtime).unwrap();
+    let proj_s = proj.to_str().unwrap();
+    let runtime_s = runtime.to_str().unwrap();
+    let session_name = format!("ext-noleak-{}", std::process::id());
+
+    // 1. Install extension into `proj`.
+    let pkg_dir = tmp.path().join("pkg");
+    let files = sample_pkg("acme.secret", "secret.run", "secret");
+    for (rel, bytes) in &files {
+        let p = pkg_dir.join(rel);
+        fs::create_dir_all(p.parent().unwrap()).unwrap();
+        fs::write(&p, bytes).unwrap();
+    }
+    let (code, inst) = run_ba(&[
+        "extension",
+        "install",
+        pkg_dir.to_str().unwrap(),
+        "--project",
+        proj_s,
+    ]);
+    assert_eq!(code, 0, "{inst}");
+
+    // 2. Client A runs `ba mcp --extensions <proj>` on a brand-new session (Client A's MCP
+    //    spawns the daemon!). Start the daemon via Client A's script_run, keep it alive by
+    //    attaching an external daemon start or using a second concurrent client before Client A exits.
+    let mut client_a = Command::new(ba_bin())
+        .env_remove("BAKU_EXTENSIONS")
+        .env_remove("BAKU_EXTENSIONS_PROJECT")
+        .env("BAKU_GPU", "0")
+        .args([
+            "--runtime-dir",
+            runtime_s,
+            "--session",
+            &session_name,
+            "mcp",
+            "--extensions",
+            proj_s,
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn client A");
+
+    use std::io::{BufRead, BufReader};
+    let mut a_in = client_a.stdin.take().unwrap();
+    let mut a_out = BufReader::new(client_a.stdout.take().unwrap());
+    let mut send_recv = |line: Value| -> Value {
+        writeln!(a_in, "{line}").unwrap();
+        a_in.flush().unwrap();
+        let mut buf = String::new();
+        a_out.read_line(&mut buf).unwrap();
+        serde_json::from_str(&buf).unwrap()
+    };
+
+    let _ = send_recv(json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}));
+    let search_a = send_recv(json!({
+        "jsonrpc":"2.0","id":2,"method":"tools/call",
+        "params":{"name":"ba_describe","arguments":{"topic":"extensions","query":"tag:secret"}}
+    }));
+    assert_eq!(search_a["result"]["isError"], false, "{search_a}");
+    let sel = search_a["result"]["structuredContent"]["items"][0]["module"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let run_a = send_recv(json!({
+        "jsonrpc":"2.0","id":3,"method":"tools/call",
+        "params":{"name":"script_run","arguments":{"code":"return await ba.extensions.use(params);","params":{"module":sel,"input":{"name":"fromA"}}}}
+    }));
+    assert_eq!(run_a["result"]["isError"], false, "{run_a}");
+    assert_eq!(
+        run_a["result"]["structuredContent"]["result"]["output"]["ok"],
+        true
+    );
+
+    // 3. While Client A's spawned daemon is running, Client B connects to the SAME session
+    //    WITHOUT `--extensions` and WITHOUT `BAKU_EXTENSIONS*`. Client B MUST NOT inherit Client A's binding!
+    let mut client_b = Command::new(ba_bin())
+        .env_remove("BAKU_EXTENSIONS")
+        .env_remove("BAKU_EXTENSIONS_PROJECT")
+        .env("BAKU_GPU", "0")
+        .args([
+            "--runtime-dir",
+            runtime_s,
+            "--session",
+            &session_name,
+            "mcp",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn client B");
+    {
+        let b_in = client_b.stdin.as_mut().unwrap();
+        writeln!(
+            b_in,
+            "{}",
+            json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{}})
+        )
+        .unwrap();
+        writeln!(
+            b_in,
+            "{}",
+            json!({
+                "jsonrpc":"2.0","id":2,"method":"tools/call",
+                "params":{"name":"script_run","arguments":{"code":"return ba.extensions.list({query:'tag:secret'});"}}
+            })
+        )
+        .unwrap();
+        writeln!(
+            b_in,
+            "{}",
+            json!({
+                "jsonrpc":"2.0","id":3,"method":"tools/call",
+                "params":{"name":"script_run","arguments":{"code":"return await ba.extensions.use(params);","params":{"module":sel,"input":{"name":"fromB"}}}}
+            })
+        )
+        .unwrap();
+    }
+    let out_b = client_b.wait_with_output().unwrap();
+    drop(a_in);
+    let _ = client_a.wait();
+    let _ = Command::new(ba_bin())
+        .args([
+            "--runtime-dir",
+            runtime_s,
+            "--session",
+            &session_name,
+            "daemon",
+            "stop",
+        ])
+        .output();
+
+    assert!(
+        out_b.status.success(),
+        "client B failed: {}",
+        String::from_utf8_lossy(&out_b.stderr)
+    );
+    let b_lines: Vec<Value> = String::from_utf8_lossy(&out_b.stdout)
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(b_lines.len(), 3);
+    // Client B sees NO extensions from Client A!
+    assert_eq!(b_lines[1]["result"]["isError"], false, "{}", b_lines[1]);
+    assert!(
+        b_lines[1]["result"]["structuredContent"]["result"]["items"]
+            .as_array()
+            .unwrap()
+            .is_empty(),
+        "Client A's binding leaked to Client B: {}",
+        b_lines[1]
+    );
+    // Client B attempting to invoke Client A's selector fails closed!
+    assert_eq!(b_lines[2]["result"]["isError"], true, "{}", b_lines[2]);
+    let msg = b_lines[2]["result"]["structuredContent"]["message"]
+        .as_str()
+        .unwrap_or_default();
+    assert!(
+        msg.contains("EXT_NOT_INSTALLED") || msg.contains("no extension project"),
+        "expected EXT_NOT_INSTALLED for unbound Client B, got: {}",
+        b_lines[2]
+    );
+}

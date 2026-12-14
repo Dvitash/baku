@@ -19,14 +19,23 @@ use std::path::PathBuf;
 /// process to another session, attached or started the same way.
 /// `output_schema` lists each tool's outputSchema (see [`McpServer::set_output_schema`]).
 pub fn run_mcp_stdio(session_id: &str, output_schema: bool) -> i32 {
+    run_mcp_stdio_with_extensions(session_id, output_schema, ba_ext::env_extensions_project())
+}
+
+/// Like [`run_mcp_stdio`], binding an explicit extensions project strictly on this MCP server
+/// and its outgoing daemon requests without mutating process environment variables.
+pub fn run_mcp_stdio_with_extensions(
+    session_id: &str,
+    output_schema: bool,
+    extensions: Option<PathBuf>,
+) -> i32 {
     let session = session_name(session_id);
     let debug = env_flag("BAKU_MCP_DEBUG").unwrap_or(false);
     let mut options = session_client_options(&session);
-    let ext_project = ba_ext::env_extensions_project();
-    options.extensions = ext_project.clone();
+    options.extensions = extensions.clone();
     let mut server = McpServer::new(Box::new(SessionClient::new(options.clone())));
     server.set_output_schema(output_schema);
-    server.set_extensions_project(ext_project);
+    server.set_extensions_project(extensions);
     server.routing = Some(options.clone());
     // The task system's tools exist only while config `tasks` is on (read once, at start).
     if let Ok(config) = ba_protocol::BaConfig::load()
