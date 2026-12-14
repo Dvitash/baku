@@ -75,7 +75,7 @@ const ALLOWED_ENGINES: &[&str] = &["BLENDER_EEVEE", "BLENDER_WORKBENCH", "CYCLES
 /// render.frame's formats: PNG and JPEG are read back for stats and the preview; OPEN_EXR keeps
 /// linear float data, its stats and preview come from the render result it was written from.
 const ALLOWED_FORMATS: &[&str] = &["PNG", "JPEG", "OPEN_EXR"];
-const PREVIEW_MODES: &[&str] = &["workbench", "eevee_fast", "eevee_full"];
+const PREVIEW_MODES: &[&str] = &["workbench", "wireframe", "eevee_fast", "eevee_full"];
 /// Render-call simplify_subdiv that turns Simplify off for the call (eevee_full); -1 keeps the
 /// scene's own Simplify settings and >= 0 turns it on at that subdivision level.
 pub(crate) const SIMPLIFY_OFF: i32 = -2;
@@ -1788,7 +1788,7 @@ fn plan_tiles(frames: &[i32]) -> TilePlan {
 
 fn mode_engine(mode: &str, simplify_override: Option<i32>) -> Result<(String, i32), CommandError> {
     let (engine, simplify) = match mode {
-        "workbench" => ("BLENDER_WORKBENCH", 0),
+        "workbench" | "wireframe" => ("BLENDER_WORKBENCH", 0),
         "eevee_fast" => ("BLENDER_EEVEE", 0),
         "eevee_full" => ("BLENDER_EEVEE", SIMPLIFY_OFF),
         other => {
@@ -2483,6 +2483,9 @@ pub fn handle_frame(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Valu
     let (camera_name, camera_source) = camera_used(eng, params, frame)?;
     let camera = CameraOverride::apply(eng, params)?;
     let film = FilmOverride::apply(eng, params)?;
+    let _wireframe = (preset == "wireframe")
+        .then(super::wireframe::WireframeOverride::apply)
+        .transpose()?;
     // The file has the scene's colour mode's channels (BW one, RGB three, RGBA four), as stock's
     // does.
     let channels = match rna_str(eng, "scene.render.image_settings.color_mode").as_deref() {
@@ -2836,6 +2839,9 @@ pub fn handle_contact_sheet(
     };
     // Held until the call ends: every tile renders on the requested device.
     let _device = DeviceOverride::apply(ctx, params, engine.as_deref(), &engine_source)?;
+    let _wireframe = (mode == "wireframe")
+        .then(super::wireframe::WireframeOverride::apply)
+        .transpose()?;
     // With shots, cached tiles are reused and only the others rendered.
     let tile_options = TileOptions {
         engine: engine.as_deref(),

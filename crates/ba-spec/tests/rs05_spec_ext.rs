@@ -237,6 +237,7 @@ fn rs05_render_preview_semantics() {
         Some(&serde_json::json!([
             "scene",
             "workbench",
+            "wireframe",
             "eevee_fast",
             "eevee_full"
         ])),
