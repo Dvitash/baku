@@ -101,7 +101,7 @@ pub fn idle_seconds() -> f64 {
 }
 
 /// The hint on a refused operator.
-pub const OP_REFUSED_HINT: &str = "Blender's own operators work, except those that can run code or Python files, enable add-ons, change preferences or start programs: for those, use Baku's commands, D and C.";
+pub const OP_REFUSED_HINT: &str = "Blender's own operators work, except the ones whose work is running Python, which this lib has no interpreter for: for those, use Baku's commands, the native bl_ops operators in script.run, D and C.";
 
 pub fn map_shim_err(e: ShimError) -> CommandError {
     if e.code == blender_sys::BA_ERR_OP_REFUSED {
@@ -307,19 +307,262 @@ fn handle_reset(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Value, C
     if reset.clear_snapshots {
         ctx.state.clear_snapshots();
     }
+    // A fresh session's styles are the caller's own, authored here with D and C: they are trusted
+    // like any other caller work. A file's are not, until session.open run_scripts says so. The
+    // state carries the bit, so the next command derives the engine's from it.
+    ctx.state.freestyle_scripts_trusted = true;
+    ctx.engine.freestyle_set_allow_scripts(true);
     ctx.state.dirty = false;
+    // A reset is a complete outcome, not a partial one: the registry must not put back the dirty
+    // flag of the scene it replaced.
+    crate::set_dirty_override(Some(false));
     Ok(reset.result())
+}
+
+/// The session as it was before a `session.open run_scripts` replaced it: the copy the open rolls
+/// back to if a block fails, and everything a reopen cannot restore by itself — its flags and the
+/// unsaved image pixels the exact save cannot carry (script::keep_unsaved_pixels).
+struct PriorSession {
+    copy: std::path::PathBuf,
+    filepath: String,
+    dirty: bool,
+    /// Whether the prior scene's Freestyle style scripts were trusted; a rollback restores the
+    /// scene's own permission, never an unconditional grant.
+    freestyle_scripts_trusted: bool,
+    /// The unsaved pixel buffers of the prior scene's images, as the pre-run copy has them.
+    pixels: Vec<crate::handlers::script::KeptPixels>,
+}
+
+/// The objects in all of Main (bpy.data.objects), as a plain open reports them: not just the
+/// active scene's objects, and never a silent 0 — a count that cannot be read is an error the
+/// caller reports instead of a scene that looks empty.
+fn live_object_count(ctx: &CommandContext<'_>) -> Result<usize, CommandError> {
+    let raw = ctx.engine.scene_inspect_json().map_err(map_shim_err)?;
+    let report: Value = serde_json::from_str(&raw).map_err(|e| {
+        CommandError::new(
+            ErrorCode::InternalError,
+            format!("scene.inspect returned invalid JSON: {e}"),
+        )
+    })?;
+    report
+        .get("objects_total")
+        .and_then(Value::as_u64)
+        .map(|count| count as usize)
+        .ok_or_else(|| {
+            CommandError::new(
+                ErrorCode::InternalError,
+                "scene.inspect reported no objects_total; the session cannot say how many objects Main holds",
+            )
+        })
 }
 
 fn handle_open(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Value, CommandError> {
     // Already home-expanded by HandlerRegistry::dispatch.
     let path = params.get("path").and_then(|v| v.as_str()).unwrap_or("");
-    let objects = ctx
-        .engine
-        .file_open(Path::new(path))
-        .map_err(map_shim_err)?;
+    let run_scripts = params
+        .get("run_scripts")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    // Preflight, before anything is replaced: a nested run_scripts would replace the running
+    // program's VM state, and a build without the VM cannot run the file's programs at all — the
+    // file must not be opened and then left with a failed open reported.
+    if run_scripts && crate::handlers::script::in_script() {
+        return Err(CommandError::new(
+            ErrorCode::InvalidState,
+            "session.open run_scripts: a script.run program is already running on this thread, and a nested run would replace its VM state",
+        )
+        .with_hint(
+            "Call session.open with run_scripts from its own request; inside a program, D.texts reads the open file's text blocks without running them.",
+        ));
+    }
+    if run_scripts && !crate::handlers::script::scripts_available() {
+        return Err(CommandError::new(
+            ErrorCode::InvalidState,
+            "session.open run_scripts needs script.run's confined VM, and this ba-daemon was built without it (--no-default-features): nothing was opened",
+        )
+        .with_hint("Rebuild ba-daemon with its default features, or open the file without run_scripts to keep its scene and skip its programs."));
+    }
+    // The open is one transaction: with run_scripts, the session as it is now is copied first, so
+    // a block that fails leaves it exactly as it was (its file, its dirty flag, its objects)
+    // instead of a different file marked clean.
+    let prior = if run_scripts {
+        let copy = ctx.state.scratch_dir.join(format!(
+            "session-open-prior-{}.blend",
+            ctx.state.command_count
+        ));
+        if let Some(dir) = copy.parent() {
+            let _ = std::fs::create_dir_all(dir);
+        }
+        // The exact save does not carry dirty image buffers (a generated image reopens
+        // regenerated, an edited file image as its file is): keep their pixels across the rollback
+        // as script.run's own transaction does, before anything replaces the scene.
+        let pixels = crate::handlers::script::keep_unsaved_pixels();
+        let saved = ctx.engine.file_save_exact(&copy).map_err(|error| {
+            map_shim_err(error).with_hint(
+                "session.open run_scripts keeps a copy of this session to restore if a block fails, and could not make it: nothing was opened.",
+            )
+        });
+        saved?;
+        Some(PriorSession {
+            copy,
+            filepath: ctx.engine.file_path(),
+            dirty: ctx.state.dirty,
+            freestyle_scripts_trusted: ctx.state.freestyle_scripts_trusted,
+            pixels,
+        })
+    } else {
+        None
+    };
+    // The file's Freestyle styles run only when the caller asked for its scripts: an untrusted
+    // file's styles are fail-closed, and the opt-in is what grants them. The bit is set only once
+    // the file really opened (below): a failed open must leave the current scene's permission as
+    // it was, not grant it to whatever the failed open left behind.
+    let prior_trust = ctx.state.freestyle_scripts_trusted;
+    // Opening never executes anything Blender itself would run: its text scripts (any language)
+    // run only through run_scripts, in Baku's confined Psychoscript VM below.
+    let objects = match ctx.engine.file_open(Path::new(path)) {
+        Ok(objects) => objects,
+        Err(error) => {
+            // Nothing was opened: the prior copy is redundant, and the current scene keeps the
+            // permission it already had.
+            if let Some(prior) = &prior {
+                let _ = std::fs::remove_file(&prior.copy);
+            }
+            ctx.state.freestyle_scripts_trusted = prior_trust;
+            ctx.engine.freestyle_set_allow_scripts(prior_trust);
+            return Err(map_shim_err(error));
+        }
+    };
     ctx.state.dirty = false;
-    Ok(json!({"path": path, "object_count": objects}))
+    // The open succeeded: the scene is now the file's, and its styles are trusted only when the
+    // caller opted in to its scripts.
+    ctx.state.freestyle_scripts_trusted = run_scripts;
+    ctx.engine.freestyle_set_allow_scripts(run_scripts);
+    let mut result = json!({"path": path, "object_count": objects, "dirty": false});
+    let Some(prior) = prior else {
+        // A plain open: the file is loaded, nothing ran, and the session is clean.
+        crate::set_dirty_override(Some(false));
+        return Ok(result);
+    };
+    match crate::handlers::script::run_text_scripts(ctx) {
+        Ok(ran) => {
+            // From the live scene after the blocks, not from what the open returned: a block may
+            // have added objects (or saved the file under another path).
+            let filepath = ctx.engine.file_path();
+            // Main's object count (bpy.data.objects), as a plain open reports it; the open's own
+            // count is the fallback rather than a silent 0 if the report cannot be read.
+            let object_count = live_object_count(ctx).unwrap_or(objects.max(0) as usize);
+            let dirty = ctx.state.dirty;
+            let _ = std::fs::remove_file(&prior.copy);
+            result["scripts_ran"] = json!(ran);
+            result["object_count"] = json!(object_count);
+            result["filepath"] = json!((!filepath.is_empty()).then_some(filepath));
+            result["dirty"] = json!(dirty);
+            crate::set_dirty_override(Some(dirty));
+            Ok(result)
+        }
+        Err(error) => Err(rollback_open(ctx, prior, error, &result)),
+    }
+}
+
+/// A failed `session.open run_scripts`: the whole prior session comes back (its file, its dirty
+/// flag and its objects), or, when that restore itself fails, the error says precisely what the
+/// open left behind — so a caller never reads a half-open file as its old session.
+fn rollback_open(
+    ctx: &mut CommandContext<'_>,
+    prior: PriorSession,
+    mut error: CommandError,
+    opened: &Value,
+) -> CommandError {
+    let restore_failure = match ctx.engine.file_open_copy(&prior.copy) {
+        Ok(_) => None,
+        Err(failure) => Some(map_shim_err(failure)),
+    };
+    let restored = restore_failure.is_none();
+    let mut details = error.details.clone().unwrap_or_else(|| json!({}));
+    if restored {
+        // Put the session's own .blend path back, and report a failure to: it is not a detail a
+        // caller can discover later, since every save and export resolves against it.
+        let filepath_error = ctx
+            .engine
+            .file_set_filepath((!prior.filepath.is_empty()).then_some(prior.filepath.as_str()))
+            .err()
+            .map(map_shim_err);
+        ctx.state.dirty = prior.dirty;
+        ctx.state.eval_pending = None;
+        // The prior scene is back, and its Freestyle styles are the ones it had — never an
+        // unconditional trust the plain-opened file before the open never held.
+        ctx.state.freestyle_scripts_trusted = prior.freestyle_scripts_trusted;
+        ctx.engine
+            .freestyle_set_allow_scripts(prior.freestyle_scripts_trusted);
+        // The pixels the exact copy cannot carry: a dirty generated, packed or edited image comes
+        // back as it was, and one whose buffer no longer fits is named rather than lost silently.
+        let lost_pixels = crate::handlers::script::restore_unsaved_pixels(&prior.pixels);
+        crate::set_dirty_override(Some(prior.dirty));
+        details["rolled_back"] = json!(true);
+        details["scene"] = json!({
+            "filepath": (!prior.filepath.is_empty()).then_some(prior.filepath.clone()),
+            "dirty": prior.dirty,
+            "freestyle_scripts_trusted": prior.freestyle_scripts_trusted,
+            "objects": live_object_count(ctx).ok(),
+        });
+        if !lost_pixels.is_empty() {
+            details["pixels_not_restored"] = json!(lost_pixels);
+        }
+        if let Some(failure) = filepath_error {
+            details["filepath_error"] = json!(failure.message);
+        }
+        error.fix_hint = Some(match error.fix_hint.take() {
+            Some(hint) => format!(
+                "{hint} The session was rolled back: {} is open again, as it was before the open.",
+                if prior.filepath.is_empty() {
+                    "an unsaved scene".to_string()
+                } else {
+                    prior.filepath.clone()
+                }
+            ),
+            None => "The session was rolled back to before the open.".to_string(),
+        });
+    } else {
+        // The open committed and the prior session could not be brought back: say exactly what is
+        // open now, and keep the only copy of the prior scene instead of deleting it with the
+        // evidence. Both failures are reported, so a caller can recover the file by hand.
+        let filepath = ctx.engine.file_path();
+        details["committed"] = json!(true);
+        details["filepath"] = json!((!filepath.is_empty()).then_some(filepath));
+        details["object_count"] = json!(live_object_count(ctx).ok());
+        details["dirty"] = json!(ctx.state.dirty);
+        details["freestyle_scripts_trusted"] = json!(ctx.state.freestyle_scripts_trusted);
+        details["recovery_file"] = json!(prior.copy.to_string_lossy());
+        if let Some(failure) = &restore_failure {
+            details["restore_error"] = json!(failure.message);
+        }
+        details["opened"] = opened.clone();
+        details["scripts_ran"] = details
+            .get("scripts_ran")
+            .cloned()
+            .unwrap_or_else(|| json!([]));
+        let recovery = format!(
+            " The scene before the open is kept at {} (details.recovery_file): open it with session.open to recover it.",
+            prior.copy.display()
+        );
+        error.fix_hint = Some(match error.fix_hint.take() {
+            Some(hint) => format!(
+                "{hint} The open committed and the session could not be restored: the scene is now what the open loaded, and the blocks before the failure already ran.{recovery}"
+            ),
+            None => format!(
+                "The open committed and the session could not be restored: the scene is now what the open loaded, and the blocks before the failure already ran.{recovery}"
+            ),
+        });
+        crate::set_dirty_override(Some(true));
+    }
+    // The copy is deleted only once the session is back: a failed restore leaves it on disk as the
+    // caller's recovery file, and the error names it.
+    if restored {
+        let _ = std::fs::remove_file(&prior.copy);
+    }
+    error.details = Some(details);
+    error
 }
 
 fn handle_save(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Value, CommandError> {

@@ -31,7 +31,15 @@ Model
   rewritten file is read anew. A module imports what it uses (import bpy from 'bpy';
   import { Vector } from 'mathutils'; import data from './look.json' with { type: 'json' });
   programs also have D, C, bpy and the mathutils names as globals.
-  script.run takes the program inline as code; path only for an existing file.
+  script.run takes the program inline as code, path for an existing file, or text, the name of
+  a Text datablock; session.open {run_scripts: true} runs a .blend's registered (use_module) ones.
+  A program a file carries (text, or a run_scripts block) runs in a closed in-memory
+  scene-editing profile: D and C on the open scene, bpy.ops on scene data, and exactly the
+  animation, bulk, camera, collection, inspect, light, material, mesh, modifier, node, object,
+  rig, scene and schema commands. Anything else is refused by name (PERMISSION_DENIED), and
+  session.open {run_scripts: true} is also the opt-in that lets a file's Freestyle style modules
+  run. Its body is Psychoscript JavaScript, so Python syntax in a text block fails to compile
+  (no CPython).
   post.inspect reads the committed scene before save; post.checkpoint names a snapshot after preview.
   After an update: save, shut down, then open the saved file with the new build.
 
@@ -120,8 +128,14 @@ bpy to JS (same spelling otherwise: coll['name'], coll[0], ob['prop'], bpy.ops.x
                     which win; a missing key is null. coll.items() gives [name, item]
   identity          same data, same JS object: ob === D.objects.get(ob.name); compare .name
                     across reloads
-  temp_override     2nd arg {active_object | object, selected_objects}; for mode use
-                    bpy.ops.object.mode_set
+  temp_override     WM operator's 2nd arg: {active_object | object, selected_objects,
+                    edit_object, particle_system}; for mode use bpy.ops.object.mode_set
+  bl_ops override   a native bl_ops operator's 2nd arg is the same object and also takes the
+                    screen pointers its poll reads: {id, asset, animated_id, nla_strip,
+                    constraint, space_data, area}. A headless session has none of those itself,
+                    so the operator that needs one (poselib.paste_asset needs an Asset Browser's
+                    space_data and area) is given it here; schema.describe's poll_error names
+                    the override it takes and marks it not headless_safe.
   no overloading    @ is matmul: m.matmul(n | v), q.matmul(r | v); * is mul, per component or
                     by a number: v.mul(u | s), q.mul(r | s); v.add(u), v.sub(u) take Vectors;
                     v.div(s), v.dot(u), v.cross(u); v * 2 throws, 'at ' + v is the repr
@@ -140,6 +154,11 @@ bpy to JS (same spelling otherwise: coll['name'], coll[0], ob['prop'], bpy.ops.x
   foreach_get/_set  typed or plain arrays: vertices, UVs, shape keys, Image.pixels, keyframe_points
   bulk.*            typed arrays: mesh_upload, vertex_groups, vertex_group_weights;
                     ba describe bulk.<name>
+  bl_ops.warnings() the warnings a bl_ops JavaScript operator just reported (a mesh with no
+                    UV map, a skipped file), read after the call, which bpy.ops has no report
+                    list to reach. They also reach the run's result.warnings, as a
+                    host-dispatched operator's (exporter, importer) do, so reading them is
+                    optional: use it when the program must branch on one.
 
 Errors, jobs, config
   An error is {code, message, fix_hint, retryable, params?, details?}; details.fix is the

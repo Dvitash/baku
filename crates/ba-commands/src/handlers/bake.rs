@@ -357,16 +357,20 @@ fn bake_physics_via_blender(
                 )
             });
             match outcome {
-                Ok(Ok(raw)) if op_finished(&raw) => baked.push(json!({
-                    "object": name,
-                    "objects": [name],
-                    "kind": "GEONODES",
-                    "frame_start": request.frame_start,
-                    "frame_end": request.frame_end,
-                    "frame_count": request.frame_end - request.frame_start + 1,
-                    "elapsed_ms": round_ms(started.elapsed().as_secs_f64() * 1000.0),
-                })),
-                Ok(Ok(raw)) => errors.push(format!("{name}: GEONODES bake did not finish: {raw}")),
+                Ok(Ok(raw)) => match op_failed_because(&raw) {
+                    None => baked.push(json!({
+                        "object": name,
+                        "objects": [name],
+                        "kind": "GEONODES",
+                        "frame_start": request.frame_start,
+                        "frame_end": request.frame_end,
+                        "frame_count": request.frame_end - request.frame_start + 1,
+                        "elapsed_ms": round_ms(started.elapsed().as_secs_f64() * 1000.0),
+                    })),
+                    Some(reason) => {
+                        errors.push(format!("{name}: GEONODES bake did not run: {reason}"))
+                    }
+                },
                 Ok(Err(error)) => errors.push(format!("{name}: GEONODES bake failed: {error:?}")),
                 Err(error) => return Err(error),
             }
@@ -689,12 +693,195 @@ fn rna_value(engine: &BlenderEngine, path: &str) -> Value {
         .unwrap_or(Value::Null)
 }
 
-fn op_finished(raw: &str) -> bool {
-    serde_json::from_str::<Value>(raw)
-        .ok()
-        .and_then(|value| value.get("status").cloned())
-        .and_then(|status| status.as_array().cloned())
-        .is_some_and(|status| status.iter().any(|s| s == "FINISHED"))
+/// Why a finished operator's outcome is not a success: its status vec, its `ok` flag, or the
+/// reports (`message`) it carries. None is a success. A CANCELLED or RUNNING_MODAL run, or one
+/// the shim already failed on an error report, is not a bake.
+fn op_failed_because(raw: &str) -> Option<String> {
+    // Malformed JSON is not a success: an operator whose outcome cannot be read says nothing about
+    // what it did, and treating it as finished would report a failed bake as a bake.
+    let outcome: Value = match serde_json::from_str(raw) {
+        Ok(outcome) => outcome,
+        Err(error) => {
+            let shown: String = raw.chars().take(200).collect();
+            return Some(format!(
+                "the operator returned malformed JSON ({error}); it cannot be read as a success: {shown}"
+            ));
+        }
+    };
+    if outcome.get("ok").and_then(Value::as_bool) == Some(false) {
+        let kind = outcome
+            .get("error")
+            .and_then(Value::as_str)
+            .unwrap_or("operator_failed");
+        let message = outcome
+            .get("message")
+            .and_then(Value::as_str)
+            .unwrap_or("the operator failed");
+        return Some(format!("{kind}: {message}"));
+    }
+    let status: Vec<String> = outcome
+        .get("status")
+        .and_then(Value::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(Value::as_str)
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default();
+    let finished = status.iter().any(|s| s == "FINISHED");
+    let stopped = status
+        .iter()
+        .find(|s| matches!(s.as_str(), "CANCELLED" | "RUNNING_MODAL"));
+    if let Some(stopped) = stopped {
+        return Some(format!("status {stopped} (status {status:?})"));
+    }
+    if !finished {
+        return Some(format!("no FINISHED status (status {status:?})"));
+    }
+    outcome
+        .get("warnings")
+        .and_then(Value::as_array)
+        .filter(|w| !w.is_empty())
+        .map(|warnings| {
+            let listed: Vec<&str> = warnings.iter().filter_map(Value::as_str).collect();
+            format!("the operator reported problems: {}", listed.join("; "))
+        })
+}
+
+/// The frames a cache file's stem names, Blender's `BLI_path_frame` naming: one frame
+/// (`fluid_data_0007` → 7..=7), or a compressed cache's range (`fluid_data_0001_0007` → 1..=7).
+fn cache_frames_of(path: &std::path::Path) -> Option<(i64, i64)> {
+    let stem = path.file_stem()?.to_str()?;
+    let frame = |part: &str| {
+        (!part.is_empty() && part.bytes().all(|b| b.is_ascii_digit()))
+            .then(|| part.parse::<i64>().ok())
+            .flatten()
+    };
+    let mut parts = stem.rsplit('_');
+    let last = frame(parts.next()?)?;
+    match parts.next().and_then(frame) {
+        Some(first) => Some((first, last)),
+        None => Some((last, last)),
+    }
+}
+
+/// Verify that a finished FLUID bake really wrote its payload: the domain's cache directory must
+/// hold a non-empty, freshly written data file for EVERY frame of the range. The operator finishing
+/// and the domain's flags (`has_cache_baked_data`, `cache_frame_pause_data`) say a bake ran, not
+/// that the bytes reached the disk: a directory left from an earlier bake, a failed write, a
+/// truncated close or a hole in the middle of the range would otherwise be reported as a
+/// successful bake (Blender writes `<cache_directory>/data/<name>_####.<ext>`, MANTA::getFile).
+fn fluid_cache_written(
+    engine: &BlenderEngine,
+    settings: &str,
+    frame_start: i64,
+    frame_end: i64,
+    since: std::time::SystemTime,
+) -> Result<(), String> {
+    let raw = rna_value(engine, &format!("{settings}.cache_directory"));
+    let raw = raw.as_str().unwrap_or("").trim();
+    if raw.is_empty() {
+        return Err(
+            "the domain has no cache_directory, so the bake had nowhere to write its cache"
+                .to_string(),
+        );
+    }
+    let dir = crate::expand_path(raw, &engine.file_path())
+        .map_err(|e| format!("cache_directory '{raw}': {}", e.message))?;
+    let data = std::path::Path::new(&dir).join("data");
+    if !data.is_dir() {
+        return Err(format!(
+            "the bake finished but wrote no cache: {} is not a directory",
+            data.display()
+        ));
+    }
+    // A little tolerance: a filesystem may round a modification time down, and a compressed
+    // cache's writer closes the file a moment after the operator returns.
+    let fresh = since
+        .checked_sub(std::time::Duration::from_secs(2))
+        .unwrap_or(since);
+    let mut found: Vec<(i64, i64, u64)> = Vec::new();
+    let mut stale: Vec<(i64, i64)> = Vec::new();
+    if let Ok(entries) = std::fs::read_dir(&data) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if !path.is_file() {
+                continue;
+            }
+            let Some((first, last)) = cache_frames_of(&path) else {
+                continue;
+            };
+            let Ok(metadata) = entry.metadata() else {
+                continue;
+            };
+            if metadata.len() == 0 {
+                continue;
+            }
+            let modified = metadata.modified().ok();
+            if modified.is_some_and(|when| when < fresh) {
+                stale.push((first, last));
+                continue;
+            }
+            found.push((first, last, metadata.len()));
+        }
+    }
+    let covers = |frame: &i64| {
+        found
+            .iter()
+            .any(|(first, last, _)| *first <= *frame && *frame <= *last)
+    };
+    let mut missing: Vec<i64> = Vec::new();
+    let mut frame = frame_start;
+    while frame <= frame_end {
+        if !covers(&frame) {
+            if missing.len() < 32 {
+                missing.push(frame);
+            } else {
+                // Still a failure, but the report stays bounded on a huge range.
+                missing.push(frame_end);
+                break;
+            }
+        }
+        frame += 1;
+    }
+    if !missing.is_empty() {
+        // Bounded lists: a cache with thousands of frames must not turn its failure into a
+        // multi-megabyte message.
+        let range = |first: i64, last: i64| {
+            if first == last {
+                first.to_string()
+            } else {
+                format!("{first}..{last}")
+            }
+        };
+        let mut have: Vec<String> = found
+            .iter()
+            .take(32)
+            .map(|(first, last, _)| range(*first, *last))
+            .collect();
+        if found.len() > have.len() {
+            have.push(format!("... ({} in all)", found.len()));
+        }
+        let stale_total = stale.len();
+        let mut stale: Vec<String> = stale
+            .iter()
+            .take(32)
+            .map(|(first, last)| range(*first, *last))
+            .collect();
+        if stale_total > stale.len() {
+            stale.push(format!("... ({stale_total} in all)"));
+        }
+        return Err(format!(
+            "the bake finished but {} holds no non-empty fresh data file for frame(s) {:?} (fresh frames present: {:?}; older frames present: {:?})",
+            data.display(),
+            missing,
+            have,
+            stale
+        ));
+    }
+    Ok(())
 }
 
 /// Scene objects (honouring the filter) with their modifier names.
@@ -863,16 +1050,20 @@ fn bake_fluid(
             continue;
         }
         let started = Instant::now();
-        match engine.op_call_json("FLUID_OT_bake_all", "{}", Some(&active)) {
-            Ok(raw) if op_finished(&raw) => {}
-            Ok(raw) => {
-                errors.push(format!("{object}: FLUID bake did not run: {raw}"));
-                continue;
-            }
+        // Every cache file this bake claims must have been written from here on: a frame left from
+        // an earlier bake is not this bake's payload.
+        let since = std::time::SystemTime::now();
+        let raw = match engine.op_call_json("FLUID_OT_bake_all", "{}", Some(&active)) {
+            Ok(raw) => raw,
             Err(error) => {
                 errors.push(format!("{object}: FLUID bake failed: {error:?}"));
                 continue;
             }
+        };
+        // The status and the reports, not just "the call returned".
+        if let Some(reason) = op_failed_because(&raw) {
+            errors.push(format!("{object}: FLUID bake did not run: {reason}"));
+            continue;
         }
         let reached = rna_value(engine, &format!("{settings}.cache_frame_pause_data"));
         if rna_value(engine, &format!("{settings}.has_cache_baked_data")) != true
@@ -882,6 +1073,17 @@ fn bake_fluid(
                 "{object}: FLUID bake stopped at frame {reached} of {}",
                 request.frame_end
             ));
+            continue;
+        }
+        // The domain's flags say a bake ran; only the files say its payload was written.
+        if let Err(reason) = fluid_cache_written(
+            engine,
+            &settings,
+            request.frame_start,
+            request.frame_end,
+            since,
+        ) {
+            errors.push(format!("{object}: {reason}"));
             continue;
         }
         baked.push(json!({
@@ -1216,22 +1418,40 @@ fn bake_clear_via_blender(
         .get("cleared_count")
         .and_then(Value::as_u64)
         .unwrap_or(0);
+    // A cache this call was asked to free and could not is a failure, not a silent no-op: the
+    // outer C clear already reports its own errors, and these inner operators' statuses say
+    // whether the region they own was freed.
+    let mut errors: Vec<String> = val
+        .get("errors")
+        .and_then(Value::as_array)
+        .map(|rows| {
+            rows.iter()
+                .filter_map(Value::as_str)
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default();
     if want_fluid {
         for (object, path, fluid_type) in fluid_modifiers(engine, request.objects) {
-            if fluid_type == "DOMAIN"
-                && rna_value(
+            if fluid_type != "DOMAIN"
+                || rna_value(
                     engine,
                     &format!("{path}.domain_settings.has_cache_baked_any"),
-                ) == true
-                && engine
-                    .op_call_json(
-                        "FLUID_OT_free_all",
-                        "{}",
-                        Some(&json!({"active_object": object}).to_string()),
-                    )
-                    .is_ok_and(|raw| op_finished(&raw))
+                ) != true
             {
-                cleared_count += 1;
+                continue;
+            }
+            let active = json!({"active_object": object}).to_string();
+            match engine.op_call_json("FLUID_OT_free_all", "{}", Some(&active)) {
+                Ok(raw) => match op_failed_because(&raw) {
+                    None => cleared_count += 1,
+                    Some(reason) => {
+                        errors.push(format!("{object}: FLUID cache was not freed: {reason}"))
+                    }
+                },
+                Err(error) => {
+                    errors.push(format!("{object}: FLUID cache was not freed: {error:?}"))
+                }
             }
         }
     }
@@ -1261,12 +1481,22 @@ fn bake_clear_via_blender(
                         )
                         .is_ok_and(|s| !s.contains("__ba_error__"))
                 {
-                    let _ = engine.op_call_json(
-                        "OBJECT_OT_simulation_nodes_cache_free",
+                    let active = json!({"active_object": name}).to_string();
+                    match engine.op_call_json(
+                        "OBJECT_OT_simulation_nodes_cache_delete",
                         "{}",
-                        Some(&json!({"active_object": name}).to_string()),
-                    );
-                    cleared_count += 1;
+                        Some(&active),
+                    ) {
+                        Ok(raw) => match op_failed_because(&raw) {
+                            None => cleared_count += 1,
+                            Some(reason) => errors.push(format!(
+                                "{name}: Geometry Nodes cache was not freed: {reason}"
+                            )),
+                        },
+                        Err(error) => errors.push(format!(
+                            "{name}: Geometry Nodes cache was not freed: {error:?}"
+                        )),
+                    }
                 }
             }
         }
@@ -1274,8 +1504,8 @@ fn bake_clear_via_blender(
     Ok(json!({
         "cleared_count": cleared_count,
         "remaining_baked_point_caches": 0,
-        "error_count": 0,
-        "errors": [],
+        "error_count": errors.len(),
+        "errors": errors,
         "caches": val.get("caches").cloned().unwrap_or_else(|| json!([])),
     }))
 }

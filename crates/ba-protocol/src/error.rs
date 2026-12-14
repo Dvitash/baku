@@ -105,10 +105,12 @@ impl ErrorCode {
                 "The scene or session does not allow this now (wrong object type, no camera, failed operator poll, GPU-free session for an EEVEE render)."
             }
             Self::DriverUnsafe => {
-                "The driver expression needs Python and allow_python_expr is false."
+                "Blender's native simple-expression evaluator refused the driver's expression \
+                 (it needs Python, or it is not a simple expression): the driver is blocked, \
+                 reports reason \"python_blocked\" in scene.validate, and evaluates to 0."
             }
             Self::BlenderError => {
-                "Blender failed while running the command (Python exception, GPU out of memory)."
+                "Blender failed while running the command (a native operator error, GPU out of memory)."
             }
             Self::JobCancelled => "The job was cancelled.",
             Self::SessionStopping => {
@@ -147,7 +149,10 @@ impl ErrorCode {
                 "Reset the session with 'ba session.reset' or satisfy the command's stated preconditions."
             }
             Self::DriverUnsafe => {
-                "Use a simple-expression driver, or pass allow_python_expr=true to permit Python."
+                "Rewrite the expression as a simple expression Blender's native evaluator \
+                 accepts (numbers, driver variables, + - * /, and its functions such as sin, \
+                 min, max); this build has no Python interpreter, so no option enables Python \
+                 driver expressions."
             }
             Self::BlenderError => {
                 "Inspect the daemon log and retry; simplify the scene if Blender reports a crash or OOM."

@@ -939,6 +939,9 @@ fn rs06_bmesh_selection_matches_stock() {
     let script = dir.join("stock.py");
     std::fs::write(&script, STOCK_BMESH_PY).unwrap();
     let out = std::process::Command::new(&stock_bin)
+        .env_remove("LD_LIBRARY_PATH")
+        .env_remove("DYLD_LIBRARY_PATH")
+        .env_remove("DYLD_FALLBACK_LIBRARY_PATH")
         .args([
             "-b",
             "--factory-startup",

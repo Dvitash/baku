@@ -165,6 +165,9 @@ fn save_into(
         // byte budget until its retention period expires.
         "file": identity.filepath,
         "dirty": state.dirty,
+        // The scene's Freestyle trust is the scene's, not the process's: a parked session keeps
+        // it, and a restore applies it instead of granting it.
+        "freestyle_scripts_trusted": state.freestyle_scripts_trusted,
         "frame": identity.frame,
         "scene": identity.scene,
         "view_layer": identity.view_layer,
@@ -269,6 +272,13 @@ pub fn restore(
     state.shot_tiles = Default::default();
     state.shutdown_requested = false;
     state.dirty = meta_bool(fields, "dirty")?;
+    // Older checkpoints do not record the bit: a scene whose trust is unknown resumes untrusted,
+    // so a plain-opened file's styles never regain the permission a previous session held.
+    state.freestyle_scripts_trusted = fields
+        .get("freestyle_scripts_trusted")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    engine.freestyle_set_allow_scripts(state.freestyle_scripts_trusted);
     state.command_count = meta_u64(fields, "command_count")?;
     // Snapshot blobs, parents, order, current, sequence and digests, back under the new scratch dir.
     state.load_snapshots(dir, snapshots)?;

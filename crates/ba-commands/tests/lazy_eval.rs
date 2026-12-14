@@ -74,12 +74,16 @@ type Step = (&'static str, Value);
 /// A label, its steps and the objects whose final state is compared.
 type Sequence = (&'static str, Vec<Step>, Vec<&'static str>);
 
-/// JSON without wall-clock times, so two runs compare equal.
+/// JSON without wall-clock times, so two runs compare equal. `prep_ms` is the one-time cost of
+/// compiling and importing the builtin modules: the first call pays ~300 ms to compile them and
+/// the second reuses the compiled bytecode in ~1 ms, so a lazy-then-eager pair cannot match on
+/// it. It separates the cold compile from the command's own work, while `elapsed_ms` times the
+/// command itself; both are timing, not scene state.
 fn stable(value: &Value) -> Value {
     match value {
         Value::Object(map) => Value::Object(
             map.iter()
-                .filter(|(key, _)| key.as_str() != "elapsed_ms")
+                .filter(|(key, _)| !matches!(key.as_str(), "elapsed_ms" | "prep_ms"))
                 .map(|(key, value)| (key.clone(), stable(value)))
                 .collect(),
         ),

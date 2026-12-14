@@ -52,6 +52,11 @@ const NON_PATH: &[(&str, &str, &str)] = &[
         "file_rollback_max_bytes",
         "a byte count (an integer), not a path",
     ),
+    (
+        "script.run",
+        "text",
+        "a Text datablock's name in bpy.data.texts, not a filesystem path",
+    ),
 ];
 
 /// Words that make a parameter name a path parameter.
@@ -128,7 +133,7 @@ fn param_schema<'a>(specs: &'a SpecRegistry, cmd: &str, dotted: &str) -> Option<
 #[test]
 fn every_spec_path_parameter_is_in_the_single_expansion_list() {
     let specs = SpecRegistry::load_all();
-    assert_eq!(specs.all().len(), 35, "the 35-command registry");
+    assert_eq!(specs.all().len(), 36, "the 36-command registry");
     let found = path_params(&specs);
 
     for (cmd, param) in &found {
@@ -307,6 +312,8 @@ fn dispatch_expands_home_for_every_path_parameter() {
         );
         assert_expanded(&text, &probe.home("nodir"));
 
+        let text = failed!("asset.import", json!({"path":probe.tilde("missing.glb")}));
+        assert_expanded(&text, &probe.home("missing.glb"));
         // asset.export: a real OBJ export at the expanded path.
         let made = ok!(
             "script.run",

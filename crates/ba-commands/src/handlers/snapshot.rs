@@ -289,6 +289,9 @@ pub fn save(
             created_at,
             bytes,
             objects,
+            // The scene's trust travels with the scene: snapshot.restore puts it back through
+            // engine.freestyle_set_allow_scripts instead of inheriting the process's current bit.
+            freestyle_scripts_trusted: state.freestyle_scripts_trusted,
             id_digest,
             file_seq: state.files.next_seq(),
         },
@@ -353,7 +356,20 @@ fn restore_to(
     let restore_ms = t0.elapsed().as_secs_f64() * 1000.0;
     // The snapshot reports the file it was taken in; bpy.data.filepath stays the session's own
     // file (empty when it has none).
-    let _ = engine.file_set_filepath((!prev_fp.is_empty()).then_some(prev_fp.as_str()));
+    engine
+        .file_set_filepath((!prev_fp.is_empty()).then_some(prev_fp.as_str()))
+        .map_err(|e| {
+            map_shim_err(e).with_hint(
+                "The scene was restored from the snapshot, but the session's own .blend path could not be put back; save the session before rendering or opening another file.",
+            )
+        })?;
+    // The scene's Freestyle trust comes back with the scene, never from what the process ran last.
+    let trusted = state
+        .snapshots
+        .get(name)
+        .is_some_and(|meta| meta.freestyle_scripts_trusted);
+    state.freestyle_scripts_trusted = trusted;
+    engine.freestyle_set_allow_scripts(trusted);
 
     state.current_snapshot = Some(name.to_string());
     state.dirty = false;

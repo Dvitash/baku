@@ -907,8 +907,9 @@ fn idle_checkpoint_restores_packed_edits_jobs_and_snapshots() {
 
     assert_eq!(checked["filepath"], "");
     assert_eq!(
-        checked["path"], "//textures/relative-packed.png",
-        "the packed image's relative path changed"
+        checked["path"].as_str().map(|s| s.replace('\\', "/")),
+        Some("//textures/relative-packed.png".to_string()),
+        "the packed image's relative path changed: {checked}"
     );
     assert!(
         checked["packed"].as_u64().unwrap_or(0) > 0,

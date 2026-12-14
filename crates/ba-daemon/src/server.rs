@@ -67,6 +67,7 @@ pub(crate) struct Shared {
     /// Requests being handled on connection threads. An open but silent connection
     /// does not hold the session up; one waiting for a reply does.
     pub in_flight: AtomicUsize,
+    pub actor_wake: std::sync::OnceLock<Sender<ActorMsg>>,
     /// Closed while a park holds admission (see [`Shared::begin_park`]). It is changed
     /// only under this lock, in the same critical section that checks [`Self::in_flight`],
     /// so a request admitted before the close keeps the park waiting instead of running
@@ -122,6 +123,7 @@ impl Shared {
             shutdown: AtomicBool::new(false),
             connections: AtomicUsize::new(0),
             in_flight: AtomicUsize::new(0),
+            actor_wake: std::sync::OnceLock::new(),
             park_closed: Mutex::new(false),
             work_seq: AtomicU64::new(0),
             streams: Mutex::new(BTreeMap::new()),
@@ -882,8 +884,11 @@ impl<'a> InFlight<'a> {
 
 impl Drop for InFlight<'_> {
     fn drop(&mut self) {
-        if self.registered {
-            self.shared.in_flight.fetch_sub(1, Ordering::SeqCst);
+        if self.registered
+            && self.shared.in_flight.fetch_sub(1, Ordering::SeqCst) == 1
+            && let Some(tx) = self.shared.actor_wake.get()
+        {
+            let _ = tx.send(ActorMsg::Wake);
         }
     }
 }

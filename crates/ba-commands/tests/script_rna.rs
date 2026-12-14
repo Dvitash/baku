@@ -1677,6 +1677,9 @@ fn sparse_graph_matches_fresh_full_evaluation() {
                     .join("opt/blender/blender")
             });
         let output = std::process::Command::new(stock)
+            .env_remove("LD_LIBRARY_PATH")
+            .env_remove("DYLD_LIBRARY_PATH")
+            .env_remove("DYLD_FALLBACK_LIBRARY_PATH")
             .args([
                 "--background",
                 "--factory-startup",

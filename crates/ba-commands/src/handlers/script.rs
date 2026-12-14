@@ -5,10 +5,134 @@
 //! same deprecated-name canonicalisation, validation and dispatch as a socket request, without
 //! the socket, and the RNA binding (D, C: bpy's layer) reaches Blender data in place.
 //! A ba-daemon built with --no-default-features leaves the VM out; the command then says so.
+//!
+//! Where the program came from decides what it may reach ([`ScriptOrigin`]): a caller's own program
+//! has the session's authority, while a program a .blend carries (a Text data-block run on request,
+//! or a file's registered blocks under session.open's `run_scripts`) gets a closed profile of
+//! in-memory scene editing, with no configuration, session lifecycle, file access or render
+//! authority. The profile is enforced at the host boundary below JavaScript (the command dispatch,
+//! `bpy.ops`, the RNA functions and the file helpers), not by hiding names in JS.
 
 use crate::{CommandContext, HandlerRegistry};
 use ba_protocol::{BaConfig, CommandError, ErrorCode};
 use serde_json::Value;
+#[cfg(feature = "script")]
+use serde_json::json;
+
+/// Where the program being run came from, which is what decides its capabilities.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ScriptOrigin {
+    /// The caller's own program: `script.run` with code or a path. It has the session's authority,
+    /// as the request itself does.
+    Caller,
+    /// A Text data-block the caller named (`script.run` with `text`): the program is the file's.
+    BlendText,
+    /// A file's registered Text data-blocks (`session.open` with `run_scripts`): the programs are
+    /// the file's, and the caller only asked for the file.
+    BlendAutoRun,
+}
+
+impl ScriptOrigin {
+    /// Whether the program is carried in the .blend rather than sent by the caller: those get the
+    /// closed capability profile.
+    pub fn is_file_carried(self) -> bool {
+        !matches!(self, ScriptOrigin::Caller)
+    }
+
+    /// Whether a program from this origin may run the ba command `cmd`: the caller's may run any,
+    /// a file's only the roots in [`FILE_SCRIPT_ALLOWED_ROOTS`].
+    pub fn permits_command(self, cmd: &str) -> bool {
+        if !self.is_file_carried() {
+            return true;
+        }
+        let root = cmd.split('.').next().unwrap_or("");
+        if FILE_SCRIPT_DENIED_ROOTS.contains(&root) {
+            return false;
+        }
+        FILE_SCRIPT_ALLOWED_ROOTS.contains(&root)
+    }
+
+    /// The origin's name in an error.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ScriptOrigin::Caller => "caller",
+            ScriptOrigin::BlendText => "blend_text",
+            ScriptOrigin::BlendAutoRun => "blend_autorun",
+        }
+    }
+}
+
+/// The command roots a program carried in a .blend may reach: reading and editing the open scene
+/// in memory. Everything that changes the session, its configuration, its files or its output is
+/// outside it.
+pub const FILE_SCRIPT_ALLOWED_ROOTS: &[&str] = &[
+    "animation",
+    "bulk",
+    "camera",
+    "collection",
+    "inspect",
+    "light",
+    "material",
+    "mesh",
+    "modifier",
+    "node",
+    "object",
+    "rig",
+    "scene",
+    "schema",
+];
+
+/// The command roots a program carried in a .blend is refused, named so a denial says which
+/// capability was asked for (and so a future root cannot be allowed by omission).
+pub const FILE_SCRIPT_DENIED_ROOTS: &[&str] = &[
+    "asset",
+    "bake",
+    "config",
+    "job",
+    "jobs",
+    "preferences",
+    "render",
+    "script",
+    "session",
+    "snapshot",
+    "tasks",
+];
+
+/// The code a refused capability reports, under the wire's `SCRIPT_ERROR` (the program threw):
+/// details carry `capability`, the refused name, and `origin`.
+pub const PERMISSION_DENIED: &str = "PERMISSION_DENIED";
+
+/// A refused capability of a program carried in a .blend, as the error the host boundary returns.
+#[cfg(feature = "script")]
+pub fn denied(capability: &str, origin: ScriptOrigin, reason: &str) -> CommandError {
+    CommandError::new(
+        ErrorCode::ScriptError,
+        format!(
+            "{}: {} script may not {capability}: {reason}",
+            PERMISSION_DENIED,
+            origin.as_str()
+        ),
+    )
+    .with_hint(
+        "A program carried in a .blend runs with a closed profile: it reads and edits the open scene in memory (D, C, bpy.ops on scene data, scene/mesh/camera/schema commands) and has no configuration, session lifecycle, file access, render or snapshot authority. Send the program with script.run code or path for the session's full authority.",
+    )
+    .with_details(json!({
+        "code": PERMISSION_DENIED,
+        "capability": capability,
+        "origin": origin.as_str(),
+    }))
+}
+
+/// The largest wall clock one `session.open`'s `run_scripts` may take, all blocks together: the
+/// clock starts before the blocks are read.
+pub const MAX_AUTORUN_MS: u64 = 300_000;
+
+/// The most Text data-blocks a file's `run_scripts` runs, the most source bytes one of them may
+/// hold and the most they may hold together: neither a single huge block nor many small ones can
+/// make the session read more than this.
+pub const MAX_AUTORUN_BLOCKS: usize = 64;
+pub const MAX_AUTORUN_BLOCK_SOURCE_BYTES: usize = 4 << 20;
+pub const MAX_AUTORUN_SOURCE_BYTES: usize = 16 << 20;
 
 #[cfg(feature = "script")]
 mod post_files;
@@ -93,11 +217,191 @@ const MAX_FILES: usize = 20;
 /// program's first line ("<program>").
 #[cfg(feature = "script")]
 pub fn js_sources() -> Vec<(&'static str, String)> {
-    vm::MODULES
-        .into_iter()
-        .map(|(id, parts)| (id, parts.concat()))
+    vm::module_sources()
+        .iter()
+        .map(|(id, source)| (*id, source.clone()))
         .chain([("<program>", vm::STUB.to_string())])
         .collect()
+}
+
+/// Whether a script.run program is running on this thread: Blender's thread, by its confined VM.
+/// A command that would start another VM here (session.open's run_scripts) must refuse: it would
+/// replace the running program's state.
+#[cfg(feature = "script")]
+pub fn in_script() -> bool {
+    vm::in_script()
+}
+
+#[cfg(not(feature = "script"))]
+pub fn in_script() -> bool {
+    false
+}
+
+/// Whether this build runs Psychoscript at all. `session.open` preflights its `run_scripts`
+/// with it, before it replaces the session: a build without the VM must refuse first, not open the
+/// file and then fail.
+pub fn scripts_available() -> bool {
+    cfg!(feature = "script")
+}
+
+/// session.open's run_scripts: every Text datablock Blender would register (use_module, the
+/// Register flag) runs in the confined VM, in bpy.data.texts order, each atomic and with the
+/// default runtime caps (no root, no module paths: nothing comes from the file but the source).
+/// Returns the names run, in order.
+///
+/// The blocks are snapshotted before the first one runs — names, Register flags and sources, with
+/// the aggregate blocks/bytes caps and no duplicate names — so a block that renames, replaces or
+/// removes a later one cannot change what runs. The wall clock and the per-run budget are frozen
+/// here, before the blocks are read, and the run stops if a block replaces the file (its
+/// generation changes) or the request is cancelled. The first failure stops it, with that block's
+/// name in the error and the blocks that did run in `details.scripts_ran`.
+#[cfg(feature = "script")]
+pub fn run_text_scripts(ctx: &mut CommandContext<'_>) -> Result<Vec<String>, CommandError> {
+    use std::time::{Duration, Instant};
+
+    // The clock starts before the blocks are fetched and prepared: that work is the file's too.
+    let started = Instant::now();
+    let snapshot = crate::handlers::texts::snapshot(
+        MAX_AUTORUN_BLOCKS,
+        MAX_AUTORUN_BLOCK_SOURCE_BYTES,
+        MAX_AUTORUN_SOURCE_BYTES,
+    )
+    .map_err(|message| {
+        CommandError::new(
+            ErrorCode::InvalidState,
+            format!("session.open: reading bpy.data.texts failed: {message}"),
+        )
+        .with_hint(
+            "run_scripts runs the file's registered Text data-blocks, so they must be readable: at most MAX_AUTORUN_BLOCKS of them, one block at most MAX_AUTORUN_BLOCK_SOURCE_BYTES and all together at most MAX_AUTORUN_SOURCE_BYTES, with distinct names. Open the file without run_scripts to keep its scene and skip its programs.",
+        )
+    })?;
+    // Frozen once: the config cannot change under a block, and every block gets the same budget
+    // (less what the blocks before it used of the whole file's clock).
+    let (frozen_ms, frozen_from) = budget(&json!({}), ctx.config);
+    let total = Duration::from_millis(MAX_AUTORUN_MS);
+    let generation = ctx.engine.file_generation();
+    let mut ran: Vec<String> = Vec::new();
+    for block in snapshot.registered() {
+        if crate::handlers::jobs::is_cancelled() {
+            let error = CommandError::new(
+                ErrorCode::JobCancelled,
+                format!(
+                    "session.open: run_scripts was cancelled before '{}' ran",
+                    block.name
+                ),
+            );
+            return Err(with_autorun_details(error, &block.name, &ran));
+        }
+        let elapsed = started.elapsed();
+        if elapsed >= total {
+            let error = CommandError::new(
+                ErrorCode::Timeout,
+                format!(
+                    "session.open: run_scripts took its whole {MAX_AUTORUN_MS} ms budget before '{}' ran ({} block(s) ran)",
+                    block.name,
+                    ran.len()
+                ),
+            )
+            .with_hint(
+                "A file's programs share one wall clock per session.open; run the rest with script.run text after opening the file, or open it without run_scripts.",
+            )
+            .with_details(json!({
+                "kind": "TimeoutExceeded",
+                "timeout_ms": MAX_AUTORUN_MS,
+                "elapsed_ms": (elapsed.as_secs_f64() * 1000.0).round(),
+            }));
+            return Err(with_autorun_details(error, &block.name, &ran));
+        }
+        if ctx.engine.file_generation() != generation {
+            let error = CommandError::new(
+                ErrorCode::InvalidState,
+                format!(
+                    "session.open: the file was replaced by a Text block while run_scripts was running; '{}' was not run",
+                    block.name
+                ),
+            )
+            .with_hint(
+                "A file's registered programs run against the file that was opened, in order: one that opens, resets or restores another file cannot be followed by the rest. Run the remaining blocks on the file they expect.",
+            );
+            return Err(with_autorun_details(error, &block.name, &ran));
+        }
+        let remaining = (total - elapsed).as_millis().max(1) as u64;
+        // Nothing comes from the file or the config: no root, no module paths, the default caps.
+        // The result is discarded, so no block can write a scratch file for a payload nobody sees.
+        let params = json!({
+            "code": block.source,
+            "atomic": true,
+            "module_paths": [],
+            "timeout_ms": frozen_ms.min(remaining),
+            "timeout_source": frozen_from,
+            "discard_result": true,
+            "program_name": block.name,
+        });
+        if let Err(error) = vm::run(ctx, &params, ScriptOrigin::BlendAutoRun) {
+            return Err(with_autorun_details(error, &block.name, &ran));
+        }
+        ran.push(block.name.clone());
+    }
+    // The last block is not exempt: a program that ran to its end can still have replaced the file
+    // or used the whole clock, and neither may be reported as a successful open. The check the loop
+    // makes before each block has no successor after the last one.
+    let last = ran.last().map(String::as_str).unwrap_or("");
+    if ctx.engine.file_generation() != generation {
+        let error = CommandError::new(
+            ErrorCode::InvalidState,
+            "session.open: the file was replaced by a Text block during run_scripts; the session is not the file that was opened",
+        )
+        .with_hint(
+            "A file's registered programs run against the file that was opened, in order: one that opens, resets or restores another file ends the run. The scene is whatever that program left; open the file you mean.",
+        );
+        return Err(with_autorun_details(error, last, &ran));
+    }
+    let elapsed = started.elapsed();
+    if elapsed >= total {
+        let error = CommandError::new(
+            ErrorCode::Timeout,
+            format!(
+                "session.open: run_scripts took its whole {MAX_AUTORUN_MS} ms budget ({} block(s) ran)",
+                ran.len()
+            ),
+        )
+        .with_hint(
+            "A file's programs share one wall clock per session.open; run the rest with script.run text after opening the file, or open it without run_scripts.",
+        )
+        .with_details(json!({
+            "kind": "TimeoutExceeded",
+            "timeout_ms": MAX_AUTORUN_MS,
+            "elapsed_ms": (elapsed.as_secs_f64() * 1000.0).round(),
+        }));
+        return Err(with_autorun_details(error, last, &ran));
+    }
+    Ok(ran)
+}
+
+/// `error` as the report of the block `name` that failed a file's run_scripts, with the blocks
+/// that ran before it.
+#[cfg(feature = "script")]
+fn with_autorun_details(error: CommandError, name: &str, ran: &[String]) -> CommandError {
+    let mut details = error.details.clone().unwrap_or_else(|| json!({}));
+    if let Value::Object(map) = &mut details {
+        map.insert("text".into(), json!(name));
+        map.insert("scripts_ran".into(), json!(ran));
+        map.insert("origin".into(), json!(ScriptOrigin::BlendAutoRun.as_str()));
+    }
+    CommandError {
+        details: Some(details),
+        ..error
+    }
+}
+
+/// Without the VM there is nothing to run a file's scripts with.
+#[cfg(not(feature = "script"))]
+pub fn run_text_scripts(_ctx: &mut CommandContext<'_>) -> Result<Vec<String>, CommandError> {
+    Err(CommandError::new(
+        ErrorCode::InvalidState,
+        "session.open run_scripts needs script.run's confined VM, and this ba-daemon was built without it (--no-default-features)",
+    )
+    .with_hint("Rebuild ba-daemon with its default features to run a file's Psychoscript text blocks."))
 }
 
 pub fn register(reg: &mut HandlerRegistry) {
@@ -120,9 +424,23 @@ pub fn handle_run(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Value,
     use std::sync::Arc;
     use std::time::{Duration, Instant};
 
-    let Some(post) = params.get("post") else {
-        return vm::run(ctx, params);
+    let origin = if params.get("text").and_then(Value::as_str).is_some() {
+        ScriptOrigin::BlendText
+    } else {
+        ScriptOrigin::Caller
     };
+    let Some(post) = params.get("post") else {
+        return vm::run(ctx, params, origin);
+    };
+    if origin.is_file_carried() {
+        return Err(CommandError::new(
+            ErrorCode::ScriptError,
+            format!(
+                "PERMISSION_DENIED: {} script may not use script.run post steps",
+                origin.as_str()
+            ),
+        ));
+    }
     // Admit every step before the first write. The same admitted request runs on this actor;
     // a step never queues a second job or interprets another program.
     let handlers = vm::handlers();
@@ -207,7 +525,7 @@ pub fn handle_run(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Value,
     let start = Instant::now();
     // vm::run has committed the scene and produced the result (including any spill file).
     // A failed preview can be retried without repeating the edit.
-    let mut out = vm::run(ctx, params)?;
+    let mut out = vm::run(ctx, params, origin)?;
     let compact_take = blend.is_some() && params["detail"] != true;
     if compact_take {
         compact_edit(&mut out);
@@ -504,6 +822,13 @@ fn compact_edit(out: &mut Value) {
     }
 }
 
+/// The builtin module sources, by specifier: what a run imports before any file, and what the
+/// module loader compiles once per process (crate::handlers::script_modules).
+#[cfg(feature = "script")]
+pub(crate) fn builtin_sources() -> &'static [(&'static str, String)] {
+    vm::module_sources()
+}
+
 /// A nested render must use the script’s live handle table.
 pub(crate) fn rna_active() -> bool {
     #[cfg(feature = "script")]
@@ -528,36 +853,283 @@ pub fn budget_expired() -> bool {
         false
     }
 }
+/// The unsaved pixel buffers of the open scene's images, and their restoration: an exact .blend
+/// copy reopens a generated image regenerated, a file one as its file is and a packed one as its
+/// packed bytes were, so these are the only way a rollback (script.run's, or session.open's) keeps
+/// painted work. `session.open` keeps them across its own transaction too.
+#[cfg(feature = "script")]
+pub(crate) use vm::{KeptPixels, keep_unsaved_pixels, restore_unsaved_pixels};
+
+/// A build without the VM runs no program, so no rollback needs the pixels; the type exists so
+/// `session.open`'s transaction compiles and keeps its shape.
+#[cfg(not(feature = "script"))]
+#[derive(Debug, Default)]
+pub(crate) struct KeptPixels;
+
+#[cfg(not(feature = "script"))]
+pub(crate) fn keep_unsaved_pixels() -> Vec<KeptPixels> {
+    Vec::new()
+}
+
+#[cfg(not(feature = "script"))]
+pub(crate) fn restore_unsaved_pixels(_kept: &[KeptPixels]) -> Vec<String> {
+    Vec::new()
+}
+
 #[cfg(feature = "script")]
 mod vm {
     use super::*;
     use crate::eval::Pending;
     use crate::handlers::script_modules::{self, Roots};
-    use blender_sys::{app, rna};
+    use blender_sys::{BlenderEngine, app, rna};
     use psychoscript::{
-        Args, CompiledModule, DiagnosticKind, HostCtx, HostError, HostFunction, HostValue,
-        LimitNames, Limits, Outcome, RunOutcome, Runtime, Suspender, TypedArray, TypedKind, Val,
+        Args, DiagnosticKind, HostCtx, HostError, HostFunction, HostValue, LimitNames, Limits,
+        Outcome, RunOutcome, Runtime, Suspender, TypedArray, TypedKind, Val,
     };
     use psychoscript_std::modules::{ModuleError, Modules, PreparedEntry};
     use serde_json::{Map, json};
     use std::cell::Cell;
     use std::collections::BTreeMap;
     use std::ffi::CString;
-    use std::sync::atomic::{AtomicBool, Ordering};
-    use std::sync::{Arc, OnceLock};
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+    use std::sync::{Arc, Condvar, Mutex, OnceLock};
     use std::task::{Context, Poll, Wake, Waker};
     use std::time::{Duration, Instant};
 
     /// ba results nest deeper than the VM's default of 32 (scene graphs, node trees).
     const MAX_VALUE_DEPTH: usize = 128;
+    /// The steps a program a file carries may take: a compute-only loop that never awaits the host
+    /// stops here even if the watcher's suspend is refused. One step is a loop back-edge, a call or
+    /// a job, so the ceiling is generous for real work (~100M).
+    const FILE_SCRIPT_MAX_STEPS: u64 = 100_000_000;
     /// How long to wait for the program when it is not ready (a timeout or slice wakes it).
     const CANCEL_POLL: Duration = Duration::from_millis(5);
+    /// The longest the shared watcher sleeps between cancellation checks (a run's own deadline
+    /// is used when it is sooner), and the shortest it sleeps while waiting for one.
+    const WATCH_SLICE: Duration = Duration::from_millis(5);
+    const WATCH_FLOOR: Duration = Duration::from_millis(1);
+
+    /// Canonical lowercase `category.name` form of an operator identifier (handling
+    /// surrounding whitespace, mixed case and Blender's `CATEGORY_OT_name` form).
+    pub(super) fn canonical_operator(raw: &str) -> String {
+        let trimmed = raw.trim();
+        if let Some((cat, name)) = trimmed.split_once("_OT_") {
+            format!("{}.{}", cat.to_ascii_lowercase(), name.to_ascii_lowercase())
+        } else {
+            trimmed.to_ascii_lowercase()
+        }
+    }
+    /// The WM operators that replace Main or the preferences: a program a .blend carries may not
+    /// reach them, because they free the Main every JS handle points into and reset what the file
+    /// is. Routing a file change through ba.session.open/session.save/session.reset keeps the
+    /// engine, the handles and the dirty flag consistent.
+    const FILE_LIFECYCLE_OPS: &[&str] = &[
+        "wm.open_mainfile",
+        "wm.read_factory_settings",
+        "wm.read_factory_userpref",
+        "wm.read_homefile",
+        "wm.read_userpref",
+        "wm.save_as_mainfile",
+        "wm.save_mainfile",
+        "wm.save_userpref",
+    ];
+
+    /// The operator roots that render or bake for output: a program a .blend carries may not reach
+    /// them at all, whatever file root it was given. Rendering runs the scene's own Freestyle style
+    /// programs and writes frames; a bake frees and rewrites simulation caches. Both are the
+    /// caller's authority, which the closed profile does not include.
+    const FILE_DENIED_OP_ROOTS: &[&str] = &["bake", "render"];
+
+    /// Why an operator is outside a file-carried program's profile, by name: the render/bake roots,
+    /// the object/fluid/point-cache bakes that spell the same authority under another root, and the
+    /// two session-recovery readers that replace the open file.
+    fn denied_operator(canonical: &str) -> Option<&'static str> {
+        let root = canonical.split('.').next().unwrap_or("");
+        if FILE_DENIED_OP_ROOTS.contains(&root) {
+            return Some("it renders or bakes output, which runs the scene for a file it writes");
+        }
+        for prefix in [
+            "object.bake",
+            "fluid.bake",
+            "fluid.free",
+            "ptcache.bake",
+            "ptcache.free",
+            "particles.bake",
+        ] {
+            if canonical.starts_with(prefix) {
+                return Some("it bakes output or frees a baked cache");
+            }
+        }
+        if matches!(
+            canonical,
+            "wm.recover_last_session" | "wm.recover_auto_save"
+        ) {
+            return Some(
+                "it replaces the open session with a saved file, a file change outside the run",
+            );
+        }
+        None
+    }
+
+    /// The operators that read or write a file of their own: a program a .blend carries reaches one
+    /// only for a path inside the run's explicit fs root (and, with no root, none at all).
+    const FILE_IO_OPS: &[&str] = &[
+        "cycles.denoise_animation",
+        "cycles.merge_images",
+        "export_anim.bvh",
+        "export_scene.fbx",
+        "export_scene.gltf",
+        "image.import_as_mesh_planes",
+        "import_anim.bvh",
+        "import_curve.svg",
+        "import_scene.fbx",
+        "import_scene.gltf",
+        "poselib.copy_as_asset",
+        "poselib.paste_asset",
+        "uv.export_layout",
+        "wm.alembic_export",
+        "wm.alembic_import",
+        "wm.fbx_import",
+        "wm.obj_export",
+        "wm.obj_import",
+        "wm.stl_export",
+        "wm.stl_import",
+        "wm.usd_export",
+        "wm.usd_import",
+    ];
+
+    /// The RNA functions of an ID type that read or write a file: a program the .blend carries
+    /// reaches none of them, since the binding has no path policy for an RNA call.
+    const FILE_RNA_FUNCTIONS: &[(&str, &str)] = &[
+        ("BlendDataFonts", "load"),
+        ("BlendDataImages", "load"),
+        ("BlendDataImages", "load_ex"),
+        ("BlendDataLibraries", "load"),
+        ("BlendDataLibraries", "write"),
+        ("BlendDataMovieClips", "load"),
+        ("BlendDataSounds", "load"),
+        ("BlendDataTexts", "load"),
+        ("CacheFile", "reload"),
+        ("Image", "pack"),
+        ("Image", "reload"),
+        ("Image", "save"),
+        ("Image", "save_render"),
+        ("Image", "unpack"),
+        ("Library", "reload"),
+        ("Library", "unpack"),
+        ("MovieClip", "reload"),
+        ("Sound", "pack"),
+        ("Sound", "reload"),
+        ("Text", "write"),
+        ("Volume", "reload"),
+    ];
+
+    /// What a program may reach, by the origin it came from. The host boundary below JavaScript
+    /// consults it — the command dispatch, `bpy.ops`, the RNA functions and the file helpers — so
+    /// no wrapper, alias or spelling in the program can reach past it.
+    struct Policy {
+        origin: ScriptOrigin,
+        /// The run's fs: the caller's root when one was given, its module paths, and the byte cap.
+        fs: Arc<crate::handlers::script_fs::Roots>,
+    }
+
+    impl Policy {
+        /// Whether the run is a program a .blend carries, with the closed profile.
+        fn confined(&self) -> bool {
+            self.origin.is_file_carried()
+        }
+
+        /// The path a confined run may touch: under its explicit root, and only there. A confined
+        /// run with no root touches no file at all. A caller's program keeps the session's own
+        /// path handling (its commands expand paths themselves).
+        fn permits_path(
+            &self,
+            capability: &str,
+            path: &str,
+            write: bool,
+        ) -> Result<std::path::PathBuf, CommandError> {
+            if !self.confined() {
+                return Ok(std::path::PathBuf::from(path));
+            }
+            if self.fs.root.is_none() {
+                return Err(super::denied(
+                    capability,
+                    self.origin,
+                    "this run has no fs root, so a program the .blend carries touches no file",
+                ));
+            }
+            self.fs
+                .resolve("path", path, write)
+                .map_err(|message| super::denied(capability, self.origin, &message))
+        }
+
+        /// Whether the command may run: the closed profile's roots.
+        fn permits_command(&self, cmd: &str) -> bool {
+            self.origin.permits_command(cmd)
+        }
+    }
+
+    thread_local! {
+        /// The policy of the run on this thread, for its host functions.
+        static POLICY: std::cell::RefCell<Option<Arc<Policy>>> =
+            const { std::cell::RefCell::new(None) };
+    }
+
+    fn with_policy<T>(policy: Arc<Policy>, f: impl FnOnce() -> T) -> T {
+        struct Restore(Option<Arc<Policy>>);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                POLICY.with(|p| *p.borrow_mut() = self.0.take());
+            }
+        }
+        let _restore = Restore(POLICY.with(|p| p.borrow_mut().replace(policy)));
+        f()
+    }
+
+    /// The policy of the run on this thread.
+    fn policy() -> Option<Arc<Policy>> {
+        POLICY.with(|p| p.borrow().clone())
+    }
+
+    /// The type and function name of an RNA call, from the type description the binding caches.
+    fn rna_function_name(h: f64, index: u32) -> Option<(String, String)> {
+        use std::collections::HashMap;
+        type FnNameMap = HashMap<(u32, u32), (String, String)>;
+        static CACHE: OnceLock<std::sync::Mutex<FnNameMap>> = OnceLock::new();
+        let ty = (h as u64 % 65536) as u32;
+        let key = (ty, index);
+        let cache = CACHE.get_or_init(Default::default);
+        if let Some(hit) = cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&key)
+            .cloned()
+        {
+            return Some(hit);
+        }
+        let json = rna::type_json(ty).ok()?;
+        let info: Value = serde_json::from_str(&json).ok()?;
+        let name = info["name"].as_str().unwrap_or("").to_string();
+        let function = info["funcs"]
+            .as_array()?
+            .get(index as usize)?
+            .get(0)?
+            .as_str()?
+            .to_string();
+        let out = (name, function);
+        cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(key, out.clone());
+        Some(out)
+    }
     /// The builtin module "bpy", the JavaScript side of the RNA binding: one accessor prototype
     /// per RNA type, built from the type's description on first use, over the __rna host
     /// functions. Evaluated once per run by its first importer (the program's first line imports
     /// it), so its state (the wrapper cache, the D and C roots) is the run's.
     const BPY: &str = r#"
 import { Vector as __Vector, Matrix as __Matrix, Euler as __Euler, Quaternion as __Quaternion, Color as __Color } from "mathutils";
+import { bind as __blops_bind, has as __blops_has, poll as __blops_poll, call as __blops_call, warnings as __blops_take_warnings, report_warning as __blops_report_warning } from "bl_ops";
 const __T = [];
 const __VP = new Map();
 const __CK = [];
@@ -729,6 +1301,10 @@ const __CB = {
   find(f) { if (typeof f === "function") { return this.values().find(f); } return this.values().findIndex((o) => o.name === f); },
   foreach_get(attr, arr) { if (ArrayBuffer.isView(arr)) { __rna.foreach(this.__h, attr, arr, false, __kind(arr)); return; } if (!Array.isArray(arr)) { __kind(arr); } if (this.length === 0) { if (arr.length !== 0) { throw new TypeError("foreach_get('" + attr + "'): expected 0 items, got " + arr.length); } return; } const k = __ckind(this.__h, attr); const t = new __CTOR[k](arr.length); __rna.foreach(this.__h, attr, t, false, k); for (let i = 0; i < arr.length; i++) { arr[i] = (k === 6 || k === 10) ? t[i] !== 0 : t[i]; } },
   foreach_set(attr, arr) { if (ArrayBuffer.isView(arr)) { __rna.foreach(this.__h, attr, arr, true, __kind(arr)); return; } if (!Array.isArray(arr)) { __kind(arr); } if (this.length === 0) { if (arr.length !== 0) { throw new TypeError("foreach_set('" + attr + "'): expected 0 items, got " + arr.length); } return; } const k = __ckind(this.__h, attr); __rna.foreach(this.__h, attr, __ta(arr, k), true, k); },
+  add() { return __wrap(__rna.cadd(this.__h)); },
+  remove(i) { __rna.crem(this.__h, i); },
+  move(from, to) { __rna.cmov(this.__h, from, to); },
+  clear() { __rna.cclr(this.__h); },
   toString() { return "<" + this.__type + ">"; },
 };
 __ro(__CB);
@@ -900,7 +1476,9 @@ Object.defineProperty(__D, "orphans_purge", { configurable: true, get() { return
 const __OM = new Map();
 function __nm(v) { return v !== null && typeof v === "object" && v.__h !== undefined ? v.name : Array.isArray(v) ? v.map(__nm) : v; }
 function __names(o) { if (o === undefined || o === null) return null; const r = {}; for (const k of Object.keys(o)) { r[k] = __nm(o[k]); } return JSON.stringify(r); }
-function __opfn(id) { const f = function (kw, override) { return __rna.op(id, __names(kw === undefined ? {} : kw), __names(override)); }; f.poll = function () { return __rna.op(id, null, null); }; return f; }
+/* A native bl_ops body reports its report-list warnings to the module; script.run has no report list, so they are forwarded to the run's warnings after the call that raised them, and put back so a program that reads bl_ops.warnings() itself still sees them. */
+function __opwarn(id) { try { const w = __blops_take_warnings(); if (w.length) { __rna.warn(id, JSON.stringify(w)); for (let i = 0; i < w.length; i++) { __blops_report_warning(w[i]); } } } catch (e) {} }
+function __opfn(id) { const f = function (kw, override) { if (__blops_has(id)) { try { return __blops_call(id, __C, __D, kw === undefined ? {} : kw, override); } finally { __opwarn(id); } } return __rna.op(id, __names(kw === undefined ? {} : kw), __names(override)); }; f.poll = function () { if (__blops_has(id)) { return __blops_poll(id, __C, __D, null); } return __rna.op(id, null, null); }; return f; }
 function __opmod(m) { let o = __OM.get(m); if (o === undefined) { const fns = new Map(); o = __rna.hi(Object.prototype, function (n) { let f = fns.get(n); if (f === undefined) { f = __opfn(m + "." + n); fns.set(n, f); } return f; }, undefined); __OM.set(m, o); } return o; }
 const __LIBFLAGS = ["link", "override", "relative", "assets_only", "reuse_local"];
 /* What only a listing reads: they narrow what it lists, so on their own they are not a load. */
@@ -952,9 +1530,10 @@ function __libcatalog(datablock, catalog_path) {
   datablock.asset_data.catalog_id = found.id;
   return { id: found.id, path: found.path, simple_name: found.simple_name, created: answer.created.includes(want) };
 }
-const __LIBP = Object.getPrototypeOf(__D.libraries);
-__libmember(__LIBP, "load", __libload);
-__libmember(__LIBP, "catalog", __libcatalog);
+/* Installed at module evaluation: a run evaluates bpy once, so the collection bpy.data.libraries
+   wraps, its prototype and the members on it are that run's. */
+function __lib_install() { const libraries = __D.libraries; const proto = Object.getPrototypeOf(libraries); __libmember(proto, "load", __libload); __libmember(proto, "catalog", __libcatalog); __libmember(libraries, "load", __libload); __libmember(libraries, "catalog", __libcatalog); }
+__lib_install();
 /* bpy.path (scripts/modules/bpy/path.py): "//" against the open file, and bpy's path helpers,
    with native path separators. module_names lists Python modules, and ba has
    no Python. */
@@ -1075,6 +1654,8 @@ const __path = {
   extensions_audio: new Set([".aac", ".ac3", ".aif", ".aiff", ".eac3", ".flac", ".m4a", ".mka", ".mp2", ".mp3", ".oga", ".ogg", ".opus", ".wav", ".wma"]),
 };
 const __ops = __rna.hi(Object.prototype, __opmod, undefined);
+/* The native operators' bodies reach bpy through this one handle. */
+__blops_bind({ data: __D, context: __C, ops: __ops, get path() { return __path; } });
 export { __D as data, __C as context, __ops as ops, __path as path };
 /* bpy.app (bpy_app*.cc), read from the library each time a member is read. Members holding Python
  * objects (handlers, timers, translations, icons, driver_namespace, python_args, help_text) have no
@@ -1108,9 +1689,11 @@ export default Object.freeze({ data: __D, context: __C, ops: __ops, path: __path
     /// the program's, and makes the program's conveniences globals (D, C, bpy, mathutils and
     /// its types, globalThis), which the program may shadow. A module's top level runs before
     /// it, so a module imports what it uses. globalThis's keys are the globals.
+    ///
+    /// The builtins are module sources like a program's own modules: each run evaluates them
+    /// once, so their caches (`__T`, `__WC`) start empty and nothing here clears them. Clearing
+    /// them after the modules' top levels ran would orphan every wrapper a module made there.
     pub(super) const STUB: &str = r#"import * as __ba_bpy from "bpy"; import * as __ba_mathutils from "mathutils"; for (const [__ba_name, __ba_value] of [["D", __ba_bpy.data], ["C", __ba_bpy.context], ["bpy", __ba_bpy.default], ["mathutils", __ba_mathutils.default], ["Vector", __ba_mathutils.Vector], ["Matrix", __ba_mathutils.Matrix], ["Euler", __ba_mathutils.Euler], ["Quaternion", __ba_mathutils.Quaternion], ["Color", __ba_mathutils.Color]]) { __rna.global(__ba_name, __ba_value); } __rna.global("globalThis", __rna.hi(Object.prototype, __rna.gget, __rna.gset));"#;
-
-    type Builtins = Vec<(&'static str, CompiledModule)>;
 
     /// fs, made by "bpy" (the first module a run evaluates, before any import binds fs): reading a
     /// member fs does not have throws a TypeError naming its methods, at the read, and for an append
@@ -1120,31 +1703,23 @@ export default Object.freeze({ data: __D, context: __C, ops: __ops, path: __path
 { const __ba_fs = __rna.hi(Object.prototype, function (k) { if (k === "then" || k === "toJSON") return undefined; throw new TypeError("fs has no member '" + k + "': its methods are " + Object.keys(this).map((m) => "fs." + m).join(", ") + (/append/i.test(String(k)) ? "; append: fs.write(p, (fs.exists(p) ? fs.read(p) : '') + text)" : "")); }); for (const k of Object.keys(fs)) Object.defineProperty(__ba_fs, k, { value: fs[k], enumerable: true }); __rna.global("fs", __ba_fs); }
 "#;
 
-    /// The builtin modules' sources, each the concatenation of its parts.
-    pub(super) const MODULES: [(&str, &[&str]); 3] = [
-        ("bpy", &[BPY, FS]),
-        ("mathutils", &[MATHUTILS]),
-        ("bpy_extras.object_utils", &[BPY_EXTRAS_OBJECT_UTILS]),
-    ];
-
-    /// The builtin modules, compiled once per process.
-    fn builtins() -> Result<&'static [(&'static str, CompiledModule)], CommandError> {
-        fn compile() -> Result<Builtins, String> {
-            MODULES
-                .into_iter()
-                .map(|(id, parts)| {
-                    Modules::precompile(&parts.concat(), id, false)
-                        .map(|compiled| (id, compiled.module))
-                        .map_err(|error| error.to_string())
-                })
-                .collect()
-        }
-        static COMPILED: OnceLock<Result<Builtins, String>> = OnceLock::new();
-        COMPILED
-            .get_or_init(compile)
-            .as_deref()
-            .map_err(|message| CommandError::new(ErrorCode::InternalError, message.clone()))
+    /// The builtin modules' sources: bpy (with fs), mathutils, bpy_extras.object_utils, and
+    /// bl_ops, the native operator framework whose source carries its metadata table.
+    pub(super) fn module_sources() -> &'static [(&'static str, String)] {
+        static SOURCES: OnceLock<Vec<(&'static str, String)>> = OnceLock::new();
+        SOURCES.get_or_init(|| {
+            vec![
+                ("bpy", [BPY, FS].concat()),
+                ("mathutils", MATHUTILS.to_string()),
+                (
+                    "bpy_extras.object_utils",
+                    BPY_EXTRAS_OBJECT_UTILS.to_string(),
+                ),
+                ("bl_ops", ba_bl_ops::js_module_source()),
+            ]
+        })
     }
+
     type HostWork = Box<dyn FnOnce(&mut CommandContext<'_>) -> Result<Reply, CommandError>>;
 
     /// What a bulk.* call gives back to the program.
@@ -1194,6 +1769,9 @@ export default Object.freeze({ data: __D, context: __C, ops: __ops, path: __path
         prerun: Option<std::path::PathBuf>,
         prerun_filepath: Option<String>,
         prerun_dirty: Option<bool>,
+        /// The scene's Freestyle trust before the run: a rollback restores the scene's own
+        /// permission, including when the run opened another file that changed it.
+        prerun_trust: Option<bool>,
         /// The pixels of the images the pre-run copy cannot bring back (see keep_unsaved_pixels).
         prerun_pixels: Vec<KeptPixels>,
         /// The run changed the scene (or was about to): report what changed.
@@ -1281,6 +1859,11 @@ export default Object.freeze({ data: __D, context: __C, ops: __ops, path: __path
         !ACTIVE.with(Cell::get).is_null()
     }
 
+    /// Whether a program is running on this thread (see the top-level `in_script`).
+    pub(super) fn in_script() -> bool {
+        on_session_thread()
+    }
+
     /// f with the session and stats of the script running on this thread.
     fn with_session<R>(f: impl FnOnce(&mut CommandContext<'_>, &mut Stats) -> R) -> Option<R> {
         let active = ACTIVE.with(Cell::get);
@@ -1319,6 +1902,7 @@ export default Object.freeze({ data: __D, context: __C, ops: __ops, path: __path
             run.prerun = Some(path);
             run.prerun_filepath = Some(ctx.engine.file_path());
             run.prerun_dirty = Some(ctx.state.dirty);
+            run.prerun_trust = Some(ctx.state.freestyle_scripts_trusted);
         }
         // An atomic run already has an exact preimage. Only compare it if the edit
         // commits; a rollback needs neither hash. A non-atomic run has no such copy.
@@ -1332,7 +1916,7 @@ export default Object.freeze({ data: __D, context: __C, ops: __ops, path: __path
     }
 
     /// An image's pixels as they were before the run, by its full name.
-    struct KeptPixels {
+    pub(crate) struct KeptPixels {
         name: String,
         /// Image.pixels as floats (exact for byte buffers too: b / 255 rounds back to b).
         pixels: Vec<u8>,
@@ -1371,7 +1955,7 @@ export default Object.freeze({ data: __D, context: __C, ops: __ops, path: __path
     /// (a generated image reopens regenerated, a file one as its file is, a packed one as its
     /// packed file, which holds the pixels it had when packed). Clean images reopen exactly, so a
     /// run without dirty images copies nothing.
-    fn keep_unsaved_pixels() -> Vec<KeptPixels> {
+    pub(crate) fn keep_unsaved_pixels() -> Vec<KeptPixels> {
         let Some((images, [dirty, name, pixels])) = images() else {
             return Vec::new();
         };
@@ -1392,7 +1976,7 @@ export default Object.freeze({ data: __D, context: __C, ops: __ops, path: __path
 
     /// Write the kept pixels back into the reopened images (which marks them dirty, as they
     /// were); the names of those that could not be, for the error to say so.
-    fn restore_unsaved_pixels(kept: &[KeptPixels]) -> Vec<String> {
+    pub(crate) fn restore_unsaved_pixels(kept: &[KeptPixels]) -> Vec<String> {
         if kept.is_empty() {
             return Vec::new();
         }
@@ -1524,6 +2108,13 @@ export default Object.freeze({ data: __D, context: __C, ops: __ops, path: __path
                         }
                         if let Some(dirty) = run.prerun_dirty.take() {
                             ctx.state.dirty = dirty;
+                        }
+                        // The scene, not the process, holds the trust: a run that opened another
+                        // file (or opted into its scripts) and then failed must not leave that
+                        // grant on the scene it rolled back to.
+                        if let Some(trusted) = run.prerun_trust.take() {
+                            ctx.state.freestyle_scripts_trusted = trusted;
+                            ctx.engine.freestyle_set_allow_scripts(trusted);
                         }
                     }
                     let details = error.details.get_or_insert_with(|| json!({}));
@@ -1693,7 +2284,86 @@ export default Object.freeze({ data: __D, context: __C, ops: __ops, path: __path
                 ))
             })
     }
-    pub(super) fn run(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Value, CommandError> {
+    /// The source of the program file \`path\`, read only after its size is checked: the limit is
+    /// enforced from the file's metadata (and a final one-byte-over read), so a file over
+    /// config.script_max_source_bytes is refused without being loaded into memory.
+    fn read_source_file(path: &std::path::Path, max_source: usize) -> Result<String, CommandError> {
+        use std::io::Read;
+        let invalid = |message: String, hint: &str| {
+            CommandError::new(ErrorCode::ValidationError, message).with_hint(hint.to_string())
+        };
+        let meta = std::fs::metadata(path).map_err(|error| {
+            invalid(
+                format!(
+                    "script.run: path '{}' is not readable: {error}",
+                    path.display()
+                ),
+                "Pass a readable UTF-8 .js file.",
+            )
+        })?;
+        if !meta.is_file() {
+            return Err(invalid(
+                format!("script.run: path '{}' is not a file", path.display()),
+                "Pass the path of a .js file.",
+            ));
+        }
+        if meta.len() > max_source as u64 {
+            return Err(invalid(
+                format!(
+                    "script.run: the program is {} bytes, over config.script_max_source_bytes {max_source}",
+                    meta.len()
+                ),
+                "Raise config.script_max_source_bytes, or split the program into modules (module_paths).",
+            )
+            .with_details(json!({"bytes": meta.len(), "script_max_source_bytes": max_source})));
+        }
+        let file = std::fs::File::open(path).map_err(|error| {
+            invalid(
+                format!(
+                    "script.run: path '{}' is not readable: {error}",
+                    path.display()
+                ),
+                "Pass a readable UTF-8 .js file.",
+            )
+        })?;
+        // One byte over the cap: a file that grew since the stat is still refused.
+        let mut bytes = Vec::with_capacity(meta.len() as usize);
+        file.take(max_source as u64 + 1)
+            .read_to_end(&mut bytes)
+            .map_err(|error| {
+                invalid(
+                    format!(
+                        "script.run: path '{}' is not readable: {error}",
+                        path.display()
+                    ),
+                    "Pass a readable UTF-8 .js file.",
+                )
+            })?;
+        if bytes.len() > max_source {
+            return Err(invalid(
+                format!(
+                    "script.run: the program is over config.script_max_source_bytes {max_source}"
+                ),
+                "Raise config.script_max_source_bytes, or split the program into modules (module_paths).",
+            )
+            .with_details(json!({"script_max_source_bytes": max_source})));
+        }
+        String::from_utf8(bytes).map_err(|_| {
+            invalid(
+                format!("script.run: path '{}' is not UTF-8 text", path.display()),
+                "A program is UTF-8 JavaScript; save it as UTF-8 without a byte-order mark.",
+            )
+        })
+    }
+
+    pub(super) fn run(
+        ctx: &mut CommandContext<'_>,
+        params: &Value,
+        origin: ScriptOrigin,
+    ) -> Result<Value, CommandError> {
+        // The clock starts before the program or its imports are read: that work is the run's, and
+        // a reported elapsed_ms starting after it could not show what preparation costs.
+        let started = Instant::now();
         let data = params.get("params").cloned().unwrap_or_else(|| json!({}));
         let max_source = ctx.config.script_max_source_bytes as usize;
         let root = match params.get("root").and_then(Value::as_str) {
@@ -1706,45 +2376,111 @@ export default Object.freeze({ data: __D, context: __C, ops: __ops, path: __path
             ),
             None => None,
         };
-        let mut roots = module_roots(params, ctx.config)?;
+        // A program the .blend carries never inherits the caller's module roots: for `--text` the
+        // file supplies the program, so config.script_module_paths (and any module_paths the request
+        // also carried) are not a capability the file's author chose. Autorun passes
+        // module_paths: [] for the same reason.
+        let mut roots = if origin == ScriptOrigin::BlendText {
+            Roots::default()
+        } else {
+            module_roots(params, ctx.config)?
+        };
+        // One way to pass the program: code, the path of its file, or the name of a Text
+        // datablock in the open file. The params are checked before any of them is read.
+        let code_param = params.get("code").and_then(Value::as_str);
+        let path_param = params.get("path").and_then(Value::as_str);
+        let text_name = params.get("text").and_then(Value::as_str);
+        let ways: Vec<&str> = [
+            code_param.map(|_| "code"),
+            path_param.map(|_| "path"),
+            text_name.map(|_| "text"),
+        ]
+        .into_iter()
+        .flatten()
+        .collect();
+        if ways.len() > 1 {
+            let mut given = Vec::new();
+            if code_param.is_some() {
+                given.push("code".to_string());
+            }
+            if let Some(path) = path_param {
+                given.push(format!("path '{path}'"));
+            }
+            if let Some(name) = text_name {
+                given.push(format!("text '{name}'"));
+            }
+            let list = match ways.as_slice() {
+                [a, b] => format!("{a} and {b}"),
+                [a, b, c] => format!("{a}, {b} and {c}"),
+                _ => ways.join(", "),
+            };
+            let word = if ways.len() == 2 { "both" } else { "all" };
+            return Err(CommandError::new(
+                ErrorCode::ValidationError,
+                format!("script.run: {list} {word} given ({})", given.join(" and ")),
+            )
+            .with_hint(
+                "Pass the program one way: code with the source, path with its file, or text with the name of a Text datablock in the open .blend.",
+            ));
+        }
         // The program's file: path runs it, errors name it, and its directory is a module root
         // for its relative imports.
-        let entry = match params.get("path").and_then(Value::as_str) {
+        let entry = match path_param {
             Some(path) => Some(entry_path(path, root.as_deref())?),
             None => None,
         };
-        // One way to pass the program: code, or the path of its file.
-        let code = match (params.get("code").and_then(Value::as_str), &entry) {
-            (Some(_), Some(path)) => {
-                return Err(CommandError::new(
-                    ErrorCode::ValidationError,
-                    format!(
-                        "script.run: code and path both given ('{}')",
-                        path.display()
-                    ),
-                )
-                .with_hint(
-                    "Pass the program one way: code with the source, or path with its file.",
-                ));
+        // The program's source and the name errors report it by: <program> for code, the file
+        // for path, the Text datablock for text.
+        let (code, program, program_param) = match (code_param, &entry, text_name) {
+            (Some(code), None, None) => (code.to_string(), "<program>".to_string(), "code"),
+            (None, Some(path), None) => (
+                read_source_file(path, max_source)?,
+                path.to_string_lossy().into_owned(),
+                "path",
+            ),
+            (None, None, Some(name)) => {
+                let block =
+                    crate::handlers::texts::get(name, max_source)
+                        .map_err(|message| {
+                            if message.contains("bytes of source") {
+                                CommandError::new(
+                                    ErrorCode::ValidationError,
+                                    format!(
+                                        "script.run: Text datablock '{name}' is over config.script_max_source_bytes {max_source}"
+                                    ),
+                                )
+                                .with_hint(
+                                    "Raise config.script_max_source_bytes, or split the program into modules (module_paths).",
+                                )
+                                .with_details(json!({
+                                    "text": name,
+                                    "script_max_source_bytes": max_source
+                                }))
+                            } else {
+                                CommandError::new(
+                                    ErrorCode::InternalError,
+                                    format!("script.run: reading bpy.data.texts failed: {message}"),
+                                )
+                            }
+                        })?;
+                let Some(block) = block else {
+                    return Err(CommandError::new(
+                        ErrorCode::NotFound,
+                        format!("script.run: no Text datablock named '{name}' in bpy.data.texts"),
+                    )
+                    .with_hint(
+                        "text names a Text datablock of the open .blend; D.texts lists them, and session.open opens the file.",
+                    ));
+                };
+                (block.source, block.meta.name, "text")
             }
-            (Some(code), None) => code.to_string(),
-            (None, Some(path)) => std::fs::read_to_string(path).map_err(|error| {
-                CommandError::new(
-                    ErrorCode::ValidationError,
-                    format!(
-                        "script.run: path '{}' is not readable: {error}",
-                        path.display()
-                    ),
-                )
-                .with_hint("Pass a readable UTF-8 .js file.")
-            })?,
-            (None, None) => {
+            _ => {
                 return Err(CommandError::new(
                     ErrorCode::ValidationError,
-                    "script.run: no program: pass code or path",
+                    "script.run: no program: pass code, path or text",
                 )
                 .with_hint(
-                    "code carries the source; path names its file (ba script FILE sends it).",
+                    "code carries the source; path names its file (ba script FILE sends it); text names a Text datablock in the open .blend.",
                 ));
             }
         };
@@ -1759,18 +2495,33 @@ export default Object.freeze({ data: __D, context: __C, ops: __ops, path: __path
             .with_hint("Raise config.script_max_source_bytes, or split the program into modules (module_paths).")
             .with_details(json!({"bytes": code.len(), "script_max_source_bytes": max_source})));
         }
+        // The block's own name when a file's run_scripts names it: errors report where the program
+        // came from, and the parameter to fix is the Text data-block (text), not the code it ran
+        // from.
+        let (program, program_param) = match params.get("program_name").and_then(Value::as_str) {
+            Some(name) => (name.to_string(), "text"),
+            None => (program, program_param),
+        };
+        let discard_result = params
+            .get("discard_result")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
         if let Some(dir) = entry.as_deref().and_then(std::path::Path::parent)
             && !roots.0.iter().any(|root| root == dir)
         {
             roots.0.push(dir.to_path_buf());
         }
         let source = format!("{STUB}\n{code}");
-        // The program was measured above; its source has the stub's line too.
+        // The stub's bytes are the runner's, not the program's: the entry bound admits both, and
+        // a module file still gets the caller's cap alone.
+        let stub_bytes = source.len() - code.len();
         let (modules, loader) = script_modules::modules(
             &roots,
             entry.as_deref(),
-            max_source + source.len() - code.len(),
-            builtins()?,
+            script_modules::SourceLimits {
+                entry: max_source + stub_bytes,
+                module: max_source,
+            },
         );
         let mut shape = Shape {
             detail: params
@@ -1781,12 +2532,12 @@ export default Object.freeze({ data: __D, context: __C, ops: __ops, path: __path
                 .state
                 .scratch_dir
                 .join(format!("script-result-{}.json", ctx.state.command_count)),
-            program: entry
-                .as_ref()
-                .map(|path| path.to_string_lossy().into_owned())
-                .unwrap_or_else(|| "<program>".into()),
+            program,
+            program_param,
             program_line: 1,
             roots: roots.clone(),
+            discard_result,
+            origin,
         };
         loader.begin();
         // The program's imports are found and compiled before it runs; their errors are the
@@ -1796,10 +2547,19 @@ export default Object.freeze({ data: __D, context: __C, ops: __ops, path: __path
             .map_err(|error| prepare_error(error, &shape))?;
         // The lowered program: its prologue, the stub, then the program's own lines.
         shape.program_line = prepared.line_offset() + 2;
+        // What reading, lowering and compiling the program and its imports cost of the run: the
+        // elapsed time includes it, and prep_ms says how much of it that was.
+        let prep_ms = started.elapsed();
         let fs = Arc::new(crate::handlers::script_fs::Roots {
             root,
             modules: roots.0,
             max_bytes: max_source as u64,
+        });
+        // What this run may reach, by its origin: the host boundary reads it (the command
+        // dispatch, bpy.ops, the RNA functions and the file helpers).
+        let policy = Arc::new(Policy {
+            origin,
+            fs: Arc::clone(&fs),
         });
         let written: Arc<std::sync::Mutex<Vec<String>>> = Arc::default();
         // The budget is kept by the run's watcher ([`Budget`]), not the VM: the VM's clock counts
@@ -1813,6 +2573,9 @@ export default Object.freeze({ data: __D, context: __C, ops: __ops, path: __path
             max_result_bytes: Some((super::max_result_mb(params) << 20) as usize),
             max_value_depth: Some(MAX_VALUE_DEPTH),
             max_source_bytes: Some(max_source.max(prepared.code().len())),
+            // A file's program gets a step ceiling as well as the wall clock: a compute-only loop
+            // that never awaits the host still ends, even if a suspend is refused.
+            max_steps: origin.is_file_carried().then_some(FILE_SCRIPT_MAX_STEPS),
             // A limit stop's message names the setting that raises it.
             names: LimitNames {
                 max_objects: Some("max_objects"),
@@ -1822,16 +2585,18 @@ export default Object.freeze({ data: __D, context: __C, ops: __ops, path: __path
             },
             ..Limits::default()
         };
-        // Every command with a handler, except those that need the socket or would recurse.
+        // Every command with a handler, except those that need the socket or would recurse, and
+        // except what this origin may not run: a program a file carries gets the closed profile,
+        // so its ba namespace holds only what it may call.
         let commands: Vec<String> = ctx
             .registry
             .names()
             .into_iter()
             .filter(|name| ctx.registered_commands.contains(name))
             .filter(|name| name != "script.run" && !name.starts_with("job."))
+            .filter(|name| origin.permits_command(name))
             .collect();
 
-        let started = Instant::now();
         let (budget_ms, budget_from) = super::budget(params, ctx.config);
         let budget = Arc::new(Budget {
             ms: budget_ms,
@@ -1874,6 +2639,7 @@ export default Object.freeze({ data: __D, context: __C, ops: __ops, path: __path
                     &commands,
                     (Arc::clone(&fs), Arc::clone(&written)),
                     Arc::clone(&budget),
+                    Arc::clone(&policy),
                 )
             }))
         };
@@ -1895,7 +2661,19 @@ export default Object.freeze({ data: __D, context: __C, ops: __ops, path: __path
         let mut seen = std::collections::BTreeSet::new();
         run.files.retain(|file| seen.insert(file.clone()));
         let result = match outcome {
-            Ok(Some(outcome)) => finish(
+            Ok(Ok(Some(outcome))) if outcome.result.is_err() && budget.spent() => {
+                Err(budget.timed_out(&active.stats, &shape))
+            }
+            Ok(Ok(Some(outcome)))
+                if outcome.result.is_err() && crate::handlers::jobs::is_cancelled() =>
+            {
+                Err(cancelled())
+            }
+            // A program that returned successfully but used more than its budget is a timeout: a
+            // synchronous host call can overrun the deadline without the watcher seeing it, and
+            // reporting that run as a success would make the budget advisory.
+            Ok(Ok(Some(_))) if budget.spent() => Err(budget.timed_out(&active.stats, &shape)),
+            Ok(Ok(Some(outcome))) => finish(
                 outcome,
                 active.stats,
                 imports,
@@ -1903,10 +2681,13 @@ export default Object.freeze({ data: __D, context: __C, ops: __ops, path: __path
                 &shape,
                 started,
                 budget.waits.total(),
+                prep_ms,
             ),
             // Stopped by the watcher: its budget, or a cancel.
-            Ok(None) if budget.spent() => Err(budget.timed_out(&active.stats, &shape)),
-            Ok(None) => Err(cancelled()),
+            Ok(Ok(None)) if budget.spent() => Err(budget.timed_out(&active.stats, &shape)),
+            Ok(Ok(None)) => Err(cancelled()),
+            // No watcher, so no run: the error says why.
+            Ok(Err(error)) => Err(error),
             Err(_) => Err(CommandError::new(
                 ErrorCode::InternalError,
                 "the script VM panicked; the session is unaffected",
@@ -2096,12 +2877,19 @@ export default Object.freeze({ data: __D, context: __C, ops: __ops, path: __path
         /// Where a result over MAX_RESULT_BYTES is written: the session's scratch dir, which goes
         /// with the session.
         result_file: std::path::PathBuf,
-        /// The program's name in errors: its file, else <program>.
+        /// The program's name in errors: its file, its Text datablock, else <program>.
         program: String,
+        /// The parameter the program came from (code, path or text), for a fix to name.
+        program_param: &'static str,
         /// The line of the run's source the program's first line is.
         program_line: u32,
         /// The module paths, which module names in errors are relative to.
         roots: Roots,
+        /// A file's run_scripts discards the result: a payload nobody reads never becomes a
+        /// scratch file.
+        discard_result: bool,
+        /// Where the program came from: what it may reach, for the hint a missing command gets.
+        origin: ScriptOrigin,
     }
 
     /// An exact save of the scene at `path`: the pre-run copy a rollback reopens.
@@ -2244,11 +3032,12 @@ export default Object.freeze({ data: __D, context: __C, ops: __ops, path: __path
         }
         // A call whose path is an input or internal scratch, not a file it wrote for the
         // caller: session.open reads a .blend, snapshot.save writes one in the scratch dir.
-        const NOT_WRITTEN: [&str; 6] = [
+        const NOT_WRITTEN: [&str; 7] = [
             "session.open",
             "snapshot.save",
             "snapshot.restore",
             "asset.library",
+            "asset.import",
             "asset.load",
             "asset.catalog",
         ];
@@ -2278,6 +3067,48 @@ export default Object.freeze({ data: __D, context: __C, ops: __ops, path: __path
         stats: &mut Stats,
     ) -> Result<Value, CommandError> {
         let started = Instant::now();
+        // The command dispatch is the authority boundary below JavaScript: a program the .blend
+        // carries reaches only the commands of its closed profile, whatever name it reaches them
+        // by (a ba namespace it builds itself, an alias, a result of ba.describe).
+        if let Some(policy) = policy()
+            && !policy.permits_command(cmd)
+        {
+            let error = super::denied(
+                &format!("run ba.{cmd}"),
+                policy.origin,
+                "the command is outside the closed profile of in-memory scene editing (no configuration, session lifecycle, file, render, bake or snapshot authority)",
+            );
+            record(
+                stats,
+                cmd,
+                &Err::<Value, CommandError>(error.clone()),
+                location,
+                started,
+            );
+            return Err(error);
+        }
+        // A file's program may fit the camera to in-memory points, but not to an image: the fit
+        // reads image files through the C helper, file access the closed profile does not have.
+        if cmd == "camera.fit"
+            && let Some(confined) = policy().filter(|policy| policy.confined())
+            && ["reference", "image", "images"]
+                .iter()
+                .any(|key| params.get(*key).is_some_and(|value| !value.is_null()))
+        {
+            let error = super::denied(
+                "fit the camera to an image",
+                confined.origin,
+                "camera.fit with an image reads that file; a program carried in a .blend edits the scene in memory and has no file access",
+            );
+            record(
+                stats,
+                cmd,
+                &Err::<Value, CommandError>(error.clone()),
+                location,
+                started,
+            );
+            return Err(error);
+        }
         // A background job is a client's handle on a call, not something a program can wait on:
         // the daemon would run it in line with this script and block the run for its duration.
         if params.get("background") == Some(&Value::Bool(true)) {
@@ -2437,7 +3268,8 @@ export default Object.freeze({ data: __D, context: __C, ops: __ops, path: __path
         commands: &[String],
         fs: (Arc<crate::handlers::script_fs::Roots>, Written),
         budget: Arc<Budget>,
-    ) -> Option<Outcome> {
+        policy: Arc<Policy>,
+    ) -> Result<Option<Outcome>, CommandError> {
         let fs = fs_object(fs.0, fs.1);
         let bulk = bulk();
         let mut ba = namespace("", commands);
@@ -2465,22 +3297,30 @@ export default Object.freeze({ data: __D, context: __C, ops: __ops, path: __path
             .program_lines(program_line, u32::MAX)
             .program(prepared.code(), &prepared.program_options());
         // A cancelled run (job.cancel, its client gone, daemon shutdown) or one whose budget is
-        // spent: the program computes on this thread, so a watcher stops it at its next step; host
-        // calls check the same themselves.
-        let _watch = RunWatch::start(
+        // spent: the program computes on this thread, so the shared watcher stops it at its next
+        // step; host calls check the same themselves. The watcher is mandatory: a run without one
+        // could not be interrupted, so it is refused instead of starting.
+        let watch = RunWatch::start(
             crate::handlers::jobs::cancel_check(),
             Arc::clone(&budget),
             program.suspender(),
-        );
-        let waits = Arc::clone(&budget.waits);
-        with_budget(budget, || {
-            crate::handlers::gpu::with_admission_wait(waits, || {
-                match block_on(program.run_resumable_async()) {
-                    Ok(RunOutcome::Done(outcome)) => Some(outcome),
-                    Ok(RunOutcome::Suspended(_)) | Err(_) => None,
-                }
+        )?;
+        let wait = Arc::clone(&budget.waits);
+        let outcome = with_budget(Arc::clone(&budget), || {
+            with_policy(policy, || {
+                crate::handlers::gpu::with_admission_wait(wait, || {
+                    match block_on(program.run_resumable_async()) {
+                        Ok(RunOutcome::Done(outcome)) => Ok(Some(outcome)),
+                        Ok(RunOutcome::Suspended(_)) => Ok(None),
+                        // The VM failed outside the program (a panic is caught above): there is no
+                        // outcome, and no budget or cancel explains it.
+                        Err(_) => Ok(None),
+                    }
+                })
             })
-        })
+        });
+        drop(watch);
+        outcome
     }
 
     fn specs() -> &'static ba_spec::SpecRegistry {
@@ -2492,6 +3332,10 @@ export default Object.freeze({ data: __D, context: __C, ops: __ops, path: __path
     /// with full: true the whole spec.
     fn describe_fn() -> HostFunction {
         HostFunction::new(move |args, _| {
+            if run_stopped() {
+                let error = cancelled();
+                return Err(error_value("ba.describe", &error));
+            }
             let name = match args.first() {
                 Some(HostValue::String(s)) => s.to_string_lossy().into_owned(),
                 _ => String::new(),
@@ -2534,6 +3378,10 @@ export default Object.freeze({ data: __D, context: __C, ops: __ops, path: __path
     /// category, summary}], nearest when nothing matched}.
     fn search_fn() -> HostFunction {
         HostFunction::new(move |args, _| {
+            if run_stopped() {
+                let error = cancelled();
+                return Err(error_value("ba.search", &error));
+            }
             let query = match args.first() {
                 Some(HostValue::String(s)) => s.to_string_lossy().into_owned(),
                 _ => String::new(),
@@ -2582,6 +3430,9 @@ export default Object.freeze({ data: __D, context: __C, ops: __ops, path: __path
     /// The run's budget (timeout_ms): its wall time less what its commands waited for GPU
     /// admission (slot and VRAM), which the caller does not control. Kept by ba, not by the VM,
     /// whose clock cannot leave the waits out.
+    /// The run's budget (timeout_ms): its wall time less what its commands waited for GPU
+    /// admission (slot and VRAM), which the caller does not control. Kept by ba, not by the VM,
+    /// whose clock cannot leave the waits out.
     pub(super) struct Budget {
         ms: u64,
         from: &'static str,
@@ -2591,13 +3442,24 @@ export default Object.freeze({ data: __D, context: __C, ops: __ops, path: __path
     }
 
     impl Budget {
+        /// The run's own work so far: its wall time less the GPU admission waits.
+        fn work(&self) -> Duration {
+            self.started.elapsed().saturating_sub(self.waits.total())
+        }
+
+        /// The budget left of the run's own work, None once it is spent: what the watcher sleeps
+        /// to, so a run is stopped at its deadline rather than at the next slice.
+        fn remaining(&self) -> Option<Duration> {
+            if self.spent() {
+                return None;
+            }
+            Some(Duration::from_millis(self.ms).saturating_sub(self.work()))
+        }
+
         /// True once the run's own work reached the budget, and from then on.
         fn spent(&self) -> bool {
-            if !self.spent.load(Ordering::SeqCst) {
-                let work = self.started.elapsed().saturating_sub(self.waits.total());
-                if work >= Duration::from_millis(self.ms) {
-                    self.spent.store(true, Ordering::SeqCst);
-                }
+            if !self.spent.load(Ordering::SeqCst) && self.work() >= Duration::from_millis(self.ms) {
+                self.spent.store(true, Ordering::SeqCst);
             }
             self.spent.load(Ordering::SeqCst)
         }
@@ -2657,16 +3519,155 @@ export default Object.freeze({ data: __D, context: __C, ops: __ops, path: __path
     pub(super) fn budget_expired() -> bool {
         BUDGET.with(|b| b.borrow().as_ref().is_some_and(|b| b.spent()))
     }
-    /// The run on this thread is to stop: cancelled, or its budget spent.
+
+    /// The run on this thread is to stop: cancelled, or its budget spent. Every host call boundary
+    /// checks it, so a program that calls the host stops at that call even if the watcher's suspend
+    /// is refused.
     fn run_stopped() -> bool {
         crate::handlers::jobs::is_cancelled() || budget_expired()
     }
 
-    /// A thread that suspends the run once it is cancelled or its budget is spent; it ends with
-    /// the run.
+    /// One run for the shared watcher to stop.
+    struct WatchEntry {
+        id: u64,
+        suspender: Suspender,
+        budget: Arc<Budget>,
+        /// Boxed, not shared: only the watcher thread calls it.
+        cancelled: Box<dyn Fn() -> bool + Send>,
+    }
+
+    /// What the watcher and the runs share: the entries to watch and the ids still registered. A
+    /// run that ends removes its id, so an entry the watcher took out to inspect is not put back
+    /// after its run is gone.
+    #[derive(Default)]
+    struct WatchState {
+        entries: Vec<WatchEntry>,
+        live: std::collections::BTreeSet<u64>,
+    }
+
+    /// The process's one watcher: it suspends a run once the run is cancelled or its budget is
+    /// spent, and never holds a run's exit. A run registers an entry and drops it when it ends,
+    /// which wakes the watcher at once — so a short run pays no sleep and no join, and a run that
+    /// outlives its deadline is stopped at it.
+    struct WatchService {
+        state: Mutex<WatchState>,
+        wake: Condvar,
+        next_id: AtomicU64,
+    }
+
+    impl Default for WatchService {
+        fn default() -> Self {
+            Self {
+                state: Mutex::new(WatchState::default()),
+                wake: Condvar::new(),
+                next_id: AtomicU64::new(0),
+            }
+        }
+    }
+
+    impl WatchService {
+        fn register(
+            &self,
+            suspender: Suspender,
+            budget: Arc<Budget>,
+            cancelled: Box<dyn Fn() -> bool + Send>,
+        ) -> u64 {
+            let id = self.next_id.fetch_add(1, Ordering::Relaxed) + 1;
+            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            state.live.insert(id);
+            state.entries.push(WatchEntry {
+                id,
+                suspender,
+                budget,
+                cancelled,
+            });
+            drop(state);
+            self.wake.notify_all();
+            id
+        }
+
+        /// Stop watching the run `id`: no join, so a finished run does not wait for the watcher,
+        /// and an entry the watcher is inspecting is dropped rather than put back.
+        fn unregister(&self, id: u64) {
+            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            state.live.remove(&id);
+            state.entries.retain(|entry| entry.id != id);
+        }
+
+        /// The watcher thread: sleep until the earliest of the slice and a run's deadline, then
+        /// stop the runs that are due. The lock is released while a run is suspended: a suspend
+        /// may serialize the run's state, and a run ending must never wait for the watcher.
+        fn run(&self) {
+            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            loop {
+                if state.entries.is_empty() {
+                    state = self.wake.wait(state).unwrap_or_else(|e| e.into_inner());
+                    continue;
+                }
+                let wait = state
+                    .entries
+                    .iter()
+                    .filter_map(|entry| entry.budget.remaining())
+                    .fold(WATCH_SLICE, |wait, left| wait.min(left.max(WATCH_FLOOR)));
+                let (guard, _) = self
+                    .wake
+                    .wait_timeout(state, wait)
+                    .unwrap_or_else(|e| e.into_inner());
+                state = guard;
+                let taken = std::mem::take(&mut state.entries);
+                drop(state);
+                let mut kept: Vec<WatchEntry> = Vec::with_capacity(taken.len());
+                for entry in taken {
+                    // A suspend is refused while a host call runs; the call checks the same flags
+                    // and fails, so a refused suspend is retried at the next slice.
+                    let stop = (entry.cancelled)() || entry.budget.spent();
+                    if stop && entry.suspender.suspend(None).is_ok() {
+                        // The run ends at its next step; its guard unregisters it.
+                        continue;
+                    }
+                    kept.push(entry);
+                }
+                state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                let live: Vec<WatchEntry> = kept
+                    .into_iter()
+                    .filter(|entry| state.live.contains(&entry.id))
+                    .collect();
+                state.entries.extend(live);
+                // A run that registered while the suspends ran is watched from the next round.
+            }
+        }
+    }
+
+    /// The process's watcher, started on first use. A run whose watcher could not be started is
+    /// refused: it could not be interrupted.
+    fn watch_service() -> Result<&'static Arc<WatchService>, CommandError> {
+        static SERVICE: OnceLock<Result<Arc<WatchService>, String>> = OnceLock::new();
+        let started = SERVICE.get_or_init(|| {
+            let service = Arc::new(WatchService::default());
+            let watcher = Arc::clone(&service);
+            std::thread::Builder::new()
+                .name("ba-script-watch".into())
+                .spawn(move || watcher.run())
+                .map_err(|error| format!("could not start the run watcher: {error}"))?;
+            Ok(service)
+        });
+        match started {
+            Ok(service) => Ok(service),
+            Err(message) => Err(CommandError::new(
+                ErrorCode::InternalError,
+                format!("script.run: {message}"),
+            )
+            .with_hint(
+                "The session cannot interrupt a program without its watcher, so it did not start one. Restart the daemon; if the thread limit is the cause, raise it.",
+            )),
+        }
+    }
+
+    /// A run's registration in the shared watcher. Registering is mandatory ([`watch_service`]),
+    /// and dropping it unregisters — no sleep, no join.
     struct RunWatch {
-        done: Arc<AtomicBool>,
-        thread: Option<std::thread::JoinHandle<()>>,
+        service: Arc<WatchService>,
+        id: u64,
     }
 
     impl RunWatch {
@@ -2674,31 +3675,16 @@ export default Object.freeze({ data: __D, context: __C, ops: __ops, path: __path
             cancelled: impl Fn() -> bool + Send + 'static,
             budget: Arc<Budget>,
             suspender: Suspender,
-        ) -> Self {
-            let done = Arc::new(AtomicBool::new(false));
-            let watching = Arc::clone(&done);
-            let thread = std::thread::Builder::new()
-                .name("ba-script-watch".into())
-                .spawn(move || {
-                    while !watching.load(Ordering::Relaxed) {
-                        // A suspend is refused while a host call runs; the call checks the same.
-                        if (cancelled() || budget.spent()) && suspender.suspend(None).is_ok() {
-                            return;
-                        }
-                        std::thread::sleep(CANCEL_POLL);
-                    }
-                })
-                .ok();
-            Self { done, thread }
+        ) -> Result<Self, CommandError> {
+            let service = Arc::clone(watch_service()?);
+            let id = service.register(suspender, budget, Box::new(cancelled));
+            Ok(Self { service, id })
         }
     }
 
     impl Drop for RunWatch {
         fn drop(&mut self) {
-            self.done.store(true, Ordering::Relaxed);
-            if let Some(thread) = self.thread.take() {
-                let _ = thread.join();
-            }
+            self.service.unregister(self.id);
         }
     }
 
@@ -2711,9 +3697,8 @@ export default Object.freeze({ data: __D, context: __C, ops: __ops, path: __path
     }
 
     /// Drive the future on this thread to its end. A cancelled run ends too, never abandoned:
-    /// the [`RunWatch`] suspends it at its next step (host calls check the flag and fail),
-    /// and dropping it unanswered would leave that suspend, and the actor joining the watcher,
-    /// waiting forever.
+    /// the [`RunWatch`] suspends it at its next step (host calls check the flag and fail), and
+    /// dropping it unanswered would leave that suspend, and the actor, waiting forever.
     fn block_on<F: Future>(future: F) -> F::Output {
         let mut future = std::pin::pin!(future);
         let waker = Waker::from(Arc::new(Unpark(std::thread::current())));
@@ -2722,6 +3707,8 @@ export default Object.freeze({ data: __D, context: __C, ops: __ops, path: __path
             if let Poll::Ready(output) = future.as_mut().poll(&mut cx) {
                 return output;
             }
+            // The future's own waker unparks at once; this is the safety net for a wake that
+            // arrived while it was being polled.
             std::thread::park_timeout(CANCEL_POLL);
         }
     }
@@ -3286,6 +4273,9 @@ export default Object.freeze({ data: __D, context: __C, ops: __ops, path: __path
         }
         let read_roots = Arc::clone(&roots);
         let read = HostFunction::new(move |args, _| {
+            if run_stopped() {
+                return Err(HostValue::Interrupt);
+            }
             let path = path_arg("read", &args, None)?;
             read_roots
                 .read(&path)
@@ -3294,6 +4284,9 @@ export default Object.freeze({ data: __D, context: __C, ops: __ops, path: __path
         });
         let write_roots = Arc::clone(&roots);
         let write = HostFunction::new(move |args, _| {
+            if run_stopped() {
+                return Err(HostValue::Interrupt);
+            }
             let path = path_arg("write", &args, None)?;
             let Some(body) = text(&args, 1) else {
                 return Err(thrown(
@@ -3344,6 +4337,9 @@ export default Object.freeze({ data: __D, context: __C, ops: __ops, path: __path
         });
         let list_roots = Arc::clone(&roots);
         let list = HostFunction::new(move |args, _| {
+            if run_stopped() {
+                return Err(HostValue::Interrupt);
+            }
             let path = path_arg("list", &args, Some("."))?;
             list_roots
                 .list(&path)
@@ -3352,6 +4348,9 @@ export default Object.freeze({ data: __D, context: __C, ops: __ops, path: __path
         });
         let exists_roots = Arc::clone(&roots);
         let exists = HostFunction::new(move |args, _| {
+            if run_stopped() {
+                return Err(HostValue::Interrupt);
+            }
             let path = path_arg("exists", &args, None)?;
             exists_roots
                 .exists(&path)
@@ -3359,6 +4358,9 @@ export default Object.freeze({ data: __D, context: __C, ops: __ops, path: __path
                 .map_err(|e| report("exists", e))
         });
         let stat = HostFunction::new(move |args, _| {
+            if run_stopped() {
+                return Err(HostValue::Interrupt);
+            }
             let path = path_arg("stat", &args, None)?;
             roots
                 .stat(&path)
@@ -3505,7 +4507,9 @@ export default Object.freeze({ data: __D, context: __C, ops: __ops, path: __path
     type Direct = for<'a> fn(&mut HostCtx<'a>, Args<'a>) -> Result<Val<'a>, Val<'a>>;
 
     fn rna_functions() -> HostValue {
-        let functions: [(&str, Direct); 46] = [
+        // The names are short (`pg`, `kf`) like the rest of the binding; the camelCase aliases are
+        // the same functions, so a caller can spell them either way.
+        let functions: [(&str, Direct); 63] = [
             ("pg", rna_idprop_get),
             ("ps", rna_idprop_set),
             ("pk", rna_idprop_keys),
@@ -3547,11 +4551,31 @@ export default Object.freeze({ data: __D, context: __C, ops: __ops, path: __path
             ("pfid", rna_path_from_id),
             ("pr", rna_path_resolve),
             ("cwd", rna_cwd),
+            ("warn", rna_warn),
             ("ncase", rna_ncase),
             ("app", rna_app),
             ("appset", rna_app_set),
             ("appjob", rna_app_job),
             ("appundo", rna_app_undo),
+            ("libwrite", rna_library_write_action),
+            ("libraryWriteAction", rna_library_write_action),
+            ("libnames", rna_library_read_action_names),
+            ("libraryReadActionNames", rna_library_read_action_names),
+            ("libappend", rna_library_append_single_action),
+            (
+                "libraryAppendSingleAction",
+                rna_library_append_single_action,
+            ),
+            ("bmhist", rna_bmesh_select_history_step),
+            ("bmeshSelectHistoryStep", rna_bmesh_select_history_step),
+            ("utf8val", rna_blend_strings_utf8_validate),
+            ("blendStringsUtf8Validate", rna_blend_strings_utf8_validate),
+            ("idpsett", rna_idprop_set_typed),
+            ("idpropSetTyped", rna_idprop_set_typed),
+            ("cadd", rna_coll_add),
+            ("crem", rna_coll_remove),
+            ("cmov", rna_coll_move),
+            ("cclr", rna_coll_clear),
         ];
         HostValue::Object(
             functions
@@ -3563,6 +4587,60 @@ export default Object.freeze({ data: __D, context: __C, ops: __ops, path: __path
                             if !on_session_thread() {
                                 return Err(cx.string("RNA access outside the script's run"));
                             }
+                            // Every host call boundary checks it: a program that keeps calling
+                            // the host stops at the next call even if the watcher's suspend was
+                            // refused.
+                            if run_stopped() {
+                                return Err(cx.error("script.run cancelled"));
+                            }
+                            // Process-wide flags are not the scene's: a program the .blend carries
+                            // may not change them for the session that opened it.
+                            if name == "appset"
+                                && policy().is_some_and(|policy| policy.confined())
+                            {
+                                return Err(cx.error(&format!(
+                                    "{}: __rna.appset changes process-wide flags, which a program carried in a .blend may not do (it edits the open scene in memory)",
+                                    super::PERMISSION_DENIED
+                                )));
+                            }
+                            // The RNA functions a confined run may call are the ones this build
+                            // can classify: a function whose type or name cannot be read is
+                            // refused, not allowed by default. The file functions are outside the
+                            // profile because the binding has no path policy for them.
+                            if name == "call"
+                                && policy().is_some_and(|policy| policy.confined())
+                            {
+                                let handle = args.get(0).as_f64().unwrap_or(f64::NAN);
+                                let index = args.get(1).as_f64().unwrap_or(f64::NAN);
+                                if !handle.is_finite()
+                                    || handle < 0.0
+                                    || !index.is_finite()
+                                    || index < 0.0
+                                    || index.fract() != 0.0
+                                    || index > u32::MAX as f64
+                                {
+                                    return Err(cx.error(&format!(
+                                        "{}: an RNA function call with an unreadable handle or function index is refused for a program carried in a .blend",
+                                        super::PERMISSION_DENIED
+                                    )));
+                                }
+                                let Some((ty, func)) = rna_function_name(handle, index as u32)
+                                else {
+                                    return Err(cx.error(&format!(
+                                        "{}: RNA function {index} of handle {handle} cannot be classified, and a program carried in a .blend may only call functions this build has classified",
+                                        super::PERMISSION_DENIED
+                                    )));
+                                };
+                                if FILE_RNA_FUNCTIONS
+                                    .iter()
+                                    .any(|(t, f)| *t == ty.as_str() && *f == func.as_str())
+                                {
+                                    return Err(cx.error(&format!(
+                                        "{}: {ty}.{func}() reads or writes a file, which a program carried in a .blend may not do (it has no fs root for it)",
+                                        super::PERMISSION_DENIED
+                                    )));
+                                }
+                            }
                             // The pre-run state is kept before a write, for rollback and the changed block.
                             let write = match name {
                                 "global" | "type" | "app" | "appset" | "appjob" | "appundo" => None,
@@ -3573,6 +4651,17 @@ export default Object.freeze({ data: __D, context: __C, ops: __ops, path: __path
                                 "op" => Some(!args.get(1).is_null()),
                                 "lib" => {
                                     Some(cx.text(args.get(0)).as_deref() == Some("asset.load"))
+                                }
+                                // A library write or listing touches a file, not the scene.
+                                "libwrite" | "libraryWriteAction" | "libnames"
+                                | "libraryReadActionNames" => Some(false),
+                                // Appending an action, stepping edit-mesh history, repairing
+                                // strings and setting a typed ID property all change the scene.
+                                "libappend" | "libraryAppendSingleAction" | "bmhist"
+                                | "bmeshSelectHistoryStep" | "utf8val"
+                                | "blendStringsUtf8Validate" | "idpsett" | "idpropSetTyped"
+                                | "cadd" | "crem" | "cmov" | "cclr" => {
+                                    Some(true)
                                 }
                                 "foreach" | "pf" => Some(args.get(3).as_bool().unwrap_or(false)),
                                 "purge" => Some(true),
@@ -3882,13 +4971,22 @@ export default Object.freeze({ data: __D, context: __C, ops: __ops, path: __path
     }
 
     /// Run one Blender operator in place without dispatching a command:
-    /// public command: bpy.ops calls it from inside the program with its own kwargs.
+    /// public command: bpy.ops calls it from inside the program with its own kwargs. The native
+    /// bl_ops operators never reach it: bpy.ops runs them itself, on a build without Python too.
     fn op_call(
         ctx: &mut CommandContext<'_>,
         op: &str,
         args: Value,
         override_value: Value,
     ) -> Result<Value, CommandError> {
+        // One canonical id, in Blender's bpy spelling, for the poll, the capability check and the
+        // execution: a mixed-case or CATEGORY_OT_name spelling must not do one thing when polled
+        // and another when run.
+        let canonical = canonical_operator(op);
+        let shown = op.trim();
+        // The spelling itself must be an identifier (no surrounding whitespace, no
+        // CATEGORY_OT_name): canonicalisation is for dispatch and the poll, not a way to spell an
+        // operator however one likes.
         let (category, name) = op.split_once('.').unwrap_or(("", ""));
         let valid_ident = |text: &str| {
             !text.is_empty()
@@ -3898,13 +4996,13 @@ export default Object.freeze({ data: __D, context: __C, ops: __ops, path: __path
         if !valid_ident(category) || !valid_ident(name) {
             return Err(CommandError::new(
                 ErrorCode::ValidationError,
-                format!("Operator must be a 'category.name' identifier, got '{op}'"),
+                format!("Operator must be a 'category.name' identifier, got '{shown}'"),
             )
             .with_hint(
                 "Example: mesh.primitive_cube_add. Use schema.search category=operator to find ids.",
             ));
         }
-        let args = match args {
+        let mut args = match args {
             Value::Null => json!({}),
             value @ Value::Object(_) => value,
             _ => {
@@ -3928,13 +5026,20 @@ export default Object.freeze({ data: __D, context: __C, ops: __ops, path: __path
         };
         if let Some(fields) = override_value.as_object() {
             for key in fields.keys() {
-                if !["active_object", "object", "selected_objects"].contains(&key.as_str()) {
+                if ![
+                    "active_object",
+                    "object",
+                    "selected_objects",
+                    "particle_system",
+                ]
+                .contains(&key.as_str())
+                {
                     return Err(CommandError::new(
                         ErrorCode::ValidationError,
                         format!("context_override.{key} is not supported"),
                     )
                     .with_hint(
-                        "context_override accepts active_object, object and selected_objects.",
+                        "context_override accepts active_object, object, selected_objects and particle_system.",
                     ));
                 }
             }
@@ -3942,39 +5047,270 @@ export default Object.freeze({ data: __D, context: __C, ops: __ops, path: __path
         let has_override = override_value
             .as_object()
             .is_some_and(|object| !object.is_empty());
-        let polled = ctx.engine.op_poll(op).map_err(|e| {
-            if e.code == blender_sys::BA_ERR_OP_REFUSED {
-                return crate::handlers::session::map_shim_err(e);
+        // The capability boundary, below JavaScript: a program a .blend carries may not replace
+        // Main or the preferences, and reaches a file only through an explicit fs root.
+        if let Some(policy) = policy().filter(|policy| policy.confined()) {
+            if FILE_LIFECYCLE_OPS.contains(&canonical.as_str()) {
+                return Err(super::denied(
+                    &format!("run bpy.ops.{canonical}"),
+                    policy.origin,
+                    "the operator opens, saves or resets the file or the preferences, which a program carried in a .blend may not do",
+                )
+                .with_hint(
+                    "A file change goes through ba.session.open, ba.session.save or ba.session.reset, which keep the engine and every handle consistent; a program carried in a .blend may not replace the file that carried it.",
+                ));
             }
-            let mut mapped = crate::handlers::session::map_shim_err(e);
-            mapped.message = format!("Operator '{}': {}", op, mapped.message);
-            mapped.with_hint("Use schema.search category=operator to find a valid operator id.")
-        })?;
-        if !polled && !has_override {
-            return Err(CommandError::new(
-                ErrorCode::InvalidState,
-                format!("Operator '{}' poll() is false in this headless context", op),
-            )
-            .with_hint("Prefer a curated command or bpy.data; alternatively supply context_override with active_object/object/selected_objects.")
-            .with_details(json!({"op": op, "context_override": override_value})));
+            if let Some(reason) = denied_operator(&canonical) {
+                return Err(super::denied(
+                    &format!("run bpy.ops.{canonical}"),
+                    policy.origin,
+                    reason,
+                )
+                .with_hint(
+                    "A program carried in a .blend edits the open scene in memory; rendering, baking and session recovery go through the caller's ba.render.*, ba.bake.* and ba.session.* requests.",
+                ));
+            }
+            // The operator's own declaration (ba-bl-ops' requires_file_io) is the second source:
+            // an id R4's table marks as touching a file needs a path inside the run's root too.
+            if FILE_IO_OPS.contains(&canonical.as_str()) || ba_bl_ops::requires_file_io(&canonical)
+            {
+                // One resolved file, not a set: a rooted call that names several files, a frame
+                // pattern or a directory would authorize targets the path policy never saw. Those
+                // are refused rather than partially checked.
+                for key in ["files", "directory"] {
+                    if args.get(key).is_some_and(|value| !value.is_null()) {
+                        return Err(super::denied(
+                            &format!("run bpy.ops.{canonical} with '{key}'"),
+                            policy.origin,
+                            "the call names several files (or a directory), and a program carried in a .blend may write one file inside its root",
+                        ));
+                    }
+                }
+                // Every path the call carries is authorized and bound: one left raw could resolve
+                // against the blend or the cwd to a file the policy never saw.
+                let mut named: Vec<(&'static str, String)> = Vec::new();
+                for key in ["filepath", "input_filepath", "output_filepath"] {
+                    let Some(value) = args.get(key).filter(|value| !value.is_null()) else {
+                        continue;
+                    };
+                    let Some(raw) = value.as_str() else {
+                        return Err(CommandError::new(
+                            ErrorCode::ValidationError,
+                            format!("Operator '{canonical}': {key} must be a path string"),
+                        )
+                        .with_hint("A file operator names its file as a path string."));
+                    };
+                    if raw.contains('#') || raw.contains('*') {
+                        return Err(super::denied(
+                            &format!("run bpy.ops.{canonical} on '{raw}'"),
+                            policy.origin,
+                            "the path is a frame number or wildcard pattern, so the call would touch files the path policy never resolved; a program carried in a .blend names one file",
+                        ));
+                    }
+                    named.push((key, raw.to_string()));
+                }
+                if named.is_empty() {
+                    return Err(super::denied(
+                        &format!("run bpy.ops.{canonical}"),
+                        policy.origin,
+                        "the call names no file, so the path policy has nothing to authorize",
+                    ));
+                }
+                // The resolved path is what the native operator receives: the caller's string and
+                // the file it would open can differ (a relative path resolves under the root, and
+                // C resolves it against the blend or the cwd), so the value is bound, not just
+                // checked.
+                for (key, raw) in &named {
+                    let resolved =
+                        policy.permits_path(&format!("run bpy.ops.{canonical}"), raw, true)?;
+                    if let Some(fields) = args.as_object_mut() {
+                        fields.insert(key.to_string(), json!(resolved.to_string_lossy()));
+                    }
+                }
+            }
+        }
+        // The poll is taken with the context the call will run in: with a context_override the C
+        // shim applies it and polls (its outcome says `polled`), and without one this poll is the
+        // one the operator will see.
+        // Host-dispatched operators poll with the caller's override directly; WM operators without
+        // an override poll before dispatch, while WM operators with an override poll inside C.
+        let host_poll = host_op_poll(ctx, &canonical, &override_value);
+        if let Some(result) = host_poll {
+            if !result? {
+                return Err(CommandError::new(
+                    ErrorCode::InvalidState,
+                    format!("Operator '{}' poll() is false in this context", shown),
+                )
+                .with_hint("Prefer a curated command or bpy.data; alternatively supply context_override with active_object/object/selected_objects.")
+                .with_details(json!({"op": shown, "context_override": if has_override { override_value.clone() } else { Value::Null }})));
+            }
+        } else if !has_override {
+            let polled = ctx.engine.op_poll(&canonical).map_err(|e| {
+                if e.code == blender_sys::BA_ERR_OP_REFUSED {
+                    return crate::handlers::session::map_shim_err(e);
+                }
+                let mut mapped = crate::handlers::session::map_shim_err(e);
+                mapped.message = format!("Operator '{}': {}", shown, mapped.message);
+                mapped.with_hint("Use schema.search category=operator to find a valid operator id.")
+            })?;
+            if !polled {
+                return Err(CommandError::new(
+                    ErrorCode::InvalidState,
+                    format!("Operator '{}' poll() is false in this headless context", shown),
+                )
+                .with_hint("Prefer a curated command or bpy.data; alternatively supply context_override with active_object/object/selected_objects.")
+                .with_details(json!({"op": shown, "context_override": Value::Null})));
+            }
         }
         let started = Instant::now();
-        let outcome: Value = if renders_on_gpu(op) && crate::render_executor::enabled() {
-            if !matches!(op, "object.bake" | "object.bake_image") {
+        // The host-dispatched operators: their bodies are Rust here, with the stock keyword
+        // interface. Each validates its own options, so an unsupported one is refused by name.
+        let host_result: Option<Result<Value, CommandError>> = match canonical.as_str() {
+            "uv.export_layout" => Some(
+                crate::handlers::asset::export_uv_layout(ctx.engine, &args, &override_value)
+                    .map(|result| op_result(&canonical, started, &result))
+                    .map_err(|e| {
+                        CommandError::new(
+                            ErrorCode::BlenderError,
+                            format!("Operator '{shown}': {e}"),
+                        )
+                    }),
+            ),
+            "import_curve.svg" => Some(
+                crate::handlers::asset::import_svg_operator(ctx.engine, &args)
+                    .map(|outcome| match outcome {
+                        crate::handlers::asset::svg::Outcome::Finished => {
+                            op_result(&canonical, started, &json!({}))
+                        }
+                        crate::handlers::asset::svg::Outcome::Cancelled(message) => {
+                            let mut value = op_result(&canonical, started, &json!({}));
+                            value["status"] = json!(["CANCELLED"]);
+                            if !message.is_empty() {
+                                value["reports"] = json!([{"type": "WARNING", "message": message}]);
+                            }
+                            value
+                        }
+                    })
+                    .map_err(|e| {
+                        CommandError::new(
+                            ErrorCode::BlenderError,
+                            format!("Operator '{shown}': {e}"),
+                        )
+                    }),
+            ),
+            "import_anim.bvh" => Some(
+                crate::handlers::asset::import_bvh(ctx.engine, &args)
+                    .map(|result| op_result(&canonical, started, &result))
+                    .map_err(|e| {
+                        CommandError::new(
+                            ErrorCode::BlenderError,
+                            format!("Operator '{shown}': {e}"),
+                        )
+                    }),
+            ),
+            "export_anim.bvh" => {
+                let active = active_object_name(ctx.engine, &override_value);
+                Some(
+                    crate::handlers::asset::export_bvh(ctx.engine, &args, active.as_deref())
+                        .map(|result| op_result(&canonical, started, &result))
+                        .map_err(|e| {
+                            CommandError::new(
+                                ErrorCode::BlenderError,
+                                format!("Operator '{shown}': {e}"),
+                            )
+                        }),
+                )
+            }
+            "import_scene.gltf" => Some(
+                crate::handlers::asset::import_gltf(
+                    ctx.engine,
+                    std::path::Path::new(gltf_filepath(&args, shown)?),
+                    &args,
+                )
+                .map(|result| op_result(&canonical, started, &result))
+                .map_err(|e| {
+                    CommandError::new(ErrorCode::BlenderError, format!("Operator '{shown}': {e}"))
+                }),
+            ),
+            "export_scene.gltf" => Some({
+                // The filepath is the program's parameter: a missing one is a ValidationError
+                // naming the operator, not the exporter's internal message.
+                gltf_filepath(&args, shown)?;
+                crate::handlers::asset::export_gltf(ctx.engine, &args)
+                    .map(|result| op_result(&canonical, started, &result))
+                    .map_err(|e| {
+                        CommandError::new(
+                            ErrorCode::BlenderError,
+                            format!("Operator '{shown}': {e}"),
+                        )
+                    })
+            }),
+            "export_scene.fbx" => Some(fbx_export(ctx, &canonical, started, &args)),
+            "import_scene.fbx" => {
+                Some(fbx_import(ctx, &canonical, started, &args, &override_value))
+            }
+            "cycles.denoise_animation" => {
+                Some(cycles_denoise(ctx.engine, &canonical, started, &args))
+            }
+            "cycles.merge_images" => Some(cycles_merge(ctx.engine, &canonical, started, &args)),
+            "cycles.use_shading_nodes" => Some(cycles_use_shading_nodes(
+                ctx.engine,
+                &canonical,
+                started,
+                &override_value,
+                &args,
+            )),
+            _ => None,
+        };
+        if let Some(result) = host_result {
+            return result;
+        }
+        if ba_bl_ops::is_host_dispatched(&canonical) {
+            return Err(CommandError::new(
+                ErrorCode::InternalError,
+                format!(
+                    "Operator '{shown}' is declared host-dispatched by ba-bl-ops, but this daemon has no implementation for it"
+                ),
+            )
+            .with_hint(
+                "This is a wiring gap, not a scene problem: the operator's metadata exists but its body does not. Report it.",
+            )
+            .with_details(json!({"op": canonical})));
+        }
+        let outcome: Value = if renders_on_gpu(&canonical) && crate::render_executor::enabled() {
+            if !matches!(canonical.as_str(), "object.bake" | "object.bake_image") {
                 return Err(CommandError::new(
                     ErrorCode::InvalidState,
                     "Use ba.render.frame or ba.render.sequence for isolated rendering",
                 ));
             }
-            crate::render_executor::bake(ctx, op, &args, &override_value)?
+            crate::render_executor::bake(ctx, &canonical, &args, &override_value)?
         } else {
-            if renders_on_gpu(op) {
+            if renders_on_gpu(&canonical) {
                 crate::handlers::gpu::acquire()?;
+            }
+            // A stock render writes its output inside the call: one clear before it and one check
+            // after, so a Freestyle style module that failed during it fails the operator instead
+            // of leaving its frames as a finished render.
+            let style_render = canonical.split('.').next() == Some("render");
+            if style_render {
+                ba_freestyle::clear_script_error();
             }
             let raw = ctx
                 .engine
-                .op_call_json(op, &args.to_string(), Some(&override_value.to_string()))
+                .op_call_json(
+                    &canonical,
+                    &args.to_string(),
+                    Some(&override_value.to_string()),
+                )
                 .map_err(crate::handlers::scene::shim_err)?;
+            if style_render && let Some(message) = ba_freestyle::last_script_error() {
+                return Err(CommandError::new(ErrorCode::BlenderError, message)
+                    .with_hint(
+                        "Port custom Freestyle style modules to Psychoscript (JavaScript) using `import { Operators, ... } from \"freestyle\"`, or switch Freestyle control mode to EDITOR.",
+                    )
+                    .with_details(json!({"op": canonical, "freestyle_script_error": true})));
+            }
             serde_json::from_str(&raw).map_err(|e| {
                 CommandError::new(
                     ErrorCode::InternalError,
@@ -3995,17 +5331,17 @@ export default Object.freeze({ data: __D, context: __C, ops: __ops, path: __path
             return match kind {
                 "object_not_found" => Err(CommandError::new(
                     ErrorCode::NotFound,
-                    format!("Operator '{}': {}", op, message),
+                    format!("Operator '{}': {}", shown, message),
                 )
                 .with_hint("Create/select the object first, or edit through D and C in script.run.")),
                 "operator_not_found" => Err(CommandError::new(
                     ErrorCode::NotFound,
-                    format!("Operator '{}' not found", op),
+                    format!("Operator '{}' not found", shown),
                 )
                 .with_hint("Use schema.search category=operator to find a headless-safe operator.")),
                 _ => Err(CommandError::new(
                     ErrorCode::BlenderError,
-                    format!("Operator '{}' failed: {}", op, message),
+                    format!("Operator '{}' failed: {}", shown, message),
                 )
                 .with_hint("Prefer bpy.data APIs or a curated command; operators can depend on UI context.")),
             };
@@ -4013,22 +5349,638 @@ export default Object.freeze({ data: __D, context: __C, ops: __ops, path: __path
         if outcome.get("polled").and_then(Value::as_bool) != Some(true) {
             return Err(CommandError::new(
                 ErrorCode::InvalidState,
-                format!("Operator '{}' poll() is false in this context", op),
+                format!("Operator '{}' poll() is false in this context", shown),
             )
             .with_hint("Supply context_override with active_object/object/selected_objects, or use a curated command.")
             .with_details(json!({
-                "op": op,
+                "op": shown,
                 "context_override": override_value,
                 "poll_error": outcome.get("poll_error").cloned().unwrap_or(Value::Null),
             })));
         }
+        // The operator replaced Main (wm.open_mainfile and the like): every handle the program
+        // holds into the old file is stale, even where the data sits at the same address.
+        if outcome.get("file_replaced").and_then(Value::as_bool) == Some(true) {
+            rna::file_replaced();
+        }
         Ok(json!({
-            "op": op,
+            "op": shown,
             "polled": true,
             "status": outcome.get("status").cloned().unwrap_or_else(|| json!([])),
             "elapsed_ms": elapsed_ms,
             "active_object": outcome.get("active_object").cloned().unwrap_or(Value::Null),
+            "file_replaced": outcome.get("file_replaced").cloned().unwrap_or(json!(false)),
         }))
+    }
+
+    /// A host-dispatched operator's result as the bpy.ops outcome the program sees: FINISHED, its
+    /// own keys (the file it wrote, bytes, objects, the export's files) and the warnings it
+    /// reported, which the script must see rather than swallow.
+    fn op_result(op: &str, started: Instant, result: &Value) -> Value {
+        let mut value = json!({
+            "op": op,
+            "polled": true,
+            "status": ["FINISHED"],
+            "elapsed_ms": round3(started.elapsed().as_secs_f64() * 1000.0),
+        });
+        if let Some(map) = value.as_object_mut() {
+            for key in [
+                "path", "bytes", "files", "objects", "warnings", "reports", "imported", "denoised",
+            ] {
+                if let Some(item) = result.get(key)
+                    && !item.is_null()
+                {
+                    map.insert(key.to_string(), item.clone());
+                }
+            }
+        }
+        value
+    }
+
+    /// The context_override's active object, else the view layer's (C.active_object).
+    fn active_object_name(engine: &BlenderEngine, override_value: &Value) -> Option<String> {
+        override_value
+            .get("active_object")
+            .or_else(|| override_value.get("object"))
+            .and_then(Value::as_str)
+            .map(str::to_string)
+            .or_else(|| {
+                crate::handlers::scene::rna_opt(engine, "scene.view_layers[0].objects.active")
+                    .and_then(|value| value.as_str().map(str::to_string))
+            })
+    }
+
+    /// The type of the context's active object (the override's, else the view layer's).
+    fn active_object_type(engine: &BlenderEngine, override_value: &Value) -> Option<String> {
+        let name = active_object_name(engine, override_value)?;
+        crate::handlers::scene::rna_opt(
+            engine,
+            &format!("{}.type", crate::handlers::scene::rna_key(&name)),
+        )
+        .and_then(|value| value.as_str().map(str::to_string))
+    }
+
+    /// The glTF filepath an import or export names, or the ValidationError that names the gap.
+    fn gltf_filepath<'a>(args: &'a Value, shown: &str) -> Result<&'a str, CommandError> {
+        args.get("filepath")
+            .and_then(Value::as_str)
+            .filter(|path| !path.is_empty())
+            .ok_or_else(|| {
+                CommandError::new(
+                    ErrorCode::ValidationError,
+                    format!("Operator '{shown}' needs a filepath"),
+                )
+                .with_hint("Pass filepath: the .glb or .gltf to read or write.")
+            })
+    }
+
+    /// A stock operator keyword the native implementation has no equivalent for: refused by name,
+    /// so an option can never silently change meaning.
+    fn unsupported_kwarg(op: &str, key: &str, supported: &str) -> CommandError {
+        CommandError::new(
+            ErrorCode::ValidationError,
+            format!(
+                "Operator '{op}': the option '{key}' is not supported by the native implementation"
+            ),
+        )
+        .with_hint(format!(
+            "The native {op} implements: {supported}. Drop '{key}', or run stock Blender for it."
+        ))
+        .with_details(json!({"op": op, "unsupported": key}))
+    }
+
+    /// The poll of a host-dispatched operator, with the context the call will run in: None when
+    /// the id is not one of them.
+    fn host_op_poll(
+        ctx: &mut CommandContext<'_>,
+        canonical: &str,
+        override_value: &Value,
+    ) -> Option<Result<bool, CommandError>> {
+        let active = override_value
+            .get("active_object")
+            .or_else(|| override_value.get("object"))
+            .and_then(Value::as_str);
+        match canonical {
+            "uv.export_layout" => Some(
+                crate::handlers::asset::poll_uv_layout(override_value)
+                    .map_err(|e| CommandError::new(ErrorCode::BlenderError, e)),
+            ),
+            "import_anim.bvh" | "import_curve.svg" | "import_scene.fbx" | "import_scene.gltf" => {
+                Some(Ok(true))
+            }
+            "export_anim.bvh" => Some(
+                crate::handlers::asset::bvh_export_poll(ctx.engine, active)
+                    .map_err(|e| CommandError::new(ErrorCode::BlenderError, e)),
+            ),
+            "export_scene.fbx"
+            | "export_scene.gltf"
+            | "cycles.denoise_animation"
+            | "cycles.merge_images" => Some(Ok(true)),
+            // Stock's poll is context.light alone: the native implementation runs in exactly that
+            // context, so its poll is the same predicate.
+            "cycles.use_shading_nodes" => Some(Ok(active_object_type(ctx.engine, override_value)
+                .as_deref()
+                == Some("LIGHT"))),
+            _ => None,
+        }
+    }
+
+    /// `export_scene.fbx` on the native FBX writer: the stock keyword interface, mapped to
+    /// asset.export's request, with every option the native writer does not implement refused by
+    /// name.
+    fn fbx_export(
+        ctx: &mut CommandContext<'_>,
+        op: &str,
+        started: Instant,
+        args: &Value,
+    ) -> Result<Value, CommandError> {
+        /// The options the native writer implements (stock names).
+        const SUPPORTED: &str = "filepath, use_selection, use_mesh_modifiers, bake_anim, use_anim, use_custom_props, axis_forward, axis_up, apply_scale_options, global_scale";
+        let mut params = serde_json::Map::new();
+        for (key, value) in args.as_object().into_iter().flatten() {
+            match key.as_str() {
+                "filepath" => {
+                    let path = value
+                        .as_str()
+                        .filter(|path| !path.is_empty())
+                        .ok_or_else(|| {
+                            CommandError::new(
+                                ErrorCode::ValidationError,
+                                format!("Operator '{op}' needs a filepath"),
+                            )
+                            .with_hint("Pass filepath: the .fbx to write.")
+                        })?;
+                    if !path.to_ascii_lowercase().ends_with(".fbx") {
+                        return Err(CommandError::new(
+                            ErrorCode::ValidationError,
+                            format!("Operator '{op}': filepath '{path}' is not a .fbx file"),
+                        )
+                        .with_hint("Pass a path ending in .fbx."));
+                    }
+                    let path = crate::expand_path(path, &ctx.engine.file_path())?;
+                    params.insert("path".into(), json!(path));
+                }
+                "use_selection" => {
+                    params.insert("selected_only".into(), value.clone());
+                }
+                "use_mesh_modifiers" => {
+                    params.insert("apply_modifiers".into(), value.clone());
+                }
+                "bake_anim" | "use_anim" => {
+                    params.insert("export_animations".into(), value.clone());
+                }
+                // Custom properties are a real control of the native writer (false is stock's
+                // default): both values are forwarded, never ignored.
+                "use_custom_props" => match value.as_bool() {
+                    Some(use_custom_props) => {
+                        params.insert("use_custom_props".into(), json!(use_custom_props));
+                    }
+                    None => return Err(unsupported_kwarg(op, key, SUPPORTED)),
+                },
+                "axis_forward" if value.as_str() == Some("-Z") => {}
+                "axis_up" if value.as_str() == Some("Y") => {}
+                "apply_scale_options" if value.as_str() == Some("FBX_SCALE_NONE") => {}
+                "global_scale" if value.as_f64() == Some(1.0) => {}
+                _ => return Err(unsupported_kwarg(op, key, SUPPORTED)),
+            }
+        }
+        if !params.contains_key("path") {
+            return Err(CommandError::new(
+                ErrorCode::ValidationError,
+                format!("Operator '{op}' needs a filepath"),
+            )
+            .with_hint("Pass filepath: the .fbx to write."));
+        }
+        let exported = crate::handlers::asset::handle_export(ctx, &Value::Object(params)).map_err(
+            |error| CommandError::new(error.code, format!("Operator '{op}': {}", error.message)),
+        )?;
+        Ok(op_result(op, started, &exported))
+    }
+
+    /// `import_scene.fbx` on the native `wm.fbx_import` operator: the stock keywords mapped to the
+    /// native ones, and every stock keyword the native importer has no equivalent for refused by
+    /// name (an option that quietly changed meaning would import a different file than asked).
+    fn fbx_import(
+        ctx: &mut CommandContext<'_>,
+        op: &str,
+        started: Instant,
+        args: &Value,
+        override_value: &Value,
+    ) -> Result<Value, CommandError> {
+        const SUPPORTED: &str = "filepath, files, directory, global_scale, use_custom_normals, use_custom_props, use_custom_props_enum_as_string, use_subsurf, colors_type, ignore_leaf_bones, use_anim, anim_offset, validate_meshes, check_existing, filter_glob, ui_tab";
+        let mut native = serde_json::Map::new();
+        for (key, value) in args.as_object().into_iter().flatten() {
+            match key.as_str() {
+                "filepath" => {
+                    let path = value.as_str().unwrap_or_default();
+                    native.insert(
+                        "filepath".into(),
+                        json!(crate::expand_path(path, &ctx.engine.file_path())?),
+                    );
+                }
+                "files"
+                | "directory"
+                | "global_scale"
+                | "use_custom_normals"
+                | "use_custom_props"
+                | "use_custom_props_enum_as_string"
+                | "ignore_leaf_bones"
+                | "use_anim"
+                | "anim_offset"
+                | "validate_meshes" => {
+                    native.insert(key.clone(), value.clone());
+                }
+                // The add-on's subdivision flag is the native operator's import_subdivision.
+                "use_subsurf" => {
+                    native.insert("import_subdivision".into(), value.clone());
+                }
+                // The add-on's colors_type is the native operator's import_colors enum. An unknown
+                // value is refused by name: mapping it to SRGB would import a different colour
+                // space than the caller asked for.
+                "colors_type" => {
+                    let Some(raw) = value.as_str() else {
+                        return Err(CommandError::new(
+                            ErrorCode::ValidationError,
+                            format!(
+                                "Operator '{op}': colors_type must be one of NONE, SRGB or LINEAR"
+                            ),
+                        )
+                        .with_hint(
+                            "Pass colors_type as a string: \"NONE\", \"SRGB\" or \"LINEAR\".",
+                        ));
+                    };
+                    let colors = match raw.to_ascii_uppercase().as_str() {
+                        "NONE" => "NONE",
+                        "LINEAR" => "LINEAR",
+                        "SRGB" => "SRGB",
+                        other => {
+                            return Err(CommandError::new(
+                                ErrorCode::ValidationError,
+                                format!(
+                                    "Operator '{op}': colors_type '{raw}' is not one of NONE, SRGB or LINEAR"
+                                ),
+                            )
+                            .with_hint("Stock's colors_type is NONE, SRGB or LINEAR; pick one of those.")
+                            .with_details(json!({"op": op, "colors_type": other})));
+                        }
+                    };
+                    native.insert("import_colors".into(), json!(colors));
+                }
+                // The file browser's own flags: the native operator neither needs nor takes them.
+                "check_existing" | "filter_glob" | "ui_tab" => {}
+                _ => return Err(unsupported_kwarg(op, key, SUPPORTED)),
+            }
+        }
+        if !native.contains_key("filepath") && !native.contains_key("files") {
+            return Err(CommandError::new(
+                ErrorCode::ValidationError,
+                format!("Operator '{op}' needs a filepath"),
+            )
+            .with_hint("Pass filepath: the .fbx to import."));
+        }
+        let raw = ctx
+            .engine
+            .op_call_json(
+                "wm.fbx_import",
+                &Value::Object(native).to_string(),
+                Some(&override_value.to_string()),
+            )
+            .map_err(crate::handlers::scene::shim_err)?;
+        let outcome: Value = serde_json::from_str(&raw).map_err(|e| {
+            CommandError::new(
+                ErrorCode::InternalError,
+                format!("Invalid wm.fbx_import JSON: {e}"),
+            )
+        })?;
+        if outcome.get("ok").and_then(Value::as_bool) != Some(true) {
+            let message = outcome
+                .get("message")
+                .and_then(Value::as_str)
+                .unwrap_or("the importer failed");
+            return Err(CommandError::new(
+                ErrorCode::BlenderError,
+                format!("Operator '{op}': {message}"),
+            )
+            .with_hint(
+                "Check that the file is an FBX Blender can read, and that filepath is right.",
+            ));
+        }
+        if outcome.get("polled").and_then(Value::as_bool) != Some(true) {
+            return Err(CommandError::new(
+                ErrorCode::InvalidState,
+                format!("Operator '{op}' poll() is false in this context"),
+            )
+            .with_hint("A background session may need a window for the importer's poll; pass context_override."));
+        }
+        // The native operator's own status, not an assumed FINISHED: a CANCELLED or empty native
+        // result is the program's answer too.
+        let mut value = op_result(op, started, &outcome);
+        if let Some(status) = outcome.get("status")
+            && !status.is_null()
+        {
+            value["status"] = status.clone();
+        }
+        Ok(value)
+    }
+
+    /// `cycles.denoise_animation` (stock operators.py:30-110): one file, or the scene's output
+    /// sequence and frame range, denoised through the CCL bridge with the view layer's denoising
+    /// settings.
+    fn cycles_denoise(
+        engine: &BlenderEngine,
+        op: &str,
+        started: Instant,
+        args: &Value,
+    ) -> Result<Value, CommandError> {
+        let supported = "input_filepath, output_filepath";
+        for key in args.as_object().into_iter().flatten().map(|(key, _)| key) {
+            if !matches!(key.as_str(), "input_filepath" | "output_filepath") {
+                return Err(unsupported_kwarg(op, key, supported));
+            }
+        }
+        let input = args
+            .get("input_filepath")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        let output = args
+            .get("output_filepath")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        let (in_path, out_path, frame_start, frame_end) = if input.is_empty() {
+            // The animation: the scene's render filepath pattern and frame range, as stock.
+            let pattern = crate::handlers::scene::rna_opt(engine, "scene.render.filepath")
+                .and_then(|value| {
+                    value
+                        .as_str()
+                        .map(str::to_string)
+                        .filter(|path| !path.is_empty())
+                })
+                .ok_or_else(|| {
+                    CommandError::new(
+                        ErrorCode::InvalidState,
+                        format!("Operator '{op}': neither input_filepath nor the scene's render filepath names what to denoise"),
+                    )
+                    .with_hint("Pass input_filepath, or set scene.render.filepath and the frame range (render.sequence writes them).")
+                })?;
+            let start = crate::handlers::bake::scene_frame(engine, "scene.frame_start", 1);
+            let end = crate::handlers::bake::scene_frame(engine, "scene.frame_end", 250);
+            let pattern = crate::expand_path(&pattern, &engine.file_path())?;
+            let out = if output.is_empty() {
+                pattern.clone()
+            } else {
+                crate::expand_path(&output, &engine.file_path())?
+            };
+            (pattern, out, start, end)
+        } else {
+            let in_path = crate::expand_path(&input, &engine.file_path())?;
+            if !std::path::Path::new(&in_path).is_file() {
+                return Err(CommandError::new(
+                    ErrorCode::NotFound,
+                    format!("Operator '{op}': frame '{in_path}' not found; the animation must be complete"),
+                )
+                .with_hint("Denoise a file that exists, or omit input_filepath to use the scene's sequence."));
+            }
+            let out_path = if output.is_empty() {
+                in_path.clone()
+            } else {
+                crate::expand_path(&output, &engine.file_path())?
+            };
+            // One file: a one-frame range, so the bridge reads the file named rather than a
+            // sequence around it.
+            (in_path, out_path, 1, 1)
+        };
+        // A confined run names one file it may read and one it may write: the scene-pattern form
+        // denoises a whole sequence, and a range over one frame is still the bridge expanding
+        // frames around it, both of which are files the path policy never resolved.
+        let (in_path, out_path) = if let Some(policy) = policy().filter(|policy| policy.confined())
+        {
+            if input.is_empty() {
+                return Err(super::denied(
+                    &format!("run bpy.ops.{op} over the scene's sequence"),
+                    policy.origin,
+                    "the scene's render filepath names a frame sequence, so the call would touch files the path policy never resolved",
+                ));
+            }
+            if frame_start != frame_end {
+                return Err(super::denied(
+                    &format!("run bpy.ops.{op} over frames {frame_start}..{frame_end}"),
+                    policy.origin,
+                    "the call would read and write a frame sequence, not one file",
+                ));
+            }
+            let input = policy
+                .permits_path(&format!("denoise {in_path}"), &in_path, false)
+                .map_err(|error| {
+                    CommandError::new(error.code, format!("Operator '{op}': {}", error.message))
+                })?;
+            let output = policy
+                .permits_path(&format!("write {out_path}"), &out_path, true)
+                .map_err(|error| {
+                    CommandError::new(error.code, format!("Operator '{op}': {}", error.message))
+                })?;
+            (
+                input.to_string_lossy().into_owned(),
+                output.to_string_lossy().into_owned(),
+            )
+        } else {
+            (in_path, out_path)
+        };
+        // Blender 5.3's denoisers (OIDN/OptiX) read their settings directly from the scene's
+        // view layer; legacy NLM radius/strength/feature_strength/relative_pca are neutral 0.
+        let radius = 0;
+        let strength = 0.0_f32;
+        let feature_strength = 0.0_f32;
+        let relative_pca = false;
+        engine
+            .ccl_denoise(
+                &in_path,
+                &out_path,
+                frame_start as i32,
+                frame_end as i32,
+                radius,
+                strength,
+                feature_strength,
+                relative_pca,
+            )
+            .map_err(|message| {
+                CommandError::new(ErrorCode::BlenderError, format!("Operator '{op}': {message}"))
+                    .with_hint("Denoising reads OpenEXR multilayer frames with denoising passes: check that the frames exist and carry them.")
+            })?;
+        let mut value = op_result(op, started, &json!({}));
+        value["denoised"] = json!({
+            "input": in_path,
+            "output": out_path,
+            "frame_start": frame_start,
+            "frame_end": frame_end,
+        });
+        Ok(value)
+    }
+
+    /// `cycles.merge_images` (stock operators.py:113-148): multi-layer renders merged into one
+    /// image of reduced noise, through the CCL bridge.
+    fn cycles_merge(
+        engine: &BlenderEngine,
+        op: &str,
+        started: Instant,
+        args: &Value,
+    ) -> Result<Value, CommandError> {
+        let supported = "input_filepath1, input_filepath2, input_filepaths, output_filepath";
+        for key in args.as_object().into_iter().flatten().map(|(key, _)| key) {
+            if !matches!(
+                key.as_str(),
+                "input_filepath1" | "input_filepath2" | "input_filepaths" | "output_filepath"
+            ) {
+                return Err(unsupported_kwarg(op, key, supported));
+            }
+        }
+        // Stock's schema is two named paths (and Baku's own list argument for many layers): each is
+        // validated by name and type, never skipped because it is not a string.
+        let mut inputs: Vec<String> = Vec::new();
+        for key in ["input_filepath1", "input_filepath2"] {
+            match args.get(key) {
+                None | Some(Value::Null) => {}
+                Some(Value::String(path)) if !path.is_empty() => {
+                    inputs.push(crate::expand_path(path, &engine.file_path())?);
+                }
+                Some(_) => {
+                    return Err(CommandError::new(
+                        ErrorCode::ValidationError,
+                        format!("Operator '{op}': {key} must be a non-empty path string"),
+                    )
+                    .with_hint("Pass input_filepath1 and input_filepath2 as path strings, or input_filepaths as an array of them."));
+                }
+            }
+        }
+        match args.get("input_filepaths") {
+            None | Some(Value::Null) => {}
+            Some(Value::Array(list)) => {
+                for (index, value) in list.iter().enumerate() {
+                    let Some(path) = value.as_str().filter(|path| !path.is_empty()) else {
+                        return Err(CommandError::new(
+                            ErrorCode::ValidationError,
+                            format!(
+                                "Operator '{op}': input_filepaths[{index}] must be a non-empty path string"
+                            ),
+                        )
+                        .with_hint("input_filepaths is an array of path strings, one per layer to merge."));
+                    };
+                    inputs.push(crate::expand_path(path, &engine.file_path())?);
+                }
+            }
+            Some(_) => {
+                return Err(CommandError::new(
+                    ErrorCode::ValidationError,
+                    format!("Operator '{op}': input_filepaths must be an array of path strings"),
+                )
+                .with_hint("Pass input_filepaths: [\"/tmp/a.exr\", \"/tmp/b.exr\"]."));
+            }
+        }
+        if inputs.len() < 2 {
+            return Err(CommandError::new(
+                ErrorCode::ValidationError,
+                format!("Operator '{op}' needs two input files"),
+            )
+            .with_hint("Pass input_filepath1 and input_filepath2 (or input_filepaths)."));
+        }
+        let output = args
+            .get("output_filepath")
+            .and_then(Value::as_str)
+            .filter(|path| !path.is_empty())
+            .ok_or_else(|| {
+                CommandError::new(
+                    ErrorCode::ValidationError,
+                    format!("Operator '{op}' needs an output_filepath"),
+                )
+                .with_hint("Pass output_filepath: the merged image to write.")
+            })?;
+        let mut output = crate::expand_path(output, &engine.file_path())?;
+        // A confined run gets the resolved files it was authorized for, and only one of each: the
+        // merge writes its output beside inputs the policy checked, so both sides are bound.
+        if let Some(policy) = policy().filter(|policy| policy.confined()) {
+            let mut bound = Vec::with_capacity(inputs.len());
+            for path in &inputs {
+                let resolved = policy
+                    .permits_path(&format!("merge {path}"), path, false)
+                    .map_err(|error| {
+                        CommandError::new(error.code, format!("Operator '{op}': {}", error.message))
+                    })?;
+                bound.push(resolved.to_string_lossy().into_owned());
+            }
+            let resolved = policy
+                .permits_path(&format!("write {output}"), &output, true)
+                .map_err(|error| {
+                    CommandError::new(error.code, format!("Operator '{op}': {}", error.message))
+                })?;
+            output = resolved.to_string_lossy().into_owned();
+            inputs = bound;
+        } else if let Some(policy) = policy() {
+            for path in &inputs {
+                policy
+                    .permits_path(&format!("merge {path}"), path, false)
+                    .map_err(|error| {
+                        CommandError::new(error.code, format!("Operator '{op}': {}", error.message))
+                    })?;
+            }
+            policy
+                .permits_path(&format!("write {output}"), &output, true)
+                .map_err(|error| {
+                    CommandError::new(error.code, format!("Operator '{op}': {}", error.message))
+                })?;
+        }
+        engine.ccl_merge(&inputs, &output).map_err(|message| {
+            CommandError::new(
+                ErrorCode::BlenderError,
+                format!("Operator '{op}': {message}"),
+            )
+            .with_hint(
+                "Merging reads OpenEXR multilayer frames rendered with different sample ranges.",
+            )
+        })?;
+        let mut value = op_result(op, started, &json!({}));
+        value["merged"] = json!({"inputs": inputs, "output": output});
+        Ok(value)
+    }
+
+    /// `cycles.use_shading_nodes` (stock operators.py:14-27): switches nodes on for the context's
+    /// light — and, where the caller has none, for the active material or the world.
+    fn cycles_use_shading_nodes(
+        engine: &BlenderEngine,
+        op: &str,
+        started: Instant,
+        override_value: &Value,
+        args: &Value,
+    ) -> Result<Value, CommandError> {
+        // Stock's operator has no properties and its poll is `context.light` alone
+        // (operators.py:14-27): a keyword it does not declare is a TypeError, and a context
+        // without a light is a false poll — never a material or the world instead.
+        if let Some(key) = args.as_object().and_then(|fields| fields.keys().next()) {
+            return Err(CommandError::new(
+                ErrorCode::ValidationError,
+                format!(
+                    "Operator '{op}': the option '{key}' is not supported by the native implementation"
+                ),
+            )
+            .with_hint("Stock's cycles.use_shading_nodes takes no keyword arguments."));
+        }
+        if active_object_type(engine, override_value).as_deref() != Some("LIGHT") {
+            return Err(CommandError::new(
+                ErrorCode::InvalidState,
+                format!("Operator '{op}' poll() is false: the context has no light to use nodes on"),
+            )
+            .with_hint("Make a light object active (or pass context_override.active_object naming one); stock's operator acts on context.light only."));
+        }
+        let name = active_object_name(engine, override_value).unwrap_or_default();
+        engine
+            .rna_set_bool(
+                &format!("{}.data.use_nodes", crate::handlers::scene::rna_key(&name)),
+                true,
+            )
+            .map_err(crate::handlers::scene::shim_err)?;
+        let mut value = op_result(op, started, &json!({}));
+        value["use_nodes"] = json!({"target": format!("light '{name}'"), "enabled": true});
+        Ok(value)
     }
 
     /// The error bpy.ops.`shown` throws for `error`, with its code and hint.
@@ -4051,24 +6003,52 @@ export default Object.freeze({ data: __D, context: __C, ops: __ops, path: __path
         // The spelling is the user's, but a name with surrounding whitespace must not split the
         // message across lines: trim it wherever it is named.
         let shown = op.trim();
-        let parse = |cx: &mut HostCtx<'a>, index: usize| -> Option<Value> {
-            cx.text(args.get(index))
-                .and_then(|t| serde_json::from_str(&t).ok())
-        };
+        // The canonical id names the poll and the execution alike, so a spelling that polls true
+        // cannot run something else.
+        let canonical = canonical_operator(&op);
+        // The native operators run in the bl_ops runtime (bpy.ops checks __bl_ops first), so a
+        // call reaching here means that check was bypassed: refuse rather than fall back to the
+        // stock operator, which a build without an interpreter does not have at all.
+        // Host-dispatched native Rust I/O operators live in the bl_ops metadata table (so
+        // schema.search/describe expose them), while their bodies run behind op_call here.
+        if !ba_bl_ops::is_host_dispatched(&canonical) && ba_bl_ops::is_native_bl_op(&canonical) {
+            return Err(cx.error(&format!(
+                "bpy.ops.{shown} is a native bl_ops operator and runs through the bl_ops module, not RNA"
+            )));
+        }
+        // A JSON argument that does not parse is the program's mistake, not an empty kwargs call:
+        // say which argument and where, rather than running with defaults.
+        let parse =
+            |cx: &mut HostCtx<'a>, index: usize, what: &str| -> Result<Option<Value>, Val<'a>> {
+                let Some(text) = cx.text(args.get(index)).map(|text| text.into_owned()) else {
+                    return Ok(None);
+                };
+                match serde_json::from_str::<Value>(&text) {
+                    Ok(value) => Ok(Some(value)),
+                    Err(error) => {
+                        let message = format!("bpy.ops.{shown}: {what} is not valid JSON: {error}");
+                        Err(cx.error(&message))
+                    }
+                }
+            };
         if args.get(1).is_null() {
-            let polled = with_session(|ctx, _| ctx.engine.op_poll(&op));
+            // The poll with no context override: the stock operator's poll, or the native
+            // implementation's own for a host-dispatched id.
+            let polled = with_session(|ctx, _| match host_op_poll(ctx, &canonical, &Value::Null) {
+                Some(result) => result,
+                None => ctx
+                    .engine
+                    .op_poll(&canonical)
+                    .map_err(crate::handlers::session::map_shim_err),
+            });
             return match polled {
                 Some(Ok(can_run)) => Ok(Val::bool(can_run)),
-                Some(Err(e)) => Err(op_thrown(
-                    cx,
-                    shown,
-                    &crate::handlers::session::map_shim_err(e),
-                )),
+                Some(Err(error)) => Err(op_thrown(cx, shown, &error)),
                 None => Err(cx.error("bpy.ops: the session is no longer serving this script")),
             };
         }
-        let op_args = parse(cx, 1).unwrap_or_else(|| json!({}));
-        let override_ = parse(cx, 2).unwrap_or(Value::Null);
+        let op_args = parse(cx, 1, "args")?.unwrap_or_else(|| json!({}));
+        let override_ = parse(cx, 2, "context_override")?.unwrap_or(Value::Null);
         let result = with_session(|ctx, stats| {
             note_rna_writes(ctx);
             let started = Instant::now();
@@ -4080,7 +6060,17 @@ export default Object.freeze({ data: __D, context: __C, ops: __ops, path: __path
                 ctx.state.inputs.imported(ctx.engine)?;
             }
             record(stats, &format!("bpy.ops.{shown}"), &result, None, started);
-            rna::sync(true);
+            // An operator that replaced Main (wm.open_mainfile) already invalidated by the file
+            // epoch; anything else only changed the scene.
+            let replaced = result
+                .as_ref()
+                .ok()
+                .and_then(|value| value.get("file_replaced"))
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            if !replaced {
+                rna::sync(true);
+            }
             result
         });
         let value = match result {
@@ -4088,6 +6078,24 @@ export default Object.freeze({ data: __D, context: __C, ops: __ops, path: __path
             Some(Err(error)) => return Err(op_thrown(cx, shown, &error)),
             None => return Err(cx.error("bpy.ops: the session is no longer serving this script")),
         };
+        // The operator's reports (the warnings an exporter raised) reach the run's report: bpy.ops
+        // returns only the status, so they would otherwise be lost.
+        if let Some(warnings) = value.get("warnings").and_then(Value::as_array) {
+            let lines: Vec<String> = warnings
+                .iter()
+                .filter_map(Value::as_str)
+                .map(|line| format!("bpy.ops.{shown}: {line}"))
+                .collect();
+            if !lines.is_empty() {
+                with_run(|_, run| {
+                    for line in lines {
+                        if run.warnings.len() < 20 && !run.warnings.contains(&line) {
+                            run.warnings.push(line);
+                        }
+                    }
+                });
+            }
+        }
         let status: Vec<Val<'a>> = value
             .get("status")
             .and_then(Value::as_array)
@@ -4104,10 +6112,28 @@ export default Object.freeze({ data: __D, context: __C, ops: __ops, path: __path
     /// catalogs have no API at all. The result comes back as JSON for bpy to shape.
     fn rna_library<'a>(cx: &mut HostCtx<'a>, args: Args<'a>) -> Result<Val<'a>, Val<'a>> {
         let cmd = text_arg(cx, &args, 0)?;
-        let params: Value = cx
-            .text(args.get(1))
-            .and_then(|text| serde_json::from_str(&text).ok())
-            .unwrap_or_else(|| json!({}));
+        // A program the .blend carries may not load another .blend: D.libraries.load reads a file
+        // and appends its data into the open scene.
+        if let Some(policy) = policy().filter(|policy| policy.confined()) {
+            return Err(cx.error(&format!(
+                "{}: D.libraries.{cmd} reads another .blend, which a {} may not do",
+                super::PERMISSION_DENIED,
+                policy.origin.as_str()
+            )));
+        }
+        // An options object that does not parse is the program's mistake, not an empty call.
+        let options: Option<String> = cx.text(args.get(1)).map(|text| text.into_owned());
+        let params: Value = match options {
+            Some(text) => match serde_json::from_str::<Value>(&text) {
+                Ok(value) => value,
+                Err(error) => {
+                    return Err(cx.error(&format!(
+                        "D.libraries.{cmd}: options are not valid JSON: {error}"
+                    )));
+                }
+            },
+            None => json!({}),
+        };
         let result = with_session(|ctx, stats| {
             note_rna_writes(ctx);
             let result = self::call(ctx, &cmd, params, None, stats);
@@ -4130,6 +6156,208 @@ export default Object.freeze({ data: __D, context: __C, ops: __ops, path: __path
         }
     }
 
+    /// `__rna.libwrite(actionName, filepath)`: writes just that Action (and the IDs it needs) into a
+    /// .blend through Blender's BLO APIs — a pose library asset's copy, without the whole session.
+    /// The path must be inside a confined run's root.
+    fn rna_library_write_action<'a>(
+        cx: &mut HostCtx<'a>,
+        args: Args<'a>,
+    ) -> Result<Val<'a>, Val<'a>> {
+        let action = text_arg(cx, &args, 0)?;
+        let filepath = text_arg(cx, &args, 1)?;
+        // The resolved path is the one written: the caller's string resolves under the root, and
+        // the library helper resolves a relative path against the blend or the cwd.
+        let filepath = if let Some(policy) = policy() {
+            policy
+                .permits_path(&format!("write action '{action}' to"), &filepath, true)
+                .map_err(|error| rna_error(cx, &error.message))?
+                .to_string_lossy()
+                .into_owned()
+        } else {
+            filepath
+        };
+        match with_session(|ctx, _| ctx.engine.library_write_action(&action, &filepath)) {
+            Some(Ok(())) => Ok(Val::bool(true)),
+            Some(Err(message)) => Err(rna_error(cx, &message)),
+            None => Err(cx.error("__rna.libwrite: the session is no longer serving this script")),
+        }
+    }
+
+    fn json_to_val<'a>(cx: &mut HostCtx<'a>, value: &Value) -> Result<Val<'a>, Val<'a>> {
+        match value {
+            Value::Null => Ok(Val::null()),
+            Value::Bool(b) => Ok(Val::bool(*b)),
+            Value::Number(n) => Ok(Val::num(n.as_f64().unwrap_or(0.0))),
+            Value::String(s) => Ok(cx.string(s)),
+            Value::Array(items) => {
+                let mut vals = Vec::with_capacity(items.len());
+                for item in items {
+                    vals.push(json_to_val(cx, item)?);
+                }
+                Ok(cx.array(&vals))
+            }
+            Value::Object(map) => {
+                let obj = cx.object();
+                for (k, v) in map {
+                    let val = json_to_val(cx, v)?;
+                    cx.set(obj, k, val)?;
+                }
+                Ok(obj)
+            }
+        }
+    }
+
+    /// `__rna.libnames(filepath)`: the Action names a .blend offers, as an array of
+    /// `{name, is_asset}` objects, without opening it as a scene.
+    fn rna_library_read_action_names<'a>(
+        cx: &mut HostCtx<'a>,
+        args: Args<'a>,
+    ) -> Result<Val<'a>, Val<'a>> {
+        let filepath = text_arg(cx, &args, 0)?;
+        let filepath = if let Some(policy) = policy() {
+            policy
+                .permits_path(
+                    &format!("read the actions of '{filepath}'"),
+                    &filepath,
+                    false,
+                )
+                .map_err(|error| rna_error(cx, &error.message))?
+                .to_string_lossy()
+                .into_owned()
+        } else {
+            filepath
+        };
+        match with_session(|ctx, _| ctx.engine.library_read_action_names(&filepath)) {
+            Some(Ok(value)) => json_to_val(cx, &value),
+            Some(Err(message)) => Err(rna_error(cx, &message)),
+            None => Err(cx.error("__rna.libnames: the session is no longer serving this script")),
+        }
+    }
+
+    /// `__rna.libappend(filepath, actionName)`: appends one Action from a .blend into the open scene
+    /// and returns the Action it made (its name may be suffixed on a collision).
+    fn rna_library_append_single_action<'a>(
+        cx: &mut HostCtx<'a>,
+        args: Args<'a>,
+    ) -> Result<Val<'a>, Val<'a>> {
+        let filepath = text_arg(cx, &args, 0)?;
+        let action = text_arg(cx, &args, 1)?;
+        let filepath = if let Some(policy) = policy() {
+            policy
+                .permits_path(&format!("append action '{action}' from"), &filepath, false)
+                .map_err(|error| rna_error(cx, &error.message))?
+                .to_string_lossy()
+                .into_owned()
+        } else {
+            filepath
+        };
+        match with_session(|ctx, _| ctx.engine.library_append_single_action(&filepath, &action)) {
+            Some(Ok(name)) => Ok(cx.string(&name)),
+            Some(Err(message)) => Err(rna_error(cx, &message)),
+            None => Err(cx.error("__rna.libappend: the session is no longer serving this script")),
+        }
+    }
+
+    /// `__rna.bmhist(objectName, isNext)`: steps the mesh's real edit-mode selection history (BMesh)
+    /// forward or back, as mesh.select_next_item/prev_item do, and says whether it moved.
+    fn rna_bmesh_select_history_step<'a>(
+        cx: &mut HostCtx<'a>,
+        args: Args<'a>,
+    ) -> Result<Val<'a>, Val<'a>> {
+        let object = text_arg(cx, &args, 0)?;
+        let is_next = args.get(1).as_bool().unwrap_or(true);
+        match with_session(|ctx, _| ctx.engine.bmesh_select_history_step(&object, is_next)) {
+            Some(Ok(stepped)) => Ok(Val::bool(stepped)),
+            Some(Err(message)) => Err(rna_error(cx, &message)),
+            None => Err(cx.error("__rna.bmhist: the session is no longer serving this script")),
+        }
+    }
+
+    /// `__rna.utf8val()`: repairs invalid UTF-8 in the scene's strings, as
+    /// wm.blend_strings_utf8_validate does, and returns its report as JSON text
+    /// (`{"checked": n, "changed": n, "fixed": [...]}`).
+    fn rna_blend_strings_utf8_validate<'a>(
+        cx: &mut HostCtx<'a>,
+        _args: Args<'a>,
+    ) -> Result<Val<'a>, Val<'a>> {
+        match with_session(|ctx, _| ctx.engine.blend_strings_utf8_validate()) {
+            Some(Ok((changed, report))) => {
+                let mut value = report;
+                if !value.is_object() {
+                    value = json!({});
+                }
+                value["changed"] = json!(changed);
+                json_to_val(cx, &value)
+            }
+            Some(Err(message)) => Err(rna_error(cx, &message)),
+            None => Err(cx.error("__rna.utf8val: the session is no longer serving this script")),
+        }
+    }
+
+    /// `__rna.idpsett(handle, name, typeTag, valueJson)`: sets an ID property with the type named
+    /// (INT, FLOAT, STRING, BOOL, ...), instead of the temporary half-value a typed creation would
+    /// otherwise need.
+    fn rna_idprop_set_typed<'a>(cx: &mut HostCtx<'a>, args: Args<'a>) -> Result<Val<'a>, Val<'a>> {
+        let handle = number(cx, &args, 0)?;
+        let name = text_arg(cx, &args, 1)?;
+        let type_tag = text_arg(cx, &args, 2)?;
+        // The value as JSON text: a string is taken as the JSON itself, a number or boolean as
+        // that scalar. Anything else must be serialized by the program (JSON.stringify).
+        let value_json = match cx.text(args.get(3)) {
+            Some(text) => text.into_owned(),
+            None => match args.get(3) {
+                value if value.is_null() => "null".to_string(),
+                value if value.is_undefined() => "null".to_string(),
+                value => match value.as_f64() {
+                    Some(n) => n.to_string(),
+                    None => match value.as_bool() {
+                        Some(b) => b.to_string(),
+                        None => {
+                            return Err(rna_error(
+                                cx,
+                                "__rna.idpsett: the value must be JSON text (JSON.stringify it) or a number/boolean/null",
+                            ));
+                        }
+                    },
+                },
+            },
+        };
+        let raw_handle = (handle as u64) >> 16;
+        match with_session(|ctx, _| {
+            ctx.engine
+                .rna_idprop_set_typed(raw_handle, &name, &type_tag, &value_json)
+        }) {
+            Some(Ok(())) => Ok(Val::undefined()),
+            Some(Err(message)) => Err(rna_error(cx, &message)),
+            None => Err(cx.error("__rna.idpsett: the session is no longer serving this script")),
+        }
+    }
+
+    fn rna_coll_add<'a>(cx: &mut HostCtx<'a>, args: Args<'a>) -> Result<Val<'a>, Val<'a>> {
+        let h = number(cx, &args, 0)?;
+        Ok(Val::num(shim(cx, rna::coll_add(h))?))
+    }
+
+    fn rna_coll_remove<'a>(cx: &mut HostCtx<'a>, args: Args<'a>) -> Result<Val<'a>, Val<'a>> {
+        let h = number(cx, &args, 0)?;
+        let index = number(cx, &args, 1)? as i32;
+        shim(cx, rna::coll_remove(h, index))?;
+        Ok(Val::undefined())
+    }
+
+    fn rna_coll_move<'a>(cx: &mut HostCtx<'a>, args: Args<'a>) -> Result<Val<'a>, Val<'a>> {
+        let h = number(cx, &args, 0)?;
+        let old_index = number(cx, &args, 1)? as i32;
+        let new_index = number(cx, &args, 2)? as i32;
+        shim(cx, rna::coll_move(h, old_index, new_index))?;
+        Ok(Val::undefined())
+    }
+
+    fn rna_coll_clear<'a>(cx: &mut HostCtx<'a>, args: Args<'a>) -> Result<Val<'a>, Val<'a>> {
+        let h = number(cx, &args, 0)?;
+        shim(cx, rna::coll_clear(h))?;
+        Ok(Val::undefined())
+    }
     fn rna_type<'a>(cx: &mut HostCtx<'a>, args: Args<'a>) -> Result<Val<'a>, Val<'a>> {
         let ty = number(cx, &args, 0)? as u32;
         let json = shim(cx, rna::type_json(ty))?;
@@ -4531,6 +6759,37 @@ export default Object.freeze({ data: __D, context: __C, ops: __ops, path: __path
         Ok(cx.string(&cwd.to_string_lossy()))
     }
 
+    /// `__rna.warn(op, messagesJson)`: the report-list warnings a native bl_ops operator raised
+    /// during its call, forwarded into the run's warnings (bpy.ops has no report list to read).
+    fn rna_warn<'a>(cx: &mut HostCtx<'a>, args: Args<'a>) -> Result<Val<'a>, Val<'a>> {
+        let op = cx
+            .text(args.get(0))
+            .map(|text| text.into_owned())
+            .unwrap_or_default();
+        let Some(list) = cx.text(args.get(1)).map(|text| text.into_owned()) else {
+            return Ok(Val::undefined());
+        };
+        let Ok(Value::Array(items)) = serde_json::from_str::<Value>(&list) else {
+            return Ok(Val::undefined());
+        };
+        with_run(|_, run| {
+            for item in items {
+                let Some(message) = item.as_str() else {
+                    continue;
+                };
+                let line = if op.is_empty() {
+                    message.to_string()
+                } else {
+                    format!("bpy.ops.{op}: {message}")
+                };
+                if run.warnings.len() < 20 && !run.warnings.contains(&line) {
+                    run.warnings.push(line);
+                }
+            }
+        });
+        Ok(Val::undefined())
+    }
+
     /// bpy.path.resolve_ncase: the path with each component's case matched to the directory
     /// entry that exists, or the path as given when one is not found.
     fn rna_ncase<'a>(cx: &mut HostCtx<'a>, args: Args<'a>) -> Result<Val<'a>, Val<'a>> {
@@ -4637,6 +6896,7 @@ export default Object.freeze({ data: __D, context: __C, ops: __ops, path: __path
         Ok(cx.array(&items))
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn finish(
         outcome: Outcome,
         stats: Stats,
@@ -4645,17 +6905,25 @@ export default Object.freeze({ data: __D, context: __C, ops: __ops, path: __path
         shape: &Shape,
         started: Instant,
         gpu_wait: Duration,
+        prep: Duration,
     ) -> Result<Value, CommandError> {
-        let elapsed_ms = round3(started.elapsed().as_secs_f64() * 1000.0);
         let logs: Vec<String> = outcome.log_lines();
         let errors: u64 = stats.commands.values().map(|c| c.1).sum();
-        let summary = json!({
-            "calls": stats.count,
-            "errors": errors,
-            "logs": logs.len(),
-            "elapsed_ms": elapsed_ms,
-            "gpu_wait_ms": round3(gpu_wait.as_secs_f64() * 1000.0),
-        });
+        // Built where it is attached, after the result is converted to JSON and written: the whole
+        // run's time, preparation (reading, lowering and compiling the entry and its imports)
+        // included, and the conversion and a spill file are work the run did too, so an elapsed_ms
+        // taken before them would be short of what the client waited for. prep_ms says how much of
+        // it preparation was.
+        let summary = |elapsed: std::time::Duration| {
+            json!({
+                "calls": stats.count,
+                "errors": errors,
+                "logs": logs.len(),
+                "elapsed_ms": round3(elapsed.as_secs_f64() * 1000.0),
+                "prep_ms": round3(prep.as_secs_f64() * 1000.0),
+                "gpu_wait_ms": round3(gpu_wait.as_secs_f64() * 1000.0),
+            })
+        };
         let detail = || {
             let mut commands = Map::new();
             for (name, (count, errors, ms)) in &stats.commands {
@@ -4675,11 +6943,17 @@ export default Object.freeze({ data: __D, context: __C, ops: __ops, path: __path
         };
         match outcome.json() {
             Ok(result) => {
-                let mut value = json!({"summary": summary, "truncated": outcome.truncated});
+                let mut value = json!({"truncated": outcome.truncated});
                 let text = result.to_string();
-                // The result is the whole value, inline or in a file, never part of it.
+                // The result is the whole value, inline or in a file, never part of it. A run whose
+                // result is discarded (a file's run_scripts) writes no file for it: nobody would
+                // read a payload the caller never asked for.
                 if text.len() <= super::MAX_RESULT_BYTES {
                     value["result"] = result;
+                } else if shape.discard_result {
+                    value["result"] = Value::Null;
+                    value["result_bytes"] = json!(text.len());
+                    value["result_discarded"] = json!(true);
                 } else {
                     std::fs::write(&shape.result_file, &text).map_err(|e| {
                         CommandError::new(
@@ -4710,6 +6984,7 @@ export default Object.freeze({ data: __D, context: __C, ops: __ops, path: __path
                 if shape.detail {
                     value["detail"] = detail();
                 }
+                value["summary"] = summary(started.elapsed());
                 Ok(value)
             }
             Err(diagnostic) => {
@@ -4731,7 +7006,7 @@ export default Object.freeze({ data: __D, context: __C, ops: __ops, path: __path
                     _ => (ErrorCode::ScriptError, None),
                 };
                 let hint = hint
-                    .or_else(|| name_hint(&message))
+                    .or_else(|| name_hint(&message, shape.origin))
                     .or_else(|| repair_hint(raw_err));
                 let site = error_site(&message, diagnostic.location, shape);
                 let hint = match (&diagnostic.kind, hint) {
@@ -4759,7 +7034,7 @@ export default Object.freeze({ data: __D, context: __C, ops: __ops, path: __path
                 };
                 // One line: the message without its stack (the stack goes in details).
                 let first_line = message.lines().next().unwrap_or("").trim().to_string();
-                let mut details = json!({"kind": diagnostic.kind.name(), "summary": summary});
+                let mut details = json!({"kind": diagnostic.kind.name()});
                 if let Some((file, line, column)) = &site {
                     details["file"] = json!(file);
                     details["line"] = json!(line);
@@ -4785,6 +7060,7 @@ export default Object.freeze({ data: __D, context: __C, ops: __ops, path: __path
                 if shape.detail {
                     details["detail"] = detail();
                 }
+                details["summary"] = summary(started.elapsed());
                 let mut error =
                     CommandError::new(code, format!("{at}: {first_line}")).with_details(details);
                 if let Some(hint) = hint {
@@ -4798,7 +7074,12 @@ export default Object.freeze({ data: __D, context: __C, ops: __ops, path: __path
     /// The modules that are ba's, not the program's: the builtins and psychoscript's module
     /// runtime. Their frames are left out of what an error reports, as Blender's C code is.
     fn builtin_frame(file: &str) -> bool {
-        matches!(file, "bpy" | "mathutils") || file.starts_with("std:")
+        // ba's own modules and psychoscript's module runtime: a program's stack should name the
+        // program, not the framework it called.
+        matches!(
+            file,
+            "bpy" | "mathutils" | "bl_ops" | "bpy_extras.object_utils" | "fs"
+        ) || file.starts_with("std:")
     }
 
     /// (file, line, column) of a stack line: `at f (file:1:2)` or `at file:1:2`.
@@ -4858,14 +7139,10 @@ export default Object.freeze({ data: __D, context: __C, ops: __ops, path: __path
 
     /// A program whose imports could not be prepared: a module (or the program) that does not
     /// parse or compile is a syntax error at its place in its file, an import that does not
-    /// resolve names its specifier. `details.param` is the input to fix: the program's (code or
-    /// path), or module_paths for a module file's.
+    /// resolve names its specifier. `details.param` is the input to fix: the program's (code,
+    /// path or text), or module_paths for a module file's.
     fn prepare_error(error: ModuleError, shape: &Shape) -> CommandError {
-        let program_param = if shape.program == "<program>" {
-            "code"
-        } else {
-            "path"
-        };
+        let program_param = shape.program_param;
         match error {
             ModuleError::Parse { name, diagnostic } | ModuleError::Compile { name, diagnostic } => {
                 // The program's source starts with the stub's line.
@@ -4976,8 +7253,9 @@ export default Object.freeze({ data: __D, context: __C, ops: __ops, path: __path
         };
         Some(hint.into())
     }
-    /// For "ba.x.y is not a function": the closest ba command name.
-    fn name_hint(message: &str) -> Option<String> {
+    /// For "ba.x.y is not a function": why a program a .blend carries cannot call a real command,
+    /// or the closest ba command name.
+    fn name_hint(message: &str, origin: ScriptOrigin) -> Option<String> {
         let first = message.lines().next()?;
         let start = first.find("ba.")?;
         let name: String = first[start + 3..]
@@ -4987,6 +7265,18 @@ export default Object.freeze({ data: __D, context: __C, ops: __ops, path: __path
         let name = name.trim_end_matches('.');
         if !first.contains("is not a function") || name.is_empty() {
             return None;
+        }
+        // A real command the profile refuses: say which capability, not "no such command".
+        if !origin.permits_command(name)
+            && ba_spec::SpecRegistry::load_all()
+                .names()
+                .iter()
+                .any(|cmd| cmd == name)
+        {
+            return Some(format!(
+                "{denied}: ba.{name} is outside the closed profile of a program carried in a .blend, which reads and edits the open scene in memory and has no configuration, session lifecycle, file, render, bake or snapshot authority. Send the program with script.run code or path for the session's full authority.",
+                denied = super::PERMISSION_DENIED
+            ));
         }
         let registry = ba_spec::SpecRegistry::load_all();
         let best = registry

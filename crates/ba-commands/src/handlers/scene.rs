@@ -496,7 +496,7 @@ pub(crate) fn shape_object_summary(mut row: Value, primitive: Option<&str>) -> V
     row
 }
 
-/// Shared Python prelude: imports and data-extraction helpers (no command logic).
+/// Shared RNA reads: sample settings and data extraction with no command logic of their own.
 fn scene_samples(engine: &BlenderEngine, engine_id: &str) -> Option<i64> {
     let path = if engine_id == "CYCLES" {
         "scene.cycles.samples"
@@ -1281,9 +1281,25 @@ pub(crate) fn push_health_issues(_engine: &BlenderEngine, issues: &mut Vec<Value
             drv.get("rna_path").and_then(Value::as_str),
             issues.last_mut(),
         ) {
-            issue["fix_hint"] = json!(format!(
-                "Repair {rna_path} from script.run (the D/C binding), then run scene.validate."
-            ));
+            // A Python expression is not "wrong": this build has no interpreter, so Blender's
+            // native evaluator marks the driver blocked and it evaluates to 0. Say that, and how
+            // to fix it, rather than pointing at a repair that cannot work.
+            let blocked = reason == "python_blocked";
+            issue["fix_hint"] = json!(if blocked {
+                format!(
+                    "Rewrite {rna_path}'s expression as a simple expression Blender's native \
+                     evaluator accepts (numbers, driver variables, + - * /, sin/min/max and the \
+                     like): this build runs no Python, so the driver is blocked and evaluates to \
+                     0 until then. Then run scene.validate."
+                )
+            } else {
+                format!(
+                    "Repair {rna_path} from script.run (the D/C binding), then run scene.validate."
+                )
+            });
+            if blocked {
+                issue["driver_blocked"] = json!({"reason": "python_blocked", "evaluates_to": 0});
+            }
         }
     }
     for cycle in health_items(health, "cycles") {
