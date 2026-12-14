@@ -5,6 +5,39 @@ use image::{ExtendedColorType, ImageEncoder, RgbImage};
 use std::io::Write;
 use std::path::Path;
 
+/// `image` exposes no sRGB intent on its PNG encoder. Insert the fixed
+/// perceptual sRGB chunk immediately after IHDR as the display raster is
+/// streamed out. No second image buffer, color conversion or pixel hashing.
+fn srgb_encoder(writer: impl Write) -> PngEncoder<impl Write> {
+    struct Tagged<W> {
+        writer: W,
+        header_left: usize,
+    }
+    impl<W: Write> Write for Tagged<W> {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            if self.header_left == 0 {
+                return self.writer.write(buf);
+            }
+            let written = self.writer.write(&buf[..buf.len().min(self.header_left)])?;
+            self.header_left -= written;
+            if self.header_left == 0 {
+                // Length, type, intent 0, CRC-32 of b"sRGB\0".
+                self.writer.write_all(b"\0\0\0\x01sRGB\0\xae\xce\x1c\xe9")?;
+            }
+            Ok(written)
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            self.writer.flush()
+        }
+    }
+    let tagged = Tagged {
+        writer,
+        header_left: 8 + 12 + 13, // signature + chunk envelope + IHDR
+    };
+    PngEncoder::new_with_quality(tagged, CompressionType::Fast, FilterType::Adaptive)
+}
+
 /// Stream to an open file. A failed open never removes the previous file; a failed write
 /// or flush never leaves a partial PNG behind.
 fn write_png(
@@ -62,7 +95,7 @@ pub fn encode_png_rgb8(img: &RgbImage) -> Result<Vec<u8>, String> {
 /// plus a second full copy of the file.
 fn encode_png_rgb8_to(writer: impl Write, img: &RgbImage) -> Result<(), String> {
     let (width, height) = img.dimensions();
-    PngEncoder::new_with_quality(writer, CompressionType::Fast, FilterType::Adaptive)
+    srgb_encoder(writer)
         .write_image(img.as_raw(), width, height, ExtendedColorType::Rgb8)
         .map_err(|e| format!("failed to encode PNG: {e}"))
 }
@@ -104,7 +137,7 @@ fn encode_png_rgba8_to(
             rgba.len()
         ));
     }
-    let encoder = PngEncoder::new_with_quality(writer, CompressionType::Fast, FilterType::Adaptive);
+    let encoder = srgb_encoder(writer);
     let pixels = rgba.as_chunks::<4>().0.iter();
     // RGBA needs no conversion buffer at all; RGB and BW do, as Blender's writer drops the rest.
     let converted: Vec<u8>;

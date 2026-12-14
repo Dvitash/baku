@@ -1,0 +1,19 @@
+[package]
+name = "ba-frames"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[features]
+test-hooks = []
+
+[dependencies]
+ba-imaging = { path = "../ba-imaging" }
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+anyhow.workspace = true
+tempfile.workspace = true
+image.workspace = true
+crc32fast = "1"
+flate2 = "1"

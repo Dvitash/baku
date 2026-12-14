@@ -11,6 +11,27 @@ use serde_json::Value;
 use std::io::{self, BufRead, Write};
 use std::path::PathBuf;
 
+/// Everything one `ba mcp` process binds before it serves stdin.
+#[derive(Debug, Clone)]
+pub struct StdioOptions {
+    /// Session from `--session`/BAKU_SESSION; empty falls back to BAKU_SESSION or "default".
+    pub session_id: String,
+    /// List each tool's outputSchema (see [`McpServer::set_output_schema`]).
+    pub output_schema: bool,
+    /// Canonical existing project directory for the opt-in edit tool (`--edit`).
+    pub edit: Option<PathBuf>,
+}
+
+impl Default for StdioOptions {
+    fn default() -> Self {
+        Self {
+            session_id: String::new(),
+            output_schema: true,
+            edit: None,
+        }
+    }
+}
+
 /// Run the MCP server on stdin/stdout until EOF and return a process exit code.
 ///
 /// The session comes from the argument, then BAKU_SESSION. An explicit
@@ -19,17 +40,30 @@ use std::path::PathBuf;
 /// process to another session, attached or started the same way.
 /// `output_schema` lists each tool's outputSchema (see [`McpServer::set_output_schema`]).
 pub fn run_mcp_stdio(session_id: &str, output_schema: bool) -> i32 {
-    let session = session_name(session_id);
+    run_mcp_stdio_with_options(StdioOptions {
+        session_id: session_id.to_string(),
+        output_schema,
+        edit: None,
+    })
+}
+
+/// [`run_mcp_stdio`] with every binding the process may carry, including the opt-in
+/// edit tool's canonical project directory.
+pub fn run_mcp_stdio_with_options(options: StdioOptions) -> i32 {
+    let session = session_name(&options.session_id);
     let debug = env_flag("BAKU_MCP_DEBUG").unwrap_or(false);
-    let options = session_client_options(&session);
-    let mut server = McpServer::new(Box::new(SessionClient::new(options.clone())));
-    server.set_output_schema(output_schema);
-    server.routing = Some(options.clone());
+    let client = session_client_options(&session);
+    let mut server = McpServer::new(Box::new(SessionClient::new(client.clone())));
+    server.set_output_schema(options.output_schema);
+    if let Some(project) = options.edit {
+        server.enable_edit(project);
+    }
+    server.routing = Some(client.clone());
     // The task system's tools exist only while config `tasks` is on (read once, at start).
     if let Ok(config) = ba_protocol::BaConfig::load()
         && config.tasks
     {
-        let root = ba_supervisor::resolve_runtime_root(options.runtime_dir.as_deref());
+        let root = ba_supervisor::resolve_runtime_root(client.runtime_dir.as_deref());
         server.enable_tasks(root, config);
     }
     server.enable_session_use(
@@ -37,7 +71,7 @@ pub fn run_mcp_stdio(session_id: &str, output_schema: bool) -> i32 {
         Box::new(move |name| {
             Box::new(SessionClient::new(SessionClientOptions {
                 session_id: name.to_string(),
-                ..options.clone()
+                ..client.clone()
             }))
         }),
     );

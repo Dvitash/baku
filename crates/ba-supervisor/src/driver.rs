@@ -1,7 +1,7 @@
 //! The GPU driver and compute runtimes this process renders with, for derivative reuse keys
 //! (task recipes): a driver or runtime update changes the key even when the GPU and Blender's
-//! own GPU version string stay the same. Read in a renderer, never in an editor: NVML opens the
-//! driver's device nodes.
+//! own GPU version string stay the same. The passive identity is safe for software and CPU
+//! renders. Only a GPU renderer may add NVML: it opens the driver's device nodes.
 
 use serde_json::{Value, json};
 #[cfg(target_os = "linux")]
@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 /// (AMD ROCm), Level Zero and SYCL (Intel oneAPI). The NVIDIA ones ship with the driver; ROCm and
 /// oneAPI are installed and updated on their own.
 #[cfg(target_os = "linux")]
-const RUNTIMES: [&str; 8] = [
+const RUNTIMES: &[&str] = &[
     "libcuda.so",
     "libnvoptix.so",
     "libnvidia-",
@@ -20,43 +20,66 @@ const RUNTIMES: [&str; 8] = [
     "libamd_comgr.so",
     "libze_",
     "libsycl.so",
+    "libEGL_mesa.so",
+    "libGLX_mesa.so",
+    "libgallium",
+    "libvulkan",
+    "libLLVM",
 ];
 
-/// The NVIDIA driver (kernel module and NVML's driver and CUDA versions), the compute runtimes
+/// The installed NVIDIA driver, the compute and software graphics runtimes
 /// mapped into this process (path, size and modification time), and the operating system build
 /// where it carries the GPU compiler (macOS: Metal). An NVIDIA driver whose version cannot be
 /// read is an error rather than a guess.
 pub fn identity() -> Result<Value, String> {
     Ok(json!({
-        "nvidia": nvidia()?,
+        "nvidia": if ba_protocol::platform::nvidia_driver_present() {
+            json!({"module": kernel_module()?})
+        } else { Value::Null },
         "runtimes": runtimes()?,
         "os": os_build()?,
     }))
 }
 
-fn nvidia() -> Result<Value, String> {
-    if !ba_protocol::platform::nvidia_driver_present() {
-        return Ok(Value::Null);
+/// Include the live driver's API versions when the process owns a GPU.
+pub fn gpu_identity() -> Result<Value, String> {
+    let mut id = identity()?;
+    if !id["nvidia"].is_null() {
+        let (driver, cuda) = crate::vram::nvidia_driver().unwrap_or_default();
+        id["nvidia"]["driver"] = json!(driver);
+        id["nvidia"]["cuda"] = json!(cuda);
     }
-    let module = kernel_module()?;
-    let (driver, cuda) = crate::vram::nvidia_driver().unwrap_or((None, None));
-    if module.is_none() && driver.is_none() {
-        return Err("the NVIDIA driver's version could not be read".into());
-    }
-    Ok(json!({"module": module, "driver": driver, "cuda": cuda}))
+    Ok(id)
 }
 
 /// The first line of /proc/driver/nvidia/version: the kernel module's version and build.
 #[cfg(target_os = "linux")]
-fn kernel_module() -> Result<Option<String>, String> {
+fn kernel_module() -> Result<String, String> {
     let path = "/proc/driver/nvidia/version";
     let text = std::fs::read_to_string(path).map_err(|e| format!("read {path}: {e}"))?;
-    Ok(text.lines().next().map(|line| line.trim().to_owned()))
+    text.lines()
+        .next()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .ok_or_else(|| "empty NVIDIA kernel module version".to_string())
 }
 
-#[cfg(not(target_os = "linux"))]
-fn kernel_module() -> Result<Option<String>, String> {
-    Ok(None)
+#[cfg(windows)]
+fn kernel_module() -> Result<String, String> {
+    let root = std::env::var_os("SystemRoot").ok_or("missing SystemRoot")?;
+    let path = std::path::PathBuf::from(root)
+        .join("System32")
+        .join("nvapi64.dll");
+    let mut hash = blake3::Hasher::new();
+    hash.update_reader(std::fs::File::open(&path).map_err(|e| format!("{}: {e}", path.display()))?)
+        .map_err(|e| format!("{}: {e}", path.display()))?;
+    Ok(hash.finalize().to_hex().to_string())
+}
+
+#[cfg(not(any(target_os = "linux", windows)))]
+fn kernel_module() -> Result<String, String> {
+    Err("unknown NVIDIA driver identity".into())
 }
 
 #[cfg(target_os = "linux")]
@@ -94,10 +117,9 @@ fn runtime_paths(maps: &str) -> Vec<PathBuf> {
         .map(Path::new)
         .filter(|path| {
             path.is_absolute()
-                && path
-                    .file_name()
-                    .and_then(|n| n.to_str())
-                    .is_some_and(|n| RUNTIMES.iter().any(|r| n.starts_with(r)))
+                && path.file_name().and_then(|n| n.to_str()).is_some_and(|n| {
+                    n.ends_with("_dri.so") || RUNTIMES.iter().any(|r| n.starts_with(r))
+                })
         })
         .map(Path::to_path_buf)
         .collect();
@@ -123,6 +145,22 @@ fn os_build() -> Result<Value, String> {
 #[cfg(all(test, target_os = "linux"))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mapped_software_graphics_drivers_are_part_of_the_identity() {
+        let maps = "ab-cd r-xp 0000 01:01 0 /lib/dri/swrast_dri.so\n\
+                  ab-cd r-xp 0000 01:01 0 /lib/libEGL_mesa.so.0.0.0\n\
+                  ab-cd r-xp 0000 01:01 0 /lib/libvulkan_lvp.so\n";
+        assert_eq!(
+            runtime_paths(maps),
+            [
+                "/lib/dri/swrast_dri.so",
+                "/lib/libEGL_mesa.so.0.0.0",
+                "/lib/libvulkan_lvp.so"
+            ]
+            .map(PathBuf::from)
+        );
+    }
 
     #[test]
     fn runtime_paths_are_the_mapped_compute_runtimes() {

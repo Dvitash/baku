@@ -72,7 +72,10 @@ impl Output {
                     };
                     if !matches!(
                         msg,
-                        Message::Progress(..) | Message::Status(_) | Message::Heartbeat
+                        Message::Progress(..)
+                            | Message::FramePlan(_)
+                            | Message::Status(_)
+                            | Message::Heartbeat
                     ) {
                         active = false
                     }

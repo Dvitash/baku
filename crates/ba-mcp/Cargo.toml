@@ -5,6 +5,7 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+ba-edit = { path = "../ba-edit" }
 ba-protocol = { path = "../ba-protocol" }
 ba-spec = { path = "../ba-spec" }
 ba-supervisor = { path = "../ba-supervisor" }

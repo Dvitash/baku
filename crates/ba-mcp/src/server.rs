@@ -18,6 +18,7 @@ use ba_protocol::ErrorCode;
 use ba_spec::{CommandSpec, SpecRegistry};
 use serde_json::{Map, Value, json};
 use std::collections::HashMap;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -85,6 +86,9 @@ pub struct McpServer {
     pub(crate) routing: Option<SessionClientOptions>,
     /// The task system's runtime root and config, while config `tasks` is on ([`TASK_TOOLS`]).
     tasks: Option<(std::path::PathBuf, ba_protocol::BaConfig)>,
+    /// The canonical project directory of the opt-in `edit` tool (`ba mcp --edit`), bound
+    /// once at startup. `None` leaves the catalog, guide and idle paths byte-identical.
+    edit: Option<PathBuf>,
 }
 
 impl McpServer {
@@ -119,6 +123,7 @@ impl McpServer {
             sessions: None,
             routing: None,
             tasks: None,
+            edit: None,
         }
     }
 
@@ -129,6 +134,14 @@ impl McpServer {
         config: ba_protocol::BaConfig,
     ) {
         self.tasks = Some((runtime_root, config));
+    }
+
+    /// List and answer the opt-in `edit` tool for `project`, the canonical existing project
+    /// directory. Nothing is opened or started here: the editor is asked only when a call or
+    /// `ba_describe {"command": "edit"}` arrives, and every call is answered locally (no
+    /// Blender session is required or touched).
+    pub fn enable_edit(&mut self, project: PathBuf) {
+        self.edit = Some(project);
     }
 
     /// List and answer [`SESSION_TOOL`]: the client drives session `current`; switching parks it
@@ -214,6 +227,7 @@ impl McpServer {
             sessions: None,
             routing: Some(options),
             tasks: self.tasks.clone(),
+            edit: self.edit.clone(),
         }
     }
 
@@ -534,6 +548,9 @@ impl McpServer {
         if self.tasks.is_some() {
             tools.extend(task_tool_definitions());
         }
+        if self.edit.is_some() {
+            tools.push(crate::edit::definition());
+        }
         if !self.output_schema {
             for tool in &mut tools {
                 if let Some(tool) = tool.as_object_mut() {
@@ -633,6 +650,13 @@ impl McpServer {
                 .filter(|token| valid_request_id(token))
                 .cloned();
             return Ok(self.call_task(name, object.get("arguments"), token));
+        }
+        // The edit tool is local and session-less: it never reaches a daemon, in either era.
+        if name == crate::edit::TOOL
+            && let Some(project) = &self.edit
+        {
+            let arguments = args.cloned().unwrap_or_else(|| json!({}));
+            return Ok(crate::edit::call(project, &arguments));
         }
         let entry = self.tools.resolve(name).ok_or_else(|| {
             let error = self.unknown_command(name);
@@ -901,6 +925,7 @@ impl McpServer {
 
     fn local_definition(&self, name: &str) -> Option<Value> {
         match name {
+            crate::edit::TOOL if self.edit.is_some() => Some(crate::edit::describe_definition()),
             SESSION_TOOL if self.stateless() || self.sessions.is_none() => None,
             sessions::LIST if self.routing.is_none() => None,
             _ if self.tasks.is_some() && TASK_TOOLS.contains(&name) => {
@@ -931,6 +956,18 @@ impl McpServer {
             .unwrap_or_default();
         let full =
             arguments.and_then(|arguments| arguments.get("full")) == Some(&Value::Bool(true));
+        // The opt-in edit tool's specifics live in the editor: ask it for help on demand,
+        // never at startup, so an unused binding costs no work.
+        if let Some(project) = &self.edit
+            && command.strip_prefix("ba_").unwrap_or(command) == crate::edit::TOOL
+        {
+            return match crate::edit::describe(project, full) {
+                Ok(value) => tool_text(&value),
+                Err(message) => {
+                    tool_error_result(&crate::edit::failure(&message), Some(crate::edit::TOOL))
+                }
+            };
+        }
         let more = |name: &str| {
             format!("More: {DESCRIBE_TOOL} {{\"command\": \"{name}\", \"full\": true}}")
         };

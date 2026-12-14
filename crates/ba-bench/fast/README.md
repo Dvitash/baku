@@ -1,5 +1,7 @@
 # fast-bench
 
+For the separate Rust timeline and native media gate, see [edit-fast](edit/).
+
 Check the next edit in a warm scene before running a full BlenderBench evaluation.
 This Linux harness drives `ba mcp` directly. The parent `ba-bench` crate measures
 the in-process engine.

@@ -199,6 +199,11 @@ pub fn restore(dir: &Path) -> Result<(), CommandError> {
 pub fn capture_scoped(dir: &Path) -> Result<(), CommandError> {
     crate::mirror::with_scope(|| capture(dir))
 }
+
+/// A saved scene alone cannot attest to a live pixel buffer.
+pub(crate) fn dirty_pixels() -> Result<bool, CommandError> {
+    crate::mirror::with_scope(|| Ok(images()?.values().any(|image| image.dirty)))
+}
 pub fn restore_scoped(dir: &Path) -> Result<(), CommandError> {
     crate::mirror::with_scope(|| restore(dir))
 }

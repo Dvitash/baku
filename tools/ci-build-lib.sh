@@ -48,3 +48,9 @@ fi
 BLENDER_SRC_ROOT="$src" BLENDER_DIR="$src/blender" BLENDER_BUILD_DIR="$src/build" \
   BAKU_LIB_DIR="$install" JOBS="${JOBS:-$(getconf _NPROCESSORS_ONLN)}" \
   "$here/build-blender.sh"
+
+# The Linux release's source tree (including the pinned codec archives)
+# is removed before the Rust binaries build. Link the opt-in SDK here.
+if [ "$platform" = linux_x64 ]; then
+  BAKU_EDIT_FFMPEG="$libs/ffmpeg" "$here/build-edit-codecs.sh" "$install/edit"
+fi
