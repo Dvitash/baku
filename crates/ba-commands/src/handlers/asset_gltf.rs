@@ -3,6 +3,11 @@
 //! (`max_texture_edge`) and its `budget` checked there, then published by renaming. A refused or
 //! failed export leaves nothing at the destination, sidecars included.
 //!
+//! A single-file export (.glb, or a .gltf with everything embedded) replaces the destination with
+//! one rename, so the destination is never missing. A crash while publishing a multi-file .gltf
+//! can leave `.ba-export-<stem>-<16 hex>/` beside it: its `.ba-previous/` holds the replaced files
+//! under their own names, to move back if the export beside it is incomplete; otherwise delete it.
+//!
 //! Measuring the written file counts exactly what was emitted, whichever exporter wrote it:
 //! accessor counts stay in the JSON under Draco and meshopt, and image sizes come from their
 //! headers.
@@ -19,9 +24,10 @@ use std::path::{Path, PathBuf};
 /// resizes.
 pub(crate) const GLTF_IMAGE_QUALITY: u8 = 75;
 
-/// Name prefix of a staging directory, `.ba-export-<16 hex digits>` beside the destination. A
-/// crash between the export and its publication leaves one behind, as #179's script publication
-/// can leave `.ba-<16 hex>.<ext>` files: nothing reads it back, and it is safe to delete.
+/// Name prefix of a staging directory, `.ba-export-<destination stem>-<16 hex digits>` beside the
+/// destination. A crash between the export and its publication leaves one behind, as #179's
+/// script publication can leave `.ba-<16 hex>.<ext>` files: nothing reads it back (see the module
+/// doc for a crash while publishing).
 pub(crate) const STAGING_PREFIX: &str = ".ba-export-";
 
 /// The budget's limits, named as the receipt's fields.
@@ -63,6 +69,46 @@ pub fn fail_publish_rename_at(index: usize) {
     FAIL_RENAME.set(Some(index));
 }
 
+#[cfg(feature = "test-hooks")]
+thread_local! {
+    static OBSERVE: std::cell::RefCell<Option<PublishObserver>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Called with each publication step's name and the staging directory.
+#[cfg(feature = "test-hooks")]
+pub type PublishObserver = Box<dyn FnMut(&str, &Path)>;
+
+/// For this crate's tests (feature test-hooks): `observer` sees every step of this thread's
+/// publications ("checked", then "renaming" and "published" for one file, or "set aside" and
+/// "published" for several) until it is replaced or cleared with None.
+#[cfg(feature = "test-hooks")]
+pub fn observe_publish_steps(observer: Option<PublishObserver>) {
+    OBSERVE.set(observer);
+}
+
+fn step(name: &str, staging: &Path) {
+    #[cfg(feature = "test-hooks")]
+    OBSERVE.with_borrow_mut(|observer| {
+        if let Some(observer) = observer {
+            observer(name, staging);
+        }
+    });
+    let _ = (name, staging);
+}
+
+/// Whether `path` is a plain file (Some(true)) or absent (Some(false)); None for anything else.
+fn plain_or_absent(path: &Path) -> Result<bool, String> {
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) if meta.is_file() => Ok(true),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Ok(_) => Err(format!(
+            "'{}' is in the way (a directory or a link where the export writes a file)",
+            path.display()
+        )),
+        Err(e) => Err(format!("'{}': {e}", path.display())),
+    }
+}
+
 /// Renames the `index`th new file into place.
 fn rename_in(from: &Path, to: &Path, index: usize) -> std::io::Result<()> {
     #[cfg(feature = "test-hooks")]
@@ -97,9 +143,13 @@ impl Staging {
         let name = dest
             .file_name()
             .ok_or_else(|| format!("'{}' has no file name", dest.display()))?;
+        let stem = Path::new(name)
+            .file_stem()
+            .unwrap_or(name)
+            .to_string_lossy();
         for _ in 0..8 {
             let id = getrandom::u64().map_err(|e| e.to_string())?;
-            let dir = parent.join(format!("{STAGING_PREFIX}{id:016x}"));
+            let dir = parent.join(format!("{STAGING_PREFIX}{stem}-{id:016x}"));
             match std::fs::create_dir(&dir) {
                 Ok(()) => {
                     return Ok(Self {
@@ -125,12 +175,14 @@ impl Staging {
     /// Puts the staged export in place of `dest` as one change: either every new file is in place,
     /// or the previous export is as it was.
     ///
-    /// Every target must be a plain file or absent (checked before anything moves). The previous
-    /// files are moved aside into the staging directory, then the new files are renamed in, the
-    /// main file last, so whoever reads it finds its sidecars. A failure at any step removes what
-    /// was published and moves the previous files back; they are deleted only once the main file
-    /// is in place. When even that restore fails, the staging directory is kept and the error names
-    /// where every previous file is.
+    /// Every target must be a plain file or absent (checked before anything moves). One file
+    /// replaces the destination with one rename, atomic, so the destination is never missing.
+    /// Several: the previous files are moved aside into the staging directory's `.ba-previous/`
+    /// under their own relative names (each checked again just before it moves), then the new
+    /// files are renamed in, the main file last, so whoever reads it finds its sidecars. A
+    /// failure at any step removes what was published and moves the previous files back; they are
+    /// deleted only once the main file is in place. When even that restore fails, the staging
+    /// directory is kept and the error names where every previous file is.
     pub(crate) fn publish(mut self, dest: &Path) -> Result<(), String> {
         let parent = parent_of(dest).to_path_buf();
         let main = publish_target(dest)?;
@@ -138,43 +190,52 @@ impl Staging {
         staged_files(&self.dir, Path::new(""), &mut files)?;
         let name = Path::new(self.file.file_name().unwrap_or_default());
         files.sort_by_key(|rel| (rel.as_path() == name, rel.clone()));
-        let moves: Vec<(PathBuf, PathBuf)> = files
-            .iter()
+        // (relative path, staged file, target)
+        let moves: Vec<(PathBuf, PathBuf, PathBuf)> = files
+            .into_iter()
             .map(|rel| {
                 let target = if rel.as_path() == name {
                     main.clone()
                 } else {
-                    parent.join(rel)
+                    parent.join(&rel)
                 };
-                (self.dir.join(rel), target)
+                (rel.clone(), self.dir.join(&rel), target)
             })
             .collect();
-        for (_, target) in &moves {
-            match std::fs::symlink_metadata(target) {
-                Ok(meta) if meta.is_file() => {}
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                Ok(_) => {
-                    return Err(format!(
-                        "'{}' is in the way (a directory or a link where the export writes a file); nothing was changed",
-                        target.display()
-                    ));
-                }
-                Err(e) => return Err(format!("'{}': {e}; nothing was changed", target.display())),
-            }
+        for (_, _, target) in &moves {
+            plain_or_absent(target).map_err(|e| format!("{e}; nothing was changed"))?;
+        }
+        step("checked", &self.dir);
+        if let [(_, staged, target)] = &moves[..] {
+            plain_or_absent(target).map_err(|e| format!("{e}; nothing was changed"))?;
+            step("renaming", &self.dir);
+            rename_in(staged, target, 0).map_err(|e| {
+                format!(
+                    "could not move the export to '{}': {e}; the previous file is unchanged",
+                    target.display()
+                )
+            })?;
+            step("published", &self.dir);
+            return Ok(());
         }
         let aside_dir = self.dir.join(".ba-previous");
         std::fs::create_dir(&aside_dir).map_err(|e| e.to_string())?;
         let mut undo = Undo::default();
         let result = (|| -> Result<(), String> {
-            for (index, (_, target)) in moves.iter().enumerate() {
-                if std::fs::symlink_metadata(target).is_ok() {
-                    let aside = aside_dir.join(index.to_string());
+            for (rel, _, target) in &moves {
+                // Checked again: something may have replaced it since.
+                if plain_or_absent(target)? {
+                    let aside = aside_dir.join(rel);
+                    if let Some(dir) = aside.parent() {
+                        std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+                    }
                     std::fs::rename(target, &aside)
                         .map_err(|e| format!("could not move '{}' aside: {e}", target.display()))?;
                     undo.set_aside.push((target.clone(), aside));
                 }
             }
-            for (index, (staged, target)) in moves.iter().enumerate() {
+            step("set aside", &self.dir);
+            for (index, (_, staged, target)) in moves.iter().enumerate() {
                 if let Some(dir) = target.parent() {
                     undo.create_dirs(dir)?;
                 }
@@ -183,6 +244,7 @@ impl Staging {
                 })?;
                 undo.published.push(target.clone());
             }
+            step("published", &self.dir);
             Ok(())
         })();
         let Err(error) = result else {
@@ -383,29 +445,70 @@ fn image_size(bytes: &[u8]) -> Result<(u32, u32, bool), String> {
 enum Texels {
     /// Uncompressed, bytes a texel.
     Plain(u64),
-    /// Block-compressed, bytes a 4x4 block.
-    Blocks(u64),
+    /// Block-compressed: block width and height in texels, bytes a block.
+    Blocks(u64, u64, u64),
 }
 
-/// A KTX2 texture's GPU layout by its vkFormat: 0 is Basis Universal (supercompressed),
-/// transcoded to BC7 or ASTC 4x4 (16 bytes a block); block formats by their block size; the common
-/// uncompressed ones by their texel size; anything else as RGBA8, the field description says so.
+/// A KTX2 texture's GPU layout by its vkFormat (VkFormat values of the Vulkan specification).
+/// 0 (VK_FORMAT_UNDEFINED) is Basis Universal, transcoded to BC7 or ASTC 4x4: 16 bytes a 4x4
+/// block. Depth/stencil pairs and formats not listed count as RGBA8 (4 bytes a texel), as the
+/// field description says.
 fn ktx2_texels(vk_format: u32) -> Texels {
+    use Texels::{Blocks, Plain};
     match vk_format {
-        0 => Texels::Blocks(16),
-        // BC1, BC4, ETC2 RGB8 and RGB8A1, EAC R11.
-        131..=134 | 139 | 140 | 147..=150 | 153 | 154 => Texels::Blocks(8),
-        // BC2, BC3, BC5, BC6H, BC7, ETC2 RGBA8, EAC RG11, ASTC 4x4.
-        135..=138 | 141..=146 | 151 | 152 | 155..=158 => Texels::Blocks(16),
-        9..=15 => Texels::Plain(1),
-        16..=22 | 70..=76 => Texels::Plain(2),
-        23..=36 => Texels::Plain(3),
-        77..=90 => Texels::Plain(6),
-        91..=97 | 103..=105 => Texels::Plain(8),
-        106..=108 => Texels::Plain(12),
-        109 => Texels::Plain(16),
-        _ => Texels::Plain(4),
+        0 => Blocks(4, 4, 16),
+        // R4G4_UNORM_PACK8, R8 (9-15), S8_UINT.
+        1 | 9..=15 | 127 => Plain(1),
+        // 4-4-4-4, 5-6-5, 5-5-5-1 packed (2-8), R8G8 (16-22), R16 (70-76), D16_UNORM.
+        2..=8 | 16..=22 | 70..=76 | 124 => Plain(2),
+        // R8G8B8, B8G8R8.
+        23..=36 => Plain(3),
+        // R8G8B8A8, B8G8R8A8, A8B8G8R8 (37-57), A2R10G10B10, A2B10G10R10 (58-69), R16G16 (77-83),
+        // R32 (98-100), B10G11R11, E5B9G9R9, X8_D24, D32_SFLOAT (122-126).
+        37..=69 | 77..=83 | 98..=100 | 122..=126 => Plain(4),
+        // R16G16B16.
+        84..=90 => Plain(6),
+        // R16G16B16A16 (91-97), R32G32 (101-103), R64 (110-112).
+        91..=97 | 101..=103 | 110..=112 => Plain(8),
+        // R32G32B32.
+        104..=106 => Plain(12),
+        // R32G32B32A32 (107-109), R64G64 (113-115).
+        107..=109 | 113..=115 => Plain(16),
+        // R64G64B64.
+        116..=118 => Plain(24),
+        // R64G64B64A64.
+        119..=121 => Plain(32),
+        // BC1, BC4, ETC2 R8G8B8 and R8G8B8A1, EAC R11: 8 bytes a 4x4 block.
+        131..=134 | 139 | 140 | 147..=150 | 153 | 154 => Blocks(4, 4, 8),
+        // BC2, BC3, BC5, BC6H, BC7, ETC2 R8G8B8A8, EAC R11G11: 16 bytes a 4x4 block.
+        135..=138 | 141..=146 | 151 | 152 | 155 | 156 => Blocks(4, 4, 16),
+        // ASTC UNORM/SRGB (157-184) and SFLOAT (1000066000-13): 16 bytes a block of its size.
+        157..=184 => astc((vk_format - 157) / 2),
+        1_000_066_000..=1_000_066_013 => astc(vk_format - 1_000_066_000),
+        _ => Plain(4),
     }
+}
+
+/// The `index`th ASTC block size in VkFormat order, 16 bytes a block.
+fn astc(index: u32) -> Texels {
+    const SIZES: [(u64, u64); 14] = [
+        (4, 4),
+        (5, 4),
+        (5, 5),
+        (6, 5),
+        (6, 6),
+        (8, 5),
+        (8, 6),
+        (8, 8),
+        (10, 5),
+        (10, 6),
+        (10, 8),
+        (10, 10),
+        (12, 10),
+        (12, 12),
+    ];
+    let (w, h) = SIZES[index as usize];
+    Texels::Blocks(w, h, 16)
 }
 
 /// GPU bytes of `levels` mip levels from `width` x `height` down (0 or more than the chain has:
@@ -416,7 +519,7 @@ fn level_bytes(width: u32, height: u32, levels: u32, texels: Texels) -> u64 {
     loop {
         total += match texels {
             Texels::Plain(bytes) => w * h * bytes,
-            Texels::Blocks(bytes) => w.div_ceil(4) * h.div_ceil(4) * bytes,
+            Texels::Blocks(bw, bh, bytes) => w.div_ceil(bw) * h.div_ceil(bh) * bytes,
         };
         level += 1;
         if (w == 1 && h == 1) || (levels > 0 && level >= levels) {
@@ -1113,7 +1216,7 @@ mod tests {
         assert_eq!(receipt.value["max_texture_edge"], 256);
         assert_eq!(
             receipt.value["texture_bytes"],
-            mip_texels(64, 32) * 4 + level_bytes(256, 128, 0, Texels::Blocks(16))
+            mip_texels(64, 32) * 4 + level_bytes(256, 128, 0, Texels::Blocks(4, 4, 16))
         );
         assert_eq!(mip_texels(64, 32), 2048 + 512 + 128 + 32 + 8 + 2 + 1);
         assert_eq!(
@@ -1132,7 +1235,7 @@ mod tests {
                 json!({"limit": "triangles", "max": 39, "actual": 40,
                        "top": [{"name": "Tris", "value": 24}, {"name": "Strip", "value": 16}]}),
                 json!({"limit": "texture_bytes", "max": 1, "actual": receipt.value["texture_bytes"],
-                       "top": [{"name": "Bumps", "value": level_bytes(256, 128, 0, Texels::Blocks(16))},
+                       "top": [{"name": "Bumps", "value": level_bytes(256, 128, 0, Texels::Blocks(4, 4, 16))},
                                {"name": "Paint", "value": mip_texels(64, 32) * 4}]}),
             ]
         );
@@ -1154,6 +1257,78 @@ mod tests {
         assert_eq!(bytes(ktx2_with(131, 8, 8, 0, 1, 1)), 4 * 8);
         // An unrecognised format counts as RGBA8.
         assert_eq!(bytes(ktx2_with(1000, 4, 4, 0, 1, 1)), 16 * 4);
+    }
+
+    #[test]
+    fn ktx2_formats_take_their_vulkan_sizes() {
+        // One level of a 12x12 texture: plain formats by texel size, block formats by whole
+        // blocks of their size. Every supported VkFormat value, by range.
+        let plain = |bytes: u64| 144 * bytes;
+        let blocks = |w: u64, h: u64, bytes: u64| 12u64.div_ceil(w) * 12u64.div_ceil(h) * bytes;
+        let mut table: Vec<(std::ops::RangeInclusive<u32>, u64)> = vec![
+            (0..=0, blocks(4, 4, 16)),
+            (1..=1, plain(1)),
+            (2..=8, plain(2)),
+            (9..=15, plain(1)),
+            (16..=22, plain(2)),
+            (23..=36, plain(3)),
+            (37..=57, plain(4)),
+            (58..=69, plain(4)),
+            (70..=76, plain(2)),
+            (77..=83, plain(4)),
+            (84..=90, plain(6)),
+            (91..=97, plain(8)),
+            (98..=100, plain(4)),
+            (101..=103, plain(8)),
+            (104..=106, plain(12)),
+            (107..=109, plain(16)),
+            (110..=112, plain(8)),
+            (113..=115, plain(16)),
+            (116..=118, plain(24)),
+            (119..=121, plain(32)),
+            (122..=123, plain(4)),
+            (124..=124, plain(2)),
+            (125..=126, plain(4)),
+            (127..=127, plain(1)),
+            (131..=134, blocks(4, 4, 8)),
+            (135..=138, blocks(4, 4, 16)),
+            (139..=140, blocks(4, 4, 8)),
+            (141..=146, blocks(4, 4, 16)),
+            (147..=150, blocks(4, 4, 8)),
+            (151..=152, blocks(4, 4, 16)),
+            (153..=154, blocks(4, 4, 8)),
+            (155..=156, blocks(4, 4, 16)),
+        ];
+        let astc = [
+            (4, 4),
+            (5, 4),
+            (5, 5),
+            (6, 5),
+            (6, 6),
+            (8, 5),
+            (8, 6),
+            (8, 8),
+            (10, 5),
+            (10, 6),
+            (10, 8),
+            (10, 10),
+            (12, 10),
+            (12, 12),
+        ];
+        for (i, (w, h)) in astc.into_iter().enumerate() {
+            let i = i as u32;
+            table.push((157 + 2 * i..=158 + 2 * i, blocks(w, h, 16)));
+            table.push((1_000_066_000 + i..=1_000_066_000 + i, blocks(w, h, 16)));
+        }
+        // Not listed: RGBA8.
+        table.push((128..=130, plain(4)));
+        table.push((5000..=5000, plain(4)));
+        for (range, expected) in table {
+            for format in range {
+                let header = ktx2_with(format, 12, 12, 0, 1, 1);
+                assert_eq!(resident(&header).unwrap().2, expected, "vkFormat {format}");
+            }
+        }
     }
 
     #[test]

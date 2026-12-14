@@ -283,7 +283,7 @@ pub fn specs() -> Vec<CommandSpec> {
             category: "asset".into(),
             summary: "Exports objects to glTF/GLB, USD, Alembic, OBJ, STL or FBX for another tool. → session.save: a .blend.".into(),
             description: "The path's extension sets the format; an explicit format must match it.\nExporter animation default when export_animations is omitted: on for GLB, GLTF, FBX, ALEMBIC; off for USD, OBJ. OBJ writes one file per frame.\nExporter warnings (unsupported nodes, missing images) are surfaced, not dropped.\nNothing reads these formats back: asset.load brings in .blend data-blocks.".into(),
-            side_effects: "Writes or overwrites the destination file plus sidecars (.bin, textures directory, .mtl).".into(),
+            side_effects: "Writes or overwrites the destination file plus sidecars (.bin, textures directory, .mtl). glTF is written in a hidden .ba-export-<stem>-<hex> directory beside it and moved into place; a crash while a multi-file .gltf moves in can leave that directory, whose .ba-previous holds the replaced files under their names to move back.".into(),
             cost_hint: "Grows with geometry, animation length and format.".into(),
             params_schema: json!({
                 "type": "object",
