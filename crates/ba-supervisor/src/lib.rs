@@ -17,6 +17,7 @@
 
 pub mod boot;
 pub mod cache;
+pub mod cpu;
 pub mod driver;
 pub mod durable;
 pub mod error;

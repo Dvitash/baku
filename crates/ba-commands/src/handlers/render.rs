@@ -463,7 +463,7 @@ pub fn renderer_identity(eng: &BlenderEngine) -> Result<Value, String> {
     Ok(json!({
         "gpu": [info["backend"], info["vendor"], info["renderer"], info["version"]],
         "cycles": enabled_cycles_devices().map_err(|e| e.message)?,
-        "driver": ba_supervisor::driver::identity()?,
+        "driver": ba_supervisor::driver::gpu_identity()?,
     }))
 }
 
@@ -4089,6 +4089,14 @@ fn freeze_sequence(
 ) -> anyhow::Result<ba_frames::Frozen> {
     #[cfg(feature = "test-hooks")]
     SEQUENCE_FREEZES.fetch_add(1, Ordering::Relaxed);
+    let build = crate::BUILD
+        .get()
+        .filter(|(version, commit, date)| {
+            [*version, *commit, *date]
+                .iter()
+                .all(|s| !s.trim().is_empty() && *s != "unknown")
+        })
+        .ok_or_else(|| anyhow::anyhow!("missing Baku build identity"))?;
     let eng = ctx.engine;
     crate::render_flush::prepare(eng)?;
     ctx.state.inputs.refresh(eng)?;
@@ -4111,18 +4119,23 @@ fn freeze_sequence(
         .file_save_exact_bytes(ctx.state.scratch_dir.join("sequence.blend"))
         .map_err(map_err)?;
     let scene = crate::blend_digest::sequence_digest(&snapshot).map_err(anyhow::Error::msg)?;
-    let gpu = if eng.gpu_enabled() && device != "CPU" {
-        Some(renderer_identity(eng).map_err(anyhow::Error::msg)?)
+    // Software graphics and CPU renders need a machine identity too. Never
+    // initialize a graphics context or NVML just to fingerprint a CPU job.
+    let cpu = ba_supervisor::cpu::identity().map_err(anyhow::Error::msg)?;
+    let renderer = if eng.gpu_enabled() && device != "CPU" {
+        renderer_identity(eng).map_err(anyhow::Error::msg)?
     } else {
-        None
+        json!({"driver":ba_supervisor::driver::identity().map_err(anyhow::Error::msg)?})
     };
     let cohort = (
-        crate::BUILD.get(),
+        "sequence-machine:v1",
+        build,
         eng.version(),
         blender_sys::lib_patch(),
         ocio,
         device,
-        gpu,
+        cpu,
+        renderer,
         std::env::consts::OS,
         std::env::consts::ARCH,
         PNG_COMPRESSION,

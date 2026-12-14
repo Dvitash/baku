@@ -85,6 +85,10 @@ struct Probe<'a> {
 
 impl<'a> Probe<'a> {
     fn new(eng: &'a BlenderEngine) -> Self {
+        ba_commands::BUILD.get_or_init(|| ("test", "sequence-inputs", "2026-12-14"));
+        Self::unstamped(eng)
+    }
+    fn unstamped(eng: &'a BlenderEngine) -> Self {
         eng.file_reset(64, 40, 1, 24).unwrap();
         eng.op_call_json("MESH_OT_primitive_cube_add", "{}", None)
             .unwrap();
@@ -213,24 +217,22 @@ impl<'a> Probe<'a> {
 /// A build is process-local. Exercise the actual handler once on each
 /// side of installing an identity, keeping the Blender inputs identical.
 pub fn build_change(eng: &BlenderEngine) {
-    let mut p = Probe::new(eng);
+    let mut p = Probe::unstamped(eng);
     p.fresh();
-    let mut render = || {
-        let pixels = p.render(1);
-        let (m, r) = p.delivery();
-        (pixels, m.frozen, r.rendered)
-    };
-    let (pixels, old, count) = render();
-    assert_eq!(count, 3);
-    assert_eq!(render().2, 0, "unchanged inputs must hit");
+    assert!(ba_commands::BUILD.get().is_none());
+    let pixels = p.render(1);
+    assert!(
+        !p.root.path().join("plates/frames.json").exists(),
+        "unstamped build published proof"
+    );
+    assert!(!p.store.exists(), "unstamped build touched the cache");
     ba_commands::BUILD
         .set(("test", "next", "2026-12-14"))
         .unwrap();
-    let (next, new, count) = render();
-    assert_eq!(old.scene, new.scene);
-    assert_ne!(old.renderer, new.renderer, "renderer omitted Baku build");
-    assert_eq!(count, 3, "a new build must start cold");
-    assert_eq!(next, pixels);
+    assert_eq!(p.render(1), pixels);
+    assert_eq!(p.delivery().1.rendered, 3);
+    assert_eq!(p.render(1), pixels);
+    assert_eq!(p.delivery().1.hit_verified, 3);
 }
 
 pub fn constraint(eng: &BlenderEngine, distance: f64) {

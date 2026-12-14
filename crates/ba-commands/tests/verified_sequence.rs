@@ -99,6 +99,9 @@ fn sequence_child() {
         return;
     };
     let gpu = device == "gpu";
+    ba_commands::BUILD
+        .set(("test", "verified-sequence", "2026-12-14"))
+        .unwrap();
     let eng = BlenderEngine::init_default(gpu).unwrap();
     let mut cfg = BaConfig {
         gpu: if gpu { GpuMode::On } else { GpuMode::Off },
