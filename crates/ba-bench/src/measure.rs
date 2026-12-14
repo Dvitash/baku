@@ -369,6 +369,7 @@ pub fn measure_ipc(repeat: usize, report: &mut Report) {
         params: json!({"limit": 20, "include_bounds": true}),
         token: None,
         protocol: ba_protocol::PROTOCOL_VERSION,
+        extensions: None,
     };
     let small = Response::ok(
         Some("bench".into()),
@@ -510,6 +511,7 @@ pub fn measure_cli_e2e(repeat: usize, report: &mut Report) {
             params: json!({}),
             token: token.clone(),
             protocol: ba_protocol::PROTOCOL_VERSION,
+            extensions: None,
         };
         let mut ok_all = true;
         for _ in 0..2 {

@@ -131,6 +131,12 @@ impl Actor {
     /// again.
     fn dispatch(&mut self, req: &Request, admitted: &Admitted) -> Response {
         let started = Instant::now();
+        let prev_ext = self.state.extensions_project.clone();
+        if let Some(ref ext_dir) = req.extensions
+            && !ext_dir.is_empty()
+        {
+            self.state.extensions_project = Some(std::path::PathBuf::from(ext_dir));
+        }
         let result = if handlers::config::is_control(admitted.cmd()) {
             // Config commands may consult scene state: evaluate what is pending first.
             if let Err(error) = ba_commands::eval::flush(&self.engine, &mut self.state) {
@@ -163,6 +169,7 @@ impl Actor {
                 &self.specs,
             )
         };
+        self.state.extensions_project = prev_ext;
         let elapsed = started.elapsed().as_secs_f64() * 1000.0;
         match result {
             Ok(value) => Response::ok(req.id.clone(), value, elapsed),
@@ -171,7 +178,11 @@ impl Actor {
     }
 
     fn execute_kind(&mut self, job: &JobRecord) -> Result<Value, CommandError> {
-        match &job.kind {
+        let prev_ext = self.state.extensions_project.clone();
+        if let Some(ref ext_dir) = job.extensions {
+            self.state.extensions_project = Some(ext_dir.clone());
+        }
+        let outcome = match &job.kind {
             JobKind::Command(admitted) => self.handlers.run(
                 admitted,
                 &self.engine,
@@ -180,7 +191,9 @@ impl Actor {
                 &self.specs,
             ),
             JobKind::SelfTest { steps, step_ms } => self.selftest(*steps, *step_ms),
-        }
+        };
+        self.state.extensions_project = prev_ext;
+        outcome
     }
 
     /// GPU-free job used by diagnostics/tests to exercise progress and cancel.

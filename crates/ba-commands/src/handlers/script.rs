@@ -1216,6 +1216,8 @@ export default Object.freeze({ data: __D, context: __C, ops: __ops, path: __path
         save_issues: Vec<Value>,
         /// The .blend files session.save wrote: they keep the run's state when it is rolled back.
         saved: Vec<String>,
+        /// Active extension capability fences (pushed by host facade around plan/apply).
+        ext_fences: Vec<ExtFence>,
         /// The run's last call that replaced the file (session.open, session.reset,
         /// snapshot.restore) and what it loaded: a rollback undoes it.
         replaced: Option<Value>,
@@ -1764,12 +1766,17 @@ export default Object.freeze({ data: __D, context: __C, ops: __ops, path: __path
         {
             roots.0.push(dir.to_path_buf());
         }
-        let ext_project: Option<std::path::PathBuf> =
-            ctx.state.extensions_project.clone().or_else(|| {
-                root.as_ref()
-                    .filter(|r| r.join(ba_ext::LOCKFILE_NAME).is_file())
-                    .cloned()
-            });
+        // Extensions NEVER auto-bind from script.run's `root` (which may be a cloned repo
+        // or downloaded asset folder). Only explicit user opt-in (`--extensions`,
+        // `BAKU_EXTENSIONS`, or user config outside the project) binds extensions.
+        let ext_project: Option<std::path::PathBuf> = ctx.state.extensions_project.clone();
+        let unbound_lockfile: Option<std::path::PathBuf> = if ext_project.is_none() {
+            root.as_ref()
+                .filter(|r| r.join(ba_ext::LOCKFILE_NAME).is_file())
+                .cloned()
+        } else {
+            None
+        };
         let source = format!("{STUB}\n{code}");
         // The program was measured above; its source has the stub's line too.
         let (modules, loader) = script_modules::modules(
@@ -1778,6 +1785,7 @@ export default Object.freeze({ data: __D, context: __C, ops: __ops, path: __path
             max_source + source.len() - code.len(),
             builtins()?,
             ext_project.as_deref(),
+            unbound_lockfile.as_deref(),
         );
         let mut shape = Shape {
             detail: params
@@ -1880,7 +1888,7 @@ export default Object.freeze({ data: __D, context: __C, ops: __ops, path: __path
                     limits,
                     &commands,
                     (Arc::clone(&fs), Arc::clone(&written)),
-                    ext_project.clone(),
+                    (ext_project.clone(), unbound_lockfile.clone()),
                     Arc::clone(&budget),
                 )
             }))
@@ -2444,11 +2452,11 @@ export default Object.freeze({ data: __D, context: __C, ops: __ops, path: __path
         limits: Limits,
         commands: &[String],
         fs: (Arc<crate::handlers::script_fs::Roots>, Written),
-        ext_project: Option<std::path::PathBuf>,
+        ext_binding: (Option<std::path::PathBuf>, Option<std::path::PathBuf>),
         budget: Arc<Budget>,
     ) -> Option<Outcome> {
         let fs = fs_object(fs.0, fs.1);
-        let ext = ext_host_object(ext_project);
+        let ext = ext_host_object(ext_binding.0, ext_binding.1);
         let bulk = bulk();
         let mut ba = namespace("", commands);
         // Also ba.bulk: agents look for everything under ba.
@@ -2494,6 +2502,131 @@ export default Object.freeze({ data: __D, context: __C, ops: __ops, path: __path
         })
     }
 
+    /// Nonce-guarded execution capability fence active during an extension's `plan` or `apply` phase.
+    #[derive(Clone, Debug)]
+    struct ExtFence {
+        token: String,
+        id: String,
+        op: String,
+        read_only: bool,
+        allow_scene: bool,
+        allow_stage: bool,
+        allow_render: bool,
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum ExtCap {
+        Scene,
+        Stage,
+        Render,
+    }
+
+    impl ExtCap {
+        fn label(self) -> &'static str {
+            match self {
+                Self::Scene => "scene",
+                Self::Stage => "stage",
+                Self::Render => "render",
+            }
+        }
+    }
+
+    fn new_fence_token() -> String {
+        let mut bytes = [0u8; 16];
+        let _ = getrandom::fill(&mut bytes);
+        ba_ext::jcs::encode_hex(&bytes)
+    }
+
+    /// Enforce active extension capability fences (all active fences must permit `cap`).
+    fn check_ext_fence(cap: ExtCap, action: &str) -> Result<(), CommandError> {
+        let violation = with_run(|_, run| {
+            for fence in &run.ext_fences {
+                if fence.read_only {
+                    return Some(ba_ext::ExtError::new(
+                        ba_ext::ExtErrorCode::CapabilityMissing,
+                        format!(
+                            "{action} is forbidden during readOnly plan phase of {}#{}",
+                            fence.id, fence.op
+                        ),
+                    ));
+                }
+                let allowed = match cap {
+                    ExtCap::Scene => fence.allow_scene,
+                    ExtCap::Stage => fence.allow_stage,
+                    ExtCap::Render => fence.allow_render,
+                };
+                if !allowed {
+                    return Some(ba_ext::ExtError::new(
+                        ba_ext::ExtErrorCode::CapabilityMissing,
+                        format!(
+                            "{action} requires '{}' effect declared on {}#{} and granted in baku.extensions.lock",
+                            cap.label(),
+                            fence.id,
+                            fence.op
+                        ),
+                    ));
+                }
+            }
+            None
+        })
+        .flatten();
+        match violation {
+            Some(err) => Err(ext_cmd_err(&err)),
+            None => Ok(()),
+        }
+    }
+
+    /// Strict allowlist of pure read-only RNA methods permitted during `readOnly` plan phase
+    /// or operations without the `scene` effect. Everything else fails closed!
+    fn is_readonly_rna_call(handle: f64, func: u32) -> bool {
+        let Some(ty) = crate::mirror::descriptor(handle) else {
+            return false;
+        };
+        let Some(name) = ty["funcs"]
+            .get(func as usize)
+            .and_then(|f| f.get(0))
+            .and_then(Value::as_str)
+        else {
+            return false;
+        };
+        matches!(
+            name,
+            "ray_cast"
+                | "closest_point_on_mesh"
+                | "evaluated_get"
+                | "view_frame"
+                | "calc_matrix_camera"
+                | "convert_space"
+                | "find"
+                | "get"
+                | "keys"
+                | "items"
+                | "values"
+                | "is_updated"
+                | "as_bytes"
+        )
+    }
+
+    fn unbound_lockfile_error(unbound: &std::path::Path) -> ba_ext::ExtError {
+        ba_ext::ExtError::new(
+            ba_ext::ExtErrorCode::ExtNotInstalled,
+            format!(
+                "found unbound {} in '{}'; extensions never auto-bind from script.run root",
+                ba_ext::LOCKFILE_NAME,
+                unbound.display()
+            ),
+        )
+        .with_hint(format!(
+            "Opt in explicitly with `ba mcp --extensions {}` or `BAKU_EXTENSIONS={}`.",
+            unbound.display(),
+            unbound.display()
+        ))
+        .with_details(json!({
+            "unbound_lockfile": unbound.join(ba_ext::LOCKFILE_NAME).display().to_string(),
+            "opt_in": format!("--extensions {}", unbound.display()),
+        }))
+    }
+
     fn ext_cmd_err(err: &ba_ext::ExtError) -> CommandError {
         let code = match err.code {
             ba_ext::ExtErrorCode::QueryRequired
@@ -2522,8 +2655,12 @@ export default Object.freeze({ data: __D, context: __C, ops: __ops, path: __path
     }
 
     /// Host functions backing `ba.extensions.{list,describe,load,use}` and verified `ext:` facades.
-    fn ext_host_object(project_dir: Option<std::path::PathBuf>) -> HostValue {
+    fn ext_host_object(
+        project_dir: Option<std::path::PathBuf>,
+        unbound_lockfile: Option<std::path::PathBuf>,
+    ) -> HostValue {
         let proj_list = project_dir.clone();
+        let unbound_list = unbound_lockfile.clone();
         let list_fn = HostFunction::new(move |args, _| {
             let opts = args
                 .first()
@@ -2542,7 +2679,9 @@ export default Object.freeze({ data: __D, context: __C, ops: __ops, path: __path
             let reply = match &proj_list {
                 Some(dir) => ba_ext::search_project(dir, query, limit),
                 None => {
-                    if limit == 0 || limit > ba_ext::MAX_SEARCH_LIMIT {
+                    if let Some(ref unbound) = unbound_list {
+                        Err(unbound_lockfile_error(unbound))
+                    } else if limit == 0 || limit > ba_ext::MAX_SEARCH_LIMIT {
                         Err(ba_ext::ExtError::new(
                             ba_ext::ExtErrorCode::ValidationError,
                             format!(
@@ -2552,6 +2691,7 @@ export default Object.freeze({ data: __D, context: __C, ops: __ops, path: __path
                         ))
                     } else {
                         ba_ext::validate_query(query).map(|()| ba_ext::SearchReply {
+                            notice: ba_ext::UNTRUSTED_DATA_NOTICE.to_string(),
                             items: Vec::new(),
                             unique: false,
                             more: false,
@@ -2569,6 +2709,7 @@ export default Object.freeze({ data: __D, context: __C, ops: __ops, path: __path
         });
 
         let proj_desc = project_dir.clone();
+        let unbound_desc = unbound_lockfile.clone();
         let describe_fn = HostFunction::new(move |args, _| {
             let selector = match args.first() {
                 Some(HostValue::String(s)) => s.to_string_lossy().into_owned(),
@@ -2580,10 +2721,13 @@ export default Object.freeze({ data: __D, context: __C, ops: __ops, path: __path
                 .and_then(|o| o.get("full").and_then(Value::as_bool))
                 .unwrap_or(true);
             let Some(dir) = &proj_desc else {
-                let err = ba_ext::ExtError::new(
-                    ba_ext::ExtErrorCode::IndexChanged,
-                    format!("cannot describe '{selector}': no extensions project bound"),
-                );
+                let err = match &unbound_desc {
+                    Some(unbound) => unbound_lockfile_error(unbound),
+                    None => ba_ext::ExtError::new(
+                        ba_ext::ExtErrorCode::IndexChanged,
+                        format!("cannot describe '{selector}': no extensions project bound"),
+                    ),
+                };
                 return Err(ext_err_val("ba.extensions.describe", &err));
             };
             match ba_ext::describe_selector(dir, &selector, full) {
@@ -2593,6 +2737,7 @@ export default Object.freeze({ data: __D, context: __C, ops: __ops, path: __path
         });
 
         let proj_val = project_dir.clone();
+        let unbound_val = unbound_lockfile.clone();
         let validate_fn = HostFunction::new(move |args, _| {
             let selector = match args.first() {
                 Some(HostValue::String(s)) => s.to_string_lossy().into_owned(),
@@ -2603,10 +2748,13 @@ export default Object.freeze({ data: __D, context: __C, ops: __ops, path: __path
                 .and_then(HostValue::to_json)
                 .unwrap_or(Value::Null);
             let Some(dir) = &proj_val else {
-                let err = ba_ext::ExtError::new(
-                    ba_ext::ExtErrorCode::ExtNotInstalled,
-                    format!("cannot invoke '{selector}': no extensions project bound"),
-                );
+                let err = match &unbound_val {
+                    Some(unbound) => unbound_lockfile_error(unbound),
+                    None => ba_ext::ExtError::new(
+                        ba_ext::ExtErrorCode::ExtNotInstalled,
+                        format!("cannot invoke '{selector}': no extensions project bound"),
+                    ),
+                };
                 return Err(ext_err_val("ba.extensions.use", &err));
             };
             let resolved = ba_ext::resolve_selector(dir, &selector)
@@ -2618,6 +2766,7 @@ export default Object.freeze({ data: __D, context: __C, ops: __ops, path: __path
         });
 
         let proj_plan = project_dir.clone();
+        let unbound_plan = unbound_lockfile.clone();
         let check_plan_fn = HostFunction::new(move |args, _| {
             let selector = match args.first() {
                 Some(HostValue::String(s)) => s.to_string_lossy().into_owned(),
@@ -2628,10 +2777,13 @@ export default Object.freeze({ data: __D, context: __C, ops: __ops, path: __path
                 .and_then(HostValue::to_json)
                 .unwrap_or(Value::Null);
             let Some(dir) = &proj_plan else {
-                let err = ba_ext::ExtError::new(
-                    ba_ext::ExtErrorCode::ExtNotInstalled,
-                    format!("cannot check plan for '{selector}': no extensions project bound"),
-                );
+                let err = match &unbound_plan {
+                    Some(unbound) => unbound_lockfile_error(unbound),
+                    None => ba_ext::ExtError::new(
+                        ba_ext::ExtErrorCode::ExtNotInstalled,
+                        format!("cannot check plan for '{selector}': no extensions project bound"),
+                    ),
+                };
                 return Err(ext_err_val("ba.extensions.use", &err));
             };
             let resolved = ba_ext::resolve_selector(dir, &selector)
@@ -2642,7 +2794,81 @@ export default Object.freeze({ data: __D, context: __C, ops: __ops, path: __path
             Ok(HostValue::Undefined)
         });
 
+        let proj_enter = project_dir.clone();
+        let unbound_enter = unbound_lockfile.clone();
+        let enter_phase_fn = HostFunction::new(move |args, _| {
+            let selector = match args.first() {
+                Some(HostValue::String(s)) => s.to_string_lossy().into_owned(),
+                _ => String::new(),
+            };
+            let phase = match args.get(1) {
+                Some(HostValue::String(s)) => s.to_string_lossy().into_owned(),
+                _ => String::new(),
+            };
+            let read_only = match phase.as_str() {
+                "plan" => true,
+                "apply" => false,
+                _ => {
+                    let err = ba_ext::ExtError::new(
+                        ba_ext::ExtErrorCode::ValidationError,
+                        format!("invalid extension phase '{phase}'"),
+                    );
+                    return Err(ext_err_val("ba.extensions.use", &err));
+                }
+            };
+            let Some(dir) = &proj_enter else {
+                let err = match &unbound_enter {
+                    Some(unbound) => unbound_lockfile_error(unbound),
+                    None => ba_ext::ExtError::new(
+                        ba_ext::ExtErrorCode::ExtNotInstalled,
+                        format!("cannot enter phase for '{selector}': no extensions project bound"),
+                    ),
+                };
+                return Err(ext_err_val("ba.extensions.use", &err));
+            };
+            let resolved = ba_ext::resolve_selector(dir, &selector)
+                .map_err(|e| ext_err_val("ba.extensions.use", &e))?;
+            let effs = resolved.effective_effects();
+            let token = new_fence_token();
+            let fence = ExtFence {
+                token: token.clone(),
+                id: resolved.id,
+                op: resolved.op,
+                read_only,
+                allow_scene: effs.contains("scene"),
+                allow_stage: effs.contains("stage") || effs.contains("fs_stage"),
+                allow_render: effs.contains("render"),
+            };
+            with_run(|_, run| run.ext_fences.push(fence));
+            Ok(HostValue::from_json(&Value::String(token)))
+        });
+
+        let exit_phase_fn = HostFunction::new(move |args, _| {
+            let token = match args.first() {
+                Some(HostValue::String(s)) => s.to_string_lossy().into_owned(),
+                _ => String::new(),
+            };
+            let popped = with_run(|_, run| {
+                if run.ext_fences.last().is_some_and(|f| f.token == token) {
+                    run.ext_fences.pop();
+                    true
+                } else {
+                    false
+                }
+            })
+            .unwrap_or(false);
+            if !popped {
+                let err = ba_ext::ExtError::new(
+                    ba_ext::ExtErrorCode::CapabilityMissing,
+                    "refused unauthorized attempt to exit extension capability fence",
+                );
+                return Err(ext_err_val("ba.extensions.use", &err));
+            }
+            Ok(HostValue::Undefined)
+        });
+
         let proj_asset = project_dir;
+        let unbound_asset = unbound_lockfile;
         let asset_fn = HostFunction::new(move |args, _| {
             let selector = match args.first() {
                 Some(HostValue::String(s)) => s.to_string_lossy().into_owned(),
@@ -2653,10 +2879,13 @@ export default Object.freeze({ data: __D, context: __C, ops: __ops, path: __path
                 _ => String::new(),
             };
             let Some(dir) = &proj_asset else {
-                let err = ba_ext::ExtError::new(
-                    ba_ext::ExtErrorCode::PackMissing,
-                    format!("cannot resolve asset '{name}': no extensions project bound"),
-                );
+                let err = match &unbound_asset {
+                    Some(unbound) => unbound_lockfile_error(unbound),
+                    None => ba_ext::ExtError::new(
+                        ba_ext::ExtErrorCode::PackMissing,
+                        format!("cannot resolve asset '{name}': no extensions project bound"),
+                    ),
+                };
                 return Err(ext_err_val("ba.extensions.asset", &err));
             };
             let resolved = ba_ext::resolve_selector(dir, &selector)
@@ -2672,6 +2901,8 @@ export default Object.freeze({ data: __D, context: __C, ops: __ops, path: __path
             ("describe".into(), HostValue::Function(describe_fn)),
             ("validate".into(), HostValue::Function(validate_fn)),
             ("check_plan".into(), HostValue::Function(check_plan_fn)),
+            ("enter_phase".into(), HostValue::Function(enter_phase_fn)),
+            ("exit_phase".into(), HostValue::Function(exit_phase_fn)),
             ("asset".into(), HostValue::Function(asset_fn)),
         ])
     }
@@ -2959,10 +3190,18 @@ export default Object.freeze({ data: __D, context: __C, ops: __ops, path: __path
                 if run_stopped() {
                     return Err(cancelled());
                 }
-                writes = ctx
-                    .registry
-                    .get(&cmd)
-                    .is_none_or(|spec| spec.writes_scene(&params));
+                let spec = ctx.registry.get(&cmd);
+                writes = spec.is_none_or(|s| s.writes_scene(&params));
+                let mutating = spec.is_none_or(|s| s.mutating);
+                if cmd.starts_with("render.") {
+                    check_ext_fence(ExtCap::Render, &format!("ba.{cmd}"))?;
+                } else if matches!(cmd.as_str(), "session.save" | "image.save")
+                    || cmd.starts_with("asset.export")
+                {
+                    check_ext_fence(ExtCap::Stage, &format!("ba.{cmd}"))?;
+                } else if writes || mutating {
+                    check_ext_fence(ExtCap::Scene, &format!("ba.{cmd}"))?;
+                }
                 Ok(writes)
             })
             .map(|ready| {
@@ -3101,6 +3340,7 @@ export default Object.freeze({ data: __D, context: __C, ops: __ops, path: __path
                 "bulk.mesh_upload",
                 call.location(),
                 Box::new(move |ctx| {
+                    check_ext_fence(ExtCap::Scene, "bulk.mesh_upload")?;
                     mesh.and_then(|mesh| mesh_upload(ctx, &mesh))
                         .map(Reply::Json)
                 }),
@@ -3112,6 +3352,7 @@ export default Object.freeze({ data: __D, context: __C, ops: __ops, path: __path
                 "bulk.vertex_groups",
                 call.location(),
                 Box::new(move |ctx| {
+                    check_ext_fence(ExtCap::Scene, "bulk.vertex_groups")?;
                     let (object, groups, remove, clear) = parsed?;
                     crate::handlers::mesh::apply_vertex_groups(
                         ctx.engine, &object, &groups, &remove, clear,
@@ -3488,6 +3729,12 @@ export default Object.freeze({ data: __D, context: __C, ops: __ops, path: __path
         let write_roots = Arc::clone(&roots);
         let write = HostFunction::new(move |args, _| {
             let path = path_arg("write", &args, None)?;
+            if let Err(error) = check_ext_fence(ExtCap::Stage, "fs.write") {
+                with_session(|_, stats| {
+                    stats.last_error = Some((error.message.clone(), error.clone()));
+                });
+                return Err(error_value("fs.write", &error));
+            }
             let Some(body) = text(&args, 1) else {
                 return Err(thrown(
                     "write",
@@ -3771,6 +4018,20 @@ export default Object.freeze({ data: __D, context: __C, ops: __ops, path: __path
                                 "purge" => Some(true),
                                 _ => Some(false),
                             };
+                            let is_mutation = name == "appset"
+                                || (write == Some(true)
+                                    && !(name == "call"
+                                        && args.get(0).as_f64().is_some_and(|h| {
+                                            args.get(1)
+                                                .as_f64()
+                                                .is_some_and(|f| is_readonly_rna_call(h, f as u32))
+                                        })));
+                            if is_mutation
+                                && let Err(error) =
+                                    check_ext_fence(ExtCap::Scene, &format!("bpy/RNA {name}"))
+                            {
+                                return Err(rna_error(cx, &error.message));
+                            }
                             if name == "appset" {
                                 with_run(|ctx, _| ctx.state.mirror.invalidate());
                             }

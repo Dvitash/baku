@@ -111,6 +111,8 @@ pub struct NewJob {
     pub session_id: String,
     /// Optional total for progress views before the first event arrives.
     pub total_frames: i32,
+    /// Optional explicit extensions project binding captured from the submitting request.
+    pub extensions: Option<std::path::PathBuf>,
 }
 
 #[derive(Debug, Clone)]
@@ -123,6 +125,7 @@ pub struct JobRecord {
     pub state: JobState,
     pub params: Value,
     pub kind: JobKind,
+    pub extensions: Option<std::path::PathBuf>,
     /// [`JobKind::label`] at submission. Restored history records keep it because their inert
     /// [`JobKind`] is not executable and carries no label of its own.
     kind_label: &'static str,
@@ -259,6 +262,7 @@ impl SavedJob {
                 steps: 0,
                 step_ms: 0,
             },
+            extensions: None,
             kind_label,
             created_at: self.created_at,
             started_at: self.started_at,
@@ -408,6 +412,7 @@ impl JobQueue {
             params: job.params,
             kind_label: job.kind.label(),
             kind: job.kind,
+            extensions: job.extensions,
             created_at: now_secs(),
             started_at: None,
             finished_at: None,
@@ -1088,6 +1093,7 @@ mod tests {
             },
             session_id: "test".to_string(),
             total_frames: 3,
+            extensions: None,
         }
     }
 

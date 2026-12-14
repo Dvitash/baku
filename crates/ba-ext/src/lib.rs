@@ -23,8 +23,8 @@ pub use error::{ExtError, ExtErrorCode, ExtResult};
 pub use index::{
     DEEP_HELP_HINT, ExtensionIndex, HOST_ENTRYPOINT_TEMPLATE, HOST_IMPORT_TEMPLATE,
     MAX_DEEP_HELP_BYTES, MAX_QUERY_BYTES, MAX_QUERY_TERMS, MAX_REPLY_BYTES, MAX_SEARCH_LIMIT,
-    SearchCard, SearchReply, describe_extension, describe_selector, search_project, validate_query,
-    validate_selector_syntax,
+    SearchCard, SearchReply, UNTRUSTED_DATA_NOTICE, describe_extension, describe_selector,
+    search_project, validate_query, validate_selector_syntax,
 };
 pub use jcs::{
     PACKAGE_ROOT_DOMAIN, blake3_hex, blake3_raw, compute_package_root, compute_package_root_hex,
@@ -47,9 +47,59 @@ pub use runtime::{
 
 use std::path::PathBuf;
 
-/// Resolve the bound extensions project directory from an explicit path or `BAKU_EXTENSIONS_PROJECT`.
+/// Primary environment variable for explicitly binding an extensions project.
+pub const ENV_EXTENSIONS: &str = "BAKU_EXTENSIONS";
+
+/// Resolve the explicitly opted-in extensions project directory from:
+/// 1. `BAKU_EXTENSIONS` environment variable
+/// 2. `BAKU_EXTENSIONS_PROJECT` environment variable (alias)
+/// 3. User-level config file OUTSIDE any project (`$XDG_CONFIG_HOME/baku/extensions.json` or
+///    `~/.config/baku/extensions.json`, or `%APPDATA%/baku/extensions.json` on Windows),
+///    containing `{"project": "<absolute_dir>"}`.
+///
+/// NEVER reads from `cwd` or project `root`: extensions require explicit user opt-in.
 pub fn env_extensions_project() -> Option<PathBuf> {
-    std::env::var_os(ENV_EXTENSIONS_PROJECT)
-        .filter(|v| !v.is_empty())
-        .map(PathBuf::from)
+    if let Some(v) = std::env::var_os(ENV_EXTENSIONS).filter(|v| !v.is_empty()) {
+        return Some(PathBuf::from(v));
+    }
+    if let Some(v) = std::env::var_os(ENV_EXTENSIONS_PROJECT).filter(|v| !v.is_empty()) {
+        return Some(PathBuf::from(v));
+    }
+    user_config_extensions_project()
+}
+
+fn user_config_extensions_project() -> Option<PathBuf> {
+    let cfg_path = user_extensions_config_path()?;
+    let raw = std::fs::read_to_string(cfg_path).ok()?;
+    let val = parse_json_strict(&raw).ok()?;
+    let dir = val.get("project")?.as_str()?.trim();
+    if dir.is_empty() {
+        return None;
+    }
+    let path = PathBuf::from(dir);
+    path.is_absolute().then_some(path)
+}
+
+/// Path to the user-level opt-in extensions binding file outside any project directory.
+pub fn user_extensions_config_path() -> Option<PathBuf> {
+    #[cfg(windows)]
+    {
+        std::env::var_os("APPDATA")
+            .filter(|v| !v.is_empty())
+            .map(|dir| PathBuf::from(dir).join("baku").join("extensions.json"))
+    }
+    #[cfg(not(windows))]
+    {
+        if let Some(xdg) = std::env::var_os("XDG_CONFIG_HOME").filter(|v| !v.is_empty()) {
+            return Some(PathBuf::from(xdg).join("baku").join("extensions.json"));
+        }
+        std::env::var_os("HOME")
+            .filter(|v| !v.is_empty())
+            .map(|home| {
+                PathBuf::from(home)
+                    .join(".config")
+                    .join("baku")
+                    .join("extensions.json")
+            })
+    }
 }

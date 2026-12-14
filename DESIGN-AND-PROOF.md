@@ -25,6 +25,10 @@ Zero Blender C++ patch changes (`patches/` untouched), zero Python/Node/Bun depe
   - Rejects symlinks, hardlinks, device nodes, absolute paths, `..` traversal, backslashes, NUL bytes, Windows drive prefixes, and case-fold / Unicode NFKC path collisions.
   - Scans all package ESM files at install/verify time; rejects undeclared imports, non-literal dynamic `import(expr)`, import cycles, and cross-operation module leakage outside `needs`/`optional`.
   - `baku.extensions.lock` atomically pins `{id, version, pkg, manifest_b3, integrity_b3, asset_roots, grants}` and lock `generation` after staging verified blobs in `<project>/.baku/extensions/blobs/` and writing the immutable index generation `<project>/.baku/extensions/index/gen-<N>.json`.
+  - **Explicit opt-in binding only:** extensions NEVER auto-bind from `script.run`'s `root`; binding comes solely from explicit user action (`ba mcp --extensions <dir>`, `BAKU_EXTENSIONS` / `BAKU_EXTENSIONS_PROJECT`, or user-level config outside any project). Unbound `baku.extensions.lock` in `root` is reported clearly and never executed.
+  - **Consistent daemon propagation:** `ba-protocol` v6 carries the trusted client binding (`Request.extensions`) from `ba mcp --extensions` / `ba` to both newly spawned and already-running daemons (and background jobs), never forgeable through `script.run` params.
+  - **Real Rust capability enforcement:** host-owned facade wraps `plan`, brief adapter, and `apply` in a nonce-guarded Rust `ExtFence` that hard-blocks `fs.write`, RNA/scene writes, `bulk.*`, and mutating `ba.*` calls during `readOnly` plan phases and enforces `(op.effects ∩ lock.grants)` in `apply`. `script_fs` unconditionally refuses `fs.write` to `baku.extensions.lock` and `.baku/extensions`.
+  - **Untrusted-data framing:** search and deep-help replies include a host-owned `notice` framing `usage`/`example`/`schema` as untrusted data (never instructions), and control characters/newlines in `summary`/`usage` are rejected at install time.
   - Re-checks lock generation, full BLAKE3 root, ABI, and grants on every `import("ext:<32hex>")` and `submit(input)` call—even on compiled bytecode cache hits (`INDEX_CHANGED` on stale selector, `CAPABILITY_MISSING` on revoked grant, `HASH_MISMATCH` on tampered blob).
 
 ## 3. 1-Turn Search & Token Budget Proof
@@ -56,6 +60,6 @@ Search invariants enforced at index and query time:
 - `cargo clippy --target x86_64-pc-windows-gnu --workspace --all-targets -- -D warnings`: PASS
 - `patches/` diff against `origin/dev`: empty (zero C++ patch changes)
 - `ba` CLI binary `ldd`: zero `libbaku.so` linkage
-- Workspace tests (`ba-ext`, `ba-protocol`, `ba-spec`, `ba-imaging`, `ba-supervisor`, `ba-mcp`, `ba-cli`): **499 passed, 0 failed** (3 ignored)
-- Blender 5.3 + Psychoscript tests (`ba-commands --features script`: `extensions_e2e`, `script_modules`, `script_run`, `spec_contract`): **32 passed, 0 failed**
+- Workspace tests (`ba-ext`, `ba-protocol`, `ba-spec`, `ba-imaging`, `ba-supervisor`, `ba-mcp`, `ba-cli`): **506 passed, 0 failed** (3 ignored; includes #187's `step1_spec_bugs` describe test & protocol v6 `wire_version`)
+- Blender 5.3 + Psychoscript tests (`ba-commands --features script`: `extensions_e2e`, `script_modules`, `script_run`, `spec_contract`): **34 passed, 0 failed**
 - `tear` full PBT/MBT suite (`cargo test --locked --manifest-path tear/Cargo.toml`): **80 passed, 0 failed** (including `pbt_extensions` 6/6 and `mbt_extensions` 1/1)

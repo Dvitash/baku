@@ -708,6 +708,7 @@ fn request_gen() -> Gen<Request> {
         params,
         token,
         protocol: ba_protocol::PROTOCOL_VERSION,
+        extensions: None,
     })
 }
 

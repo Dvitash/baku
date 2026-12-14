@@ -1023,6 +1023,7 @@ impl McpServer {
                 ba_ext::search_project(project_dir, query, ba_ext::MAX_SEARCH_LIMIT)
             }
             None => ba_ext::validate_query(query).map(|()| ba_ext::SearchReply {
+                notice: ba_ext::UNTRUSTED_DATA_NOTICE.to_string(),
                 items: Vec::new(),
                 unique: false,
                 more: false,

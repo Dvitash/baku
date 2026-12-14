@@ -29,6 +29,44 @@ fn invalid(message: String) -> CommandError {
     CommandError::new(ErrorCode::ValidationError, message)
 }
 
+/// Refuse any `fs.write` targeting Baku's extension lockfile (`baku.extensions.lock`) or
+/// extension store (`.baku/extensions/...`), regardless of script `root` or capabilities.
+fn refuse_extension_store_write(path: &str, full: &Path) -> Result<(), CommandError> {
+    let comps: Vec<String> = full
+        .components()
+        .filter_map(|c| match c {
+            Component::Normal(s) => Some(s.to_string_lossy().to_ascii_lowercase()),
+            _ => None,
+        })
+        .collect();
+    let lock_lower = ba_ext::LOCKFILE_NAME.to_ascii_lowercase();
+    if let Some(last) = comps.last()
+        && (*last == lock_lower || last.starts_with(&format!(".{lock_lower}.")))
+    {
+        return Err(CommandError::new(
+            ErrorCode::ValidationError,
+            format!(
+                "fs.write '{path}': refused write to '{}' (the extension lockfile is read-only to scripts)",
+                ba_ext::LOCKFILE_NAME
+            ),
+        )
+        .with_hint("Manage extensions only via `ba extension install|remove|verify`."));
+    }
+    if comps
+        .windows(2)
+        .any(|w| w[0] == ".baku" && w[1] == "extensions")
+    {
+        return Err(CommandError::new(
+            ErrorCode::ValidationError,
+            format!(
+                "fs.write '{path}': refused write inside '.baku/extensions' (the extension store is read-only to scripts)"
+            ),
+        )
+        .with_hint("Manage extensions only via `ba extension install|remove|verify`."));
+    }
+    Ok(())
+}
+
 /// Where a run's fs may read and write.
 #[derive(Clone, Debug, Default)]
 pub struct Roots {
@@ -189,6 +227,7 @@ impl Roots {
         }
         let root = self.root.as_ref().expect("resolve checked the root");
         confined("write", path, root, &full, true).map_err(invalid)?;
+        refuse_extension_store_write(path, &full)?;
         before(&full)?;
         let dir = full
             .parent()

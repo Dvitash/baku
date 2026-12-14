@@ -474,6 +474,7 @@ impl Daemon {
             params,
             token: None,
             protocol: ba_protocol::PROTOCOL_VERSION,
+            extensions: None,
         };
         write_frame(stream, &request).expect("write request");
         loop {

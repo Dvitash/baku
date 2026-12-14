@@ -179,12 +179,14 @@ fn run_command(globals: &Globals, command: &str, tokens: &[String]) -> i32 {
             return error.exit;
         }
     };
+    let ext_dir = ba_ext::env_extensions_project().map(|p| p.display().to_string());
     let request = |session: &session::Session| Request {
         id: Some("cli".to_string()),
         cmd: command.to_string(),
         params: params.clone(),
         token: session.token.clone(),
         protocol: ba_protocol::PROTOCOL_VERSION,
+        extensions: ext_dir.clone(),
     };
     let mut result = connection.exchange(&request(&resolved));
     if globals.socket.is_none()

@@ -245,3 +245,143 @@ fn cli_extension_install_list_describe_verify_remove_and_mcp_stdio() {
     assert_eq!(code, 0, "{after}");
     assert!(after["items"].as_array().unwrap().is_empty());
 }
+
+#[test]
+fn cli_mcp_extensions_propagates_to_preexisting_daemon() {
+    let tmp = TempDir::new("preexisting-daemon");
+    let proj = tmp.path().join("project");
+    let runtime = tmp.path().join("runtime");
+    fs::create_dir_all(&proj).unwrap();
+    fs::create_dir_all(&runtime).unwrap();
+    let proj_s = proj.to_str().unwrap();
+    let runtime_s = runtime.to_str().unwrap();
+    let session_name = format!("ext-pre-{}", std::process::id());
+
+    // 1. Install an extension into `proj`.
+    let pkg_dir = tmp.path().join("pkg");
+    let files = sample_pkg("acme.ping", "ping.run", "ping");
+    for (rel, bytes) in &files {
+        let p = pkg_dir.join(rel);
+        fs::create_dir_all(p.parent().unwrap()).unwrap();
+        fs::write(&p, bytes).unwrap();
+    }
+    let (code, inst) = run_ba(&[
+        "extension",
+        "install",
+        pkg_dir.to_str().unwrap(),
+        "--project",
+        proj_s,
+    ]);
+    assert_eq!(code, 0, "{inst}");
+
+    // 2. Start a daemon WITHOUT BAKU_EXTENSIONS / BAKU_EXTENSIONS_PROJECT in its env!
+    let start = Command::new(ba_bin())
+        .env_remove("BAKU_EXTENSIONS")
+        .env_remove("BAKU_EXTENSIONS_PROJECT")
+        .env("BAKU_GPU", "0")
+        .args([
+            "--runtime-dir",
+            runtime_s,
+            "--session",
+            &session_name,
+            "daemon",
+            "start",
+        ])
+        .output()
+        .expect("start daemon");
+    assert!(
+        start.status.success(),
+        "daemon start failed: {}",
+        String::from_utf8_lossy(&start.stderr)
+    );
+
+    // 3. Connect `ba mcp --extensions <proj>` to that ALREADY-RUNNING daemon, search via
+    //    `ba_describe`, and invoke `script_run` using `ba.extensions.use`!
+    let mut child = Command::new(ba_bin())
+        .env_remove("BAKU_EXTENSIONS")
+        .env_remove("BAKU_EXTENSIONS_PROJECT")
+        .env("BAKU_GPU", "0")
+        .args([
+            "--runtime-dir",
+            runtime_s,
+            "--session",
+            &session_name,
+            "mcp",
+            "--extensions",
+            proj_s,
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn ba mcp");
+    {
+        let stdin = child.stdin.as_mut().unwrap();
+        writeln!(
+            stdin,
+            "{}",
+            json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{}})
+        )
+        .unwrap();
+        writeln!(
+            stdin,
+            "{}",
+            json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"ba_describe","arguments":{"topic":"extensions","query":"tag:ping"}}})
+        )
+        .unwrap();
+        writeln!(
+            stdin,
+            "{}",
+            json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"script_run","arguments":{"code":"const hit = ba.extensions.list({query: 'tag:ping'}).items[0]; return await ba.extensions.use({module: hit.module, input: {name: 'ok'}});"}}})
+        )
+        .unwrap();
+    }
+    let output = child.wait_with_output().unwrap();
+
+    // Always stop the daemon cleanly.
+    let _ = Command::new(ba_bin())
+        .args([
+            "--runtime-dir",
+            runtime_s,
+            "--session",
+            &session_name,
+            "daemon",
+            "stop",
+        ])
+        .output();
+
+    assert!(
+        output.status.success(),
+        "ba mcp exited non-zero: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let lines: Vec<Value> = String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(
+        lines.len(),
+        3,
+        "stdout={}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+    assert_eq!(lines[1]["result"]["isError"], false, "{}", lines[1]);
+    assert!(
+        lines[1]["result"]["structuredContent"]["notice"]
+            .as_str()
+            .is_some_and(|n| n.contains("Untrusted")),
+        "missing untrusted-data notice: {}",
+        lines[1]
+    );
+    assert_eq!(
+        lines[2]["result"]["isError"], false,
+        "script_run on pre-existing daemon failed: {}",
+        lines[2]
+    );
+    assert_eq!(
+        lines[2]["result"]["structuredContent"]["result"]["output"]["ok"], true,
+        "{}",
+        lines[2]
+    );
+}

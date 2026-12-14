@@ -9,7 +9,7 @@ use serde_json::Value;
 /// changes (a new frame kind, error code or envelope shape), never for a release that leaves it
 /// alone; a daemon refuses a request with another (or no) version, before running it
 /// (`tests/wire_version.rs` fails until a wire change bumps it).
-pub const PROTOCOL_VERSION: u32 = 5;
+pub const PROTOCOL_VERSION: u32 = 6;
 
 /// How often a daemon writes [`keepalive`] on a connection whose request it is still working on.
 /// Clients therefore never bound how long a command runs (commands bound themselves: script.run's
@@ -47,6 +47,9 @@ pub struct Request {
     pub token: Option<String>,
     /// The sender's [`PROTOCOL_VERSION`]; 0 when the request carried none.
     pub protocol: u32,
+    /// Explicit trusted extensions project binding forwarded by `ba mcp --extensions` / `ba`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub extensions: Option<String>,
 }
 
 /// Mirror of `Request` used to derive field parsing; `Deserialize` below only
@@ -62,6 +65,8 @@ struct RequestRepr {
     token: Option<String>,
     #[serde(default)]
     protocol: u32,
+    #[serde(default)]
+    extensions: Option<String>,
 }
 
 impl From<RequestRepr> for Request {
@@ -72,6 +77,7 @@ impl From<RequestRepr> for Request {
             params: repr.params,
             token: repr.token,
             protocol: repr.protocol,
+            extensions: repr.extensions,
         }
     }
 }
@@ -90,6 +96,7 @@ impl Request {
             params,
             token: None,
             protocol: PROTOCOL_VERSION,
+            extensions: None,
         }
     }
 
@@ -100,6 +107,11 @@ impl Request {
 
     pub fn with_token(mut self, token: impl Into<String>) -> Self {
         self.token = Some(token.into());
+        self
+    }
+
+    pub fn with_extensions(mut self, dir: impl Into<String>) -> Self {
+        self.extensions = Some(dir.into());
         self
     }
 }

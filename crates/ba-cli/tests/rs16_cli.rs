@@ -1503,6 +1503,7 @@ fn raw_call(runtime: &Path, session: &str, cmd: &str) {
         params: json!({}),
         token: record["token"].as_str().map(str::to_string),
         protocol: ba_protocol::PROTOCOL_VERSION,
+        extensions: None,
     };
     write_frame(&mut stream, &request).expect("write");
     let response: Option<Response> = read_frame(&mut stream).expect("read");

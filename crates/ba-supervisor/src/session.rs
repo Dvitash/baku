@@ -1887,6 +1887,7 @@ fn exchange_value(
         params,
         token: Some(token.to_string()),
         protocol: ba_protocol::PROTOCOL_VERSION,
+        extensions: None,
     };
     let response = exchange(socket_path, &request, timeout)
         .map_err(|e| SupervisorError::io(format!("call {cmd} on {}", socket_path.display()), e))?;

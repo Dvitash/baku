@@ -173,6 +173,11 @@ pub fn parse_entry_spec(entry: &str) -> ExtResult<(&str, &str)> {
     Ok((file, export))
 }
 
+fn contains_control_chars(s: &str) -> bool {
+    s.chars()
+        .any(|c| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}'))
+}
+
 pub fn is_valid_js_ident(ident: &str) -> bool {
     let mut chars = ident.chars();
     let Some(first) = chars.next() else {
@@ -341,6 +346,12 @@ impl ExtensionManifest {
                 format!("manifest summary must be 1..={MAX_SUMMARY_BYTES} UTF-8 bytes"),
             ));
         }
+        if contains_control_chars(&self.summary) {
+            return Err(ExtError::new(
+                ExtErrorCode::InvalidManifest,
+                "manifest summary must be single-line text without control characters",
+            ));
+        }
         // Check runtime ABI & Blender compatibility.
         if self.runtime.abi != HOST_RUNTIME_ABI {
             return Err(ExtError::new(
@@ -442,6 +453,14 @@ impl ExtensionManifest {
                 return Err(ExtError::new(
                     ExtErrorCode::InvalidManifest,
                     format!("operation '{op_name}' usage must not be empty"),
+                ));
+            }
+            if contains_control_chars(usage) {
+                return Err(ExtError::new(
+                    ExtErrorCode::InvalidManifest,
+                    format!(
+                        "operation '{op_name}' usage must be single-line text without control characters"
+                    ),
                 ));
             }
             let example = self.op_example(op_name).ok_or_else(|| {

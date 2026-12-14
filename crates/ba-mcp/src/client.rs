@@ -143,6 +143,8 @@ pub struct BlenderClient {
     next_id: u64,
     /// Build of the daemon that answered the last call (`None` when it predates the field).
     build: Option<String>,
+    /// Explicit trusted extensions project binding forwarded to the daemon on every request.
+    extensions: Option<String>,
 }
 
 impl BlenderClient {
@@ -182,7 +184,13 @@ impl BlenderClient {
             token,
             next_id: 0,
             build: None,
+            extensions: None,
         })
+    }
+
+    /// Attach an explicit trusted extensions project binding to every request on this connection.
+    pub fn set_extensions(&mut self, dir: Option<String>) {
+        self.extensions = dir;
     }
 
     pub fn socket_path(&self) -> &Path {
@@ -256,6 +264,7 @@ impl BlenderClient {
             params,
             token: self.token.clone(),
             protocol: ba_protocol::PROTOCOL_VERSION,
+            extensions: self.extensions.clone(),
         };
         if let Err(e) = write_frame(&mut self.stream.as_ref(), &request) {
             return (
@@ -413,6 +422,8 @@ pub struct SessionClientOptions {
     pub daemon_bin: Option<PathBuf>,
     /// Optional explicit ba CLI binary used for 'ba daemon start'.
     pub cli_bin: Option<PathBuf>,
+    /// Explicit trusted extensions project directory (`ba mcp --extensions` / `BAKU_EXTENSIONS`).
+    pub extensions: Option<PathBuf>,
 }
 
 impl Default for SessionClientOptions {
@@ -426,6 +437,7 @@ impl Default for SessionClientOptions {
             respect_env: true,
             daemon_bin: None,
             cli_bin: None,
+            extensions: None,
         }
     }
 }
@@ -622,6 +634,12 @@ impl SessionClient {
 
     fn attach(&mut self, target: &SessionTarget) -> Result<(), ClientError> {
         let mut conn = BlenderClient::connect(target.socket_path.clone(), target.token.clone())?;
+        conn.set_extensions(
+            self.options
+                .extensions
+                .as_ref()
+                .map(|p| p.display().to_string()),
+        );
         if self.cancellation.is_some() {
             let serves = conn.identify(Duration::from_secs(2))?;
             if serves != self.options.session_id {
@@ -734,7 +752,7 @@ impl SessionClient {
             })?;
         let socket = outcome.client.socket_path().to_path_buf();
         let token = outcome.client.token().to_string();
-        let conn = match BlenderClient::connect(socket, Some(token.clone())) {
+        let mut conn = match BlenderClient::connect(socket, Some(token.clone())) {
             Ok(conn) => conn,
             Err(error) => {
                 // The daemon this call spawned is not reachable: close that generation rather
@@ -757,6 +775,12 @@ impl SessionClient {
             mgr.mark_adopted(&self.options.session_id, &token)
                 .map_err(|error| adoption_error(&self.options.session_id, error))?;
         }
+        conn.set_extensions(
+            self.options
+                .extensions
+                .as_ref()
+                .map(|p| p.display().to_string()),
+        );
         self.conn = Some(conn);
         self.started_by_us = outcome.started && !self.restoring;
         self.started_token = self.started_by_us.then_some(token);

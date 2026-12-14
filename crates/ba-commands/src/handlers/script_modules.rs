@@ -173,6 +173,7 @@ struct ExtCompileCache {
 pub struct Loader {
     builtins: Vec<(String, CompiledModule)>,
     ext_project: Option<PathBuf>,
+    unbound_lockfile: Option<PathBuf>,
     ext_cache: Mutex<ExtCompileCache>,
     files: Option<FsLoader>,
     stats: Mutex<RunStats>,
@@ -195,6 +196,17 @@ impl Loader {
         builtins: Vec<(String, CompiledModule)>,
         ext_project: Option<PathBuf>,
     ) -> Self {
+        Self::with_extensions_and_unbound(roots, entry, builtins, ext_project, None)
+    }
+
+    /// Loader with explicit bound project (never auto-bound) plus an optional unbound lockfile hint.
+    pub fn with_extensions_and_unbound(
+        roots: &Roots,
+        entry: Option<&Path>,
+        builtins: Vec<(String, CompiledModule)>,
+        ext_project: Option<PathBuf>,
+        unbound_lockfile: Option<PathBuf>,
+    ) -> Self {
         let files = (!roots.0.is_empty()).then(|| {
             let roots_for = roots.clone();
             let entry = entry.map(Path::to_path_buf);
@@ -207,6 +219,7 @@ impl Loader {
         Self {
             builtins,
             ext_project,
+            unbound_lockfile,
             ext_cache: Mutex::default(),
             files,
             stats: Mutex::default(),
@@ -234,10 +247,19 @@ impl Loader {
         specifier: &str,
     ) -> Result<Option<LoadedModule>, String> {
         let project_dir = self.ext_project.as_deref().ok_or_else(|| {
-            format!(
-                "{}: cannot resolve '{specifier}': no extension project is bound to this session",
-                ba_ext::ExtErrorCode::ExtNotInstalled
-            )
+            if let Some(ref unbound) = self.unbound_lockfile {
+                format!(
+                    "{}: cannot resolve '{specifier}': found unbound {} in '{}'; extensions never auto-bind from script.run root (opt in explicitly with --extensions or BAKU_EXTENSIONS)",
+                    ba_ext::ExtErrorCode::ExtNotInstalled,
+                    ba_ext::LOCKFILE_NAME,
+                    unbound.display()
+                )
+            } else {
+                format!(
+                    "{}: cannot resolve '{specifier}': no extension project is bound to this session (opt in with --extensions or BAKU_EXTENSIONS)",
+                    ba_ext::ExtErrorCode::ExtNotInstalled
+                )
+            }
         })?;
 
         // Case 1: `ext:<32hex>` facade import from program or `ba.extensions.use`.
@@ -414,16 +436,26 @@ pub fn modules(
     max_source_bytes: usize,
     builtins: &'static [(&'static str, CompiledModule)],
     ext_project: Option<&Path>,
+    unbound_lockfile: Option<&Path>,
 ) -> (Modules, Arc<Loader>) {
-    /// Module paths, extension project, program file's directory, source limit, builtins' address.
-    type Key = (Vec<PathBuf>, Option<PathBuf>, Option<PathBuf>, usize, usize);
+    /// Module paths, extension project, unbound hint, program file's dir, source limit, builtins' addr.
+    type Key = (
+        Vec<PathBuf>,
+        Option<PathBuf>,
+        Option<PathBuf>,
+        Option<PathBuf>,
+        usize,
+        usize,
+    );
     type Systems = HashMap<Key, (Modules, Arc<Loader>)>;
     static CACHE: OnceLock<Mutex<Systems>> = OnceLock::new();
     let entry_dir = entry.and_then(Path::parent).map(Path::to_path_buf);
     let ext_dir = ext_project.map(Path::to_path_buf);
+    let unbound_dir = unbound_lockfile.map(Path::to_path_buf);
     let key: Key = (
         roots.0.clone(),
         ext_dir.clone(),
+        unbound_dir.clone(),
         entry_dir,
         max_source_bytes,
         builtins.as_ptr() as usize,
@@ -439,7 +471,13 @@ pub fn modules(
                 .iter()
                 .map(|(id, module)| (id.to_string(), module.clone()))
                 .collect();
-            let loader = Arc::new(Loader::with_extensions(roots, entry, builtins, ext_dir));
+            let loader = Arc::new(Loader::with_extensions_and_unbound(
+                roots,
+                entry,
+                builtins,
+                ext_dir,
+                unbound_dir,
+            ));
             let modules = Modules::from_arc(loader.clone()).with_limits(Limits {
                 max_source_bytes: Some(max_source_bytes),
                 ..Limits::default()

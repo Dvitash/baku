@@ -70,10 +70,27 @@ impl ResolvedOperation {
         )
     }
 
+    /// Effective capabilities for this operation: intersection of operation-declared effects
+    /// and the project lock's current grants.
+    pub fn effective_effects(&self) -> BTreeSet<String> {
+        let granted: BTreeSet<&str> = self.grants.iter().map(String::as_str).collect();
+        let mut out = BTreeSet::new();
+        for eff in &self.effects {
+            if let Ok((base, _)) = parse_effect(eff)
+                && granted.contains(base)
+            {
+                out.insert(base.to_string());
+            }
+        }
+        out
+    }
+
     /// Synthesize the host-owned single-export ESM facade for `ext:<32hex>`.
     ///
     /// Both `const {submit} = await import(params.module); return await submit(params.input)`
     /// and `return await ba.extensions.use(params)` execute through this exact facade.
+    /// Every phase (`plan`, brief adapter, and `apply`) executes inside a nonce-guarded
+    /// Rust capability fence (`__ext.enter_phase` / `__ext.exit_phase`).
     pub fn facade_source(&self) -> String {
         let entry_id = format!(
             "{EXT_FILE_PREFIX}{}/{}",
@@ -105,7 +122,12 @@ impl ResolvedOperation {
                 "export async function submit(input) {{\n",
                 "  let __normalized = input;\n",
                 "  if (__briefAdapter !== null && input && typeof input === 'object' && typeof input.brief === 'string') {{\n",
-                "    __normalized = await __briefAdapter(input);\n",
+                "    const __btok = __ext.enter_phase(\"{selector}\", 'plan');\n",
+                "    try {{\n",
+                "      __normalized = await __briefAdapter(input);\n",
+                "    }} finally {{\n",
+                "      __ext.exit_phase(__btok);\n",
+                "    }}\n",
                 "  }}\n",
                 "  const __validated = __ext.validate(\"{selector}\", __normalized);\n",
                 "  const __planCtx = Object.freeze({{\n",
@@ -115,7 +137,13 @@ impl ResolvedOperation {
                 "    grants: Object.freeze([...meta.grants]),\n",
                 "    readOnly: true,\n",
                 "  }});\n",
-                "  const __plan = await __op(__planCtx);\n",
+                "  const __ptok = __ext.enter_phase(\"{selector}\", 'plan');\n",
+                "  let __plan;\n",
+                "  try {{\n",
+                "    __plan = await __op(__planCtx);\n",
+                "  }} finally {{\n",
+                "    __ext.exit_phase(__ptok);\n",
+                "  }}\n",
                 "  __ext.check_plan(\"{selector}\", __plan);\n",
                 "  const __applyCtx = Object.freeze({{\n",
                 "    phase: 'apply',\n",
@@ -126,7 +154,13 @@ impl ResolvedOperation {
                 "    readOnly: false,\n",
                 "    asset: (name) => __ext.asset(\"{selector}\", name),\n",
                 "  }});\n",
-                "  const __output = await __op(__applyCtx);\n",
+                "  const __atok = __ext.enter_phase(\"{selector}\", 'apply');\n",
+                "  let __output;\n",
+                "  try {{\n",
+                "    __output = await __op(__applyCtx);\n",
+                "  }} finally {{\n",
+                "    __ext.exit_phase(__atok);\n",
+                "  }}\n",
                 "  return {{\n",
                 "    selected: {{ id: meta.id, version: meta.version, operation: meta.operation }},\n",
                 "    plan: __plan,\n",
