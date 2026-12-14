@@ -18,6 +18,7 @@ mod contact_sheet;
 mod font;
 mod model_image;
 mod stats;
+pub mod texture_cap;
 mod thumbnail;
 
 pub use compare::{PixelDiff, PixelTolerance, diff_rgba8};
@@ -39,5 +40,5 @@ pub use stats::{
 };
 pub use thumbnail::{
     PngChannels, decode_rgba8, decode_tga, encode_png_rgb8, encode_png_rgba8, fit_image_rgb8,
-    image_dimensions, write_png_rgba8,
+    fit_image_rgba8, image_dimensions, write_png_rgba8,
 };

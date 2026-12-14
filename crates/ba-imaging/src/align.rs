@@ -1312,6 +1312,7 @@ pub fn comparison_composite(render: &RgbImage, reference: &RgbImage) -> Result<R
             rgb: img.into_raw(),
             frame: 0,
             label: Some(label.to_string()),
+            alpha: None,
         })
         .collect();
     let options = crate::ContactSheetOptions {

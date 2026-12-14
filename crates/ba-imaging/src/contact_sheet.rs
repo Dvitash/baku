@@ -2,8 +2,8 @@
 //! crisp 5x7 bitmap labels in pure Rust (RS-02).
 
 use crate::font;
-use crate::thumbnail::write_png_rgb8;
-use image::{Rgb, RgbImage};
+use crate::thumbnail::{PngChannels, write_png_rgb8, write_png_rgba8};
+use image::{GrayImage, Luma, Rgb, RgbImage};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
@@ -65,6 +65,9 @@ pub struct RgbTile {
     pub frame: i64,
     /// Optional explicit label; empty or None falls back to the frame label.
     pub label: Option<String>,
+    /// width * height alpha bytes, kept on a sheet with [`ContactSheetOptions::alpha`]; None is
+    /// opaque.
+    pub alpha: Option<Vec<u8>>,
 }
 
 /// Label text for one tile. Custom labels get a full-width dark strip so
@@ -150,6 +153,9 @@ pub struct ContactSheetOptions {
     pub title: Option<String>,
     /// Where tile labels go; Above adds a label band per row.
     pub label_position: LabelPosition,
+    /// An RGBA sheet: tiles keep their alpha, gutters, margins and empty cells are transparent,
+    /// label and title plates stay opaque. Off: an RGB sheet on the background colour.
+    pub alpha: bool,
 }
 
 impl Default for ContactSheetOptions {
@@ -166,6 +172,7 @@ impl Default for ContactSheetOptions {
             max_pixels: DEFAULT_MAX_PIXELS,
             title: None,
             label_position: LabelPosition::Over,
+            alpha: false,
         }
     }
 }
@@ -248,18 +255,19 @@ pub fn compose_contact_sheet_with(
     // Decode all tiles up-front: we need their dimensions for the layout and
     // keeping them in memory avoids a second decode pass.
     let mut frames: Vec<RgbImage> = Vec::with_capacity(tiles.len());
+    let mut alphas = Vec::with_capacity(tiles.len());
     for tile in tiles {
         let img = image::open(&tile.path)
-            .map_err(|e| format!("failed to open tile {}: {e}", tile.path.display()))?
-            .to_rgb8();
+            .map_err(|e| format!("failed to open tile {}: {e}", tile.path.display()))?;
         if img.width() == 0 || img.height() == 0 {
             return Err(format!("tile {} has an empty size", tile.path.display()));
         }
-        frames.push(img);
+        alphas.push(options.alpha.then(|| alpha_plane(&img.to_rgba8())));
+        frames.push(img.to_rgb8());
     }
     let names: Vec<String> = tiles.iter().map(|t| t.path.display().to_string()).collect();
     let texts: Vec<TileText> = tiles.iter().map(ContactSheetTile::text).collect();
-    compose_frames(&frames, &names, &texts, options, out_path)
+    compose_frames(&frames, &alphas, &names, &texts, options, out_path)
 }
 
 /// Composite already-decoded RGB8 tiles with full layout/styling control.
@@ -272,6 +280,7 @@ pub fn compose_contact_sheet_rgb8(
         return Err("contact sheet requires at least one tile".to_string());
     }
     let mut frames = Vec::with_capacity(tiles.len());
+    let mut alphas = Vec::with_capacity(tiles.len());
     let mut names = Vec::with_capacity(tiles.len());
     let mut texts = Vec::with_capacity(tiles.len());
     for tile in tiles {
@@ -287,6 +296,18 @@ pub fn compose_contact_sheet_rgb8(
         if tile.width == 0 || tile.height == 0 {
             return Err(format!("tile {name} has an empty size"));
         }
+        let alpha = match tile.alpha.filter(|_| options.alpha) {
+            Some(alpha) => Some(
+                GrayImage::from_raw(tile.width, tile.height, alpha).ok_or_else(|| {
+                    format!(
+                        "tile {name} alpha buffer does not match {}x{}",
+                        tile.width, tile.height
+                    )
+                })?,
+            ),
+            None => None,
+        };
+        alphas.push(alpha);
         let img = RgbImage::from_raw(tile.width, tile.height, tile.rgb).ok_or_else(|| {
             format!(
                 "tile {name} pixel buffer does not match {}x{} RGB8",
@@ -296,7 +317,7 @@ pub fn compose_contact_sheet_rgb8(
         frames.push(img);
         names.push(name);
     }
-    compose_frames(&frames, &names, &texts, options, out_path)
+    compose_frames(&frames, &alphas, &names, &texts, options, out_path)
 }
 
 /// Composite already-decoded RGB8 tiles into an image in memory, laid out and labelled as
@@ -326,18 +347,35 @@ pub fn compose_contact_sheet_image(
     if frames.is_empty() {
         return Err("contact sheet requires at least one tile".to_string());
     }
-    Ok(compose_canvas(&frames, &names, &texts, options)?.0)
+    let alphas = vec![None; frames.len()];
+    Ok(compose_canvas(&frames, &alphas, &names, &texts, options)?
+        .0
+        .rgb)
+}
+
+/// The alpha channel of an RGBA image.
+fn alpha_plane(rgba: &image::RgbaImage) -> GrayImage {
+    GrayImage::from_fn(rgba.width(), rgba.height(), |x, y| {
+        Luma([rgba.get_pixel(x, y)[3]])
+    })
+}
+
+/// The sheet being drawn: its RGB, and its alpha for an RGBA sheet.
+struct Canvas {
+    rgb: RgbImage,
+    alpha: Option<GrayImage>,
 }
 
 fn compose_frames(
     frames: &[RgbImage],
+    alphas: &[Option<GrayImage>],
     names: &[String],
     texts: &[TileText],
     options: &ContactSheetOptions,
     out_path: &Path,
 ) -> Result<ContactSheetInfo, String> {
-    let (canvas, cols, rows, cells) = compose_canvas(frames, names, texts, options)?;
-    let (width, height) = canvas.dimensions();
+    let (canvas, cols, rows, cells) = compose_canvas(frames, alphas, names, texts, options)?;
+    let (width, height) = canvas.rgb.dimensions();
     if let Some(parent) = out_path.parent().filter(|p| !p.as_os_str().is_empty()) {
         std::fs::create_dir_all(parent).map_err(|e| {
             format!(
@@ -346,7 +384,19 @@ fn compose_frames(
             )
         })?;
     }
-    let bytes = write_png_rgb8(out_path, &canvas)
+    let written = match &canvas.alpha {
+        Some(alpha) => {
+            let rgba: Vec<u8> = canvas
+                .rgb
+                .pixels()
+                .zip(alpha.pixels())
+                .flat_map(|(c, a)| [c[0], c[1], c[2], a[0]])
+                .collect();
+            write_png_rgba8(out_path, width, height, &rgba, PngChannels::Rgba)
+        }
+        None => write_png_rgb8(out_path, &canvas.rgb),
+    };
+    let bytes = written
         .map_err(|e| format!("failed to write contact sheet {}: {e}", out_path.display()))?;
 
     Ok(ContactSheetInfo {
@@ -364,10 +414,11 @@ fn compose_frames(
 /// The sheet's canvas, its columns and rows and where each tile landed.
 fn compose_canvas(
     frames: &[RgbImage],
+    alphas: &[Option<GrayImage>],
     names: &[String],
     texts: &[TileText],
     options: &ContactSheetOptions,
-) -> Result<(RgbImage, usize, usize, Vec<CellInfo>), String> {
+) -> Result<(Canvas, usize, usize, Vec<CellInfo>), String> {
     let cell_w = options
         .cell
         .map(|c| c.0)
@@ -428,7 +479,10 @@ fn compose_canvas(
     }
     let (width, height) = (width as u32, height as u32);
 
-    let mut canvas = RgbImage::from_pixel(width, height, Rgb(options.background));
+    let mut canvas = Canvas {
+        rgb: RgbImage::from_pixel(width, height, Rgb(options.background)),
+        alpha: options.alpha.then(|| GrayImage::new(width, height)),
+    };
     let header = header as u32;
     if header > 0 {
         draw_title(
@@ -442,7 +496,7 @@ fn compose_canvas(
     }
 
     let mut cells = Vec::with_capacity(frames.len());
-    for (index, (text, frame)) in texts.iter().zip(frames).enumerate() {
+    for (index, ((text, frame), alpha)) in texts.iter().zip(frames).zip(alphas).enumerate() {
         let row = index / cols;
         let col = index % cols;
         let cell_x = border as u32 + col as u32 * (cell_w + border as u32);
@@ -452,7 +506,18 @@ fn compose_canvas(
         // Centre tiles inside their cells; uniform tiles land exactly.
         let px = cell_x + (cell_w - frame.width()) / 2;
         let py = cell_y + (cell_h - frame.height()) / 2;
-        image::imageops::replace(&mut canvas, frame, px as i64, py as i64);
+        image::imageops::replace(&mut canvas.rgb, frame, px as i64, py as i64);
+        if let Some(sheet_alpha) = &mut canvas.alpha {
+            let opaque;
+            let tile_alpha = match alpha {
+                Some(alpha) => alpha,
+                None => {
+                    opaque = GrayImage::from_pixel(frame.width(), frame.height(), Luma([255]));
+                    &opaque
+                }
+            };
+            image::imageops::replace(sheet_alpha, tile_alpha, px as i64, py as i64);
+        }
         cells.push(CellInfo {
             rect: [px, py, frame.width(), frame.height()],
             luma: crate::stats::tile_luma(frame),
@@ -482,13 +547,13 @@ fn compose_canvas(
 /// Fill an axis-aligned rectangle, clipped to the canvas and to an optional
 /// cell rectangle so labels can never bleed into a neighbouring tile.
 fn fill_rect(
-    canvas: &mut RgbImage,
+    canvas: &mut Canvas,
     rect: (i64, i64, i64, i64),
     clip: (i64, i64, i64, i64),
     color: [u8; 3],
 ) {
-    let w = canvas.width() as i64;
-    let h = canvas.height() as i64;
+    let w = canvas.rgb.width() as i64;
+    let h = canvas.rgb.height() as i64;
     let x0 = rect.0.max(clip.0).clamp(0, w);
     let x1 = rect.2.min(clip.2).clamp(0, w);
     let y0 = rect.1.max(clip.1).clamp(0, h);
@@ -496,12 +561,19 @@ fn fill_rect(
     if x1 <= x0 || y1 <= y0 {
         return;
     }
-    let raw = canvas.as_mut();
+    let raw = canvas.rgb.as_mut();
     for y in y0..y1 {
         let start = (y * w + x0) as usize * 3;
         let end = (y * w + x1) as usize * 3;
         for px in raw[start..end].as_chunks_mut::<3>().0 {
             *px = color;
+        }
+    }
+    // Plates and glyphs are opaque on an RGBA sheet.
+    if let Some(alpha) = &mut canvas.alpha {
+        let raw = alpha.as_mut();
+        for y in y0..y1 {
+            raw[(y * w + x0) as usize..(y * w + x1) as usize].fill(255);
         }
     }
 }
@@ -536,7 +608,7 @@ fn fit_text(text: &str, max_w: i64, scale: u32) -> (String, u32) {
 
 /// Stamp glyphs with their top-left corner at (left, top), clipped to clip.
 fn draw_glyphs(
-    canvas: &mut RgbImage,
+    canvas: &mut Canvas,
     text: &str,
     (left, top): (i64, i64),
     scale: i64,
@@ -565,14 +637,14 @@ fn draw_glyphs(
 
 /// Draw the sheet title centred in a dark header strip of height header.
 fn draw_title(
-    canvas: &mut RgbImage,
+    canvas: &mut Canvas,
     header: u32,
     title: &str,
     scale: u32,
     color: [u8; 3],
     plate: [u8; 3],
 ) {
-    let width = canvas.width() as i64;
+    let width = canvas.rgb.width() as i64;
     let clip = (0, 0, width, header as i64);
     fill_rect(canvas, clip, clip, plate);
     let pad = 2 * scale.max(1) as i64;
@@ -588,7 +660,7 @@ fn draw_title(
 /// Custom labels get a solid strip across the whole cell width and are shrunk
 /// or clipped to fit; frame labels keep the compact plate.
 fn draw_label(
-    canvas: &mut RgbImage,
+    canvas: &mut Canvas,
     cell: (u32, u32, u32, u32),
     text: &TileText,
     scale: u32,

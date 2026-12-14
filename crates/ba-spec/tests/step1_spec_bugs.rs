@@ -87,3 +87,28 @@ fn a_close_spelling_of_a_given_parameter_is_not_suggested_back() {
     );
     assert!(!error.hint.contains("did you mean path"), "{}", error.hint);
 }
+
+#[test]
+fn the_short_describe_keeps_room_for_an_example() {
+    // The signature is sized to leave its shortest example room; the " +N more" after it
+    // counts against that size, so the example is never pushed out.
+    let registry = SpecRegistry::load_all();
+    for spec in registry.all() {
+        if spec.examples.is_empty() {
+            continue;
+        }
+        let more = format!("More: ba describe {} --full; ba guide", spec.name);
+        let text = short_text(spec, &more);
+        assert!(
+            text.contains("\ne.g. "),
+            "{} shows no example:\n{text}",
+            spec.name
+        );
+        assert!(
+            text.len() <= ba_spec::describe::SHORT_MAX_BYTES,
+            "{}: {} bytes:\n{text}",
+            spec.name,
+            text.len()
+        );
+    }
+}

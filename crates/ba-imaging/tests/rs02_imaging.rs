@@ -514,6 +514,7 @@ fn contact_sheet_custom_labels_strip_and_title_header() {
             rgb: [200u8, 200, 200].repeat(480 * 270),
             frame: i as i64 + 1,
             label: Some(label.to_string()),
+            alpha: None,
         })
         .collect();
     let dir = TempDir::new("labels");
@@ -580,6 +581,7 @@ fn contact_sheet_rgb8_rejects_bad_buffers() {
         rgb: vec![0; 10],
         frame: 1,
         label: None,
+        alpha: None,
     }];
     let err = compose_contact_sheet_rgb8(bad, &ContactSheetOptions::default(), &out).unwrap_err();
     assert!(err.contains("pixel buffer"), "{err}");
@@ -596,6 +598,7 @@ fn gradient_tile(w: u32, h: u32, frame: i64, label: &str) -> (RgbImage, RgbTile)
         rgb: img.as_raw().clone(),
         frame,
         label: Some(label.to_string()),
+        alpha: None,
     };
     (img, tile)
 }
