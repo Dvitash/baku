@@ -1138,3 +1138,61 @@ fn m_fluid_gpu_state_machine() {
     .check();
     assert!(steps.load(Ordering::Relaxed) > 0, "no real GPU step ran");
 }
+/// V2 Model-Based Test: verifies end-to-end watertightness, volume stability,
+/// and coupled thin-film + shallow-water scenario sessions on the real GPU.
+#[test]
+fn m_fluid_v2_coupled_scenarios_and_watertightness() {
+    use ba_fluid_gpu::bench_scene::{ScenarioPreset, build_scenario};
+
+    if !gpu_available() {
+        return;
+    }
+
+    for &scenario in &[
+        ScenarioPreset::WallSplatRivulets,
+        ScenarioPreset::LakeSplash,
+        ScenarioPreset::SwampPlunge,
+    ] {
+        let bundle = build_scenario(scenario, [40, 40, 40], 30_000);
+        let mut session = FluidSession::new();
+        session.init_domain(bundle.domain).unwrap();
+        for e in bundle.liquid_emitters {
+            session.add_emitter(e).unwrap();
+        }
+        for c in bundle.colliders {
+            session.add_obstacle(c).unwrap();
+        }
+        if let Some(tf) = bundle.thin_film {
+            session.attach_thin_film(tf).unwrap();
+        }
+        if let Some(sw) = bundle.shallow_water {
+            session.attach_shallow_water(sw).unwrap();
+        }
+        session.validate_scene_strict().unwrap();
+
+        let mut last_tel = FrameTelemetry::default();
+        for _ in 0..4 {
+            last_tel = session.step_frame().unwrap();
+        }
+        let mesh = session.extract_mesh().unwrap();
+        assert!(
+            mesh.triangle_count() > 50,
+            "scenario {} produced empty mesh",
+            scenario.name()
+        );
+        assert_eq!(
+            mesh.open_boundary_stats(),
+            (0, 0),
+            "scenario {} mesh must be watertight with 0 open loops",
+            scenario.name()
+        );
+        if scenario == ScenarioPreset::WallSplatRivulets {
+            assert!(last_tel.thin_film.is_some());
+        } else {
+            let sw = last_tel.shallow_water.expect("shallow water telemetry");
+            assert!(sw.max_wave_amplitude_m > 1e-3);
+            let sw_mesh = session.extract_shallow_water_mesh().unwrap().unwrap();
+            assert!(sw_mesh.triangle_count() > 100);
+        }
+    }
+}

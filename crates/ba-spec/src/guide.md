@@ -209,9 +209,12 @@ farm
 
 physics
   Fluid: bake.physics {kind:"FLUID", solver:"GPU", gpu_fluid:{...}} runs Baku's pure-Rust +
-  standalone WGSL 3D liquid/smoke/fire solver; omit solver for Mantaflow.
+  standalone WGSL 3D MAC liquid + 2D thin-film/shallow-water + sparse gas/fire solver; omit solver for Mantaflow.
   Psychoscript: ba.fluid.solve(cfg), ba.fluid.presets(). CLI, no Blender: ba fluid solve|bench|presets.
-  gpu_fluid: mode, preset, resolution, domain_min/max, emitters, gas_emitters, colliders, vdb_dir.
+  Turn-1 rule: ALWAYS start from a high-level scenario (scenario: "wall_splat_rivulets" | "lake_splash" |
+  "swamp_plunge" | "blood_spray" | "fireball" | "smoke_plume") or 1 clean connected emitter strictly OUTSIDE
+  all solid colliders — NEVER stack overlapping spheres or spawn inside a wall (fails closed with fix_hint).
+  gpu_fluid: scenario, mode, preset, resolution, domain_min/max, emitters, gas_emitters, colliders, vdb_dir.
 
 CLI
 ```js

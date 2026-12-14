@@ -1,29 +1,34 @@
 // collider_sdf.wgsl
-// GPU narrow-band obstacle SDF + moving-collider velocity voxelization.
+// GPU narrow-band obstacle SDF + moving-collider velocity & wall-material ABI voxelization.
 //
 // Standalone WGSL 1.0 (portable across Vulkan / Metal / DX12).
 // No vendor extensions, no #include, no 64-bit integers, no float atomics.
 //
-// For every voxel center p in the fluid domain this pass computes:
+// For every voxel center p = origin + (i + 0.5) * dx in the fluid domain:
 //   * exact signed distance (negative inside) to the UNION of analytic collider primitives
 //   * outward unit normal n at the closest surface point
 //   * rigid-body surface velocity v = v_lin + omega x (p - center)
-//
-// Union semantics: d_union = min_i d_i. Ties are resolved by the first winning
-// primitive (strictly-less comparison), giving deterministic results.
+//   * packed wall-material flags & overrides in obs_vel.w (bitcast<f32>(u32)):
+//       bit 0      : has_wall (1 = collider wrote this cell)
+//       bit 1      : sticky (1 = sticky wall, 0 = non-sticky)
+//       bit 2      : has_adhesion_override (vel_lin.w >= 0)
+//       bit 3      : has_friction_override (vel_ang_adh.w >= 0)
+//       bits 4..16 : 13-bit adhesion override * 10.0  (0..819.1)
+//       bits 17..29: 13-bit friction override * 100.0 (0..81.91)
+//       bits 30..31: 0 (exponent <= 0x7F -> never NaN/Inf)
 //
 // Bindings:
 //   0: ColliderParams (uniform)
 //   1: GpuColliderPrim[] (read)
 //   2: grid_obs_sdf vec4<f32>[] (normal.xyz, signed distance .w)
-//   3: grid_obs_vel vec4<f32>[] (surface velocity.xyz, adhesion .w)
+//   3: grid_obs_vel vec4<f32>[] (surface velocity.xyz, packed wall material .w)
 
 struct GpuColliderPrim {
-  kind_flags: vec4<u32>,   // kind, flags, pad, pad
-  p0: vec4<f32>,           // center / plane sample / capsule A ; .w = radius
+  kind_flags: vec4<u32>,   // kind, flags (bit0=sticky, bit1=moving), pad, pad
+  p0: vec4<f32>,           // center / plane normal / capsule A ; .w = radius
   p1: vec4<f32>,           // box half-extents / capsule B ; .w = plane offset or cylinder half-height
-  vel_lin: vec4<f32>,      // vx, vy, vz ; .w = wall adhesion coefficient
-  vel_ang_adh: vec4<f32>,  // wx, wy, wz ; .w = pad
+  vel_lin: vec4<f32>,      // vx, vy, vz ; .w = adhesion override (< 0 = domain default)
+  vel_ang_adh: vec4<f32>,  // wx, wy, wz ; .w = friction override (< 0 = domain default)
 };
 
 struct ColliderParams {
@@ -41,7 +46,6 @@ const SDF_FAR: f32 = 1e6;
 const LEN_EPS: f32 = 1e-20;
 const RADIUS_EPS: f32 = 1e-6;
 
-// Normalize that never produces NaN for degenerate directions.
 fn safe_normalize(v: vec3<f32>, fallback: vec3<f32>) -> vec3<f32> {
   let len2 = dot(v, v);
   if (len2 < 1e-20) {
@@ -50,22 +54,32 @@ fn safe_normalize(v: vec3<f32>, fallback: vec3<f32>) -> vec3<f32> {
   return v * inverseSqrt(len2);
 }
 
-// ---------------------------------------------------------------------------
-// kind 0 : Plane.  Outward unit normal n = normalize(p0.xyz), offset = p1.w.
-//   d = dot(p, n) - offset
-// ---------------------------------------------------------------------------
+fn pack_wall_material(prim: GpuColliderPrim) -> f32 {
+  var bits: u32 = 1u; // bit 0: valid collider
+  if ((prim.kind_flags.y & 1u) != 0u) {
+    bits = bits | 2u; // bit 1: sticky
+  }
+  let adh = prim.vel_lin.w;
+  if (adh >= 0.0 && adh <= 1e6) {
+    bits = bits | 4u;
+    let q = u32(clamp(round(adh * 20.0), 0.0, 8191.0));
+    bits = bits | ((q & 8191u) << 4u);
+  }
+  let fric = prim.vel_ang_adh.w;
+  if (fric >= 0.0 && fric <= 1e6) {
+    bits = bits | 8u;
+    let q = u32(clamp(round(fric * 100.0), 0.0, 8191.0));
+    bits = bits | ((q & 8191u) << 17u);
+  }
+  return bitcast<f32>(bits);
+}
+
 fn sdf_plane(p: vec3<f32>, prim: GpuColliderPrim) -> vec4<f32> {
   let n = safe_normalize(prim.p0.xyz, vec3<f32>(0.0, 1.0, 0.0));
   let d = dot(p, n) - prim.p1.w;
   return vec4<f32>(n, d);
 }
 
-// ---------------------------------------------------------------------------
-// kind 1 : Axis-aligned Box.  center = p0.xyz, half-extents = p1.xyz.
-//   q = abs(p - c) - h
-//   d = length(max(q, 0)) + min(max(q.x, max(q.y, q.z)), 0)
-// Exact both inside and outside; analytic face/edge/corner normal.
-// ---------------------------------------------------------------------------
 fn sdf_box(p: vec3<f32>, prim: GpuColliderPrim) -> vec4<f32> {
   let c = prim.p0.xyz;
   let h = max(prim.p1.xyz, vec3<f32>(RADIUS_EPS));
@@ -79,7 +93,6 @@ fn sdf_box(p: vec3<f32>, prim: GpuColliderPrim) -> vec4<f32> {
 
   var n: vec3<f32>;
   if (d_out > 1e-7) {
-    // Outside: gradient of length(max(q,0)) is the blurred corner direction.
     let sg = vec3<f32>(
       select(-1.0, 1.0, rel.x >= 0.0),
       select(-1.0, 1.0, rel.y >= 0.0),
@@ -87,7 +100,6 @@ fn sdf_box(p: vec3<f32>, prim: GpuColliderPrim) -> vec4<f32> {
     );
     n = safe_normalize(outside * sg, vec3<f32>(0.0, 1.0, 0.0));
   } else {
-    // Inside / on surface: nearest face wins (largest component of q).
     if (q.x >= q.y && q.x >= q.z) {
       n = vec3<f32>(select(-1.0, 1.0, rel.x >= 0.0), 0.0, 0.0);
     } else if (q.y >= q.z) {
@@ -99,9 +111,6 @@ fn sdf_box(p: vec3<f32>, prim: GpuColliderPrim) -> vec4<f32> {
   return vec4<f32>(n, d);
 }
 
-// ---------------------------------------------------------------------------
-// kind 2 : Sphere.  center = p0.xyz, radius = p0.w.
-// ---------------------------------------------------------------------------
 fn sdf_sphere(p: vec3<f32>, prim: GpuColliderPrim) -> vec4<f32> {
   let c = prim.p0.xyz;
   let r = max(prim.p0.w, RADIUS_EPS);
@@ -111,9 +120,6 @@ fn sdf_sphere(p: vec3<f32>, prim: GpuColliderPrim) -> vec4<f32> {
   return vec4<f32>(n, dist - r);
 }
 
-// ---------------------------------------------------------------------------
-// kind 3 : Capsule.  segment A = p0.xyz, B = p1.xyz, radius = p0.w.
-// ---------------------------------------------------------------------------
 fn sdf_capsule(p: vec3<f32>, prim: GpuColliderPrim) -> vec4<f32> {
   let a = prim.p0.xyz;
   let b = prim.p1.xyz;
@@ -130,11 +136,6 @@ fn sdf_capsule(p: vec3<f32>, prim: GpuColliderPrim) -> vec4<f32> {
   return vec4<f32>(n, dist - r);
 }
 
-// ---------------------------------------------------------------------------
-// kind 4 : Z-aligned Cylinder.  center = p0.xyz, radius = p0.w, half-height = p1.w.
-//   q = (length(rel.xy) - r, abs(rel.z) - hh)
-//   d = length(max(q, 0)) + min(max(q.x, q.y), 0)
-// ---------------------------------------------------------------------------
 fn sdf_cylinder(p: vec3<f32>, prim: GpuColliderPrim) -> vec4<f32> {
   let c = prim.p0.xyz;
   let r = max(prim.p0.w, RADIUS_EPS);
@@ -148,7 +149,6 @@ fn sdf_cylinder(p: vec3<f32>, prim: GpuColliderPrim) -> vec4<f32> {
   let outside = max(q, vec2<f32>(0.0));
   let d = length(outside) + min(max(q.x, q.y), 0.0);
 
-  // Unit radial direction in the XY plane (zero-length safe).
   let radial_dir2 = select(
     vec2<f32>(1.0, 0.0),
     rel.xy / max(radial_len, RADIUS_EPS),
@@ -158,23 +158,16 @@ fn sdf_cylinder(p: vec3<f32>, prim: GpuColliderPrim) -> vec4<f32> {
 
   var n: vec3<f32>;
   if (q.x > 0.0 && q.y > 0.0) {
-    // Rounded rim: blend radial and axial components weighted by penetration.
     let comb = vec3<f32>(radial_dir2.x * q.x, radial_dir2.y * q.x, axial_sign * q.y);
     n = safe_normalize(comb, vec3<f32>(0.0, 0.0, 1.0));
   } else if (q.x > q.y) {
-    // Side wall dominant.
     n = vec3<f32>(radial_dir2.x, radial_dir2.y, 0.0);
   } else {
-    // Cap dominant.
     n = vec3<f32>(0.0, 0.0, axial_sign);
   }
   return vec4<f32>(n, d);
 }
 
-// ---------------------------------------------------------------------------
-// Primitive dispatcher. Returns vec4(normal.xyz, signed_distance).
-// Unknown kinds return the far field so they never win the union.
-// ---------------------------------------------------------------------------
 fn evaluate_prim(kind: u32, prim: GpuColliderPrim, p: vec3<f32>) -> vec4<f32> {
   switch (kind) {
     case 0u: {
@@ -198,8 +191,6 @@ fn evaluate_prim(kind: u32, prim: GpuColliderPrim, p: vec3<f32>) -> vec4<f32> {
   }
 }
 
-// Rotation reference point of a primitive. Planes use the closest surface point
-// so the lever arm stays tangential; solid primitives rotate about p0.xyz.
 fn rotation_reference(kind: u32, prim: GpuColliderPrim, p: vec3<f32>, n: vec3<f32>) -> vec3<f32> {
   if (kind == 0u) {
     let offset = prim.p1.w;
@@ -235,7 +226,6 @@ fn voxelize_colliders(@builtin(global_invocation_id) gid: vec3<u32>) {
   if (preserve) {
     best_sdf = grid_obs_sdf[cell_idx];
     best_vel = grid_obs_vel[cell_idx];
-    // A non-positive/non-finite far field from a previous pass is normalized to +SDF_FAR.
     if (!(best_sdf.w < SDF_FAR)) {
       best_sdf = vec4<f32>(0.0, 0.0, 1.0, SDF_FAR);
       best_vel = vec4<f32>(0.0, 0.0, 0.0, 0.0);
@@ -256,16 +246,13 @@ fn voxelize_colliders(@builtin(global_invocation_id) gid: vec3<u32>) {
     let kind = prim.kind_flags.x;
 
     let sd = evaluate_prim(kind, prim, p);
-    var d = sd.w;
+    let d = sd.w;
     var n = sd.xyz;
 
-    // Reject non-finite distances defensively (degenerate collider data).
-    // The negated <= test also catches NaN, which compares false.
     if (!(abs(d) <= 1e30)) {
       continue;
     }
 
-    // Keep a sane normal even on exact surface hits.
     let n_len2 = dot(n, n);
     if (n_len2 < 0.5) {
       if (kind == 1u) {
@@ -279,16 +266,15 @@ fn voxelize_colliders(@builtin(global_invocation_id) gid: vec3<u32>) {
       n = n * inverseSqrt(n_len2);
     }
 
-    // Strict union: only a strictly closer surface replaces the current best.
     if (d < best_sdf.w) {
       let pivot = rotation_reference(kind, prim, p, n);
       let v = prim.vel_lin.xyz + cross(prim.vel_ang_adh.xyz, p - pivot);
+      let mat_packed = pack_wall_material(prim);
       best_sdf = vec4<f32>(n, d);
-      best_vel = vec4<f32>(v, prim.vel_lin.w);
+      best_vel = vec4<f32>(v, mat_packed);
     }
   }
 
-  // Ordinary (non-atomic) stores: each invocation owns exactly one cell.
   grid_obs_sdf[cell_idx] = best_sdf;
   grid_obs_vel[cell_idx] = best_vel;
 }

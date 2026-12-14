@@ -1,17 +1,18 @@
-// liquid_grid_update.wgsl
-// Standalone WGSL 1.0 compute shader (no extensions, no includes, no 64-bit ints).
+// =============================================================================
+// liquid_grid_update.wgsl (V2 — MAC Staggered Grid Forces, Balanced CSF,
+// Per-Collider Sticky Wall Material ABI, & Frozen-RHS Backward-Euler Viscosity)
 //
-// Entry points:
-//   1) grid_normalize_and_forces : fixed-point grid -> (velocity, mass), forces, surface tension,
-//                                  adhesion / contact-angle Coulomb yield friction, boundaries, clamp.
-//   2) grid_viscosity_rb        : red-black Gauss-Seidel implicit viscous diffusion with
-//                                  power-law shear thinning + Bingham yield stress.
-//
-// Fixed point scales: mass 65536.0, velocity 4096.0.
-
-// ---------------------------------------------------------------------------
-// Structs (all 16-byte aligned, no bare vec3<f32> in structs/arrays)
-// ---------------------------------------------------------------------------
+// Standalone WGSL 1.0 compute shader (Vulkan / Metal / DX12 portable).
+// 8 bindings (1 uniform + 7 storage, within WebGPU 8-storage limit):
+//   0: uniform GpuSimParams
+//   1: read    grid_fixed    : array<i32>       (8 lanes per face-cell)
+//   2: rw      grid_vel      : array<vec4<f32>> (u, v, w, cell_mass) on (nx+1, ny+1, nz+1)
+//   3: rw      grid_vel_prev : array<vec4<f32>> (u0, v0, w0, valid_bits) PRE-FORCE snapshot
+//   4: read    grid_obs_sdf  : array<vec4<f32>> (nx, ny, nz) cell-centered
+//   5: read    grid_obs_vel  : array<vec4<f32>> (nx, ny, nz) cell-centered (.w = packed mat)
+//   6: rw      counters      : array<atomic<u32>>
+//   7: rw      grid_vel_rhs  : array<vec4<f32>> (u_rhs, v_rhs, w_rhs, cell_mass) FROZEN RHS
+// =============================================================================
 
 struct GpuSimParams {
   grid_dims: vec4<u32>,          // nx, ny, nz, particle_count
@@ -28,10 +29,6 @@ struct GpuSimParams {
   extra: vec4<f32>,              // time_s, sor_omega, adhesion_yield_stress, fixed_point_scale
 };
 
-// ---------------------------------------------------------------------------
-// Bindings (6 used, within the 8-per-stage limit)
-// ---------------------------------------------------------------------------
-
 @group(0) @binding(0) var<uniform> params: GpuSimParams;
 @group(0) @binding(1) var<storage, read> grid_fixed: array<i32>;
 @group(0) @binding(2) var<storage, read_write> grid_vel: array<vec4<f32>>;
@@ -39,29 +36,21 @@ struct GpuSimParams {
 @group(0) @binding(4) var<storage, read> grid_obs_sdf: array<vec4<f32>>;
 @group(0) @binding(5) var<storage, read> grid_obs_vel: array<vec4<f32>>;
 @group(0) @binding(6) var<storage, read_write> counters: array<atomic<u32>>;
+@group(0) @binding(7) var<storage, read_write> grid_vel_rhs: array<vec4<f32>>;
 
-// ---------------------------------------------------------------------------
-// Constants
-// ---------------------------------------------------------------------------
-
-const FIXED_POINT_MASS_SCALE: f32 = 65536.0;
-const FIXED_POINT_VEL_SCALE: f32 = 4096.0;
+const P2G_MASS_SCALE: f32 = 65536.0;
+const P2G_VEL_SCALE: f32  = 16384.0;
+const COUNTER_VEL_SCALE: f32 = 4096.0;
 const MASS_EPS: f32 = 1e-6;
-const PI_F: f32 = 3.141592653589793;
-
-// ---------------------------------------------------------------------------
-// Helpers
-// ---------------------------------------------------------------------------
 
 fn cell_idx(x: u32, y: u32, z: u32, nx: u32, ny: u32) -> u32 {
   return x + y * nx + z * nx * ny;
 }
 
-fn grid_size() -> u32 {
-  return params.grid_dims.x * params.grid_dims.y * params.grid_dims.z;
+fn face_idx(x: u32, y: u32, z: u32, fx: u32, fy: u32) -> u32 {
+  return x + y * fx + z * fx * fy;
 }
 
-// Deterministic 3D hash -> [0,1)
 fn hash3(x: i32, y: i32, z: i32) -> f32 {
   var h: u32 = u32(x) * 0x8da6b343u;
   h = h ^ (u32(y) * 0xd8163841u);
@@ -74,571 +63,578 @@ fn hash3(x: i32, y: i32, z: i32) -> f32 {
   return f32(h >> 8u) * (1.0 / 16777216.0);
 }
 
-// Grip / gate helper (kept explicit for clarity).
 fn gate_exp(vn: f32, detach_vel: f32) -> f32 {
-  // vn > 0 -> exp(-vn / max(detach, 1e-3)), else 1.0
   return select(1.0, exp(-vn / max(detach_vel, 1e-3)), vn > 0.0);
 }
 
-// Safe neighbour mass fetch (returns 0.0 outside the domain).
-fn fetch_mass(x: i32, y: i32, z: i32, nx: i32, ny: i32, nz: i32) -> f32 {
-  if (x < 0 || y < 0 || z < 0 || x >= nx || y >= ny || z >= nz) {
-    return 0.0;
-  }
-  let idx: u32 = u32(x) + u32(y) * u32(nx) + u32(z) * u32(nx) * u32(ny);
-  return f32(grid_fixed[idx * 4u + 3u]) / FIXED_POINT_MASS_SCALE;
-}
-
-// Full symmetric strain-rate accumulator for grid_viscosity_rb. Every neighbour
-// fetch feeds all three velocity components into the derivative taken along that
-// neighbour's axis, so the off-diagonal (shear) terms are kept instead of being
-// dropped, and vertical wall films shear / creep realistically.
-struct StrainAccum {
-  du_dx: f32,
-  dv_dy: f32,
-  dw_dz: f32,
-  du_dy: f32,
-  du_dz: f32,
-  dv_dx: f32,
-  dv_dz: f32,
-  dw_dx: f32,
-  dw_dy: f32,
+struct WallMat {
+  sticky: bool,
+  adhesion: f32,
+  friction: f32,
 };
 
-fn strain_zero() -> StrainAccum {
-  return StrainAccum(
-    0.0, 0.0, 0.0,
-    0.0, 0.0, 0.0,
-    0.0, 0.0, 0.0
-  );
+fn decode_wall_mat(packed_f: f32, dom_adh: f32, dom_fric: f32) -> WallMat {
+  let bits = bitcast<u32>(packed_f);
+  let has_wall = (bits & 1u) != 0u;
+  var wm: WallMat;
+  if (!has_wall) {
+    wm.sticky = dom_adh > 0.0;
+    wm.adhesion = dom_adh;
+    wm.friction = dom_fric;
+    return wm;
+  }
+  let sticky = (bits & 2u) != 0u;
+  let has_adh = (bits & 4u) != 0u;
+  let has_fric = (bits & 8u) != 0u;
+  let adh_q = f32((bits >> 4u) & 8191u) * 0.05;
+  let fric_q = f32((bits >> 17u) & 8191u) * 0.01;
+
+  wm.sticky = sticky || (has_adh && adh_q > 0.0);
+  if (has_adh) {
+    wm.adhesion = adh_q;
+  } else if (sticky) {
+    wm.adhesion = dom_adh;
+  } else {
+    wm.adhesion = 0.0;
+  }
+  wm.friction = select(dom_fric, fric_q, has_fric);
+  return wm;
 }
 
-// Signed neighbour contribution: sx/sy/sz carry +1 for the high side, -1 for the
-// low side and 0 for the axes the neighbour does not move along.
-fn strain_add(acc: StrainAccum, nv: vec3<f32>, sx: f32, sy: f32, sz: f32) -> StrainAccum {
-  var s: StrainAccum = acc;
-  s.du_dx = s.du_dx + nv.x * sx;
-  s.dv_dx = s.dv_dx + nv.y * sx;
-  s.dw_dx = s.dw_dx + nv.z * sx;
-  s.du_dy = s.du_dy + nv.x * sy;
-  s.dv_dy = s.dv_dy + nv.y * sy;
-  s.dw_dy = s.dw_dy + nv.z * sy;
-  s.du_dz = s.du_dz + nv.x * sz;
-  s.dv_dz = s.dv_dz + nv.y * sz;
-  s.dw_dz = s.dw_dz + nv.z * sz;
-  return s;
+fn obs_sdf_clamped(ix: i32, iy: i32, iz: i32, nx: i32, ny: i32, nz: i32) -> vec4<f32> {
+  let cx = u32(clamp(ix, 0, nx - 1));
+  let cy = u32(clamp(iy, 0, ny - 1));
+  let cz = u32(clamp(iz, 0, nz - 1));
+  return grid_obs_sdf[cell_idx(cx, cy, cz, u32(nx), u32(ny))];
+}
+
+fn obs_vel_clamped(ix: i32, iy: i32, iz: i32, nx: i32, ny: i32, nz: i32) -> vec4<f32> {
+  let cx = u32(clamp(ix, 0, nx - 1));
+  let cy = u32(clamp(iy, 0, ny - 1));
+  let cz = u32(clamp(iz, 0, nz - 1));
+  return grid_obs_vel[cell_idx(cx, cy, cz, u32(nx), u32(ny))];
+}
+
+fn is_cell_solid(ix: i32, iy: i32, iz: i32, nx: i32, ny: i32, nz: i32) -> bool {
+  if (ix < 0 || iy < 0 || iz < 0 || ix >= nx || iy >= ny || iz >= nz) {
+    return false;
+  }
+  return grid_obs_sdf[cell_idx(u32(ix), u32(iy), u32(iz), u32(nx), u32(ny))].w <= 0.0;
+}
+
+// Clamped colour field C in [0, 1] at cell (ix, iy, iz) from fixed-point cell mass.
+fn fetch_color(ix: i32, iy: i32, iz: i32, nx: i32, ny: i32, nz: i32, fx: u32, fy: u32) -> f32 {
+  if (ix < 0 || iy < 0 || iz < 0 || ix >= nx || iy >= ny || iz >= nz) {
+    return 0.0;
+  }
+  let fi = face_idx(u32(ix), u32(iy), u32(iz), fx, fy);
+  let m = f32(grid_fixed[fi * 8u + 6u]) / P2G_MASS_SCALE;
+  return clamp(m, 0.0, 1.0);
+}
+
+// Outward unit normal n_out = -grad(C) / |grad(C)| evaluated on the face
+// between cell A and cell B along `axis` (0=x, 1=y, 2=z), returning component
+// along `axis` for exact div(n_out) curvature.
+// On any flat 1D declining profile C(x) = [1, 0.8, 0], n_out is constant (+1,0,0)
+// on both +x and -x faces so div(n_out) === 0.0 identically!
+fn face_normal_axis_component(
+  ax: i32, ay: i32, az: i32,
+  bx: i32, by: i32, bz: i32,
+  axis: u32,
+  nx: i32, ny: i32, nz: i32,
+  fx: u32, fy: u32,
+) -> f32 {
+  let ca = fetch_color(ax, ay, az, nx, ny, nz, fx, fy);
+  let cb = fetch_color(bx, by, bz, nx, ny, nz, fx, fy);
+  let gn = cb - ca; // normal derivative * dx
+
+  var gt1: f32 = 0.0;
+  var gt2: f32 = 0.0;
+  if (axis == 0u) {
+    let c_yp = 0.5 * (fetch_color(ax, ay + 1, az, nx, ny, nz, fx, fy) + fetch_color(bx, by + 1, bz, nx, ny, nz, fx, fy));
+    let c_ym = 0.5 * (fetch_color(ax, ay - 1, az, nx, ny, nz, fx, fy) + fetch_color(bx, by - 1, bz, nx, ny, nz, fx, fy));
+    let c_zp = 0.5 * (fetch_color(ax, ay, az + 1, nx, ny, nz, fx, fy) + fetch_color(bx, by, bz + 1, nx, ny, nz, fx, fy));
+    let c_zm = 0.5 * (fetch_color(ax, ay, az - 1, nx, ny, nz, fx, fy) + fetch_color(bx, by, bz - 1, nx, ny, nz, fx, fy));
+    gt1 = 0.5 * (c_yp - c_ym);
+    gt2 = 0.5 * (c_zp - c_zm);
+  } else if (axis == 1u) {
+    let c_xp = 0.5 * (fetch_color(ax + 1, ay, az, nx, ny, nz, fx, fy) + fetch_color(bx + 1, by, bz, nx, ny, nz, fx, fy));
+    let c_xm = 0.5 * (fetch_color(ax - 1, ay, az, nx, ny, nz, fx, fy) + fetch_color(bx - 1, by, bz, nx, ny, nz, fx, fy));
+    let c_zp = 0.5 * (fetch_color(ax, ay, az + 1, nx, ny, nz, fx, fy) + fetch_color(bx, by, bz + 1, nx, ny, nz, fx, fy));
+    let c_zm = 0.5 * (fetch_color(ax, ay, az - 1, nx, ny, nz, fx, fy) + fetch_color(bx, by, bz - 1, nx, ny, nz, fx, fy));
+    gt1 = 0.5 * (c_xp - c_xm);
+    gt2 = 0.5 * (c_zp - c_zm);
+  } else {
+    let c_xp = 0.5 * (fetch_color(ax + 1, ay, az, nx, ny, nz, fx, fy) + fetch_color(bx + 1, by, bz, nx, ny, nz, fx, fy));
+    let c_xm = 0.5 * (fetch_color(ax - 1, ay, az, nx, ny, nz, fx, fy) + fetch_color(bx - 1, by, bz, nx, ny, nz, fx, fy));
+    let c_yp = 0.5 * (fetch_color(ax, ay + 1, az, nx, ny, nz, fx, fy) + fetch_color(bx, by + 1, bz, nx, ny, nz, fx, fy));
+    let c_ym = 0.5 * (fetch_color(ax, ay - 1, az, nx, ny, nz, fx, fy) + fetch_color(bx, by - 1, bz, nx, ny, nz, fx, fy));
+    gt1 = 0.5 * (c_xp - c_xm);
+    gt2 = 0.5 * (c_yp - c_ym);
+  }
+
+  let g2 = gn * gn + gt1 * gt1 + gt2 * gt2;
+  if (g2 < 1e-8) {
+    return 0.0;
+  }
+  // Outward unit normal n_out = -grad(C) / |grad(C)| -> component is -gn / |g|
+  return -gn * inverseSqrt(g2);
+}
+
+// Balanced CSF curvature kappa = div(n_out) [1/m] at cell (ix, iy, iz).
+// Positive for a convex liquid drop (+2/R); identically 0 on any flat interface.
+fn cell_curvature(ix: i32, iy: i32, iz: i32, nx: i32, ny: i32, nz: i32, fx: u32, fy: u32, inv_dx: f32) -> f32 {
+  if (ix < 0 || iy < 0 || iz < 0 || ix >= nx || iy >= ny || iz >= nz) {
+    return 0.0;
+  }
+  let nx_p = face_normal_axis_component(ix, iy, iz, ix + 1, iy, iz, 0u, nx, ny, nz, fx, fy);
+  let nx_m = face_normal_axis_component(ix - 1, iy, iz, ix, iy, iz, 0u, nx, ny, nz, fx, fy);
+  let ny_p = face_normal_axis_component(ix, iy, iz, ix, iy + 1, iz, 1u, nx, ny, nz, fx, fy);
+  let ny_m = face_normal_axis_component(ix, iy - 1, iz, ix, iy, iz, 1u, nx, ny, nz, fx, fy);
+  let nz_p = face_normal_axis_component(ix, iy, iz, ix, iy, iz + 1, 2u, nx, ny, nz, fx, fy);
+  let nz_m = face_normal_axis_component(ix, iy, iz - 1, ix, iy, iz, 2u, nx, ny, nz, fx, fy);
+  let div_n = (nx_p - nx_m + ny_p - ny_m + nz_p - nz_m) * inv_dx;
+  return clamp(div_n, -2.0 * inv_dx, 2.0 * inv_dx);
 }
 
 // ---------------------------------------------------------------------------
-// Entry 1: normalize fixed point grid, apply forces / tension / adhesion /
-//          obstacles / boundaries / velocity clamp.
+// Entry 1: grid_normalize_and_forces (dispatched over face grid fx x fy x fz)
 // ---------------------------------------------------------------------------
-
 @compute @workgroup_size(64)
 fn grid_normalize_and_forces(@builtin(global_invocation_id) gid: vec3<u32>) {
-  let nx: u32 = params.grid_dims.x;
-  let ny: u32 = params.grid_dims.y;
-  let nz: u32 = params.grid_dims.z;
-  let total: u32 = nx * ny * nz;
+  let nx = params.grid_dims.x;
+  let ny = params.grid_dims.y;
+  let nz = params.grid_dims.z;
+  let fx = nx + 1u;
+  let fy = ny + 1u;
+  let fz = nz + 1u;
 
-  if (gid.x >= nx || gid.y >= ny || gid.z >= nz) {
+  if (gid.x >= fx || gid.y >= fy || gid.z >= fz) {
     return;
   }
-  let idx: u32 = cell_idx(gid.x, gid.y, gid.z, nx, ny);
-  if (idx >= total) {
+  let fidx = face_idx(gid.x, gid.y, gid.z, fx, fy);
+  let base = fidx * 8u;
+
+  let dx = max(params.domain_min_dx.w, 1e-6);
+  let inv_dx = 1.0 / dx;
+  let dt = max(params.gravity_dt.w, 0.0);
+  let rho = max(params.fluid_phys.x, 1.0);
+  let max_speed = params.rheology.w;
+
+  let inx = i32(nx);
+  let iny = i32(ny);
+  let inz = i32(nz);
+  let ix = i32(gid.x);
+  let iy = i32(gid.y);
+  let iz = i32(gid.z);
+
+  // ---- Decode MAC face momenta & masses ----
+  let mmx = f32(grid_fixed[base + 1u]) / P2G_MASS_SCALE;
+  let mmy = f32(grid_fixed[base + 3u]) / P2G_MASS_SCALE;
+  let mmz = f32(grid_fixed[base + 5u]) / P2G_MASS_SCALE;
+  let m_cell = select(0.0, f32(grid_fixed[base + 6u]) / P2G_MASS_SCALE, gid.x < nx && gid.y < ny && gid.z < nz);
+
+  let u_valid = (gid.y < ny && gid.z < nz) && (mmx > MASS_EPS);
+  let v_valid = (gid.x < nx && gid.z < nz) && (mmy > MASS_EPS);
+  let w_valid = (gid.x < nx && gid.y < ny) && (mmz > MASS_EPS);
+  let c_valid = m_cell > MASS_EPS;
+
+  if (!u_valid && !v_valid && !w_valid && !c_valid) {
+    grid_vel[fidx] = vec4<f32>(0.0, 0.0, 0.0, 0.0);
+    grid_vel_prev[fidx] = vec4<f32>(0.0, 0.0, 0.0, 0.0);
+    grid_vel_rhs[fidx] = vec4<f32>(0.0, 0.0, 0.0, 0.0);
     return;
   }
 
-  let dx: f32 = params.domain_min_dx.w;
-  let dt: f32 = params.gravity_dt.w;
-  let rho: f32 = max(params.fluid_phys.x, 1.0);
-  let max_speed: f32 = params.rheology.w;
+  var u = select(0.0, (f32(grid_fixed[base + 0u]) / P2G_VEL_SCALE) / max(mmx, MASS_EPS), u_valid);
+  var v = select(0.0, (f32(grid_fixed[base + 2u]) / P2G_VEL_SCALE) / max(mmy, MASS_EPS), v_valid);
+  var w = select(0.0, (f32(grid_fixed[base + 4u]) / P2G_VEL_SCALE) / max(mmz, MASS_EPS), w_valid);
 
-  // ---- fixed point decode (matches liquid_p2g: [mx, my, mz, mass]) ----
-  let base: u32 = idx * 4u;
-  let mx_i: i32 = grid_fixed[base + 0u];
-  let my_i: i32 = grid_fixed[base + 1u];
-  let mz_i: i32 = grid_fixed[base + 2u];
-  let m_i: i32 = grid_fixed[base + 3u];
+  // Store STRICT PRE-FORCE snapshot in grid_vel_prev (never touched by viscosity/pressure!)
+  var vbits: u32 = 0u;
+  if (u_valid) { vbits = vbits | 1u; }
+  if (v_valid) { vbits = vbits | 2u; }
+  if (w_valid) { vbits = vbits | 4u; }
+  if (c_valid) { vbits = vbits | 8u; }
+  grid_vel_prev[fidx] = vec4<f32>(u, v, w, bitcast<f32>(vbits));
 
-  let mass: f32 = f32(m_i) / FIXED_POINT_MASS_SCALE;
-  let momentum: vec3<f32> = vec3<f32>(
-    f32(mx_i) / FIXED_POINT_VEL_SCALE,
-    f32(my_i) / FIXED_POINT_VEL_SCALE,
-    f32(mz_i) / FIXED_POINT_VEL_SCALE
-  );
+  // ---- Gravity + Wind ----
+  let g = params.gravity_dt.xyz;
+  let wind = params.force_field.xyz;
+  let body = (g + wind) * dt;
+  if (u_valid) { u = u + body.x; }
+  if (v_valid) { v = v + body.y; }
+  if (w_valid) { w = w + body.z; }
 
-  if (mass <= MASS_EPS) {
-    grid_vel[idx] = vec4<f32>(0.0, 0.0, 0.0, 0.0);
-    grid_vel_prev[idx] = vec4<f32>(0.0, 0.0, 0.0, 0.0);
-    return;
-  }
-
-  // Normalized P2G velocity BEFORE any external impulse.
-  //
-  // FLIP integrates  v_flip = p_vel + (v_pic - v_prev)  and the grid delta is what
-  // carries the acceleration history, so this snapshot must be the pre-force
-  // velocity. Storing the post-force velocity here (as the previous revision did,
-  // at the end of this kernel) made the delta contain nothing but the pressure and
-  // viscosity corrections and silently discarded every gravity / wind / vortex /
-  // surface-tension / adhesion impulse accumulated below.
-  var vel: vec3<f32> = momentum / mass;
-  grid_vel_prev[idx] = vec4<f32>(vel, mass);
-
-  // ---- gravity + wind ----
-  let g: vec3<f32> = params.gravity_dt.xyz;
-  let wind: vec3<f32> = params.force_field.xyz;
-  vel = vel + (g + wind) * dt;
-
-  // ---- procedural vortex around domain centre ----
-  let vortex: f32 = params.force_field.w;
+  // ---- Procedural Vortex ----
+  let vortex = params.force_field.w;
   if (abs(vortex) > 1e-6) {
-    let dmin: vec3<f32> = params.domain_min_dx.xyz;
-    let dmax: vec3<f32> = params.domain_max_inv_dx.xyz;
-    let center: vec3<f32> = 0.5 * (dmin + dmax);
-    let p: vec3<f32> = dmin + (vec3<f32>(f32(gid.x), f32(gid.y), f32(gid.z)) + vec3<f32>(0.5)) * dx;
-    let r: vec3<f32> = p - center;
-    let rxy: vec2<f32> = r.xy;
-    let rxy_len: f32 = max(length(rxy), 1e-4);
-    // tangential (swirl) direction in the XZ/XY plane, plus vertical pinch
-    let swirl: vec3<f32> = vec3<f32>(-rxy.y, rxy.x, 0.0) / rxy_len;
-    let falloff: f32 = 1.0 / (1.0 + 4.0 * dot(rxy, rxy) / max(dot(dmax - dmin, dmax - dmin), 1e-4));
-    let pinch: f32 = -r.z * 0.5;
-    vel = vel + (swirl * vortex * falloff + vec3<f32>(0.0, 0.0, pinch * vortex * falloff)) * dt;
+    let dmin = params.domain_min_dx.xyz;
+    let dmax = params.domain_max_inv_dx.xyz;
+    let center = 0.5 * (dmin + dmax);
+    let diag2 = max(dot(dmax - dmin, dmax - dmin), 1e-4);
+    let p = dmin + (vec3<f32>(f32(gid.x), f32(gid.y), f32(gid.z)) + vec3<f32>(0.5)) * dx;
+    let r = p - center;
+    let rxy = r.xy;
+    let rxy_len = max(length(rxy), 1e-4);
+    let swirl = vec3<f32>(-rxy.y, rxy.x, 0.0) / rxy_len;
+    let falloff = 1.0 / (1.0 + 4.0 * dot(rxy, rxy) / diag2);
+    let pinch = -r.z * 0.5;
+    if (u_valid) { u = u + swirl.x * vortex * falloff * dt; }
+    if (v_valid) { v = v + swirl.y * vortex * falloff * dt; }
+    if (w_valid) { w = w + pinch * vortex * falloff * dt; }
   }
 
-  // ---- Physical Surface Tension: narrow-band CSF curvature force ----
-  let sigma: f32 = params.fluid_phys.w;
-  if (sigma > 0.0) {
-    let ix: i32 = i32(gid.x);
-    let iy: i32 = i32(gid.y);
-    let iz: i32 = i32(gid.z);
-    let inx: i32 = i32(nx);
-    let iny: i32 = i32(ny);
-    let inz: i32 = i32(nz);
-
-    let mL: f32 = fetch_mass(ix - 1, iy, iz, inx, iny, inz);
-    let mR: f32 = fetch_mass(ix + 1, iy, iz, inx, iny, inz);
-    let mD: f32 = fetch_mass(ix, iy - 1, iz, inx, iny, inz);
-    let mU: f32 = fetch_mass(ix, iy + 1, iz, inx, iny, inz);
-    let mB: f32 = fetch_mass(ix, iy, iz - 1, inx, iny, inz);
-    let mF: f32 = fetch_mass(ix, iy, iz + 1, inx, iny, inz);
-
-    // Determine whether this cell is in the narrow band (interface region).
-    let interface_lo: f32 = 0.05;
-    let interface_hi: f32 = 0.95;
-    let is_band: bool =
-      (mass > interface_lo && mass < interface_hi) ||
-      ((mL > interface_lo) != (mR > interface_lo)) ||
-      ((mD > interface_lo) != (mU > interface_lo)) ||
-      ((mB > interface_lo) != (mF > interface_lo));
-
-    if (is_band) {
-      // Smoothed density gradient (central differences of mass).
-      let grad: vec3<f32> = vec3<f32>(mR - mL, mU - mD, mF - mB) / max(2.0 * dx, 1e-6);
-      let grad_len: f32 = length(grad);
-
-      // Laplacian of mass -> curvature estimate (CSF: kappa ~ -lap / |grad|).
-      let lap: f32 = (mL + mR + mD + mU + mB + mF - 6.0 * mass) / max(dx * dx, 1e-12);
-      let kappa: f32 = select(0.0, -lap / grad_len, grad_len > 1e-5);
-
-      // Surface normal points from liquid to air (down the density gradient).
-      let n_surf: vec3<f32> = select(vec3<f32>(0.0, 0.0, 0.0), -grad / grad_len, grad_len > 1e-5);
-
-      // CSF force per unit volume: F = sigma * kappa * n_surf * delta_s,
-      // with delta_s ~ |grad| (diffuse interface approximation).
-      let delta_s: f32 = clamp(grad_len * dx, 0.0, 4.0);
-      var f_csf: vec3<f32> = sigma * kappa * n_surf * delta_s * dx;
-
-      // Cohesion fallback when the gradient is degenerate (isolated droplet):
-      // pull toward the local mass centroid of the 6-neighbourhood.
-      //
-      // Written as a RELATIVE displacement, never as an absolute coordinate
-      // centroid: the old (mass * ix) terms made the pull depend on where the domain
-      // sits in world/grid space (far-from-origin cells lost precision and a
-      // perfectly symmetric neighbourhood could still pick up a spurious push), and
-      // any remaining centroid offset was an origin artefact rather than a force.
-      // With the displacement form a symmetric neighbourhood gives exactly 0.
-      if (grad_len <= 1e-5) {
-        let wsum: f32 = mL + mR + mD + mU + mB + mF + mass;
-        if (wsum > MASS_EPS) {
-          let disp: vec3<f32> = vec3<f32>(mR - mL, mU - mD, mF - mB) / max(wsum, 1e-6);
-          f_csf = sigma * (disp * dx) * 4.0;
-        }
+  // ---- Balanced-Force CSF Surface Tension (Exact div(n_out) & Inward Sign!) ----
+  // Face force density: F_f = sigma * kappa_f * (C_hi - C_lo) / dx  [N/m^3]
+  // Convex drop (kappa > 0, C_lo = 1, C_hi = 0) => F_f < 0 (pulls INWARD!).
+  // Flat profile => kappa === 0 => F_f === 0!
+  let sigma = params.fluid_phys.w;
+  if (sigma > 0.0 && dt > 0.0) {
+    // Capillary acceleration safety limit (keeps explicit CSF stable at any dx)
+    let dv_cap = min(max_speed * 0.15, sqrt(max(sigma / (rho * dx), 0.0)) * 2.0);
+    if (u_valid && ix > 0 && ix < inx) {
+      let c_lo = fetch_color(ix - 1, iy, iz, inx, iny, inz, fx, fy);
+      let c_hi = fetch_color(ix, iy, iz, inx, iny, inz, fx, fy);
+      let dc = c_hi - c_lo;
+      if (abs(dc) > 1e-4) {
+        let k_lo = cell_curvature(ix - 1, iy, iz, inx, iny, inz, fx, fy, inv_dx);
+        let k_hi = cell_curvature(ix, iy, iz, inx, iny, inz, fx, fy, inv_dx);
+        let kf = 0.5 * (k_lo + k_hi);
+        let dv = clamp((sigma * kf * dc * inv_dx / rho) * dt, -dv_cap, dv_cap);
+        u = u + dv;
       }
-
-      // Stability clamp: never let the CSF impulse exceed a fraction of max_speed.
-      let f_max: f32 = rho * max_speed * 4.0;
-      let f_len: f32 = length(f_csf);
-      if (f_len > f_max && f_len > 1e-12) {
-        f_csf = f_csf * (f_max / f_len);
+    }
+    if (v_valid && iy > 0 && iy < iny) {
+      let c_lo = fetch_color(ix, iy - 1, iz, inx, iny, inz, fx, fy);
+      let c_hi = fetch_color(ix, iy, iz, inx, iny, inz, fx, fy);
+      let dc = c_hi - c_lo;
+      if (abs(dc) > 1e-4) {
+        let k_lo = cell_curvature(ix, iy - 1, iz, inx, iny, inz, fx, fy, inv_dx);
+        let k_hi = cell_curvature(ix, iy, iz, inx, iny, inz, fx, fy, inv_dx);
+        let kf = 0.5 * (k_lo + k_hi);
+        let dv = clamp((sigma * kf * dc * inv_dx / rho) * dt, -dv_cap, dv_cap);
+        v = v + dv;
       }
-      vel = vel + (f_csf / rho) * dt;
+    }
+    if (w_valid && iz > 0 && iz < inz) {
+      let c_lo = fetch_color(ix, iy, iz - 1, inx, iny, inz, fx, fy);
+      let c_hi = fetch_color(ix, iy, iz, inx, iny, inz, fx, fy);
+      let dc = c_hi - c_lo;
+      if (abs(dc) > 1e-4) {
+        let k_lo = cell_curvature(ix, iy, iz - 1, inx, iny, inz, fx, fy, inv_dx);
+        let k_hi = cell_curvature(ix, iy, iz, inx, iny, inz, fx, fy, inv_dx);
+        let kf = 0.5 * (k_lo + k_hi);
+        let dv = clamp((sigma * kf * dc * inv_dx / rho) * dt, -dv_cap, dv_cap);
+        w = w + dv;
+      }
     }
   }
 
-  // ---- Obstacle / wall adhesion + Coulomb yield friction ----
-  let obs: vec4<f32> = grid_obs_sdf[idx];
-  let obs_v: vec4<f32> = grid_obs_vel[idx];
-  let n: vec3<f32> = obs.xyz;
-  let d: f32 = obs.w;
-  let v_wall: vec3<f32> = obs_v.xyz;
+  // ---- Per-Collider Wall Adhesion & Contact-Angle Coulomb Yield Pinning ----
+  let obs = obs_sdf_clamped(ix, iy, iz, inx, iny, inz);
+  let obs_v = obs_vel_clamped(ix, iy, iz, inx, iny, inz);
+  let dom_adh = params.adhesion_a.x;
+  let contact_cos = params.adhesion_a.y;
+  let dom_fric = params.adhesion_a.z;
+  let detach_vel = params.adhesion_a.w;
+  let rivulet_aniso = params.adhesion_b.x;
+  let band_voxels = params.adhesion_b.y;
+  let pin_noise = params.adhesion_b.z;
+  let kinetic_ratio = params.adhesion_b.w;
+  let adhesion_yield = params.extra.z;
 
-  let adhesion_strength: f32 = params.adhesion_a.x;
-  let contact_cos: f32 = params.adhesion_a.y;
-  let wall_friction: f32 = params.adhesion_a.z;
-  let detach_vel: f32 = params.adhesion_a.w;
-  let band_voxels: f32 = params.adhesion_b.y;
-  let rivulet_aniso: f32 = params.adhesion_b.x;
-  let pin_noise: f32 = params.adhesion_b.z;
-  let kinetic_ratio: f32 = params.adhesion_b.w;
-  let adhesion_yield: f32 = params.extra.z;
+  let wm = decode_wall_mat(obs_v.w, dom_adh, dom_fric);
+  let n_wall = select(vec3<f32>(0.0, 0.0, 1.0), normalize(obs.xyz), length(obs.xyz) > 1e-6);
+  let d_wall = obs.w;
+  let v_wall = obs_v.xyz;
 
-  if (adhesion_strength > 0.0 && d > 0.0 && d < band_voxels * dx) {
-    let h_adh: f32 = max(band_voxels * dx, 1e-4);
-    let t: f32 = clamp(1.0 - d / h_adh, 0.0, 1.0);
-    let w_d: f32 = t * t;
+  if (wm.sticky && wm.adhesion > 0.0 && d_wall > 0.0 && d_wall < band_voxels * dx) {
+    let h_adh = max(band_voxels * dx, 1e-4);
+    let t = clamp(1.0 - d_wall / h_adh, 0.0, 1.0);
+    let w_d = t * t;
+    let wetting = 0.5 * (1.0 + contact_cos);
 
-    // Wetting factor from contact angle cosine.
-    let W: f32 = 0.5 * (1.0 + contact_cos);
+    // Dimensionally consistent capillary adhesion pressure [Pa = (kg/m^3)*(m/s^2)*m]
+    let p_adh = rho * wm.adhesion * dx * wetting * w_d;
+    var vel3 = vec3<f32>(u, v, w);
+    let v_rel0 = vel3 - v_wall;
+    let vn = dot(v_rel0, n_wall);
+    let grip_acc = wm.adhesion * wetting * w_d * gate_exp(vn, detach_vel);
+    let dv_n = min(grip_acc * dt, 0.5 * max_speed);
+    vel3 = vel3 - n_wall * dv_n;
 
-    // Adhesion (capillary) pressure.
-    let p_adh: f32 = params.fluid_phys.x * adhesion_strength * W * w_d;
+    let pin_raw = hash3(ix, iy, iz);
+    let pin = pin_noise * (2.0 * pin_raw - 1.0);
+    let v_rel1 = vel3 - v_wall;
+    let vn1 = dot(v_rel1, n_wall);
+    var v_t = v_rel1 - n_wall * vn1;
 
-    // Relative velocity and normal speed.
-    let v_rel0: vec3<f32> = vel - v_wall;
-    let vn: f32 = dot(v_rel0, n);
+    let g_t = g - n_wall * dot(g, n_wall);
+    let g_t_len = length(g_t);
+    let riv_axis = select(vec3<f32>(0.0, 0.0, -1.0), g_t / g_t_len, g_t_len > 1e-6);
+    let along = dot(v_t, riv_axis);
+    let v_perp = v_t - riv_axis * along;
+    let aniso = clamp(rivulet_aniso, 0.0, 8.0);
+    let v_t_eff = riv_axis * (along * (1.0 + aniso)) + v_perp * (1.0 / (1.0 + aniso));
 
-    // Velocity-gated normal grip: full below detach speed, decays above.
-    let grip: f32 = p_adh * gate_exp(vn, detach_vel);
-
-    // Normal adhesion acceleration (bounded by half the max speed per step).
-    let a_n: f32 = min(grip / rho * dt, 0.5 * max_speed);
-    vel = vel - n * a_n;
-
-    // Deterministic contact-line pinning noise.
-    let pin_raw: f32 = hash3(i32(gid.x), i32(gid.y), i32(gid.z));
-    let pin: f32 = pin_noise * (2.0 * pin_raw - 1.0);
-
-    // Tangential relative velocity.
-    let v_rel1: vec3<f32> = vel - v_wall;
-    let vn1: f32 = dot(v_rel1, n);
-    var v_t: vec3<f32> = v_rel1 - n * vn1;
-
-    // Gravity-aligned rivulet anisotropy: project gravity onto wall tangent plane
-    // so rivulets run cleanly down vertical/sloped walls under Z-up or Y-up gravity!
-    let g_vec: vec3<f32> = params.gravity_dt.xyz;
-    let n_unit: vec3<f32> = select(vec3<f32>(0.0, 0.0, 1.0), normalize(n), length(n) > 1e-6);
-    let g_t: vec3<f32> = g_vec - n_unit * dot(g_vec, n_unit);
-    let g_t_len: f32 = length(g_t);
-    let riv_axis: vec3<f32> = select(vec3<f32>(0.0, 0.0, -1.0), g_t / g_t_len, g_t_len > 1e-6);
-    let along: f32 = dot(v_t, riv_axis);
-    let v_perp: vec3<f32> = v_t - riv_axis * along;
-    // Anisotropic resistance: along-axis slip scaled up, across scaled down.
-    let aniso_scale: f32 = clamp(rivulet_aniso, 0.0, 8.0);
-    let v_t_eff: vec3<f32> = riv_axis * (along * (1.0 + aniso_scale)) + v_perp * (1.0 / (1.0 + aniso_scale));
-
-    // Coulomb yield: static yield stress (base + wall-friction-weighted adhesion).
-    let tau_y: f32 = (adhesion_yield + wall_friction * p_adh) * (1.0 + pin);
-    let tau_y_clamped: f32 = max(tau_y, 0.0);
-    let dv_y: f32 = tau_y_clamped * dt / max(rho * dx, 1e-4);
+    // Yield stress in Pa (base yield + Coulomb friction * capillary pressure)
+    let tau_y = max((adhesion_yield + wm.friction * p_adh) * (1.0 + pin), 0.0);
+    let dv_y = tau_y * dt / max(rho * dx, 1e-4);
 
     if (length(v_t_eff) <= dv_y) {
-      // STICK: static friction arrests all tangential slip.
       v_t = vec3<f32>(0.0);
     } else {
-      // CREEP: kinetic friction reduces tangential slip.
-      let tau_k: f32 = tau_y_clamped * clamp(kinetic_ratio, 0.0, 1.0);
-      let dv_k: f32 = tau_k * dt / max(rho * dx, 1e-4);
-      // Kinetic friction acts on the TRUE tangential velocity. The anisotropic
-      // v_t_eff above only gates the static yield test; scaling it back into
-      // momentum fabricated energy along the rivulet axis.
-      let speed_t: f32 = length(v_t);
-      let new_speed: f32 = max(speed_t - dv_k, 0.0);
-      let dir_t: vec3<f32> = v_t / max(speed_t, 1e-12);
-      v_t = dir_t * new_speed;
+      let tau_k = tau_y * clamp(kinetic_ratio, 0.0, 1.0);
+      let dv_k = tau_k * dt / max(rho * dx, 1e-4);
+      let sp_t = length(v_t);
+      v_t = (v_t / max(sp_t, 1e-12)) * max(sp_t - dv_k, 0.0);
     }
 
-    // Reconstruct: keep normal component, replace tangential with friction result.
-    vel = v_wall + n * dot(vel - v_wall, n) + v_t;
+    vel3 = v_wall + n_wall * dot(vel3 - v_wall, n_wall) + v_t;
+    if (u_valid) { u = vel3.x; }
+    if (v_valid) { v = vel3.y; }
+    if (w_valid) { w = vel3.z; }
   }
 
-  // ---- Obstacle penetration enforcement (d <= 0) ----
-  if (d <= 0.0) {
-    let n_hat: vec3<f32> = select(vec3<f32>(0.0, 1.0, 0.0), normalize(n), length(n) > 1e-6);
-    let v_rel2: vec3<f32> = vel - v_wall;
-    let vn2: f32 = dot(v_rel2, n_hat);
-    if (vn2 < 0.0) {
-      // Project out inward normal velocity.
-      var v_out: vec3<f32> = v_rel2 - n_hat * vn2;
-      // Wall friction on the tangential part.
-      let fr: f32 = clamp(wall_friction, 0.0, 1.0);
-      v_out = v_out * (1.0 - fr);
-      vel = v_wall + v_out;
+  // ---- Exact MAC Solid Face & Domain Boundary Normal Velocity Enforcement ----
+  let mask = params.bounds_flags.x;
+  // X-face (between ix-1 and ix)
+  if (gid.y < ny && gid.z < nz) {
+    let s_lo = is_cell_solid(ix - 1, iy, iz, inx, iny, inz);
+    let s_hi = is_cell_solid(ix, iy, iz, inx, iny, inz);
+    if (s_lo || s_hi) {
+      let sv = select(obs_vel_clamped(ix, iy, iz, inx, iny, inz).x, obs_vel_clamped(ix - 1, iy, iz, inx, iny, inz).x, s_lo);
+      u = sv;
+    } else if ((gid.x == 0u && (mask & 1u) != 0u) || (gid.x == nx && (mask & 2u) != 0u)) {
+      u = 0.0;
+    }
+  }
+  // Y-face (between iy-1 and iy)
+  if (gid.x < nx && gid.z < nz) {
+    let s_lo = is_cell_solid(ix, iy - 1, iz, inx, iny, inz);
+    let s_hi = is_cell_solid(ix, iy, iz, inx, iny, inz);
+    if (s_lo || s_hi) {
+      let sv = select(obs_vel_clamped(ix, iy, iz, inx, iny, inz).y, obs_vel_clamped(ix, iy - 1, iz, inx, iny, inz).y, s_lo);
+      v = sv;
+    } else if ((gid.y == 0u && (mask & 4u) != 0u) || (gid.y == ny && (mask & 8u) != 0u)) {
+      v = 0.0;
+    }
+  }
+  // Z-face (between iz-1 and iz)
+  if (gid.x < nx && gid.y < ny) {
+    let s_lo = is_cell_solid(ix, iy, iz - 1, inx, iny, inz);
+    let s_hi = is_cell_solid(ix, iy, iz, inx, iny, inz);
+    if (s_lo || s_hi) {
+      let sv = select(obs_vel_clamped(ix, iy, iz, inx, iny, inz).z, obs_vel_clamped(ix, iy, iz - 1, inx, iny, inz).z, s_lo);
+      w = sv;
+    } else if ((gid.z == 0u && (mask & 16u) != 0u) || (gid.z == nz && (mask & 32u) != 0u)) {
+      w = 0.0;
     }
   }
 
-  // ---- Domain boundary mask (bits 0..5 = x-/x+/y-/y+/z-/z+) ----
-  let mask: u32 = params.bounds_flags.x;
-  let margin: u32 = 2u; // 2-cell margin for B-spline safety
-  var hit_wall: bool = false;
+  // ---- Speed clamp & NaN guard ----
+  if (max_speed > 0.0) {
+    u = clamp(u, -max_speed, max_speed);
+    v = clamp(v, -max_speed, max_speed);
+    w = clamp(w, -max_speed, max_speed);
+  }
+  if (!(u == u)) { u = 0.0; }
+  if (!(v == v)) { v = 0.0; }
+  if (!(w == w)) { w = 0.0; }
 
-  // x-
-  if ((mask & 1u) != 0u && gid.x < margin) {
-    if (vel.x < 0.0) { vel.x = 0.0; }
-    hit_wall = true;
-  }
-  // x+
-  if ((mask & 2u) != 0u && gid.x + margin >= nx) {
-    if (vel.x > 0.0) { vel.x = 0.0; }
-    hit_wall = true;
-  }
-  // y-
-  if ((mask & 4u) != 0u && gid.y < margin) {
-    if (vel.y < 0.0) { vel.y = 0.0; }
-    hit_wall = true;
-  }
-  // y+
-  if ((mask & 8u) != 0u && gid.y + margin >= ny) {
-    if (vel.y > 0.0) { vel.y = 0.0; }
-    hit_wall = true;
-  }
-  // z-
-  if ((mask & 16u) != 0u && gid.z < margin) {
-    if (vel.z < 0.0) { vel.z = 0.0; }
-    hit_wall = true;
-  }
-  // z+
-  if ((mask & 32u) != 0u && gid.z + margin >= nz) {
-    if (vel.z > 0.0) { vel.z = 0.0; }
-    hit_wall = true;
-  }
+  let out_v = vec4<f32>(u, v, w, m_cell);
+  grid_vel[fidx] = out_v;
+  // FROZEN post-force, pre-viscosity RHS for backward-Euler Red-Black viscosity!
+  grid_vel_rhs[fidx] = out_v;
 
-  // Optional wall tangential friction at boundaries.
-  if (hit_wall) {
-    let fr: f32 = clamp(wall_friction, 0.0, 1.0) * 0.25;
-    vel = vel * (1.0 - fr);
-  }
-
-  // ---- Speed clamp ----
-  let sp: f32 = length(vel);
-  if (sp > max_speed && sp > 1e-12) {
-    vel = vel * (max_speed / sp);
-  }
-
-  // NaN / Inf guard.
-  if (!(dot(vel, vel) >= 0.0)) {
-    vel = vec3<f32>(0.0);
-  }
-
-  // ---- Write back ----
-  // Only the current velocity is written here: grid_vel_prev already holds the
-  // pre-force snapshot taken above and must stay untouched.
-  grid_vel[idx] = vec4<f32>(vel, mass);
-
-  // ---- Counter: max speed (fixed point) ----
-  // counters[7] (stuck particles) is owned by liquid_g2p.wgsl only: adding a
-  // per-cell count here double-counted every wall cell and drowned the real
-  // per-particle sticking statistic.
-  let speed: f32 = length(vel);
-  let speed_fixed: u32 = u32(clamp(speed * FIXED_POINT_VEL_SCALE, 0.0, 4294967040.0));
+  let spd = sqrt(u * u + v * v + w * w);
+  let speed_fixed = u32(clamp(spd * COUNTER_VEL_SCALE, 0.0, 4294967040.0));
   atomicMax(&counters[6], speed_fixed);
 }
 
 // ---------------------------------------------------------------------------
-// Entry 2: red-black Gauss-Seidel implicit viscous diffusion with
-//          power-law shear thinning + Bingham yield stress.
+// Entry 2: grid_viscosity_rb — True Frozen-RHS Backward-Euler Implicit Viscosity
+//
+// Solves (I - (mu_eff / rho) * dt * L) u = u_rhs on MAC faces via Red-Black
+// Gauss-Seidel. Missing/air neighbours apply zero-traction Neumann (v_nb = v_self)
+// so constant translation produces ZERO spurious strain; solid wall neighbours
+// enforce no-slip wall velocity v_wall!
 // ---------------------------------------------------------------------------
+fn face_valid_bit(fi: u32, bit: u32) -> bool {
+  return (bitcast<u32>(grid_vel_prev[fi].w) & bit) != 0u;
+}
+
+fn solve_face_visc_axis(
+  gx: i32, gy: i32, gz: i32,
+  axis: u32,
+  rhs_val: f32,
+  self_val: f32,
+  alpha: f32,
+  nx: i32, ny: i32, nz: i32,
+  fx: u32, fy: u32, fz: u32,
+) -> f32 {
+  let valid_bit = 1u << axis;
+  var sum_nb: f32 = 0.0;
+  var diag_nb: f32 = 0.0;
+
+  let max_x = select(nx, nx + 1, axis == 0u);
+  let max_y = select(ny, ny + 1, axis == 1u);
+  let max_z = select(nz, nz + 1, axis == 2u);
+
+  // 6 face neighbours along ±x, ±y, ±z
+  var offsets: array<vec3<i32>, 6>;
+  offsets[0] = vec3<i32>(-1, 0, 0);
+  offsets[1] = vec3<i32>( 1, 0, 0);
+  offsets[2] = vec3<i32>( 0,-1, 0);
+  offsets[3] = vec3<i32>( 0, 1, 0);
+  offsets[4] = vec3<i32>( 0, 0,-1);
+  offsets[5] = vec3<i32>( 0, 0, 1);
+
+  for (var k: u32 = 0u; k < 6u; k = k + 1u) {
+    let o = offsets[k];
+    let sx = gx + o.x;
+    let sy = gy + o.y;
+    let sz = gz + o.z;
+    if (sx < 0 || sy < 0 || sz < 0 || sx >= max_x || sy >= max_y || sz >= max_z) {
+      continue;
+    }
+    // Check if neighbour face lies inside solid (no-slip wall shear!)
+    let c_lo_solid = select(
+      select(is_cell_solid(sx, sy, sz - 1, nx, ny, nz), is_cell_solid(sx, sy - 1, sz, nx, ny, nz), axis == 1u),
+      is_cell_solid(sx - 1, sy, sz, nx, ny, nz),
+      axis == 0u,
+    );
+    let c_hi_solid = is_cell_solid(sx, sy, sz, nx, ny, nz);
+    if (c_lo_solid || c_hi_solid) {
+      // No-slip coupling to solid wall velocity
+      let ov = obs_vel_clamped(sx, sy, sz, nx, ny, nz);
+      let wall_v = select(select(ov.z, ov.y, axis == 1u), ov.x, axis == 0u);
+      sum_nb = sum_nb + wall_v;
+      diag_nb = diag_nb + 1.0;
+      continue;
+    }
+
+    let nfi = face_idx(u32(sx), u32(sy), u32(sz), fx, fy);
+    if (face_valid_bit(nfi, valid_bit)) {
+      let nv = grid_vel[nfi];
+      let val = select(select(nv.z, nv.y, axis == 1u), nv.x, axis == 0u);
+      sum_nb = sum_nb + val;
+      diag_nb = diag_nb + 1.0;
+    }
+    // Air neighbour: zero-traction Neumann (contributes 0 to sum_nb and diag_nb)
+  }
+
+  if (diag_nb <= 0.0) {
+    return rhs_val;
+  }
+  let denom = 1.0 + alpha * diag_nb;
+  let u_new = (rhs_val + alpha * sum_nb) / max(denom, 1e-12);
+  return select(self_val, u_new, u_new == u_new);
+}
 
 @compute @workgroup_size(64)
 fn grid_viscosity_rb(@builtin(global_invocation_id) gid: vec3<u32>) {
-  let nx: u32 = params.grid_dims.x;
-  let ny: u32 = params.grid_dims.y;
-  let nz: u32 = params.grid_dims.z;
-  let total: u32 = nx * ny * nz;
+  let nx = params.grid_dims.x;
+  let ny = params.grid_dims.y;
+  let nz = params.grid_dims.z;
+  let fx = nx + 1u;
+  let fy = ny + 1u;
+  let fz = nz + 1u;
 
-  if (gid.x >= nx || gid.y >= ny || gid.z >= nz) {
+  if (gid.x >= fx || gid.y >= fy || gid.z >= fz) {
     return;
   }
-  let idx: u32 = cell_idx(gid.x, gid.y, gid.z, nx, ny);
-  if (idx >= total) {
-    return;
-  }
-
-  // Empty-cell fast-path: an air cell has no liquid to diffuse, so bail out
-  // before the obstacle SDF fetch and the 6-neighbour velocity gather.
-  let v: vec4<f32> = grid_vel[idx];
-  if (v.w <= MASS_EPS) {
+  if (((gid.x + gid.y + gid.z) & 1u) != (params.bounds_flags.y & 1u)) {
     return;
   }
 
-  // Red-black parity gate.
-  let parity: u32 = (gid.x + gid.y + gid.z) & 1u;
-  if (parity != (params.bounds_flags.y & 1u)) {
+  let fidx = face_idx(gid.x, gid.y, gid.z, fx, fy);
+  let vbits = bitcast<u32>(grid_vel_prev[fidx].w);
+  if ((vbits & 7u) == 0u) {
     return;
   }
 
-  let mass: f32 = v.w;
-
-  let obs: vec4<f32> = grid_obs_sdf[idx];
-  if (obs.w <= 0.0) {
+  let mu = max(params.fluid_phys.z, 0.0);
+  if (mu <= 1e-12) {
     return;
   }
 
-  let dx: f32 = params.domain_min_dx.w;
-  let dt: f32 = params.gravity_dt.w;
-  let rho: f32 = max(params.fluid_phys.x, 1.0);
-  let mu: f32 = max(params.fluid_phys.z, 0.0);
-  let shear_n: f32 = params.rheology.x;
-  let yield_stress: f32 = params.rheology.y;
+  let dx = max(params.domain_min_dx.w, 1e-6);
+  let dt = max(params.gravity_dt.w, 0.0);
+  let rho = max(params.fluid_phys.x, 1.0);
+  let shear_n = params.rheology.x;
+  let yield_stress = params.rheology.y;
+  let max_speed = params.rheology.w;
 
-  let ix: i32 = i32(gid.x);
-  let iy: i32 = i32(gid.y);
-  let iz: i32 = i32(gid.z);
-  let inx: i32 = i32(nx);
-  let iny: i32 = i32(ny);
-  let inz: i32 = i32(nz);
+  let cur = grid_vel[fidx];
+  let rhs = grid_vel_rhs[fidx];
 
-  // ---- neighbour gather (position + active flags), 6-neighbourhood ----
-  let oL: i32 = ix - 1;
-  let oR: i32 = ix + 1;
-  let oD: i32 = iy - 1;
-  let oU: i32 = iy + 1;
-  let oB: i32 = iz - 1;
-  let oF: i32 = iz + 1;
+  let ix = i32(gid.x);
+  let iy = i32(gid.y);
+  let iz = i32(gid.z);
+  let inx = i32(nx);
+  let iny = i32(ny);
+  let inz = i32(nz);
 
-  var vel_sum: vec3<f32> = vec3<f32>(0.0);
-  var active_count: f32 = 0.0;
+  // Estimate shear rate from valid neighbouring velocities (missing/air uses self
+  // so uniform translation ALWAYS has gamma_dot == 0!).
+  let inv_2dx = 0.5 / dx;
+  var du_dx = 0.0; var du_dy = 0.0; var du_dz = 0.0;
+  var dv_dx = 0.0; var dv_dy = 0.0; var dv_dz = 0.0;
+  var dw_dx = 0.0; var dw_dy = 0.0; var dw_dz = 0.0;
 
-  // used for the full strain-rate tensor (diagonal + shear terms)
-  var strain: StrainAccum = strain_zero();
+  let v_xm = select(cur.xyz, grid_vel[face_idx(u32(max(ix - 1, 0)), gid.y, gid.z, fx, fy)].xyz, ix > 0 && (bitcast<u32>(grid_vel_prev[face_idx(u32(max(ix - 1, 0)), gid.y, gid.z, fx, fy)].w) & 7u) != 0u);
+  let v_xp = select(cur.xyz, grid_vel[face_idx(min(gid.x + 1u, fx - 1u), gid.y, gid.z, fx, fy)].xyz, gid.x + 1u < fx && (bitcast<u32>(grid_vel_prev[face_idx(min(gid.x + 1u, fx - 1u), gid.y, gid.z, fx, fy)].w) & 7u) != 0u);
+  let v_ym = select(cur.xyz, grid_vel[face_idx(gid.x, u32(max(iy - 1, 0)), gid.z, fx, fy)].xyz, iy > 0 && (bitcast<u32>(grid_vel_prev[face_idx(gid.x, u32(max(iy - 1, 0)), gid.z, fx, fy)].w) & 7u) != 0u);
+  let v_yp = select(cur.xyz, grid_vel[face_idx(gid.x, min(gid.y + 1u, fy - 1u), gid.z, fx, fy)].xyz, gid.y + 1u < fy && (bitcast<u32>(grid_vel_prev[face_idx(gid.x, min(gid.y + 1u, fy - 1u), gid.z, fx, fy)].w) & 7u) != 0u);
+  let v_zm = select(cur.xyz, grid_vel[face_idx(gid.x, gid.y, u32(max(iz - 1, 0)), fx, fy)].xyz, iz > 0 && (bitcast<u32>(grid_vel_prev[face_idx(gid.x, gid.y, u32(max(iz - 1, 0)), fx, fy)].w) & 7u) != 0u);
+  let v_zp = select(cur.xyz, grid_vel[face_idx(gid.x, gid.y, min(gid.z + 1u, fz - 1u), fx, fy)].xyz, gid.z + 1u < fz && (bitcast<u32>(grid_vel_prev[face_idx(gid.x, gid.y, min(gid.z + 1u, fz - 1u), fx, fy)].w) & 7u) != 0u);
 
-  if (oL >= 0) {
-    let ni: u32 = idx - 1u;
-    let nv: vec4<f32> = grid_vel[ni];
-    if (nv.w > MASS_EPS && grid_obs_sdf[ni].w > 0.0) {
-      vel_sum = vel_sum + nv.xyz;
-      strain = strain_add(strain, nv.xyz, -1.0, 0.0, 0.0);
-      active_count = active_count + 1.0;
-    }
-  }
-  if (oR < inx) {
-    let ni: u32 = idx + 1u;
-    let nv: vec4<f32> = grid_vel[ni];
-    if (nv.w > MASS_EPS && grid_obs_sdf[ni].w > 0.0) {
-      vel_sum = vel_sum + nv.xyz;
-      strain = strain_add(strain, nv.xyz, 1.0, 0.0, 0.0);
-      active_count = active_count + 1.0;
-    }
-  }
-  if (oD >= 0) {
-    let ni: u32 = idx - nx;
-    let nv: vec4<f32> = grid_vel[ni];
-    if (nv.w > MASS_EPS && grid_obs_sdf[ni].w > 0.0) {
-      vel_sum = vel_sum + nv.xyz;
-      strain = strain_add(strain, nv.xyz, 0.0, -1.0, 0.0);
-      active_count = active_count + 1.0;
-    }
-  }
-  if (oU < iny) {
-    let ni: u32 = idx + nx;
-    let nv: vec4<f32> = grid_vel[ni];
-    if (nv.w > MASS_EPS && grid_obs_sdf[ni].w > 0.0) {
-      vel_sum = vel_sum + nv.xyz;
-      strain = strain_add(strain, nv.xyz, 0.0, 1.0, 0.0);
-      active_count = active_count + 1.0;
-    }
-  }
-  if (oB >= 0) {
-    let ni: u32 = idx - nx * ny;
-    let nv: vec4<f32> = grid_vel[ni];
-    if (nv.w > MASS_EPS && grid_obs_sdf[ni].w > 0.0) {
-      vel_sum = vel_sum + nv.xyz;
-      strain = strain_add(strain, nv.xyz, 0.0, 0.0, -1.0);
-      active_count = active_count + 1.0;
-    }
-  }
-  if (oF < inz) {
-    let ni: u32 = idx + nx * ny;
-    let nv: vec4<f32> = grid_vel[ni];
-    if (nv.w > MASS_EPS && grid_obs_sdf[ni].w > 0.0) {
-      vel_sum = vel_sum + nv.xyz;
-      strain = strain_add(strain, nv.xyz, 0.0, 0.0, 1.0);
-      active_count = active_count + 1.0;
-    }
-  }
+  du_dx = (v_xp.x - v_xm.x) * inv_2dx;
+  dv_dx = (v_xp.y - v_xm.y) * inv_2dx;
+  dw_dx = (v_xp.z - v_xm.z) * inv_2dx;
+  du_dy = (v_yp.x - v_ym.x) * inv_2dx;
+  dv_dy = (v_yp.y - v_ym.y) * inv_2dx;
+  dw_dy = (v_yp.z - v_ym.z) * inv_2dx;
+  du_dz = (v_zp.x - v_zm.x) * inv_2dx;
+  dv_dz = (v_zp.y - v_zm.y) * inv_2dx;
+  dw_dz = (v_zp.z - v_zm.z) * inv_2dx;
 
-  if (active_count <= 0.0) {
-    // No fluid neighbours: nothing to diffuse with, keep velocity.
-    return;
-  }
-
-  let inv_2dx: f32 = 1.0 / max(2.0 * dx, 1e-6);
-
-  // ---- full symmetric strain-rate tensor (central differences) ----
-  let du_dx: f32 = strain.du_dx * inv_2dx;
-  let dv_dy: f32 = strain.dv_dy * inv_2dx;
-  let dw_dz: f32 = strain.dw_dz * inv_2dx;
-  let du_dy: f32 = strain.du_dy * inv_2dx;
-  let du_dz: f32 = strain.du_dz * inv_2dx;
-  let dv_dx: f32 = strain.dv_dx * inv_2dx;
-  let dv_dz: f32 = strain.dv_dz * inv_2dx;
-  let dw_dx: f32 = strain.dw_dx * inv_2dx;
-  let dw_dy: f32 = strain.dw_dy * inv_2dx;
-
-  // Frobenius magnitude of the symmetric strain-rate tensor, i.e. the second
-  // invariant written with engineering shear rates:
-  //   gamma_dot^2 = du_dx^2 + dv_dy^2 + dw_dz^2
-  //               + 0.5 * ((du_dy + dv_dx)^2 + (du_dz + dw_dx)^2 + (dv_dz + dw_dy)^2)
-  let shear_xy: f32 = du_dy + dv_dx;
-  let shear_xz: f32 = du_dz + dw_dx;
-  let shear_yz: f32 = dv_dz + dw_dy;
-  let gamma_dot: f32 = sqrt(
-    du_dx * du_dx +
-    dv_dy * dv_dy +
-    dw_dz * dw_dz +
-    0.5 * (shear_xy * shear_xy + shear_xz * shear_xz + shear_yz * shear_yz)
+  let s_xy = du_dy + dv_dx;
+  let s_xz = du_dz + dw_dx;
+  let s_yz = dv_dz + dw_dy;
+  let gamma_dot = sqrt(
+    2.0 * (du_dx * du_dx + dv_dy * dv_dy + dw_dz * dw_dz) +
+    (s_xy * s_xy + s_xz * s_xz + s_yz * s_yz)
   );
 
-  // ---- power-law shear thinning + Bingham yield ----
-  let n_exp: f32 = shear_n - 1.0;
-  let gamma_safe: f32 = max(gamma_dot, 0.1);
-  var mu_eff: f32 = mu * pow(gamma_safe, n_exp);
+  // Smooth regularized Herschel-Bulkley / Carreau rheology (no sharp jumps)
+  let gamma_e = sqrt(gamma_dot * gamma_dot + 0.04);
+  var mu_eff = mu * pow(gamma_e, shear_n - 1.0) + yield_stress / gamma_e;
+  mu_eff = clamp(mu_eff, mu * 0.1, min(mu * 64.0 + yield_stress * 10.0, 1.0e5));
 
-  // Bingham: below the yield rate the material behaves as a rigid plug.
-  let yield_rate: f32 = yield_stress / max(mu, 1e-6);
-  if (gamma_dot < yield_rate && gamma_dot > 1e-9) {
-    // Effective viscosity blows up -> near-rigid plug, capped for stability.
-    mu_eff = mu * clamp(yield_rate / max(gamma_dot, 1e-6), 1.0, 1024.0);
+  let alpha = (mu_eff / rho) * dt / max(dx * dx, 1e-12);
+
+  var u_new = cur.x;
+  var v_new = cur.y;
+  var w_new = cur.z;
+
+  if ((vbits & 1u) != 0u && gid.y < ny && gid.z < nz && !is_cell_solid(ix - 1, iy, iz, inx, iny, inz) && !is_cell_solid(ix, iy, iz, inx, iny, inz)) {
+    u_new = solve_face_visc_axis(ix, iy, iz, 0u, rhs.x, cur.x, alpha, inx, iny, inz, fx, fy, fz);
+  }
+  if ((vbits & 2u) != 0u && gid.x < nx && gid.z < nz && !is_cell_solid(ix, iy - 1, iz, inx, iny, inz) && !is_cell_solid(ix, iy, iz, inx, iny, inz)) {
+    v_new = solve_face_visc_axis(ix, iy, iz, 1u, rhs.y, cur.y, alpha, inx, iny, inz, fx, fy, fz);
+  }
+  if ((vbits & 4u) != 0u && gid.x < nx && gid.y < ny && !is_cell_solid(ix, iy, iz - 1, inx, iny, inz) && !is_cell_solid(ix, iy, iz, inx, iny, inz)) {
+    w_new = solve_face_visc_axis(ix, iy, iz, 2u, rhs.z, cur.z, alpha, inx, iny, inz, fx, fy, fz);
   }
 
-  let mu_eff_safe: f32 = clamp(mu_eff, 0.0, 1.0e6);
-
-  // ---- diffusion coefficient ----
-  let alpha: f32 = (mu_eff_safe / rho) * dt / max(dx * dx, 1e-12);
-
-  // ---- red-black Gauss-Seidel update ----
-  // The right-hand side is the CURRENT, post-force velocity (v = grid_vel[idx],
-  // fetched above). grid_vel_prev now holds the strictly pre-force P2G velocity
-  // that FLIP relies on, so reading it here would both smooth the wrong field and
-  // force the earlier code to overwrite the FLIP snapshot. Neighbours come from
-  // grid_vel as well, so this is a clean Gauss-Seidel smoothing sweep of the
-  // post-force velocity that never touches grid_vel_prev.
-  let vel_rhs: vec3<f32> = v.xyz;
-
-  let denom: f32 = 1.0 + alpha * active_count;
-  var vel_new: vec3<f32> = (vel_rhs + vel_sum * alpha) / max(denom, 1e-12);
-
-  // Guard against divergence / NaN.
-  if (!(dot(vel_new, vel_new) >= 0.0)) {
-    vel_new = vel_rhs;
+  if (max_speed > 0.0) {
+    u_new = clamp(u_new, -max_speed, max_speed);
+    v_new = clamp(v_new, -max_speed, max_speed);
+    w_new = clamp(w_new, -max_speed, max_speed);
   }
 
-  let new_speed: f32 = length(vel_new);
-  let max_speed: f32 = params.rheology.w;
-  if (new_speed > max_speed && new_speed > 1e-12) {
-    vel_new = vel_new * (max_speed / new_speed);
-  }
-
-  grid_vel[idx] = vec4<f32>(vel_new, mass);
+  grid_vel[fidx] = vec4<f32>(u_new, v_new, w_new, cur.w);
 }

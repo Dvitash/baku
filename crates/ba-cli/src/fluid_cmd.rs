@@ -82,32 +82,34 @@ fn run_presets(rest: &[String]) -> Result<serde_json::Value, CliError> {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Scene {
+    Scenario(bench_scene::ScenarioPreset),
     Blood,
-    Fireball,
     Adhesion,
 }
 
 impl Scene {
     fn parse(value: &str) -> Result<Self, CliError> {
+        if let Some(preset) = bench_scene::ScenarioPreset::parse(value) {
+            return Ok(Self::Scenario(preset));
+        }
         match value {
             "blood" => Ok(Self::Blood),
-            "fireball" => Ok(Self::Fireball),
             "adhesion" => Ok(Self::Adhesion),
             other => Err(CliError::parse(format!(
-                "unknown fluid scene '{other}': expected blood, fireball or adhesion"
+                "unknown fluid scene '{other}': expected wall_splat_rivulets, lake_splash, swamp_plunge, blood_spray, fireball, smoke_plume (or legacy blood, adhesion)"
             ))
-            .with_hint("Example: ba fluid solve --scene blood")),
+            .with_hint("Example: ba fluid solve --scene wall_splat_rivulets")),
         }
     }
 
     fn is_gas(self) -> bool {
-        self == Self::Fireball
+        matches!(self, Self::Scenario(s) if s.is_gas())
     }
 
     fn label(self) -> &'static str {
         match self {
+            Self::Scenario(s) => s.name(),
             Self::Blood => "blood",
-            Self::Fireball => "fireball",
             Self::Adhesion => "adhesion",
         }
     }
@@ -119,6 +121,8 @@ struct ScenePlan {
     liquid: Vec<ba_fluid_gpu::emitter::LiquidEmitter>,
     gas: Vec<ba_fluid_gpu::emitter::GasEmitter>,
     colliders: Vec<ba_fluid_gpu::collider::Collider>,
+    thin_film: Option<ba_fluid_gpu::thin_film::ThinFilmConfig>,
+    shallow_water: Option<ba_fluid_gpu::shallow_water::ShallowWaterConfig>,
     preset: serde_json::Value,
 }
 
@@ -129,67 +133,73 @@ impl ScenePlan {
         particles: Option<u32>,
         preset: Option<&str>,
     ) -> Result<Self, CliError> {
-        match scene {
-            Scene::Blood | Scene::Adhesion => {
-                let mut plan = match scene {
-                    Scene::Blood => {
-                        let resolution = resolution.unwrap_or(DEFAULT_RESOLUTION);
-                        let particles = particles.unwrap_or(DEFAULT_PARTICLES);
-                        let (domain, liquid, colliders) =
-                            bench_scene::blood_wall_splat_and_crown_splash(resolution, particles);
-                        Self {
-                            domain,
-                            liquid,
-                            gas: Vec::new(),
-                            colliders,
-                            preset: serde_json::Value::Null,
-                        }
-                    }
-                    Scene::Adhesion => {
-                        let (domain, liquid, colliders) =
-                            bench_scene::vertical_wall_adhesion_probe(true);
-                        Self {
-                            domain,
-                            liquid,
-                            gas: Vec::new(),
-                            colliders,
-                            preset: serde_json::Value::Null,
-                        }
-                    }
-                    Scene::Fireball => unreachable!("gas scenes are handled below"),
-                };
-                if let Some(resolution) = resolution {
-                    plan.domain.resolution = resolution;
+        let mut plan = match scene {
+            Scene::Scenario(s) => {
+                let res = resolution.unwrap_or(DEFAULT_RESOLUTION);
+                let parts = particles.unwrap_or(DEFAULT_PARTICLES);
+                let b = bench_scene::build_scenario(s, res, parts);
+                Self {
+                    domain: b.domain,
+                    liquid: b.liquid_emitters,
+                    gas: b.gas_emitters,
+                    colliders: b.colliders,
+                    thin_film: b.thin_film,
+                    shallow_water: b.shallow_water,
+                    preset: serde_json::Value::Null,
                 }
-                if let Some(particles) = particles {
-                    plan.domain.liquid.max_particles = particles;
-                }
-                if let Some(name) = preset {
-                    let preset = parse_liquid_preset(name)?;
-                    let mut config = LiquidConfig::from_preset(preset);
-                    config.max_particles = plan.domain.liquid.max_particles;
-                    plan.domain.liquid = config;
-                }
-                plan.domain.validate().map_err(fluid_to_cli)?;
-                plan.preset = serde_json::json!(plan.domain.liquid.preset);
-                Ok(plan)
             }
-            Scene::Fireball => {
-                let (mut domain, gas, colliders) =
-                    bench_scene::fireball_explosion_smoke(resolution.unwrap_or(DEFAULT_RESOLUTION));
-                if let Some(name) = preset {
-                    domain.gas = GasConfig::from_preset(parse_gas_preset(name)?);
-                }
-                domain.validate().map_err(fluid_to_cli)?;
-                Ok(Self {
-                    preset: serde_json::json!(domain.gas.preset),
+            Scene::Blood => {
+                let resolution = resolution.unwrap_or(DEFAULT_RESOLUTION);
+                let particles = particles.unwrap_or(DEFAULT_PARTICLES);
+                let (domain, liquid, colliders) =
+                    bench_scene::blood_wall_splat_and_crown_splash(resolution, particles);
+                Self {
                     domain,
-                    liquid: Vec::new(),
-                    gas,
+                    liquid,
+                    gas: Vec::new(),
                     colliders,
-                })
+                    thin_film: None,
+                    shallow_water: None,
+                    preset: serde_json::Value::Null,
+                }
             }
+            Scene::Adhesion => {
+                let (domain, liquid, colliders) = bench_scene::vertical_wall_adhesion_probe(true);
+                Self {
+                    domain,
+                    liquid,
+                    gas: Vec::new(),
+                    colliders,
+                    thin_film: None,
+                    shallow_water: None,
+                    preset: serde_json::Value::Null,
+                }
+            }
+        };
+
+        if let Some(res) = resolution {
+            plan.domain.resolution = res;
         }
+        if !scene.is_gas() {
+            if let Some(parts) = particles {
+                plan.domain.liquid.max_particles = parts;
+            }
+            if let Some(name) = preset {
+                let p = parse_liquid_preset(name)?;
+                let mut config = LiquidConfig::from_preset(p);
+                config.max_particles = plan.domain.liquid.max_particles;
+                plan.domain.liquid = config;
+            }
+            plan.preset = serde_json::json!(plan.domain.liquid.preset);
+        } else {
+            if let Some(name) = preset {
+                plan.domain.gas = GasConfig::from_preset(parse_gas_preset(name)?);
+            }
+            plan.preset = serde_json::json!(plan.domain.gas.preset);
+        }
+
+        plan.domain.validate().map_err(fluid_to_cli)?;
+        Ok(plan)
     }
 }
 
@@ -483,6 +493,13 @@ fn run_solve(args: &[String]) -> Result<serde_json::Value, CliError> {
     for collider in plan.colliders {
         session.add_obstacle(collider).map_err(fluid_to_cli)?;
     }
+    if let Some(film) = plan.thin_film {
+        session.attach_thin_film(film).map_err(fluid_to_cli)?;
+    }
+    if let Some(sw) = plan.shallow_water {
+        session.attach_shallow_water(sw).map_err(fluid_to_cli)?;
+    }
+    session.validate_scene_strict().map_err(fluid_to_cli)?;
 
     if let Some(dir) = &options.out_dir {
         std::fs::create_dir_all(dir).map_err(|error| {

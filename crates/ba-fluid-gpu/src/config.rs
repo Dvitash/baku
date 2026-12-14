@@ -14,12 +14,11 @@ pub const BRICK_VOXELS: u32 = BRICK_DIM * BRICK_DIM * BRICK_DIM;
 
 /// Bytes of dense grid state a liquid solver keeps resident for **one cell**.
 ///
-/// Sum of the buffers `GpuLiquidSolver` allocates per padded cell:
-/// fixed-point momentum (16 B), velocity (16 B), the pre-forces velocity
-/// snapshot used by FLIP/viscosity (16 B), pressure (4 B), divergence (4 B),
-/// volumetric expansion (4 B), the obstacle SDF (16 B) and the obstacle surface
-/// velocity (16 B).
-pub const LIQUID_GRID_BYTES_PER_CELL: u64 = 92;
+/// Sum of the buffers `GpuLiquidSolver` allocates per cell (MAC staggered):
+/// fixed-point face momentum/mass (32 B), velocity (16 B), pre-force FLIP snapshot
+/// (16 B), frozen viscosity RHS (16 B), pressure (4 B), divergence (4 B),
+/// volumetric expansion (4 B), obstacle SDF (16 B) and obstacle surface velocity (16 B).
+pub const LIQUID_GRID_BYTES_PER_CELL: u64 = 128;
 
 /// Bytes of dense grid state a gas solver keeps resident for **one cell**.
 ///
@@ -702,8 +701,8 @@ impl Default for MeshingConfig {
             enabled: true,
             anisotropic: true,
             anisotropic_kr: 4.0,
-            particle_radius_voxels: 1.35,
-            iso_level: 0.35,
+            particle_radius_voxels: 1.6,
+            iso_level: 0.48,
             sdf_smoothing_iters: 2,
             taubin_iters: 1,
             max_vertices: 2_000_000,

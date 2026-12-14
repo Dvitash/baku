@@ -230,6 +230,9 @@ struct GpuFluidPlan {
     liquid: Vec<LiquidEmitter>,
     gas: Vec<GasEmitter>,
     colliders: Vec<Collider>,
+    thin_film: Option<ba_fluid_gpu::thin_film::ThinFilmConfig>,
+    shallow_water: Option<ba_fluid_gpu::shallow_water::ShallowWaterConfig>,
+    allow_overlap: bool,
     output_object: String,
     vdb_dir: Option<PathBuf>,
     bfluid_dir: Option<PathBuf>,
@@ -264,6 +267,9 @@ pub fn run_gpu_fluid_bake(
         mut liquid,
         mut gas,
         colliders,
+        thin_film,
+        shallow_water,
+        allow_overlap,
         output_object,
         vdb_dir,
         bfluid_dir,
@@ -349,6 +355,15 @@ pub fn run_gpu_fluid_bake(
     }
     for collider in colliders {
         session.add_obstacle(collider).map_err(fluid_error)?;
+    }
+    if let Some(film_cfg) = thin_film {
+        session.attach_thin_film(film_cfg).map_err(fluid_error)?;
+    }
+    if let Some(sw_cfg) = shallow_water {
+        session.attach_shallow_water(sw_cfg).map_err(fluid_error)?;
+    }
+    if !allow_overlap {
+        session.validate_scene_strict().map_err(fluid_error)?;
     }
     let liquid_emitters = session.liquid_emitters().len();
     let gas_emitters = session.gas_emitters().len();
@@ -677,18 +692,18 @@ fn gpu_fluid_plan(
         ));
     };
 
-    let scene = match get(map, "scene") {
+    let scene = match get(map, "scenario").or_else(|| get(map, "scene")) {
         None => None,
         Some(Value::String(raw)) => Some(Scene::parse(raw).ok_or_else(|| {
             validation(
-                format!("Unknown fluid scene '{raw}'"),
-                "Use scene: \"blood_wall_splat\", \"fireball\" or \"adhesion_probe\", or drop it to build the domain from gpu_fluid.",
+                format!("Unknown fluid scenario/scene '{raw}'"),
+                "Use scenario: \"wall_splat_rivulets\", \"lake_splash\", \"swamp_plunge\", \"blood_spray\", \"fireball\" or \"smoke_plume\" (aliases: \"blood_wall_splat\", \"adhesion_probe\"), or drop it to build a custom domain.",
             )
         })?),
         Some(other) => {
             return Err(validation(
-                format!("'scene' must be a string, got {other}"),
-                "Use scene: \"blood_wall_splat\", \"fireball\" or \"adhesion_probe\".",
+                format!("'scenario'/'scene' must be a string, got {other}"),
+                "Use scenario: \"wall_splat_rivulets\", \"lake_splash\", \"swamp_plunge\", \"blood_spray\", \"fireball\" or \"smoke_plume\".",
             ));
         }
     };
@@ -725,6 +740,8 @@ fn gpu_fluid_plan(
     let mut liquid: Vec<LiquidEmitter> = Vec::new();
     let mut gas: Vec<GasEmitter> = Vec::new();
     let mut colliders: Vec<Collider> = Vec::new();
+    let mut thin_film: Option<ba_fluid_gpu::thin_film::ThinFilmConfig> = None;
+    let mut shallow_water: Option<ba_fluid_gpu::shallow_water::ShallowWaterConfig> = None;
     match scene {
         None => {
             domain.resolution = DEFAULT_RESOLUTION;
@@ -733,6 +750,15 @@ fn gpu_fluid_plan(
                 SolverMode::Gas => BoundaryMask::open_sides_and_top(),
                 SolverMode::Coupled => BoundaryMask::open_top(),
             };
+        }
+        Some(Scene::Scenario(preset)) => {
+            let bundle = bench_scene::build_scenario(preset, SCENE_RESOLUTION, SCENE_PARTICLES);
+            domain = bundle.domain;
+            liquid = bundle.liquid_emitters;
+            gas = bundle.gas_emitters;
+            colliders = bundle.colliders;
+            thin_film = bundle.thin_film;
+            shallow_water = bundle.shallow_water;
         }
         Some(Scene::BloodWallSplat) => {
             let (built, emitters, obstacles) =
@@ -745,13 +771,6 @@ fn gpu_fluid_plan(
             let (built, emitters, obstacles) = bench_scene::vertical_wall_adhesion_probe(true);
             domain = built;
             liquid = emitters;
-            colliders = obstacles;
-        }
-        Some(Scene::Fireball) => {
-            let (built, emitters, obstacles) =
-                bench_scene::fireball_explosion_smoke(SCENE_RESOLUTION);
-            domain = built;
-            gas = emitters;
             colliders = obstacles;
         }
     }
@@ -857,6 +876,8 @@ fn gpu_fluid_plan(
         liquid,
         gas,
         colliders,
+        thin_film,
+        shallow_water,
         output_object,
         cache_dirs(blend_file, map, dirs)?,
         map,
@@ -889,6 +910,8 @@ fn finish_plan(
     liquid: Vec<LiquidEmitter>,
     gas: Vec<GasEmitter>,
     colliders: Vec<Collider>,
+    thin_film: Option<ba_fluid_gpu::thin_film::ThinFilmConfig>,
+    shallow_water: Option<ba_fluid_gpu::shallow_water::ShallowWaterConfig>,
     output_object: String,
     caches: (Option<PathBuf>, Option<PathBuf>),
     map: &Map<String, Value>,
@@ -916,12 +939,25 @@ fn finish_plan(
             ));
         }
     };
+    let allow_overlap = match get(map, "allow_overlap") {
+        None => false,
+        Some(Value::Bool(flag)) => *flag,
+        Some(other) => {
+            return Err(validation(
+                format!("'allow_overlap' must be a boolean, got {other}"),
+                "Pass allow_overlap: true only if you intentionally overlap emitters/colliders.",
+            ));
+        }
+    };
     domain.validate().map_err(fluid_error)?;
     Ok(GpuFluidPlan {
         domain,
         liquid,
         gas,
         colliders,
+        thin_film,
+        shallow_water,
+        allow_overlap,
         output_object,
         vdb_dir,
         bfluid_dir,
@@ -929,33 +965,30 @@ fn finish_plan(
     })
 }
 
-/// Canonical shorthand scenes.
+/// Canonical high-level scenarios & legacy shorthand scenes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Scene {
-    /// Sticky vertical wall splat + crown splash (arterial blood, liquid).
+    Scenario(bench_scene::ScenarioPreset),
     BloodWallSplat,
-    /// Sparse fireball explosion + smoke around a deflector sphere (gas).
-    Fireball,
-    /// Compact vertical wall adhesion probe (thick blood, liquid).
     AdhesionProbe,
 }
 
 impl Scene {
     fn parse(raw: &str) -> Option<Self> {
+        if let Some(preset) = bench_scene::ScenarioPreset::parse(raw) {
+            return Some(Self::Scenario(preset));
+        }
         Some(match normalize_key(raw).as_str() {
             "bloodwallsplat" | "blood" => Self::BloodWallSplat,
-            "fireball" | "explosion" => Self::Fireball,
             "adhesionprobe" | "adhesion" => Self::AdhesionProbe,
             _ => return None,
         })
     }
 
     fn is_gas(self) -> bool {
-        self == Self::Fireball
+        matches!(self, Self::Scenario(s) if s.is_gas())
     }
 
-    /// True when `mode` can run this scene: a liquid scene runs liquid or
-    /// coupled, a gas scene runs gas or coupled.
     fn supports(self, mode: SolverMode) -> bool {
         if self.is_gas() {
             mode != SolverMode::Liquid
@@ -966,8 +999,8 @@ impl Scene {
 
     fn label(self) -> &'static str {
         match self {
+            Self::Scenario(s) => s.name(),
             Self::BloodWallSplat => "blood_wall_splat",
-            Self::Fireball => "fireball",
             Self::AdhesionProbe => "adhesion_probe",
         }
     }

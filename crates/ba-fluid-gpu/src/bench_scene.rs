@@ -80,8 +80,8 @@ pub fn blood_wall_splat_and_crown_splash(
             enabled: true,
             anisotropic: true,
             anisotropic_kr: 4.0,
-            particle_radius_voxels: 2.2,
-            iso_level: 0.16,
+            particle_radius_voxels: 1.75,
+            iso_level: 0.48,
             // Perf Pass 2: the GPU narrow-band SDF smoothing already yields
             // smooth normals, so the CPU-side Taubin pass is disabled.
             sdf_smoothing_iters: 3,
@@ -446,6 +446,473 @@ pub fn run_gas_benchmark(resolution: [u32; 3], frames: u32) -> FluidResult<Bench
             0.0
         },
     })
+}
+
+/// Unambiguous high-level fluid scenario presets that automatically pair the
+/// right solver stack (3D APIC/MAC liquid + 2D Thin-Film rivulets for vertical
+/// walls; 3D liquid + 2D Shallow-Water wave/wake heightfield for lakes & swamps;
+/// sparse 8^3-brick gas + OpenVDB for fire/smoke) with 1 clean emitter!
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ScenarioPreset {
+    /// Single arterial blood impact into a sticky vertical wall + coupled 2D GPU
+    /// conservative thin-film rivulet solver (zero 3D voxel popcorn).
+    WallSplatRivulets,
+    /// Plunging water splash + coupled 2D GPU shallow-water concentric wave & wake patch.
+    LakeSplash,
+    /// Viscous murky swamp plunge + coupled 2D GPU shallow-water wake/ripples (zero rigid clods).
+    SwampPlunge,
+    /// High-velocity arterial blood spray burst + secondary whitewater mist + fine sheets.
+    BloodSpray,
+    /// EmberGen-class sparse 8^3-brick fireball explosion + billowing smoke -> OpenVDB `.vdb`.
+    Fireball,
+    /// Rising turbulent smoke plume with vorticity confinement -> OpenVDB `.vdb`.
+    SmokePlume,
+}
+
+impl ScenarioPreset {
+    pub const ALL: [Self; 6] = [
+        Self::WallSplatRivulets,
+        Self::LakeSplash,
+        Self::SwampPlunge,
+        Self::BloodSpray,
+        Self::Fireball,
+        Self::SmokePlume,
+    ];
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().replace('-', "_").as_str() {
+            "wall_splat_rivulets" | "wall_splat" | "blood_wall_rivulets" => {
+                Some(Self::WallSplatRivulets)
+            }
+            "lake_splash" | "lake" | "pool_splash" => Some(Self::LakeSplash),
+            "swamp_plunge" | "swamp" | "mud_plunge" => Some(Self::SwampPlunge),
+            "blood_spray" | "spray" => Some(Self::BloodSpray),
+            "fireball" | "explosion" | "fire" => Some(Self::Fireball),
+            "smoke_plume" | "smoke" | "plume" => Some(Self::SmokePlume),
+            _ => None,
+        }
+    }
+
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::WallSplatRivulets => "wall_splat_rivulets",
+            Self::LakeSplash => "lake_splash",
+            Self::SwampPlunge => "swamp_plunge",
+            Self::BloodSpray => "blood_spray",
+            Self::Fireball => "fireball",
+            Self::SmokePlume => "smoke_plume",
+        }
+    }
+
+    #[must_use]
+    pub const fn is_gas(self) -> bool {
+        matches!(self, Self::Fireball | Self::SmokePlume)
+    }
+
+    #[must_use]
+    pub const fn solver_stack(self) -> &'static str {
+        match self {
+            Self::WallSplatRivulets => "3d_apic_mac + 2d_thin_film_rivulets",
+            Self::LakeSplash | Self::SwampPlunge => "3d_apic_mac + 2d_shallow_water_waves",
+            Self::BloodSpray => "3d_apic_mac + whitewater_spray + spatial_pca_meshing",
+            Self::Fireball | Self::SmokePlume => "3d_sparse_gas_8x8x8 + openvdb",
+        }
+    }
+
+    #[must_use]
+    pub const fn description(self) -> &'static str {
+        match self {
+            Self::WallSplatRivulets => {
+                "1 clean arterial blood impact onto a sticky vertical wall + 2D GPU thin-film solver for glossy trailing stain & organic gravity rivulets."
+            }
+            Self::LakeSplash => {
+                "1 clean water plunge + 2D GPU shallow-water heightfield for traveling concentric waves & wakes."
+            }
+            Self::SwampPlunge => {
+                "1 viscous murky olive plunge + 2D GPU shallow-water damped wake ripples (no rigid clods)."
+            }
+            Self::BloodSpray => {
+                "1 directional arterial blood spray burst + secondary mist + Spatial PCA thin-sheet reconstruction."
+            }
+            Self::Fireball => {
+                "EmberGen-class sparse 8^3-brick combustion fireball + billowing smoke exported to OpenVDB (.vdb)."
+            }
+            Self::SmokePlume => {
+                "Rising turbulent smoke plume with vorticity confinement exported to OpenVDB (.vdb)."
+            }
+        }
+    }
+}
+
+/// Complete, validated, Turn-1 ready scenario bundle.
+pub struct ScenarioBundle {
+    pub scenario: ScenarioPreset,
+    pub domain: DomainConfig,
+    pub liquid_emitters: Vec<LiquidEmitter>,
+    pub gas_emitters: Vec<GasEmitter>,
+    pub colliders: Vec<Collider>,
+    pub thin_film: Option<crate::thin_film::ThinFilmConfig>,
+    pub shallow_water: Option<crate::shallow_water::ShallowWaterConfig>,
+}
+
+/// Build one of the 6 unambiguous high-level fluid scenarios with physically
+/// calibrated rheology, 1 clean non-overlapping impact emitter strictly outside
+/// all colliders, and automatic 2D thin-film / shallow-water coupling.
+pub fn build_scenario(
+    scenario: ScenarioPreset,
+    resolution: [u32; 3],
+    max_particles: u32,
+) -> ScenarioBundle {
+    match scenario {
+        ScenarioPreset::WallSplatRivulets => {
+            let mut liquid = LiquidConfig::from_preset(LiquidPreset::ArterialBlood);
+            liquid.max_particles = max_particles;
+            liquid.pressure_iters = 20;
+            liquid.viscosity_iters = 4;
+            liquid.viscosity = 0.048;
+            liquid.surface_tension = 0.058;
+            liquid.adhesion.enabled = true;
+            liquid.adhesion.strength = 22.0;
+            liquid.adhesion.contact_angle_deg = 26.0;
+            liquid.adhesion.yield_stress = 5.5;
+
+            let domain = DomainConfig {
+                mode: SolverMode::Liquid,
+                resolution,
+                domain_min: [-1.0, -1.0, 0.0],
+                domain_max: [1.0, 1.0, 2.0],
+                gravity: [0.0, 0.0, -9.81],
+                fps: 24.0,
+                cfl: 0.6,
+                min_substeps: 1,
+                max_substeps: 8,
+                max_speed: 35.0,
+                boundaries: BoundaryMask::all_closed(),
+                liquid,
+                meshing: MeshingConfig {
+                    enabled: true,
+                    anisotropic: true,
+                    anisotropic_kr: 4.0,
+                    particle_radius_voxels: 1.7,
+                    iso_level: 0.48,
+                    sdf_smoothing_iters: 2,
+                    taubin_iters: 0,
+                    max_vertices: 2_500_000,
+                    max_triangles: 2_000_000,
+                    smooth_normals: true,
+                },
+                ..DomainConfig::default()
+            };
+
+            // ONE clean connected slug strictly outside the vertical wall at x = 0.55!
+            let liquid_emitters = vec![LiquidEmitter {
+                id: "wall_impact_slug".into(),
+                shape: LiquidEmitterShape::Sphere {
+                    center: [0.10, 0.0, 1.38],
+                    radius: 0.19,
+                },
+                initial_velocity: [6.2, 0.0, 0.4],
+                continuous: false,
+                particles_per_cell: 3,
+                start_frame: 0,
+                end_frame: Some(0),
+                jitter: 0.3,
+                enabled: true,
+            }];
+
+            let colliders = vec![Collider {
+                id: "sticky_vertical_wall".into(),
+                shape: ColliderShape::Box {
+                    center: [0.70, 0.0, 1.0],
+                    half_extents: [0.15, 0.95, 1.0],
+                },
+                linear_velocity: [0.0; 3],
+                angular_velocity: [0.0; 3],
+                sticky: true,
+                friction_override: None,
+                adhesion_override: None,
+                enabled: true,
+            }];
+
+            let thin_film = Some(crate::thin_film::ThinFilmConfig::arterial_blood_wall());
+            ScenarioBundle {
+                scenario,
+                domain,
+                liquid_emitters,
+                gas_emitters: Vec::new(),
+                colliders,
+                thin_film,
+                shallow_water: None,
+            }
+        }
+        ScenarioPreset::LakeSplash => {
+            let mut liquid = LiquidConfig::from_preset(LiquidPreset::Water);
+            liquid.max_particles = max_particles;
+            liquid.pressure_iters = 20;
+            liquid.viscosity_iters = 2;
+
+            let domain = DomainConfig {
+                mode: SolverMode::Liquid,
+                resolution,
+                domain_min: [-1.5, -1.5, 0.0],
+                domain_max: [1.5, 1.5, 2.5],
+                gravity: [0.0, 0.0, -9.81],
+                fps: 24.0,
+                cfl: 0.6,
+                min_substeps: 1,
+                max_substeps: 8,
+                max_speed: 35.0,
+                boundaries: BoundaryMask::open_top(),
+                liquid,
+                meshing: MeshingConfig {
+                    enabled: true,
+                    anisotropic: true,
+                    anisotropic_kr: 4.0,
+                    particle_radius_voxels: 1.65,
+                    iso_level: 0.48,
+                    sdf_smoothing_iters: 2,
+                    taubin_iters: 0,
+                    max_vertices: 2_500_000,
+                    max_triangles: 2_000_000,
+                    smooth_normals: true,
+                },
+                ..DomainConfig::default()
+            };
+
+            let liquid_emitters = vec![LiquidEmitter {
+                id: "lake_crown_plunge".into(),
+                shape: LiquidEmitterShape::CrownRing {
+                    center: [0.0, 0.0, 0.18],
+                    major_radius: 0.42,
+                    tube_radius: 0.10,
+                    outward_speed: 2.6,
+                    upward_speed: 5.4,
+                },
+                initial_velocity: [0.0, 0.0, 0.0],
+                continuous: false,
+                particles_per_cell: 3,
+                start_frame: 0,
+                end_frame: Some(0),
+                jitter: 0.35,
+                enabled: true,
+            }];
+
+            ScenarioBundle {
+                scenario,
+                domain,
+                liquid_emitters,
+                gas_emitters: Vec::new(),
+                colliders: Vec::new(),
+                thin_film: None,
+                shallow_water: Some(crate::shallow_water::ShallowWaterConfig::lake_splash()),
+            }
+        }
+        ScenarioPreset::SwampPlunge => {
+            let mut liquid = LiquidConfig::from_preset(LiquidPreset::Ooze);
+            liquid.max_particles = max_particles;
+            liquid.viscosity = 0.065;
+            liquid.shear_thinning_index = 0.85;
+            liquid.yield_stress = 0.12;
+            liquid.surface_tension = 0.068;
+            liquid.pressure_iters = 20;
+            liquid.viscosity_iters = 4;
+
+            let domain = DomainConfig {
+                mode: SolverMode::Liquid,
+                resolution,
+                domain_min: [-1.5, -1.5, 0.0],
+                domain_max: [1.5, 1.5, 2.5],
+                gravity: [0.0, 0.0, -9.81],
+                fps: 24.0,
+                cfl: 0.6,
+                min_substeps: 1,
+                max_substeps: 8,
+                max_speed: 35.0,
+                boundaries: BoundaryMask::open_top(),
+                liquid,
+                meshing: MeshingConfig {
+                    enabled: true,
+                    anisotropic: true,
+                    anisotropic_kr: 4.0,
+                    particle_radius_voxels: 1.65,
+                    iso_level: 0.48,
+                    sdf_smoothing_iters: 2,
+                    taubin_iters: 0,
+                    max_vertices: 2_500_000,
+                    max_triangles: 2_000_000,
+                    smooth_normals: true,
+                },
+                ..DomainConfig::default()
+            };
+
+            let liquid_emitters = vec![LiquidEmitter {
+                id: "swamp_plunge_crown".into(),
+                shape: LiquidEmitterShape::CrownRing {
+                    center: [0.0, 0.0, 0.16],
+                    major_radius: 0.44,
+                    tube_radius: 0.11,
+                    outward_speed: 2.5,
+                    upward_speed: 5.2,
+                },
+                initial_velocity: [0.0, 0.0, 0.0],
+                continuous: false,
+                particles_per_cell: 3,
+                start_frame: 0,
+                end_frame: Some(0),
+                jitter: 0.35,
+                enabled: true,
+            }];
+
+            ScenarioBundle {
+                scenario,
+                domain,
+                liquid_emitters,
+                gas_emitters: Vec::new(),
+                colliders: Vec::new(),
+                thin_film: None,
+                shallow_water: Some(crate::shallow_water::ShallowWaterConfig::swamp_plunge()),
+            }
+        }
+        ScenarioPreset::BloodSpray => {
+            let mut liquid = LiquidConfig::from_preset(LiquidPreset::ArterialBlood);
+            liquid.max_particles = max_particles;
+            liquid.pressure_iters = 20;
+            liquid.viscosity_iters = 4;
+
+            let domain = DomainConfig {
+                mode: SolverMode::Liquid,
+                resolution,
+                domain_min: [-1.2, -1.2, 0.0],
+                domain_max: [1.2, 1.2, 2.0],
+                gravity: [0.0, 0.0, -9.81],
+                fps: 24.0,
+                cfl: 0.6,
+                min_substeps: 1,
+                max_substeps: 8,
+                max_speed: 40.0,
+                boundaries: BoundaryMask::open_sides_and_top(),
+                liquid,
+                meshing: MeshingConfig {
+                    enabled: true,
+                    anisotropic: true,
+                    anisotropic_kr: 4.5,
+                    particle_radius_voxels: 1.6,
+                    iso_level: 0.48,
+                    sdf_smoothing_iters: 2,
+                    taubin_iters: 0,
+                    max_vertices: 2_500_000,
+                    max_triangles: 2_000_000,
+                    smooth_normals: true,
+                },
+                ..DomainConfig::default()
+            };
+
+            let liquid_emitters = vec![LiquidEmitter {
+                id: "arterial_spray_jet".into(),
+                shape: LiquidEmitterShape::Jet {
+                    origin: [-0.7, 0.0, 1.05],
+                    direction: [0.95, 0.0, 0.31],
+                    radius: 0.12,
+                },
+                initial_velocity: [7.8, 0.0, 2.4],
+                continuous: true,
+                particles_per_cell: 3,
+                start_frame: 0,
+                end_frame: Some(8),
+                jitter: 0.4,
+                enabled: true,
+            }];
+
+            ScenarioBundle {
+                scenario,
+                domain,
+                liquid_emitters,
+                gas_emitters: Vec::new(),
+                colliders: Vec::new(),
+                thin_film: None,
+                shallow_water: None,
+            }
+        }
+        ScenarioPreset::Fireball => {
+            let (domain, gas_emitters, colliders) = fireball_explosion_smoke(resolution);
+            ScenarioBundle {
+                scenario,
+                domain,
+                liquid_emitters: Vec::new(),
+                gas_emitters,
+                colliders,
+                thin_film: None,
+                shallow_water: None,
+            }
+        }
+        ScenarioPreset::SmokePlume => {
+            let mut gas = GasConfig::from_preset(GasPreset::Smoke);
+            gas.pressure_iters = 20;
+            let domain = DomainConfig {
+                mode: SolverMode::Gas,
+                resolution,
+                domain_min: [-1.2, -1.2, 0.0],
+                domain_max: [1.2, 1.2, 2.8],
+                gravity: [0.0, 0.0, -9.81],
+                wind: [0.25, 0.0, 0.0],
+                fps: 24.0,
+                cfl: 0.8,
+                min_substeps: 1,
+                max_substeps: 4,
+                max_speed: 35.0,
+                boundaries: BoundaryMask::open_sides_and_top(),
+                gas,
+                meshing: MeshingConfig {
+                    enabled: false,
+                    ..MeshingConfig::default()
+                },
+                ..DomainConfig::default()
+            };
+            let gas_emitters = vec![GasEmitter {
+                id: "smoke_source".into(),
+                shape: GasEmitterShape::Sphere {
+                    center: [0.0, 0.0, 0.32],
+                    radius: 0.24,
+                },
+                density: 1.2,
+                temperature_k: 480.0,
+                fuel: 0.0,
+                speed: 2.2,
+                emission_rate: 4.0,
+                start_frame: 0,
+                end_frame: None,
+                enabled: true,
+            }];
+            ScenarioBundle {
+                scenario,
+                domain,
+                liquid_emitters: Vec::new(),
+                gas_emitters,
+                colliders: Vec::new(),
+                thin_film: None,
+                shallow_water: None,
+            }
+        }
+    }
+}
+
+/// JSON summary of all 6 unambiguous high-level scenarios for `list_presets_json`.
+pub fn scenario_presets_json() -> serde_json::Value {
+    let entries: Vec<serde_json::Value> = ScenarioPreset::ALL
+        .iter()
+        .map(|&s| {
+            serde_json::json!({
+                "scenario": s.name(),
+                "solver_stack": s.solver_stack(),
+                "description": s.description(),
+                "example_psychoscript": format!("ba.fluid.solve({{ scenario: \"{}\", frames: 48 }})", s.name()),
+                "example_cli": format!("ba fluid solve --scene {} --frames 48", s.name()),
+            })
+        })
+        .collect();
+    serde_json::Value::Array(entries)
 }
 
 #[cfg(test)]

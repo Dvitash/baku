@@ -1,115 +1,66 @@
 // =============================================================================
-// surface_sdf.wgsl
+// surface_sdf.wgsl (V2 — True Spatial Yu & Turk (2013) Covariance PCA +
+// Volume-Conserving Normalized Anisotropic Splat + Galilean-Invariant Filter)
 //
-// Houdini / ILM-grade ANISOTROPIC liquid surface SDF reconstruction with a
-// narrow-band, curvature-normalized bilateral smoothing pass.
-//
-// Standalone WGSL 1.0 (WebGPU core, 100% portable across Linux Vulkan,
-// macOS Metal and Windows DX12):
-//   * no vendor extensions, no 64-bit integers, no float atomics, no #include
-//   * one uniform + five storage bindings (well below the 8-per-stage limit)
-//   * no vec3 inside any struct; every GPU struct is explicit vec4 packed
-//
-// Pipeline (one 128-thread 1-D dispatch per pass, all recorded into a single
-// compute pass, in this order):
-//   1. clear_surface           dispatch(ceil(cell_count   / 128))
-//   2. splat_particles_sdf     dispatch(ceil(particle_cnt / 128))
-//   3. finalize_sdf            dispatch(ceil(cell_count   / 128))
-//   4. smooth_sdf_narrow_band  dispatch(ceil(cell_count   / 128))  optional,
-//      run N times with sdf_a / sdf_b ping-ponged by the host (one Jacobi step
-//      per dispatch, so the host controls the iteration count explicitly).
-//
-// Every entry point declares 128 threads per workgroup, so each dispatch is half
-// the workgroups (and half the scheduling overhead) of the earlier 64-thread
-// layout. The smoothing pass exits immediately on cells outside the +/-2 band.
-//
-// Grid indexing follows the shared contract form:
-//   cell_idx(x, y, z) = x + y * nx + z * nx * ny
-//
-// The reconstructed field is a density SDF, not a euclidean distance field:
-//   phi = iso_level - sum_i k_i        (negative inside, positive outside)
-// which is what marching cubes consumes, and which the smoothing pass
-// renormalizes by |grad phi| so the amplitude at the iso-surface is preserved.
+// Standalone WGSL 1.0 (Vulkan / Metal / DX12 portable).
+// Zero extra bindings (same 6 bindings), zero extra VRAM:
+//   Pass 1: clear_surface          - zeroes sdf_fixed, sdf_a, sdf_b, surf_vel
+//   Pass 2: accumulate_moments     - scatters particle mass + sub-voxel offset into sdf_fixed
+//   Pass 3: finalize_moments       - writes per-cell (centroid_offset.xyz, mass) to surf_vel
+//                                    and re-zeroes sdf_fixed for density splatting
+//   Pass 4: splat_particles_sdf    - computes exact 3x3 spatial neighborhood covariance PCA
+//                                    (5-sweep cyclic Jacobi eigensolver, 100% velocity-
+//                                    independent: oblate pancakes on sheets, prolate threads
+//                                    on filaments, isotropic spheres on droplets) and splats
+//                                    normalized volume-conserving kernel
+//                                      F(x) = sum (m/rho / dx^3) * (315/(64*pi)) * det(G) * (1-r^2)^3
+//   Pass 5: finalize_sdf           - phi = iso_level - F(x), overwrites surf_vel with surface velocity
+//   Pass 6: smooth_sdf_narrow_band - Galilean-invariant narrow-band bilateral curvature filter
 // =============================================================================
 
-// -----------------------------------------------------------------------------
-// Fixed-point scales (shared with liquid_p2g.wgsl / liquid_grid_update.wgsl).
-// -----------------------------------------------------------------------------
 const FIXED_POINT_MASS_SCALE: f32 = 65536.0;
-const FIXED_POINT_VEL_SCALE: f32 = 4096.0;
+const FIXED_POINT_VEL_SCALE: f32  = 4096.0;
 const INV_MASS_SCALE: f32 = 1.0 / 65536.0;
-const INV_VEL_SCALE: f32 = 1.0 / 4096.0;
+const INV_VEL_SCALE: f32  = 1.0 / 4096.0;
 
-// Splat budget: never touch more than +/- 3 voxels per axis per particle, so a
-// particle costs at most 343 cell visits even with the most elongated kernel.
-const MAX_SPLAT_EXTENT_VOXELS: f32 = 3.0;
+const PI_F: f32 = 3.141592653589793;
+// Normalization constant of 3D polynomial kernel k(r) = (1 - r^2)^3:
+// integral over unit ball = 64*pi / 315 => norm = 315 / (64*pi)
+const KERNEL_NORM_3D: f32 = 1.5666814710608448;
 
-// Minimum kernel radius in voxels; keeps the ellipsoid well conditioned.
-const MIN_KERNEL_RADIUS_VOXELS: f32 = 0.5;
+// Exact 1D bulk variance of (1 - (d/r)^3) on a uniform ball of radius r: 0.15 * r^2
+const BULK_SIGMA_FRAC: f32 = 0.3872983346207417; // sqrt(0.15)
 
-// Gain on the normalized deviatoric strain magnitude before mapping it onto the
-// [1 .. aniso_kr] aspect range. 1.25 saturates (crisp sheets, no metaballs) as
-// soon as the local velocity gradient is more than ~80% shear.
-const ANISO_GAIN: f32 = 1.25;
+const MAX_SPLAT_EXTENT_VOXELS: f32 = 2.6;
+const MIN_KERNEL_RADIUS_VOXELS: f32 = 0.6;
 
-// How strongly the APIC stretch axis is pulled toward the velocity direction.
-const VELOCITY_AXIS_BLEND: f32 = 0.35;
-
-// Narrow-band half width of the smoothing pass, in field units.
-const NARROW_BAND_HALF_WIDTH: f32 = 2.5;
-
-// The correction fades out between these two |phi| values so the band edge
-// blends into the copied far field without a visible seam.
-const NARROW_BAND_TAPER_START: f32 = 1.2;
-
-// Curvature gain and hard per-pass step limit (field units). Together with the
-// 50% magnitude clamp below, a cell can never flip sign and never loses more
-// than half of |phi| in one pass, so thin tendrils, rims and single-voxel
-// droplets survive any number of iterations.
-const CURVATURE_GAIN: f32 = 1.0;
-const MAX_CORRECTION: f32 = 0.25;
-
-// |grad phi| floor used when normalizing the Laplacian (avoids a division by 0
-// on flat regions where the discrete gradient cancels exactly).
+const NARROW_BAND_HALF_WIDTH: f32 = 2.0;
+const NARROW_BAND_TAPER_START: f32 = 1.0;
+const CURVATURE_GAIN: f32 = 0.50;
+const MAX_CORRECTION: f32 = 0.12;
 const MIN_GRADIENT_MAG: f32 = 0.15;
 
-// Bilateral kernels. The range sigma is in field units; the velocity sigma is
-// scale free (relative to |v|) with an absolute floor so a resting body of
-// fluid still smooths.
-const SIGMA_RANGE: f32 = 0.6;
-const SIGMA_VELOCITY: f32 = 1.0;
-const VELOCITY_FLOOR_SQ: f32 = 0.25;
-
-// Neighbour weights never drop below this floor: it keeps the 7-point stencil
-// connected across the narrow-band boundary (no stair-step seam at |phi| 2.5).
+const SIGMA_RANGE: f32 = 0.55;
+// Galilean-invariant velocity difference scale (m/s) — never depends on |v_center|!
+const SIGMA_DV_SQ: f32 = 4.0;
 const MIN_NEIGHBOR_WEIGHT: f32 = 0.05;
-
 const WEIGHT_EPS: f32 = 1e-4;
-
-// Portable finiteness bound. `abs(x) <= FINITE_LIMIT` is false for NaN and for
-// +-Inf and true for every finite f32 below 3e38, so it replaces isNan/isInf
-// with plain comparisons that every backend lowers identically.
 const FINITE_LIMIT: f32 = 3.0e38;
 const VEL_MOMENTUM_LIMIT: f32 = 1.5e7;
-const STRAIN_ITERATIONS: u32 = 3u;
 
-// -----------------------------------------------------------------------------
-// Shared GPU structs (standalone copies of the contract layouts, 16 B aligned).
-// GpuParticle = 80 B, GpuSurfaceParams = 64 B.
-// -----------------------------------------------------------------------------
 struct GpuParticle {
-  pos_mass: vec4<f32>,   // xyz = world position (m), w = mass (kg)
-  vel_vol: vec4<f32>,    // xyz = velocity (m/s),   w = volume ratio
-  c0_wet: vec4<f32>,     // xyz = APIC C row 0,     w = wetness / adhesion
-  c1_age: vec4<f32>,     // xyz = APIC C row 1,     w = age (s)
-  c2_flags: vec4<f32>,   // xyz = APIC C row 2,     w = flags bitcast
+  pos_mass: vec4<f32>,
+  vel_vol: vec4<f32>,
+  c0_wet: vec4<f32>,
+  c1_age: vec4<f32>,
+  c2_flags: vec4<f32>,
 };
 
 struct GpuSurfaceParams {
   grid_dims: vec4<u32>,       // nx, ny, nz, particle_count
   domain_min_dx: vec4<f32>,   // min_x, min_y, min_z, dx
   kernel: vec4<f32>,          // particle_radius_vox, iso_level, aniso_kr, smooth_weight
-  caps: vec4<u32>,            // max_vertices, max_triangles, use_anisotropic (0/1), pass_index
+  caps: vec4<u32>,            // max_vertices, max_triangles, use_anisotropic (0/1), rest_density_x100
 };
 
 @group(0) @binding(0) var<uniform> params: GpuSurfaceParams;
@@ -119,48 +70,24 @@ struct GpuSurfaceParams {
 @group(0) @binding(4) var<storage, read_write> sdf_b: array<f32>;
 @group(0) @binding(5) var<storage, read_write> surf_vel: array<vec4<f32>>;
 
-// -----------------------------------------------------------------------------
-// Indexing helpers (shared contract layout).
-// -----------------------------------------------------------------------------
-
-// cell_idx(x, y, z) = x + y * nx + z * nx * ny
 fn cell_index(x: u32, y: u32, z: u32, nx: u32, ny: u32) -> u32 {
   return x + y * nx + z * nx * ny;
 }
 
-// Inverse of cell_index, for a flat 1-D dispatch.
 fn cell_coord(idx: u32, nx: u32, ny: u32) -> vec3<u32> {
-  let plane: u32 = nx * ny;
-  let z: u32 = idx / plane;
-  let rem: u32 = idx - z * plane;
-  let y: u32 = rem / nx;
-  let x: u32 = rem - y * nx;
+  let plane = nx * ny;
+  let z = idx / plane;
+  let rem = idx - z * plane;
+  let y = rem / nx;
+  let x = rem - y * nx;
   return vec3<u32>(x, y, z);
 }
 
-// Cells covered by the smallest of the grid size and the bound storage buffers;
-// protects against a host that binds a buffer shorter than the grid.
 fn surface_cell_count(nx: u32, ny: u32, nz: u32) -> u32 {
-  let grid_cells: u32 = nx * ny * nz;
-  let by_a: u32 = arrayLength(&sdf_a);
-  let by_b: u32 = arrayLength(&sdf_b);
-  let by_vel: u32 = arrayLength(&surf_vel);
-  let by_fixed: u32 = arrayLength(&sdf_fixed) / 4u;
-  let m0: u32 = min(grid_cells, by_a);
-  let m1: u32 = min(by_b, by_vel);
-  return min(min(m0, m1), by_fixed);
-}
-
-// -----------------------------------------------------------------------------
-// Numeric helpers.
-// -----------------------------------------------------------------------------
-
-fn safe_dir(v: vec3<f32>) -> vec3<f32> {
-  let l2: f32 = dot(v, v);
-  if (!(l2 > 1e-12)) {
-    return vec3<f32>(0.0, 0.0, 0.0);
-  }
-  return v * inverseSqrt(l2);
+  let grid_cells = nx * ny * nz;
+  let m0 = min(grid_cells, arrayLength(&sdf_a));
+  let m1 = min(arrayLength(&sdf_b), arrayLength(&surf_vel));
+  return min(min(m0, m1), arrayLength(&sdf_fixed) / 4u);
 }
 
 fn sanitize_vel(v: vec3<f32>) -> vec3<f32> {
@@ -171,248 +98,397 @@ fn sanitize_vel(v: vec3<f32>) -> vec3<f32> {
 }
 
 fn sanitize_sdf(v: f32) -> f32 {
-  // A cleared cell holds +1.0; that is the neutral value used for garbage reads.
   if (!(abs(v) <= FINITE_LIMIT)) {
     return 1.0;
   }
   return v;
 }
 
-// Fixed-point velocity * weight contribution of one (particle, cell) pair.
 fn fixed_velocity(component: f32, w: f32) -> i32 {
-  let q: f32 = round(component * w * FIXED_POINT_VEL_SCALE);
+  let q = round(component * w * FIXED_POINT_VEL_SCALE);
   return i32(clamp(q, -VEL_MOMENTUM_LIMIT, VEL_MOMENTUM_LIMIT));
 }
 
-// Symmetric part of the APIC affine velocity matrix C (the strain-rate tensor).
-fn symmetric_strain(p: GpuParticle) -> mat3x3<f32> {
-  let c: mat3x3<f32> = mat3x3<f32>(p.c0_wet.xyz, p.c1_age.xyz, p.c2_flags.xyz);
-  return (c + transpose(c)) * 0.5;
+fn rest_density_from_params() -> f32 {
+  let q = params.caps.w;
+  if (q > 0u) {
+    return f32(q) * 0.01;
+  }
+  return 1000.0;
 }
 
-// Deviatoric (traceless) part: pure shear + stretch, with isotropic expansion
-// removed so a uniformly expanding parcel does not become anisotropic.
-fn deviatoric(m: mat3x3<f32>) -> mat3x3<f32> {
-  let tr: f32 = (m[0][0] + m[1][1] + m[2][2]) * (1.0 / 3.0);
-  let t: mat3x3<f32> = mat3x3<f32>(
-    vec3<f32>(tr, 0.0, 0.0),
-    vec3<f32>(0.0, tr, 0.0),
-    vec3<f32>(0.0, 0.0, tr),
-  );
-  return m - t;
-}
-
-// Principal stretch axis of the symmetric strain tensor via shifted power
-// iteration. The Gershgorin shift makes the deviator positive semi-definite, so
-// power iteration converges to the largest algebraic eigenvalue, i.e. the
-// direction the fluid is being stretched along. Seeded by the particle velocity.
-// Returns (unit axis in .xyz, anisotropy amount 0..1 in .w).
-fn principal_stretch_axis(strain: mat3x3<f32>, seed: vec3<f32>) -> vec4<f32> {
-  let dev: mat3x3<f32> = deviatoric(strain);
-  let d0: vec3<f32> = dev[0];
-  let d1: vec3<f32> = dev[1];
-  let d2: vec3<f32> = dev[2];
-
-  let frob: f32 = sqrt(dot(d0, d0) + dot(d1, d1) + dot(d2, d2));
-  let r0: f32 = abs(d0.x) + abs(d0.y) + abs(d0.z);
-  let r1: f32 = abs(d1.x) + abs(d1.y) + abs(d1.z);
-  let r2: f32 = abs(d2.x) + abs(d2.y) + abs(d2.z);
-  let shift: f32 = max(r0, max(r1, r2)) + 1e-8;
-
-  var it: vec3<f32> = seed;
-  if (dot(it, it) > 1e-8) {
-    it = safe_dir(it);
-  } else {
-    // No usable velocity: fall back to the dominant diagonal of the deviator.
-    it = vec3<f32>(1.0, 0.0, 0.0);
-    let a0: f32 = abs(d0.x);
-    let a1: f32 = abs(d1.y);
-    let a2: f32 = abs(d2.z);
-    if (a1 > a0 && a1 >= a2) {
-      it = vec3<f32>(0.0, 1.0, 0.0);
-    } else if (a2 > a0 && a2 > a1) {
-      it = vec3<f32>(0.0, 0.0, 1.0);
-    }
-  }
-
-  for (var i: u32 = 0u; i < STRAIN_ITERATIONS; i = i + 1u) {
-    let m: vec3<f32> = vec3<f32>(dot(d0, it), dot(d1, it), dot(d2, it)) + shift * it;
-    let next: vec3<f32> = safe_dir(m);
-    if (dot(next, next) > 0.5) {
-      it = next;
-    }
-  }
-
-  // Anisotropy amount: deviator Frobenius norm over its Gershgorin radius, which
-  // maps [0 .. 1] from perfectly isotropic (pure dilation) to pure shear.
-  let aniso: f32 = clamp(ANISO_GAIN * frob / shift, 0.0, 1.0);
-  return vec4<f32>(it, aniso);
+// Physical particle volume ratio V_p / dx^3 (e.g. 1/ppc for physical emitters).
+fn particle_vol_ratio(p: GpuParticle, dx: f32) -> f32 {
+  let cell_vol = max(dx * dx * dx, 1e-12);
+  let rest_rho = max(rest_density_from_params(), 1.0);
+  // Prefer physical m / (rho * dx^3), clamped safely for synthetic unit-mass test particles.
+  let v_from_mass = p.pos_mass.w / (rest_rho * cell_vol);
+  return clamp(v_from_mass, 0.01, 1.0);
 }
 
 // -----------------------------------------------------------------------------
-// Pass 1/4: clear_surface
-// Zeroes the fixed-point accumulation, seeds both SDF buffers with the cleared
-// out-of-fluid value and zeroes the surface velocity field.
+// Exact 3x3 Symmetric Cyclic Jacobi Eigensolver (pure WGSL 1.0, 5 sweeps)
+// Input: symmetric 3x3 matrix (a00, a11, a22, a01, a02, a12)
+// Output: eigenvectors in columns of R (3x3 orthogonal) and eigenvalues diag(d0, d1, d2)
+// -----------------------------------------------------------------------------
+struct Eigen3 {
+  r0: vec3<f32>,
+  r1: vec3<f32>,
+  r2: vec3<f32>,
+  evals: vec3<f32>,
+};
+
+fn jacobi_eigen_sym3(
+  in00: f32, in11: f32, in22: f32,
+  in01: f32, in02: f32, in12: f32,
+) -> Eigen3 {
+  var a00 = in00; var a11 = in11; var a22 = in22;
+  var a01 = in01; var a02 = in02; var a12 = in12;
+
+  var v0 = vec3<f32>(1.0, 0.0, 0.0);
+  var v1 = vec3<f32>(0.0, 1.0, 0.0);
+  var v2 = vec3<f32>(0.0, 0.0, 1.0);
+
+  for (var sweep: u32 = 0u; sweep < 5u; sweep = sweep + 1u) {
+    // Rotate (0, 1)
+    if (abs(a01) > 1e-9) {
+      let tau = (a11 - a00) / (2.0 * a01);
+      let t = select(-1.0 / (-tau + sqrt(1.0 + tau * tau)), 1.0 / (tau + sqrt(1.0 + tau * tau)), tau >= 0.0);
+      let c = inverseSqrt(1.0 + t * t);
+      let s = t * c;
+      let n00 = a00 - t * a01;
+      let n11 = a11 + t * a01;
+      let n02 = c * a02 - s * a12;
+      let n12 = s * a02 + c * a12;
+      a00 = n00; a11 = n11; a01 = 0.0; a02 = n02; a12 = n12;
+      let nv0 = c * v0 - s * v1;
+      let nv1 = s * v0 + c * v1;
+      v0 = nv0; v1 = nv1;
+    }
+    // Rotate (0, 2)
+    if (abs(a02) > 1e-9) {
+      let tau = (a22 - a00) / (2.0 * a02);
+      let t = select(-1.0 / (-tau + sqrt(1.0 + tau * tau)), 1.0 / (tau + sqrt(1.0 + tau * tau)), tau >= 0.0);
+      let c = inverseSqrt(1.0 + t * t);
+      let s = t * c;
+      let n00 = a00 - t * a02;
+      let n22 = a22 + t * a02;
+      let n01 = c * a01 - s * a12;
+      let n12 = s * a01 + c * a12;
+      a00 = n00; a22 = n22; a02 = 0.0; a01 = n01; a12 = n12;
+      let nv0 = c * v0 - s * v2;
+      let nv2 = s * v0 + c * v2;
+      v0 = nv0; v2 = nv2;
+    }
+    // Rotate (1, 2)
+    if (abs(a12) > 1e-9) {
+      let tau = (a22 - a11) / (2.0 * a12);
+      let t = select(-1.0 / (-tau + sqrt(1.0 + tau * tau)), 1.0 / (tau + sqrt(1.0 + tau * tau)), tau >= 0.0);
+      let c = inverseSqrt(1.0 + t * t);
+      let s = t * c;
+      let n11 = a11 - t * a12;
+      let n22 = a22 + t * a12;
+      let n01 = c * a01 - s * a02;
+      let n02 = s * a01 + c * a02;
+      a11 = n11; a22 = n22; a12 = 0.0; a01 = n01; a02 = n02;
+      let nv1 = c * v1 - s * v2;
+      let nv2 = s * v1 + c * v2;
+      v1 = nv1; v2 = nv2;
+    }
+  }
+
+  var e: Eigen3;
+  e.r0 = v0;
+  e.r1 = v1;
+  e.r2 = v2;
+  e.evals = vec3<f32>(max(a00, 0.0), max(a11, 0.0), max(a22, 0.0));
+  return e;
+}
+
+// -----------------------------------------------------------------------------
+// Pass 1: clear_surface
 // -----------------------------------------------------------------------------
 @compute @workgroup_size(128)
 fn clear_surface(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>) {
-  let nx: u32 = params.grid_dims.x;
-  let ny: u32 = params.grid_dims.y;
-  let nz: u32 = params.grid_dims.z;
-  if (nx == 0u || ny == 0u || nz == 0u) {
-    return;
-  }
+  let nx = params.grid_dims.x;
+  let ny = params.grid_dims.y;
+  let nz = params.grid_dims.z;
+  if (nx == 0u || ny == 0u || nz == 0u) { return; }
 
-  let idx: u32 = gid.x + gid.y * (nwg.x * 128u);
-  let cell_count: u32 = surface_cell_count(nx, ny, nz);
-  if (idx >= cell_count) {
-    return;
-  }
+  let idx = gid.x + gid.y * (nwg.x * 128u);
+  if (idx >= surface_cell_count(nx, ny, nz)) { return; }
 
-  let base: u32 = idx * 4u;
+  let base = idx * 4u;
   atomicStore(&sdf_fixed[base + 0u], 0);
   atomicStore(&sdf_fixed[base + 1u], 0);
   atomicStore(&sdf_fixed[base + 2u], 0);
   atomicStore(&sdf_fixed[base + 3u], 0);
 
-  sdf_a[idx] = 1.0;
-  sdf_b[idx] = 1.0;
+  sdf_a[idx] = params.kernel.y;
+  sdf_b[idx] = params.kernel.y;
   surf_vel[idx] = vec4<f32>(0.0, 0.0, 0.0, 0.0);
 }
 
 // -----------------------------------------------------------------------------
-// Pass 2/4: splat_particles_sdf
-// Splats the cubic kernel k(r) = max(0, 1 - r^2)^3 for every active particle
-// (pid < params.grid_dims.w, active flag bit set, mass > 0, finite position).
-//   * isotropic: r = |d| / radius
-//   * anisotropic (caps.z != 0): ellipsoid whose long axis is the APIC strain
-//     principal stretch axis blended with the velocity direction, aspect ratio
-//     clamped to kernel.z (aniso_kr, default 4). The semi axes follow
-//     long * short^2 = radius^3 so kernel volume is conserved: sheets and rims
-//     flatten crisply instead of bulging into metaballs, and no splat exceeds
-//     the +/- 3 voxel dispatch budget.
-// Weight goes to sdf_fixed[cell*4 + 0] (65536 = 1.0); velocity * weight goes to
-// sdf_fixed[cell*4 + 1..3] (4096 = 1.0).
+// Pass 2: accumulate_moments
+// Scatters each active particle's physical volume weight and sub-voxel position
+// offset into its home voxel in sdf_fixed (exact sub-voxel centroids for PCA!).
+// -----------------------------------------------------------------------------
+@compute @workgroup_size(128)
+fn accumulate_moments(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>) {
+  let nx = params.grid_dims.x;
+  let ny = params.grid_dims.y;
+  let nz = params.grid_dims.z;
+  if (nx == 0u || ny == 0u || nz == 0u) { return; }
+
+  let pid = gid.x + gid.y * (nwg.x * 128u);
+  if (pid >= min(params.grid_dims.w, arrayLength(&particles))) { return; }
+
+  let p = particles[pid];
+  if ((bitcast<u32>(p.c2_flags.w) & 1u) == 0u) { return; }
+  if (!(p.pos_mass.w > 0.0) || !all(abs(p.pos_mass.xyz) <= vec3<f32>(FINITE_LIMIT))) { return; }
+
+  let dx = max(params.domain_min_dx.w, 1e-6);
+  let pf = (p.pos_mass.xyz - params.domain_min_dx.xyz) / dx - vec3<f32>(0.5);
+  let ci = vec3<i32>(i32(round(pf.x)), i32(round(pf.y)), i32(round(pf.z)));
+  if (ci.x < 0 || ci.y < 0 || ci.z < 0 || ci.x >= i32(nx) || ci.y >= i32(ny) || ci.z >= i32(nz)) {
+    return;
+  }
+
+  let off = clamp(pf - vec3<f32>(f32(ci.x), f32(ci.y), f32(ci.z)), vec3<f32>(-0.5), vec3<f32>(0.5));
+  let vr = particle_vol_ratio(p, dx);
+  let cell = cell_index(u32(ci.x), u32(ci.y), u32(ci.z), nx, ny);
+  let base = cell * 4u;
+
+  atomicAdd(&sdf_fixed[base + 0u], i32(clamp(round(vr * FIXED_POINT_MASS_SCALE), 1.0, 20000000.0)));
+  atomicAdd(&sdf_fixed[base + 1u], i32(clamp(round(vr * off.x * FIXED_POINT_VEL_SCALE), -20000000.0, 20000000.0)));
+  atomicAdd(&sdf_fixed[base + 2u], i32(clamp(round(vr * off.y * FIXED_POINT_VEL_SCALE), -20000000.0, 20000000.0)));
+  atomicAdd(&sdf_fixed[base + 3u], i32(clamp(round(vr * off.z * FIXED_POINT_VEL_SCALE), -20000000.0, 20000000.0)));
+}
+
+// -----------------------------------------------------------------------------
+// Pass 3: finalize_moments
+// Writes each cell's exact sub-voxel centroid offset & total volume weight into
+// surf_vel (temporarily) and clears sdf_fixed to 0 for the density splat pass.
+// -----------------------------------------------------------------------------
+@compute @workgroup_size(128)
+fn finalize_moments(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>) {
+  let nx = params.grid_dims.x;
+  let ny = params.grid_dims.y;
+  let nz = params.grid_dims.z;
+  if (nx == 0u || ny == 0u || nz == 0u) { return; }
+
+  let idx = gid.x + gid.y * (nwg.x * 128u);
+  if (idx >= surface_cell_count(nx, ny, nz)) { return; }
+
+  let base = idx * 4u;
+  let w = f32(atomicLoad(&sdf_fixed[base + 0u])) * INV_MASS_SCALE;
+  if (w > 1e-6) {
+    let ox = (f32(atomicLoad(&sdf_fixed[base + 1u])) * INV_VEL_SCALE) / w;
+    let oy = (f32(atomicLoad(&sdf_fixed[base + 2u])) * INV_VEL_SCALE) / w;
+    let oz = (f32(atomicLoad(&sdf_fixed[base + 3u])) * INV_VEL_SCALE) / w;
+    surf_vel[idx] = vec4<f32>(clamp(ox, -0.5, 0.5), clamp(oy, -0.5, 0.5), clamp(oz, -0.5, 0.5), w);
+  } else {
+    surf_vel[idx] = vec4<f32>(0.0, 0.0, 0.0, 0.0);
+  }
+
+  // Clear sdf_fixed immediately so splat_particles_sdf starts from zero!
+  atomicStore(&sdf_fixed[base + 0u], 0);
+  atomicStore(&sdf_fixed[base + 1u], 0);
+  atomicStore(&sdf_fixed[base + 2u], 0);
+  atomicStore(&sdf_fixed[base + 3u], 0);
+}
+
+// -----------------------------------------------------------------------------
+// Pass 4: splat_particles_sdf
+// True Spatial Yu & Turk (2013) Neighborhood Covariance PCA + Normalized
+// Volume-Conserving 3D Anisotropic Kernel Splat!
 // -----------------------------------------------------------------------------
 @compute @workgroup_size(128)
 fn splat_particles_sdf(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>) {
-  let nx: u32 = params.grid_dims.x;
-  let ny: u32 = params.grid_dims.y;
-  let nz: u32 = params.grid_dims.z;
-  if (nx == 0u || ny == 0u || nz == 0u) {
-    return;
-  }
+  let nx = params.grid_dims.x;
+  let ny = params.grid_dims.y;
+  let nz = params.grid_dims.z;
+  if (nx == 0u || ny == 0u || nz == 0u) { return; }
 
-  let pid: u32 = gid.x + gid.y * (nwg.x * 128u);
-  let active_count: u32 = min(params.grid_dims.w, arrayLength(&particles));
-  if (pid >= active_count) {
-    return;
-  }
+  let pid = gid.x + gid.y * (nwg.x * 128u);
+  if (pid >= min(params.grid_dims.w, arrayLength(&particles))) { return; }
 
-  let p: GpuParticle = particles[pid];
-  // Bit 0 of c2_flags.w marks an active particle. Deactivated / escaped
-  // particles keep stale positions and masses, so splatting them would carve
-  // phantom surface geometry into the SDF forever.
-  if ((bitcast<u32>(p.c2_flags.w) & 1u) == 0u) {
-    return;
-  }
-  let ppos: vec3<f32> = p.pos_mass.xyz;
-  let pmass: f32 = p.pos_mass.w;
-  if (!(pmass > 0.0)) {
-    return;
-  }
-  if (!all(abs(ppos) <= vec3<f32>(FINITE_LIMIT))) {
-    return;
-  }
+  let p = particles[pid];
+  if ((bitcast<u32>(p.c2_flags.w) & 1u) == 0u) { return; }
+  let ppos = p.pos_mass.xyz;
+  if (!(p.pos_mass.w > 0.0) || !all(abs(ppos) <= vec3<f32>(FINITE_LIMIT))) { return; }
 
-  let dx: f32 = max(params.domain_min_dx.w, 1e-6);
-  let inv_dx: f32 = 1.0 / dx;
-  let origin: vec3<f32> = params.domain_min_dx.xyz;
-  let base_radius: f32 = max(params.kernel.x, MIN_KERNEL_RADIUS_VOXELS);
-  let max_aspect: f32 = max(params.kernel.z, 1.0);
-  let pvel: vec3<f32> = sanitize_vel(p.vel_vol.xyz);
+  let dx = max(params.domain_min_dx.w, 1e-6);
+  let inv_dx = 1.0 / dx;
+  let origin = params.domain_min_dx.xyz;
+  let base_radius = clamp(params.kernel.x, MIN_KERNEL_RADIUS_VOXELS, MAX_SPLAT_EXTENT_VOXELS);
+  let kr = clamp(params.kernel.z, 1.0, 8.0);
+  let pvel = sanitize_vel(p.vel_vol.xyz);
+  let vr = particle_vol_ratio(p, dx);
 
-  var axis: vec3<f32> = vec3<f32>(0.0, 0.0, 1.0);
-  var aspect: f32 = 1.0;
+  let pf = (ppos - origin) * inv_dx - vec3<f32>(0.5);
+  if (!all(abs(pf) <= vec3<f32>(FINITE_LIMIT))) { return; }
 
-  if (params.caps.z != 0u) {
-    let pa: vec4<f32> = principal_stretch_axis(symmetric_strain(p), pvel);
-    let stretch_dir: vec3<f32> = safe_dir(pa.xyz);
-    if (dot(stretch_dir, stretch_dir) > 0.5) {
-      var a: vec3<f32> = stretch_dir;
-      let vdir: vec3<f32> = safe_dir(pvel);
-      if (dot(a, vdir) < 0.0) {
-        a = -a;
+  let hi = vec3<i32>(i32(nx) - 1, i32(ny) - 1, i32(nz) - 1);
+  let home = vec3<i32>(i32(round(pf.x)), i32(round(pf.y)), i32(round(pf.z)));
+
+  // Default isotropic ellipsoid: G = (1 / base_radius) * I
+  var x_hat = pf;
+  var g00 = 1.0 / base_radius; var g11 = 1.0 / base_radius; var g22 = 1.0 / base_radius;
+  var g01 = 0.0; var g02 = 0.0; var g12 = 0.0;
+  var det_g = 1.0 / (base_radius * base_radius * base_radius);
+  var ext_vec = vec3<f32>(base_radius, base_radius, base_radius);
+
+  // ---- True Spatial Neighborhood Covariance PCA (Yu & Turk 2013 §§4.1-4.3) ----
+  // Strictly velocity-independent! Works on static sheets, tilted sheets, filaments, drops.
+  if (params.caps.z != 0u && kr > 1.01) {
+    let r_search: f32 = 2.2;
+    let inv_r = 1.0 / r_search;
+    var w_sum: f32 = 0.0;
+    var occ_cells: f32 = 0.0;
+    var mean_pos = vec3<f32>(0.0);
+
+    // Single-pass local-frame 3x3x3 covariance: Cov = E[d d^T] - E[d] E[d]^T
+    // with d = cpos - pf in [-2.2, 2.2] (zero cancellation, half the global traffic!).
+    var m00 = 0.0; var m11 = 0.0; var m22 = 0.0;
+    var m01 = 0.0; var m02 = 0.0; var m12 = 0.0;
+    for (var oz: i32 = -1; oz <= 1; oz = oz + 1) {
+      let cz = home.z + oz;
+      if (cz < 0 || cz > hi.z) { continue; }
+      for (var oy: i32 = -1; oy <= 1; oy = oy + 1) {
+        let cy = home.y + oy;
+        if (cy < 0 || cy > hi.y) { continue; }
+        for (var ox: i32 = -1; ox <= 1; ox = ox + 1) {
+          let cx = home.x + ox;
+          if (cx < 0 || cx > hi.x) { continue; }
+          let m4 = surf_vel[cell_index(u32(cx), u32(cy), u32(cz), nx, ny)];
+          let mw = m4.w;
+          if (mw <= 1e-5) { continue; }
+          let d = vec3<f32>(f32(cx), f32(cy), f32(cz)) + m4.xyz - pf;
+          let dist = length(d) * inv_r;
+          if (dist >= 1.0) { continue; }
+          let wij = mw * (1.0 - dist * dist * dist);
+          w_sum = w_sum + wij;
+          mean_pos = mean_pos + wij * d;
+          m00 = m00 + wij * d.x * d.x;
+          m11 = m11 + wij * d.y * d.y;
+          m22 = m22 + wij * d.z * d.z;
+          m01 = m01 + wij * d.x * d.y;
+          m02 = m02 + wij * d.x * d.z;
+          m12 = m12 + wij * d.y * d.z;
+          occ_cells = occ_cells + 1.0;
+        }
       }
-      let mixed: vec3<f32> = safe_dir(a + vdir * VELOCITY_AXIS_BLEND);
-      if (dot(mixed, mixed) > 0.5) {
-        axis = mixed;
-      } else {
-        axis = a;
-      }
-      let amount: f32 = clamp(pa.w, 0.0, 1.0);
-      if (amount > 0.02) {
-        aspect = clamp(1.0 + (max_aspect - 1.0) * amount, 1.0, max_aspect);
+    }
+
+    if (w_sum > 0.25 && occ_cells >= 4.0) {
+      let inv_w = 1.0 / w_sum;
+      let dm = mean_pos * inv_w;
+      let reloc_alpha = clamp((occ_cells - 3.0) / 10.0, 0.0, 1.0) * 0.45;
+      x_hat = pf + dm * reloc_alpha;
+
+      let c00 = max(m00 * inv_w - dm.x * dm.x, 0.0);
+      let c11 = max(m11 * inv_w - dm.y * dm.y, 0.0);
+      let c22 = max(m22 * inv_w - dm.z * dm.z, 0.0);
+      let c01 = m01 * inv_w - dm.x * dm.y;
+      let c02 = m02 * inv_w - dm.x * dm.z;
+      let c12 = m12 * inv_w - dm.y * dm.z;
+
+      let eig = jacobi_eigen_sym3(c00, c11, c22, c01, c02, c12);
+      let s0 = eig.evals.x;
+      let s1 = eig.evals.y;
+      let s2 = eig.evals.z;
+      let s_max = max(s0, max(s1, s2));
+
+      if (s_max > 1e-5) {
+        let sigma_max = sqrt(s_max);
+        // Blend smoothly to isotropic for low neighbor support
+        let conf = clamp((occ_cells - 3.0) / 8.0, 0.0, 1.0);
+        let eff_kr = mix(1.0, kr, conf);
+        let floor_sigma = sigma_max / eff_kr;
+
+        // Semi-axis scales proportional to sqrt(eigenvalue), clamped to [1/kr, 1] * sigma_max
+        var a0 = max(sqrt(s0), floor_sigma);
+        var a1 = max(sqrt(s1), floor_sigma);
+        var a2 = max(sqrt(s2), floor_sigma);
+
+        // Volume-conserving normalization: a0 * a1 * a2 == base_radius^3
+        let geom = pow(max(a0 * a1 * a2, 1e-12), 1.0 / 3.0);
+        let scale_r = base_radius / geom;
+        a0 = clamp(a0 * scale_r, 0.75, MAX_SPLAT_EXTENT_VOXELS);
+        a1 = clamp(a1 * scale_r, 0.75, MAX_SPLAT_EXTENT_VOXELS);
+        a2 = clamp(a2 * scale_r, 0.75, MAX_SPLAT_EXTENT_VOXELS);
+        // Re-enforce exact volume product after clamping (floor >= 0.72 ensures
+        // thin oblate sheets always bridge the 0.5-voxel cell-center Nyquist gap!)
+        let geom2 = pow(max(a0 * a1 * a2, 1e-12), 1.0 / 3.0);
+        let fix_r = base_radius / geom2;
+        a0 = clamp(a0 * fix_r, 0.72, MAX_SPLAT_EXTENT_VOXELS);
+        a1 = clamp(a1 * fix_r, 0.72, MAX_SPLAT_EXTENT_VOXELS);
+        a2 = clamp(a2 * fix_r, 0.72, MAX_SPLAT_EXTENT_VOXELS);
+
+        let inv0 = 1.0 / a0;
+        let inv1 = 1.0 / a1;
+        let inv2 = 1.0 / a2;
+        det_g = inv0 * inv1 * inv2;
+
+        // Symmetric SPD matrix G = R * diag(1/a0, 1/a1, 1/a2) * R^T
+        let r0 = eig.r0;
+        let r1 = eig.r1;
+        let r2 = eig.r2;
+        g00 = r0.x * r0.x * inv0 + r1.x * r1.x * inv1 + r2.x * r2.x * inv2;
+        g11 = r0.y * r0.y * inv0 + r1.y * r1.y * inv1 + r2.y * r2.y * inv2;
+        g22 = r0.z * r0.z * inv0 + r1.z * r1.z * inv1 + r2.z * r2.z * inv2;
+        g01 = r0.x * r0.y * inv0 + r1.x * r1.y * inv1 + r2.x * r2.y * inv2;
+        g02 = r0.x * r0.z * inv0 + r1.x * r1.z * inv1 + r2.x * r2.z * inv2;
+        g12 = r0.y * r0.z * inv0 + r1.y * r1.z * inv1 + r2.y * r2.z * inv2;
+
+        // Exact oriented AABB half-extents along X, Y, Z: sqrt(sum_l (R_kl * a_l)^2)
+        ext_vec = vec3<f32>(
+          min(sqrt(r0.x * r0.x * a0 * a0 + r1.x * r1.x * a1 * a1 + r2.x * r2.x * a2 * a2), MAX_SPLAT_EXTENT_VOXELS),
+          min(sqrt(r0.y * r0.y * a0 * a0 + r1.y * r1.y * a1 * a1 + r2.y * r2.y * a2 * a2), MAX_SPLAT_EXTENT_VOXELS),
+          min(sqrt(r0.z * r0.z * a0 * a0 + r1.z * r1.z * a1 * a1 + r2.z * r2.z * a2 * a2), MAX_SPLAT_EXTENT_VOXELS),
+        );
       }
     }
   }
 
-  // Volume-conserving semi axes: long * short^2 = base_radius^3.
-  var long_r: f32 = base_radius * sqrt(aspect);
-  var short_r: f32 = base_radius * sqrt(base_radius / max(long_r, 1e-4));
-  if (long_r > MAX_SPLAT_EXTENT_VOXELS) {
-    long_r = MAX_SPLAT_EXTENT_VOXELS;
-    short_r = min(base_radius * sqrt(base_radius / long_r), base_radius);
-  }
-  long_r = clamp(long_r, 0.05, MAX_SPLAT_EXTENT_VOXELS);
-  short_r = clamp(short_r, 0.05, long_r);
+  // Exact volume-normalized weight prefactor:
+  // Integral over voxel space of KERNEL_NORM_3D * det_g * (1 - |G d|^2)^3 == 1.0!
+  // Multiplying by vr = (m_p / rho) / dx^3 gives F_bulk == 1.0 for ANY ppc!
+  let norm_prefactor = vr * KERNEL_NORM_3D * det_g;
 
-  let inv_long2: f32 = 1.0 / (long_r * long_r);
-  let inv_short2: f32 = 1.0 / (short_r * short_r);
+  let ex = i32(ceil(ext_vec.x));
+  let ey = i32(ceil(ext_vec.y));
+  let ez = i32(ceil(ext_vec.z));
+  let centre = vec3<i32>(i32(floor(x_hat.x)), i32(floor(x_hat.y)), i32(floor(x_hat.z)));
 
-  // Particle position in cell-centre index space (cell 0 centre = 0.0).
-  let pf: vec3<f32> = (ppos - origin) * inv_dx - vec3<f32>(0.5);
-  if (!all(abs(pf) <= vec3<f32>(FINITE_LIMIT))) {
-    return;
-  }
+  for (var oz: i32 = -ez; oz <= ez; oz = oz + 1) {
+    let cz = centre.z + oz;
+    if (cz < 0 || cz > hi.z) { continue; }
+    for (var oy: i32 = -ey; oy <= ey; oy = oy + 1) {
+      let cy = centre.y + oy;
+      if (cy < 0 || cy > hi.y) { continue; }
+      for (var ox: i32 = -ex; ox <= ex; ox = ox + 1) {
+        let cx = centre.x + ox;
+        if (cx < 0 || cx > hi.x) { continue; }
 
-  let ext: i32 = i32(min(ceil(long_r), MAX_SPLAT_EXTENT_VOXELS));
-  let centre: vec3<i32> = vec3<i32>(i32(floor(pf.x)), i32(floor(pf.y)), i32(floor(pf.z)));
-  let hi: vec3<i32> = vec3<i32>(i32(nx) - 1, i32(ny) - 1, i32(nz) - 1);
+        let d = vec3<f32>(f32(cx) - x_hat.x, f32(cy) - x_hat.y, f32(cz) - x_hat.z);
+        let gd = vec3<f32>(
+          g00 * d.x + g01 * d.y + g02 * d.z,
+          g01 * d.x + g11 * d.y + g12 * d.z,
+          g02 * d.x + g12 * d.y + g22 * d.z,
+        );
+        let r2 = dot(gd, gd);
+        if (!(r2 < 1.0)) { continue; }
 
-  for (var oz: i32 = -ext; oz <= ext; oz = oz + 1) {
-    let cz: i32 = centre.z + oz;
-    if (cz < 0 || cz > hi.z) {
-      continue;
-    }
-    for (var oy: i32 = -ext; oy <= ext; oy = oy + 1) {
-      let cy: i32 = centre.y + oy;
-      if (cy < 0 || cy > hi.y) {
-        continue;
-      }
-      for (var ox: i32 = -ext; ox <= ext; ox = ox + 1) {
-        let cx: i32 = centre.x + ox;
-        if (cx < 0 || cx > hi.x) {
-          continue;
-        }
+        let t = 1.0 - r2;
+        let w = norm_prefactor * t * t * t;
+        if (!(w > 1e-6)) { continue; }
 
-        let d: vec3<f32> = vec3<f32>(pf.x - f32(cx), pf.y - f32(cy), pf.z - f32(cz));
-        let par: f32 = dot(d, axis);
-        let perp: vec3<f32> = d - axis * par;
-        let r2: f32 = par * par * inv_long2 + dot(perp, perp) * inv_short2;
-        if (!(r2 < 1.0)) {
-          continue;
-        }
-
-        let t: f32 = 1.0 - r2;
-        let w: f32 = t * t * t;
-        if (!(w > 0.0)) {
-          continue;
-        }
-
-        let cell: u32 = cell_index(u32(cx), u32(cy), u32(cz), nx, ny);
-        let base: u32 = cell * 4u;
-        let wi: i32 = i32(clamp(round(w * FIXED_POINT_MASS_SCALE), 0.0, FIXED_POINT_MASS_SCALE));
+        let cell = cell_index(u32(cx), u32(cy), u32(cz), nx, ny);
+        let base = cell * 4u;
+        let wi = i32(clamp(round(w * FIXED_POINT_MASS_SCALE), 1.0, 20000000.0));
 
         atomicAdd(&sdf_fixed[base + 0u], wi);
         atomicAdd(&sdf_fixed[base + 1u], fixed_velocity(pvel.x, w));
@@ -424,194 +500,141 @@ fn splat_particles_sdf(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(n
 }
 
 // -----------------------------------------------------------------------------
-// Pass 3/4: finalize_sdf
-// Density -> signed field: phi = iso_level - weight (negative INSIDE the fluid,
-// positive OUTSIDE, exactly zero on the isosurface), plus the weight-normalized
-// surface velocity (mean particle velocity over the local kernel support).
+// Pass 5: finalize_sdf
+// phi = iso_level - F(x) (negative INSIDE liquid, positive OUTSIDE).
+// Clamps outer 1-voxel domain border strictly positive so every extracted
+// Marching Cubes isosurface is topologically closed (0 open boundary loops!).
 // -----------------------------------------------------------------------------
 @compute @workgroup_size(128)
 fn finalize_sdf(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>) {
-  let nx: u32 = params.grid_dims.x;
-  let ny: u32 = params.grid_dims.y;
-  let nz: u32 = params.grid_dims.z;
-  if (nx == 0u || ny == 0u || nz == 0u) {
-    return;
-  }
+  let nx = params.grid_dims.x;
+  let ny = params.grid_dims.y;
+  let nz = params.grid_dims.z;
+  if (nx == 0u || ny == 0u || nz == 0u) { return; }
 
-  let idx: u32 = gid.x + gid.y * (nwg.x * 128u);
-  let cell_count: u32 = surface_cell_count(nx, ny, nz);
-  if (idx >= cell_count) {
-    return;
-  }
+  let idx = gid.x + gid.y * (nwg.x * 128u);
+  if (idx >= surface_cell_count(nx, ny, nz)) { return; }
 
-  let base: u32 = idx * 4u;
-  let weight: f32 = f32(atomicLoad(&sdf_fixed[base + 0u])) * INV_MASS_SCALE;
-  let momentum: vec3<f32> = vec3<f32>(
+  let base = idx * 4u;
+  let weight = f32(atomicLoad(&sdf_fixed[base + 0u])) * INV_MASS_SCALE;
+  let momentum = vec3<f32>(
     f32(atomicLoad(&sdf_fixed[base + 1u])),
     f32(atomicLoad(&sdf_fixed[base + 2u])),
     f32(atomicLoad(&sdf_fixed[base + 3u])),
   ) * INV_VEL_SCALE;
 
-  let inv_weight: f32 = 1.0 / max(weight, WEIGHT_EPS);
-  let sdf_value: f32 = params.kernel.y - weight;
+  let inv_weight = 1.0 / max(weight, WEIGHT_EPS);
+  var sdf_value = params.kernel.y - weight;
+
+  // Enforce positive SDF on the outermost 1-voxel shell so no liquid body can
+  // slice open across the Marching Cubes boundary!
+  let co = cell_coord(idx, nx, ny);
+  if (co.x == 0u || co.y == 0u || co.z == 0u || co.x + 1u == nx || co.y + 1u == ny || co.z + 1u == nz) {
+    sdf_value = max(sdf_value, max(params.kernel.y * 0.25, 0.05));
+  }
 
   sdf_a[idx] = sdf_value;
-  surf_vel[idx] = vec4<f32>(momentum * inv_weight, clamp(weight, 0.0, 1.0));
+  surf_vel[idx] = vec4<f32>(momentum * inv_weight, weight);
 }
 
 // -----------------------------------------------------------------------------
-// Bilateral neighbour weight for the 7-point stencil.
-//   * range term: rejects neighbours whose field value differs strongly, which
-//     keeps thin sheets, rims, filaments and separate droplets from bleeding
-//     into each other.
-//   * velocity term: rejects neighbours moving with a different velocity, which
-//     keeps breaking crests and diverging sheets sharp while a coherent pool
-//     smooths fully.
-// Never returns 0, so the stencil stays connected across the narrow-band edge.
+// Galilean-invariant bilateral neighbour weight (uses |v_nb - v_c| only, NEVER |v_c|!)
 // -----------------------------------------------------------------------------
-fn neighbor_weight(centre: f32, sample_value: f32, centre_vel: vec3<f32>, sample_vel: vec3<f32>) -> f32 {
-  let dr: f32 = sample_value - centre;
-  let range_w: f32 = exp(-(dr * dr) / (2.0 * SIGMA_RANGE * SIGMA_RANGE));
-
-  let dv: vec3<f32> = sample_vel - centre_vel;
-  let denom: f32 = 2.0 * SIGMA_VELOCITY * SIGMA_VELOCITY * (dot(centre_vel, centre_vel) + VELOCITY_FLOOR_SQ);
-  let vel_w: f32 = exp(-dot(dv, dv) / max(denom, 1e-6));
-
-  let w: f32 = range_w * vel_w;
-  if (!(w <= 1.0)) {
-    return MIN_NEIGHBOR_WEIGHT;
+fn neighbor_weight(centre: f32, sample_value: f32, centre_v4: vec4<f32>, sample_v4: vec4<f32>) -> f32 {
+  let dr = sample_value - centre;
+  let range_w = exp(-(dr * dr) / (2.0 * SIGMA_RANGE * SIGMA_RANGE));
+  var vel_w = 1.0;
+  // Only compare velocities when BOTH cells carry liquid weight; empty air has
+  // no velocity, so comparing against 0 would break Galilean invariance!
+  if (centre_v4.w > 1e-3 && sample_v4.w > 1e-3) {
+    let dv = sanitize_vel(sample_v4.xyz) - sanitize_vel(centre_v4.xyz);
+    vel_w = exp(-dot(dv, dv) / (2.0 * SIGMA_DV_SQ));
   }
+  let w = range_w * vel_w;
+  if (!(w <= 1.0)) { return MIN_NEIGHBOR_WEIGHT; }
   return max(w, MIN_NEIGHBOR_WEIGHT);
 }
 
 // -----------------------------------------------------------------------------
-// Pass 4/4: smooth_sdf_narrow_band
-// Reads sdf_a, writes sdf_b. Only cells with |phi| < 2.5 are filtered; the far
-// field is copied verbatim, so glossy pools smooth cleanly while thin tendrils
-// and droplets keep their volume.
-//
-// Fast path first: a cell whose |phi| is already beyond 2.0 (>= 95% of a liquid
-// grid is empty air and deep bulk) is copied through before any neighbour
-// lookup, coordinate decode, velocity fetch or gradient evaluation. Those cells
-// only cost one load and one store, which is what makes extra Jacobi iterations
-// affordable at 128 threads per workgroup.
-//
-// The isotropic 7-point stencil is a bilateral Laplacian:
-//   acc_d / acc_w  ~  (1/6) * laplacian(phi)      (range/velocity weighted)
-// and the result is divided by |grad phi| before it is applied. That turns plain
-// amplitude diffusion into curvature flow: curvature peaks relax, but the
-// signed-distance amplitude near the iso-surface is preserved, so the surface
-// neither shrinks nor rounds off. The correction is limited three ways (global
-// step cap, 50% of |phi|, smooth_weight) and the |phi| taper at the band edge
-// hides the transition into the copied far field.
+// Pass 6: smooth_sdf_narrow_band
 // -----------------------------------------------------------------------------
 @compute @workgroup_size(128)
 fn smooth_sdf_narrow_band(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>) {
-  let nx: u32 = params.grid_dims.x;
-  let ny: u32 = params.grid_dims.y;
-  let nz: u32 = params.grid_dims.z;
-  if (nx == 0u || ny == 0u || nz == 0u) {
-    return;
-  }
+  let nx = params.grid_dims.x;
+  let ny = params.grid_dims.y;
+  let nz = params.grid_dims.z;
+  if (nx == 0u || ny == 0u || nz == 0u) { return; }
 
-  let idx: u32 = gid.x + gid.y * (nwg.x * 128u);
-  let cell_count: u32 = surface_cell_count(nx, ny, nz);
-  if (idx >= cell_count) {
-    return;
-  }
+  let idx = gid.x + gid.y * (nwg.x * 128u);
+  if (idx >= surface_cell_count(nx, ny, nz)) { return; }
 
-  // Immediate early exit for the bulk of the volume: one load, one store and no
-  // neighbour lookup, so ~95% of the grid (empty air and deep bulk) costs
-  // nothing. A NaN centre fails the comparison and falls through to the guarded
-  // path below, which copies it through unchanged.
-  let c: f32 = sdf_a[idx];
-  if (abs(c) > 2.0) {
+  let c = sdf_a[idx];
+  let smooth_weight = clamp(params.kernel.w, 0.0, 1.0);
+  if (abs(c) > NARROW_BAND_HALF_WIDTH || !(smooth_weight > 0.0)) {
     sdf_b[idx] = c;
     return;
   }
 
-  let centre: f32 = c;
-  let smooth_weight: f32 = clamp(params.kernel.w, 0.0, 1.0);
-
-  // Remaining far field (and NaN garbage): copy through untouched.
-  if (!(abs(centre) < NARROW_BAND_HALF_WIDTH) || !(smooth_weight > 0.0)) {
-    sdf_b[idx] = centre;
+  let co = cell_coord(idx, nx, ny);
+  // Keep outermost border ring strictly positive & untouched
+  if (co.x == 0u || co.y == 0u || co.z == 0u || co.x + 1u == nx || co.y + 1u == ny || co.z + 1u == nz) {
+    sdf_b[idx] = max(c, 0.05);
     return;
   }
 
-  let co: vec3<u32> = cell_coord(idx, nx, ny);
-  let xm: u32 = max(co.x, 1u) - 1u;
-  let xp: u32 = min(co.x + 1u, nx - 1u);
-  let ym: u32 = max(co.y, 1u) - 1u;
-  let yp: u32 = min(co.y + 1u, ny - 1u);
-  let zm: u32 = max(co.z, 1u) - 1u;
-  let zp: u32 = min(co.z + 1u, nz - 1u);
+  let i_xm = cell_index(co.x - 1u, co.y, co.z, nx, ny);
+  let i_xp = cell_index(co.x + 1u, co.y, co.z, nx, ny);
+  let i_ym = cell_index(co.x, co.y - 1u, co.z, nx, ny);
+  let i_yp = cell_index(co.x, co.y + 1u, co.z, nx, ny);
+  let i_zm = cell_index(co.x, co.y, co.z - 1u, nx, ny);
+  let i_zp = cell_index(co.x, co.y, co.z + 1u, nx, ny);
 
-  let i_xm: u32 = cell_index(xm, co.y, co.z, nx, ny);
-  let i_xp: u32 = cell_index(xp, co.y, co.z, nx, ny);
-  let i_ym: u32 = cell_index(co.x, ym, co.z, nx, ny);
-  let i_yp: u32 = cell_index(co.x, yp, co.z, nx, ny);
-  let i_zm: u32 = cell_index(co.x, co.y, zm, nx, ny);
-  let i_zp: u32 = cell_index(co.x, co.y, zp, nx, ny);
+  let v_xm = sanitize_sdf(sdf_a[i_xm]);
+  let v_xp = sanitize_sdf(sdf_a[i_xp]);
+  let v_ym = sanitize_sdf(sdf_a[i_ym]);
+  let v_yp = sanitize_sdf(sdf_a[i_yp]);
+  let v_zm = sanitize_sdf(sdf_a[i_zm]);
+  let v_zp = sanitize_sdf(sdf_a[i_zp]);
 
-  let v_xm: f32 = sanitize_sdf(sdf_a[i_xm]);
-  let v_xp: f32 = sanitize_sdf(sdf_a[i_xp]);
-  let v_ym: f32 = sanitize_sdf(sdf_a[i_ym]);
-  let v_yp: f32 = sanitize_sdf(sdf_a[i_yp]);
-  let v_zm: f32 = sanitize_sdf(sdf_a[i_zm]);
-  let v_zp: f32 = sanitize_sdf(sdf_a[i_zp]);
+  // Empty air fast-path: if centre and all 6 neighbours are identical air, skip
+  let iso = params.kernel.y;
+  if (c >= iso - 1e-5 && v_xm >= iso - 1e-5 && v_xp >= iso - 1e-5 &&
+      v_ym >= iso - 1e-5 && v_yp >= iso - 1e-5 && v_zm >= iso - 1e-5 && v_zp >= iso - 1e-5) {
+    sdf_b[idx] = c;
+    return;
+  }
 
-  let cvel: vec3<f32> = sanitize_vel(surf_vel[idx].xyz);
+  let cv4 = surf_vel[idx];
+  let w_xm = neighbor_weight(c, v_xm, cv4, surf_vel[i_xm]);
+  let w_xp = neighbor_weight(c, v_xp, cv4, surf_vel[i_xp]);
+  let w_ym = neighbor_weight(c, v_ym, cv4, surf_vel[i_ym]);
+  let w_yp = neighbor_weight(c, v_yp, cv4, surf_vel[i_yp]);
+  let w_zm = neighbor_weight(c, v_zm, cv4, surf_vel[i_zm]);
+  let w_zp = neighbor_weight(c, v_zp, cv4, surf_vel[i_zp]);
 
-  let w_xm: f32 = neighbor_weight(centre, v_xm, cvel, sanitize_vel(surf_vel[i_xm].xyz));
-  let w_xp: f32 = neighbor_weight(centre, v_xp, cvel, sanitize_vel(surf_vel[i_xp].xyz));
-  let w_ym: f32 = neighbor_weight(centre, v_ym, cvel, sanitize_vel(surf_vel[i_ym].xyz));
-  let w_yp: f32 = neighbor_weight(centre, v_yp, cvel, sanitize_vel(surf_vel[i_yp].xyz));
-  let w_zm: f32 = neighbor_weight(centre, v_zm, cvel, sanitize_vel(surf_vel[i_zm].xyz));
-  let w_zp: f32 = neighbor_weight(centre, v_zp, cvel, sanitize_vel(surf_vel[i_zp].xyz));
-
-  let acc_w: f32 = w_xm + w_xp + w_ym + w_yp + w_zm + w_zp;
+  let acc_w = w_xm + w_xp + w_ym + w_yp + w_zm + w_zp;
   if (!(acc_w > 0.0)) {
-    sdf_b[idx] = centre;
+    sdf_b[idx] = c;
     return;
   }
 
-  // Weighted mean deviation ~ (1/6) * laplacian(phi).
-  let acc_d: f32 = w_xm * (v_xm - centre) + w_xp * (v_xp - centre)
-    + w_ym * (v_ym - centre) + w_yp * (v_yp - centre)
-    + w_zm * (v_zm - centre) + w_zp * (v_zp - centre);
-  let mean_dev: f32 = acc_d / acc_w;
+  let acc_d = w_xm * (v_xm - c) + w_xp * (v_xp - c)
+            + w_ym * (v_ym - c) + w_yp * (v_yp - c)
+            + w_zm * (v_zm - c) + w_zp * (v_zp - c);
+  let mean_dev = acc_d / acc_w;
 
-  // Discrete gradient in voxel units, used for the curvature normalization.
-  let grad: vec3<f32> = vec3<f32>(
-    0.5 * (v_xp - v_xm),
-    0.5 * (v_yp - v_ym),
-    0.5 * (v_zp - v_zm),
-  );
-  let grad_mag: f32 = max(length(grad), MIN_GRADIENT_MAG);
+  let grad = vec3<f32>(0.5 * (v_xp - v_xm), 0.5 * (v_yp - v_ym), 0.5 * (v_zp - v_zm));
+  let grad_mag = max(length(grad), MIN_GRADIENT_MAG);
 
-  var correction: f32 = mean_dev * CURVATURE_GAIN / grad_mag;
+  var correction = clamp(mean_dev * CURVATURE_GAIN / grad_mag, -MAX_CORRECTION, MAX_CORRECTION);
+  // Thin-sheet volume protection: never shrink a thin wall sheet through zero!
+  let mag_lim = 0.35 * abs(c);
+  correction = clamp(correction, -mag_lim, mag_lim);
+  let band = abs(c);
+  let ramp = clamp((NARROW_BAND_HALF_WIDTH - band) / (NARROW_BAND_HALF_WIDTH - NARROW_BAND_TAPER_START), 0.0, 1.0);
+  let taper = ramp * ramp * (3.0 - 2.0 * ramp);
 
-  // Limiter 1: hard per-pass step cap.
-  correction = clamp(correction, -MAX_CORRECTION, MAX_CORRECTION);
-
-  // Limiter 2: never lose more than half of |phi| -> no sign flip, no dissolve.
-  let magnitude_limit: f32 = 0.5 * abs(centre);
-  correction = clamp(correction, -magnitude_limit, magnitude_limit);
-
-  // Limiter 3: smooth taper into the copied far field. smoothstep needs low <
-  // high, so the hermite ramp is evaluated explicitly.
-  let band: f32 = abs(centre);
-  let ramp: f32 = clamp(
-    (NARROW_BAND_HALF_WIDTH - band) / (NARROW_BAND_HALF_WIDTH - NARROW_BAND_TAPER_START),
-    0.0,
-    1.0,
-  );
-  let taper: f32 = ramp * ramp * (3.0 - 2.0 * ramp);
-
-  var result: f32 = centre + correction * smooth_weight * taper;
-  if (!(abs(result) <= FINITE_LIMIT)) {
-    result = centre;
-  }
+  var result = c + correction * smooth_weight * taper;
+  if (!(abs(result) <= FINITE_LIMIT)) { result = c; }
   sdf_b[idx] = result;
 }

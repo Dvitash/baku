@@ -1407,6 +1407,55 @@ impl GridSpec {
 /// The band is `(adhesion.band_voxels + 1.5) * dx` wide (clamped to
 /// `[2, 32]` voxels) and is expanded around each triangle's AABB, so the cost is
 /// proportional to the surface area rather than the grid volume.
+/// Packs per-collider sticky flag, adhesion override and friction override into
+/// the exact non-NaN bitcast `f32` ABI used by `collider_sdf.wgsl`,
+/// `liquid_grid_update.wgsl` and `liquid_g2p.wgsl`.
+pub fn pack_wall_material_cpu(
+    sticky: bool,
+    adhesion_override: Option<f32>,
+    friction_override: Option<f32>,
+) -> f32 {
+    let mut bits: u32 = 1u32; // bit 0: valid collider
+    if sticky {
+        bits |= 2u32;
+    }
+    if let Some(adh) = adhesion_override
+        && adh.is_finite()
+        && adh >= 0.0
+    {
+        bits |= 4u32;
+        let q = (adh * 20.0).round().clamp(0.0, 8191.0) as u32;
+        bits |= (q & 8191u32) << 4;
+    }
+    if let Some(fric) = friction_override
+        && fric.is_finite()
+        && fric >= 0.0
+    {
+        bits |= 8u32;
+        let q = (fric * 100.0).round().clamp(0.0, 8191.0) as u32;
+        bits |= (q & 8191u32) << 17;
+    }
+    f32::from_bits(bits)
+}
+
+/// Decodes a wall-material lane packed by [`pack_wall_material_cpu`] or
+/// `collider_sdf.wgsl` into `(sticky, adhesion_override, friction_override)`.
+pub fn unpack_wall_material_cpu(packed: f32) -> (bool, Option<f32>, Option<f32>) {
+    let bits = packed.to_bits();
+    let sticky = (bits & 2u32) != 0;
+    let adh = if (bits & 4u32) != 0 {
+        Some(((bits >> 4) & 8191u32) as f32 * 0.05)
+    } else {
+        None
+    };
+    let fric = if (bits & 8u32) != 0 {
+        Some(((bits >> 17) & 8191u32) as f32 * 0.01)
+    } else {
+        None
+    };
+    (sticky, adh, fric)
+}
+
 pub fn voxelize_triangle_meshes_cpu(
     domain: &DomainConfig,
     colliders: &[Collider],
@@ -1470,11 +1519,15 @@ pub fn voxelize_triangle_meshes_cpu(
             ang: collider.angular_velocity,
             pivot: accel.centroid,
         };
-        let adhesion = collider.adhesion_override.unwrap_or(0.0);
+        let wall_mat = pack_wall_material_cpu(
+            collider.sticky,
+            collider.adhesion_override,
+            collider.friction_override,
+        );
 
         // 1) This mesh's own narrow band.
         band.reset();
-        grid.rasterize_mesh(&accel, &motion, adhesion, &mut band);
+        grid.rasterize_mesh(&accel, &motion, wall_mat, &mut band);
         for position in 0..band.cells.len() {
             let cell = band.cells[position] as usize;
             let value = band.sdf[position];
@@ -1488,7 +1541,7 @@ pub fn voxelize_triangle_meshes_cpu(
 
         // 2) Its own enclosed interior, so overlapping closed meshes union to
         //    one solid instead of leaving positive pockets.
-        grid.accumulate_solid_interior(&band, &motion, adhesion, &mut state, &mut union);
+        grid.accumulate_solid_interior(&band, &motion, wall_mat, &mut state, &mut union);
     }
     union.finish();
     drop(union);
@@ -2010,7 +2063,7 @@ mod tests {
         near(v[0], 1.0 - p[1], 1e-4);
         near(v[1], p[0], 1e-4);
         near(v[2], 0.0, 1e-6);
-        near(v[3], 0.75, 1e-6);
+        near(unpack_wall_material_cpu(v[3]).1.unwrap_or(-1.0), 0.75, 1e-5);
 
         // Just outside the +X face.
         let outside = sdf[index(24, 16, 16)];
@@ -2062,7 +2115,11 @@ mod tests {
         // distance (0.2 - 0.03125), not the outer one.
         let index = 16 + 16 * nx + 16 * nx * ny;
         near(sdf[index][3], -(0.2 - 0.03125), 2.0 * dx);
-        near(vel[index][3], 1.0, 1e-6);
+        near(
+            unpack_wall_material_cpu(vel[index][3]).1.unwrap_or(-1.0),
+            1.0,
+            1e-5,
+        );
     }
 
     #[test]
@@ -2180,7 +2237,7 @@ mod tests {
         near(v[0], 0.5 - p[1], 1e-4);
         near(v[1], p[0], 1e-4);
         near(v[2], 0.0, 1e-6);
-        near(v[3], 0.25, 1e-6);
+        near(unpack_wall_material_cpu(v[3]).1.unwrap_or(-1.0), 0.25, 1e-5);
 
         // The flood fill never leaks: cells outside the cube stay empty.
         let outside = index(2, 16, 16);

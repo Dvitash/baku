@@ -1,33 +1,35 @@
 // =============================================================================
-// liquid_p2g.wgsl
+// liquid_p2g.wgsl (V2 — True Staggered MAC APIC P2G, Half-Voxel Wall Aligned)
 //
-// Standalone WGSL 1.0 compute shader: MLS-MPM liquid particle-to-grid (P2G).
+// Standalone WGSL 1.0 compute shader (Vulkan / Metal / DX12 portable).
+// No vendor extensions, no 64-bit integers, no float atomics, no includes.
 //
 // Entry points:
-//   clear_grid    @workgroup_size(128) - zeroes the fixed-point grid (4 lanes/cell).
-//   p2g_scatter   @workgroup_size(128) - scatters active particles into 3x3x3 nodes.
+//   clear_grid   @workgroup_size(128) - zeroes the MAC fixed-point grid (8 lanes/face-cell).
+//   p2g_scatter  @workgroup_size(128) - scatters active particles onto:
+//     * cell-centered mass at (i+0.5, j+0.5, k+0.5), EXCLUDING solid cells (0% wall dump!)
+//     * MAC U-faces at (i, j+0.5, k+0.5)
+//     * MAC V-faces at (i+0.5, j, k+0.5)
+//     * MAC W-faces at (i+0.5, j+0.5, k)
 //
-// Portability contract (100% portable WGSL 1.0):
-//   - No vendor extensions, no 64-bit integers, no float atomics, no includes.
-//   - Strict 16-byte alignment; vec3<f32> is never stored (vec4 packing only).
-//   - 4 storage bindings, well under the 8-binding-per-stage limit.
-//
-// Fixed-point layout per grid cell (array<atomic<i32>>, 4 lanes):
-//   [cell*4 + 0] momentum X  * FIXED_POINT_VEL_SCALE
-//   [cell*4 + 1] momentum Y  * FIXED_POINT_VEL_SCALE
-//   [cell*4 + 2] momentum Z  * FIXED_POINT_VEL_SCALE
-//   [cell*4 + 3] mass        * FIXED_POINT_MASS_SCALE
-//
-// Grid indexing: cell_idx(x, y, z) = x + y * nx + z * nx * ny
+// Face grid dimensions: fx = nx + 1, fy = ny + 1, fz = nz + 1
+// Face index: fidx(x, y, z) = x + y * fx + z * fx * fy
+// Fixed-point layout (8 atomic<i32> lanes per face-cell):
+//   [fidx*8 + 0] U-face momentum * P2G_VEL_SCALE
+//   [fidx*8 + 1] U-face mass     * P2G_MASS_SCALE
+//   [fidx*8 + 2] V-face momentum * P2G_VEL_SCALE
+//   [fidx*8 + 3] V-face mass     * P2G_MASS_SCALE
+//   [fidx*8 + 4] W-face momentum * P2G_VEL_SCALE
+//   [fidx*8 + 5] W-face mass     * P2G_MASS_SCALE
+//   [fidx*8 + 6] cell mass       * P2G_MASS_SCALE
+//   [fidx*8 + 7] cell volume     * P2G_MASS_SCALE
 // =============================================================================
 
-const FIXED_POINT_MASS_SCALE: f32 = 65536.0;
-const FIXED_POINT_VEL_SCALE: f32  = 4096.0;
+const P2G_MASS_SCALE: f32 = 65536.0;
+const P2G_VEL_SCALE: f32  = 16384.0;
 
-// Maximum absolute fixed-point momentum lane (keeps i32 atomics far from wrap).
-const MOMENTUM_FIXED_LIMIT: f32 = 10000000.0;
-// Maximum absolute fixed-point mass lane.
-const MASS_FIXED_LIMIT: f32 = 10000000.0;
+const MOMENTUM_FIXED_LIMIT: f32 = 40000000.0;
+const MASS_FIXED_LIMIT: f32     = 40000000.0;
 
 struct GpuParticle {
   pos_mass: vec4<f32>,   // xyz = world position, w = mass
@@ -55,14 +57,8 @@ struct GpuSimParams {
 @group(0) @binding(0) var<uniform> params: GpuSimParams;
 @group(0) @binding(1) var<storage, read> particles: array<GpuParticle>;
 @group(0) @binding(2) var<storage, read_write> grid_fixed: array<atomic<i32>>;
-// Read-only obstacle SDF / collider volume (reserved for grid-boundary passes).
 @group(0) @binding(3) var<storage, read> grid_obs_sdf: array<vec4<f32>>;
 
-// -----------------------------------------------------------------------------
-// Helpers
-// -----------------------------------------------------------------------------
-
-// Rejects NaN and infinities without relying on non-portable intrinsics.
 fn finite_or(x: f32, fallback: f32) -> f32 {
   if (x > -3.0e38 && x < 3.0e38) {
     return x;
@@ -70,9 +66,6 @@ fn finite_or(x: f32, fallback: f32) -> f32 {
   return fallback;
 }
 
-// Quadratic B-spline weight for neighbour offset o (0, 1, 2) and fraction f.
-// Matches: w0 = 0.5*(1.5-f)^2, w1 = 0.75-(f-1)^2, w2 = 0.5*(f-0.5)^2
-// (valid stencil domain f in [0.5, 1.5), extended defensively to |d| < 1.5).
 fn wq(o: i32, f: f32) -> f32 {
   let d = f - f32(o);
   let a = abs(d);
@@ -86,22 +79,23 @@ fn wq(o: i32, f: f32) -> f32 {
   return 0.5 * t * t;
 }
 
-// Derivative d(wq)/d(f) for the same stencil.
-fn dwq(o: i32, f: f32) -> f32 {
-  let d = f - f32(o);
-  let a = abs(d);
-  if (a >= 1.5) {
-    return 0.0;
+fn cell_is_solid(xc: i32, yc: i32, zc: i32, nx: i32, ny: i32, nz: i32) -> bool {
+  if (xc < 0 || yc < 0 || zc < 0 || xc >= nx || yc >= ny || zc >= nz) {
+    return true;
   }
-  if (a < 0.5) {
-    return -2.0 * d;
+  let ci = u32(xc) + u32(yc) * u32(nx) + u32(zc) * u32(nx) * u32(ny);
+  if (ci >= arrayLength(&grid_obs_sdf)) {
+    return true;
   }
-  return -(1.5 - a) * sign(d);
+  return grid_obs_sdf[ci].w <= 0.0;
+}
+
+fn face_idx(x: u32, y: u32, z: u32, fx: u32, fy: u32) -> u32 {
+  return x + y * fx + z * fx * fy;
 }
 
 // -----------------------------------------------------------------------------
-// clear_grid: zero every fixed-point lane of every cell.
-// Dispatch: ceil_div(nx * ny * nz, 128) workgroups in X (1D).
+// clear_grid: zero every fixed-point lane of every MAC face-cell.
 // -----------------------------------------------------------------------------
 @compute @workgroup_size(128)
 fn clear_grid(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>) {
@@ -111,60 +105,43 @@ fn clear_grid(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workgr
   if (nx == 0u || ny == 0u || nz == 0u) {
     return;
   }
-
-  // Guard against u32 overflow of the flat cell count.
-  if (ny > 0xFFFFFFFFu / nx) {
-    return;
-  }
-  let nxy = nx * ny;
-  if (nz > 0xFFFFFFFFu / nxy) {
-    return;
-  }
-  let cells = nxy * nz;
+  let fx = nx + 1u;
+  let fy = ny + 1u;
+  let fz = nz + 1u;
+  let face_cells = fx * fy * fz;
+  let max_cells = arrayLength(&grid_fixed) / 8u;
+  let count = min(face_cells, max_cells);
 
   let idx = gid.x + gid.y * (nwg.x * 128u);
-  if (idx >= cells) {
+  if (idx >= count) {
     return;
   }
 
-  let b = idx * 4u;
-  atomicStore(&grid_fixed[b], 0);
+  let b = idx * 8u;
+  atomicStore(&grid_fixed[b + 0u], 0);
   atomicStore(&grid_fixed[b + 1u], 0);
   atomicStore(&grid_fixed[b + 2u], 0);
   atomicStore(&grid_fixed[b + 3u], 0);
+  atomicStore(&grid_fixed[b + 4u], 0);
+  atomicStore(&grid_fixed[b + 5u], 0);
+  atomicStore(&grid_fixed[b + 6u], 0);
+  atomicStore(&grid_fixed[b + 7u], 0);
 }
 
 // -----------------------------------------------------------------------------
-// p2g_scatter: quadratic B-spline P2G with APIC affine velocity and a Tait
-// weak-compressibility pressure stress term.
-//
-// For particle i with mass m, rest volume V, velocity v and affine matrix C:
-//   gpos  = (x_i - domain_min) * inv_dx
-//   base  = floor(gpos - 0.5),  fx = gpos - base
-//   w     = quadratic B-spline weights, dw = their derivatives
-//   dpos  = (node_offset - fx) * dx
-//   v_apic = v + C * dpos
-//   grad  = grad_x(w) (world units)
-//   stress = -dt * 4 * inv_dx^2 * V * p_eos
-//   p_eos  = max(0, K * (clamp(rho_ratio, 0.5, 4)^7 - 1))
-//   momentum_node = (m * w) * v_apic + stress * grad
-//   mass_node     = (m * w)
-//
-// All fixed-point lanes are clamped so momentum can never explode.
+// p2g_scatter: Half-voxel aligned, solid-excluding staggered MAC APIC scatter.
+// No broken Tait EOS stress: incompressibility is enforced by compatible MAC
+// pressure projection.
 // -----------------------------------------------------------------------------
 @compute @workgroup_size(128)
 fn p2g_scatter(@builtin(global_invocation_id) gid: vec3<u32>) {
   let pid = gid.x;
-  let declared_count = params.grid_dims.w;
-  let storage_count = arrayLength(&particles);
-  let count = min(declared_count, storage_count);
+  let count = min(params.grid_dims.w, arrayLength(&particles));
   if (pid >= count) {
     return;
   }
 
   let p = particles[pid];
-
-  // Bit 0 of c2_flags.w marks an active particle.
   if ((bitcast<u32>(p.c2_flags.w) & 1u) == 0u) {
     return;
   }
@@ -175,19 +152,22 @@ fn p2g_scatter(@builtin(global_invocation_id) gid: vec3<u32>) {
   if (nx <= 0 || ny <= 0 || nz <= 0) {
     return;
   }
+  let fx_dim = u32(nx + 1);
+  let fy_dim = u32(ny + 1);
 
   let inv_dx = clamp(finite_or(params.domain_max_inv_dx.w, 0.0), 0.0, 1.0e6);
   if (!(inv_dx > 1.0e-12)) {
     return;
   }
   let dx = 1.0 / inv_dx;
-  let dt = clamp(finite_or(params.gravity_dt.w, 0.0), 0.0, 0.1);
 
-  // --- Particle state (sanitised) -------------------------------------------
   let pmass = max(abs(finite_or(p.pos_mass.w, 0.0)), 0.0);
-  let vol = clamp(abs(finite_or(p.vel_vol.w, 0.0)), 1.0e-9, 1.0e9);
-  let ms = max(finite_or(params.rheology.w, 0.0), 0.0);
+  let pvol = clamp(abs(finite_or(p.vel_vol.w, 0.0)), 1.0e-12, 1.0e9);
+  if (!(pmass > 0.0)) {
+    return;
+  }
 
+  let ms = max(finite_or(params.rheology.w, 0.0), 0.0);
   var vel = vec3<f32>(
     finite_or(p.vel_vol.x, 0.0),
     finite_or(p.vel_vol.y, 0.0),
@@ -197,120 +177,251 @@ fn p2g_scatter(@builtin(global_invocation_id) gid: vec3<u32>) {
     vel = clamp(vel, vec3<f32>(-ms), vec3<f32>(ms));
   }
 
-  let c0 = vec3<f32>(
-    finite_or(p.c0_wet.x, 0.0),
-    finite_or(p.c0_wet.y, 0.0),
-    finite_or(p.c0_wet.z, 0.0),
-  );
-  let c1 = vec3<f32>(
-    finite_or(p.c1_age.x, 0.0),
-    finite_or(p.c1_age.y, 0.0),
-    finite_or(p.c1_age.z, 0.0),
-  );
-  let c2 = vec3<f32>(
-    finite_or(p.c2_flags.x, 0.0),
-    finite_or(p.c2_flags.y, 0.0),
-    finite_or(p.c2_flags.z, 0.0),
-  );
+  let c0 = vec3<f32>(finite_or(p.c0_wet.x, 0.0), finite_or(p.c0_wet.y, 0.0), finite_or(p.c0_wet.z, 0.0));
+  let c1 = vec3<f32>(finite_or(p.c1_age.x, 0.0), finite_or(p.c1_age.y, 0.0), finite_or(p.c1_age.z, 0.0));
+  let c2 = vec3<f32>(finite_or(p.c2_flags.x, 0.0), finite_or(p.c2_flags.y, 0.0), finite_or(p.c2_flags.z, 0.0));
 
-  // --- Scale-invariant normalized mass (prevents i32 underflow at 128^3-512^3) ---
   let rest_rho = max(finite_or(params.fluid_phys.x, 1.0), 1.0e-6);
-  let cell_rest_mass = max(rest_rho * dx * dx * dx, 1.0e-12);
-  let inv_cell_rest_mass = 1.0 / cell_rest_mass;
-  // --- Tait weak-compressibility pressure ------------------------------------
-  let bulk = max(finite_or(params.fluid_phys.y, 0.0), 0.0);
-  let rho_ratio = clamp((pmass / vol) / rest_rho, 0.5, 4.0);
-  var p_eos = max(0.0, bulk * (pow(rho_ratio, 7.0) - 1.0));
-  if (!(p_eos <= 1.0e7)) {
-    p_eos = 0.0; // NaN or unbounded pressure: disable the stress for this particle.
-  }
+  let cell_vol = max(dx * dx * dx, 1.0e-15);
+  let cell_rest_mass = max(rest_rho * cell_vol, 1.0e-12);
+  let m_norm = pmass / cell_rest_mass;
+  let v_norm = clamp(pvol / cell_vol, 0.0, 8.0);
 
-  var stress = -dt * 4.0 * inv_dx * inv_dx * vol * p_eos;
-  stress = clamp(stress, -1.0e9, 0.0);
-  if (!(stress <= 0.0)) {
-    stress = 0.0; // NaN guard.
-  }
-
-  // --- Grid coordinates ------------------------------------------------------
-  let dims_f = vec3<f32>(f32(nx), f32(ny), f32(nz));
+  // Continuous grid coordinate relative to domain_min (cell 0 spans [0, 1]).
   let rel = (p.pos_mass.xyz - params.domain_min_dx.xyz) * inv_dx;
-  let gpos = clamp(rel, vec3<f32>(0.0), dims_f - vec3<f32>(1.0));
-  let max_base = max(dims_f - vec3<f32>(3.0), vec3<f32>(0.0));
-  let base_f = clamp(floor(gpos - vec3<f32>(0.5)), vec3<f32>(0.0), max_base);
-  let base = vec3<i32>(base_f);
-  // Keep the stencil fraction strictly inside [0.5, 1.5) for non-negative,
-  // partition-of-unity weights.
-  let fx = clamp(gpos - base_f, vec3<f32>(0.5), vec3<f32>(1.4999999));
 
-  // --- Per-axis weights and derivatives --------------------------------------
-  var wx: array<f32, 3>;
-  var wy: array<f32, 3>;
-  var wz: array<f32, 3>;
-  var dwx: array<f32, 3>;
-  var dwy: array<f32, 3>;
-  var dwz: array<f32, 3>;
+  // --- Cell-centered B-spline coordinates: cell (i) center is at i + 0.5 ---
+  let dims_c = vec3<f32>(f32(nx), f32(ny), f32(nz));
+  let gp_c = clamp(rel - vec3<f32>(0.5), vec3<f32>(0.0), dims_c - vec3<f32>(1.0));
+  let max_base_c = max(dims_c - vec3<f32>(3.0), vec3<f32>(0.0));
+  let base_cf = clamp(floor(gp_c - vec3<f32>(0.5)), vec3<f32>(0.0), max_base_c);
+  let base_c = vec3<i32>(base_cf);
+  let frac_c = clamp(gp_c - base_cf, vec3<f32>(0.5), vec3<f32>(1.4999999));
 
+  var wxc: array<f32, 3>;
+  var wyc: array<f32, 3>;
+  var wzc: array<f32, 3>;
   for (var i: i32 = 0; i < 3; i = i + 1) {
-    wx[i] = wq(i, fx.x);
-    wy[i] = wq(i, fx.y);
-    wz[i] = wq(i, fx.z);
-    dwx[i] = dwq(i, fx.x);
-    dwy[i] = dwq(i, fx.y);
-    dwz[i] = dwq(i, fx.z);
+    wxc[i] = wq(i, frac_c.x);
+    wyc[i] = wq(i, frac_c.y);
+    wzc[i] = wq(i, frac_c.z);
   }
 
-  // --- 3x3x3 scatter ---------------------------------------------------------
+  // --- Face-centered B-spline coordinates: face (i) is at i ---
+  let dims_f = vec3<f32>(f32(nx + 1), f32(ny + 1), f32(nz + 1));
+  let gp_f = clamp(rel, vec3<f32>(0.0), dims_f - vec3<f32>(1.0));
+  let max_base_f = max(dims_f - vec3<f32>(3.0), vec3<f32>(0.0));
+  let base_ff = clamp(floor(gp_f - vec3<f32>(0.5)), vec3<f32>(0.0), max_base_f);
+  let base_f = vec3<i32>(base_ff);
+  let frac_f = clamp(gp_f - base_ff, vec3<f32>(0.5), vec3<f32>(1.4999999));
+
+  var wxf: array<f32, 3>;
+  var wyf: array<f32, 3>;
+  var wzf: array<f32, 3>;
+  for (var i: i32 = 0; i < 3; i = i + 1) {
+    wxf[i] = wq(i, frac_f.x);
+    wyf[i] = wq(i, frac_f.y);
+    wzf[i] = wq(i, frac_f.z);
+  }
+
+  // -------------------------------------------------------------------------
+  // 1) Cell-centered mass & volume scatter (solid-excluding + renormalized!)
+  //    Guarantees resting wall particles dump 0.0% weight onto solid cells.
+  // -------------------------------------------------------------------------
+  var w_cell_sum: f32 = 0.0;
   for (var oz: i32 = 0; oz < 3; oz = oz + 1) {
-    let zc = base.z + oz;
-    if (zc < 0 || zc >= nz) {
-      continue;
-    }
+    let zc = base_c.z + oz;
+    if (zc < 0 || zc >= nz) { continue; }
     for (var oy: i32 = 0; oy < 3; oy = oy + 1) {
-      let yc = base.y + oy;
-      if (yc < 0 || yc >= ny) {
-        continue;
-      }
+      let yc = base_c.y + oy;
+      if (yc < 0 || yc >= ny) { continue; }
       for (var ox: i32 = 0; ox < 3; ox = ox + 1) {
-        let xc = base.x + ox;
-        if (xc < 0 || xc >= nx) {
-          continue;
+        let xc = base_c.x + ox;
+        if (xc < 0 || xc >= nx) { continue; }
+        if (cell_is_solid(xc, yc, zc, nx, ny, nz)) { continue; }
+        w_cell_sum = w_cell_sum + wxc[ox] * wyc[oy] * wzc[oz];
+      }
+    }
+  }
+  if (w_cell_sum > 1e-6) {
+    let inv_ws = 1.0 / w_cell_sum;
+    for (var oz: i32 = 0; oz < 3; oz = oz + 1) {
+      let zc = base_c.z + oz;
+      if (zc < 0 || zc >= nz) { continue; }
+      for (var oy: i32 = 0; oy < 3; oy = oy + 1) {
+        let yc = base_c.y + oy;
+        if (yc < 0 || yc >= ny) { continue; }
+        for (var ox: i32 = 0; ox < 3; ox = ox + 1) {
+          let xc = base_c.x + ox;
+          if (xc < 0 || xc >= nx) { continue; }
+          if (cell_is_solid(xc, yc, zc, nx, ny, nz)) { continue; }
+          let w3 = wxc[ox] * wyc[oy] * wzc[oz] * inv_ws;
+          if (!(w3 > 0.0)) { continue; }
+          let fi = face_idx(u32(xc), u32(yc), u32(zc), fx_dim, fy_dim);
+          let b = fi * 8u;
+          atomicAdd(&grid_fixed[b + 6u], i32(clamp(round(m_norm * w3 * P2G_MASS_SCALE), 0.0, MASS_FIXED_LIMIT)));
+          atomicAdd(&grid_fixed[b + 7u], i32(clamp(round(v_norm * w3 * P2G_MASS_SCALE), 0.0, MASS_FIXED_LIMIT)));
         }
+      }
+    }
+  }
 
-        let w3 = wx[ox] * wy[oy] * wz[oz];
-        if (!(w3 > 0.0)) {
-          continue;
+  // -------------------------------------------------------------------------
+  // 2) MAC U-face scatter: (base_f.x + ox, base_c.y + oy, base_c.z + oz)
+  //    Valid if at least one adjacent cell (x-1, y, z) or (x, y, z) is non-solid.
+  // -------------------------------------------------------------------------
+  var wu_sum: f32 = 0.0;
+  for (var oz: i32 = 0; oz < 3; oz = oz + 1) {
+    let zc = base_c.z + oz;
+    if (zc < 0 || zc >= nz) { continue; }
+    for (var oy: i32 = 0; oy < 3; oy = oy + 1) {
+      let yc = base_c.y + oy;
+      if (yc < 0 || yc >= ny) { continue; }
+      for (var ox: i32 = 0; ox < 3; ox = ox + 1) {
+        let xf = base_f.x + ox;
+        if (xf < 0 || xf > nx) { continue; }
+        let s_lo = cell_is_solid(xf - 1, yc, zc, nx, ny, nz);
+        let s_hi = cell_is_solid(xf, yc, zc, nx, ny, nz);
+        if (s_lo && s_hi) { continue; }
+        wu_sum = wu_sum + wxf[ox] * wyc[oy] * wzc[oz];
+      }
+    }
+  }
+  if (wu_sum > 1e-6) {
+    let inv_wu = 1.0 / wu_sum;
+    for (var oz: i32 = 0; oz < 3; oz = oz + 1) {
+      let zc = base_c.z + oz;
+      if (zc < 0 || zc >= nz) { continue; }
+      for (var oy: i32 = 0; oy < 3; oy = oy + 1) {
+        let yc = base_c.y + oy;
+        if (yc < 0 || yc >= ny) { continue; }
+        for (var ox: i32 = 0; ox < 3; ox = ox + 1) {
+          let xf = base_f.x + ox;
+          if (xf < 0 || xf > nx) { continue; }
+          let s_lo = cell_is_solid(xf - 1, yc, zc, nx, ny, nz);
+          let s_hi = cell_is_solid(xf, yc, zc, nx, ny, nz);
+          if (s_lo && s_hi) { continue; }
+          let w3 = wxf[ox] * wyc[oy] * wzc[oz] * inv_wu;
+          if (!(w3 > 0.0)) { continue; }
+          let dpos = vec3<f32>(
+            f32(ox) - frac_f.x,
+            f32(oy) - frac_c.y,
+            f32(oz) - frac_c.z,
+          ) * dx;
+          var u_node = vel.x + dot(c0, dpos);
+          if (ms > 0.0) { u_node = clamp(u_node, -ms, ms); }
+          let mw = m_norm * w3;
+          let fi = face_idx(u32(xf), u32(yc), u32(zc), fx_dim, fy_dim);
+          let b = fi * 8u;
+          atomicAdd(&grid_fixed[b + 0u], i32(clamp(round(mw * u_node * P2G_VEL_SCALE), -MOMENTUM_FIXED_LIMIT, MOMENTUM_FIXED_LIMIT)));
+          atomicAdd(&grid_fixed[b + 1u], i32(clamp(round(mw * P2G_MASS_SCALE), 0.0, MASS_FIXED_LIMIT)));
         }
+      }
+    }
+  }
 
-        let mass_w = (pmass * inv_cell_rest_mass) * w3;
-
-        let off = vec3<f32>(f32(ox), f32(oy), f32(oz));
-        let dpos = (off - fx) * dx;
-
-        // C * dpos, with C rows stored in c0_wet.xyz / c1_age.xyz / c2_flags.xyz.
-        let apic = vec3<f32>(dot(c0, dpos), dot(c1, dpos), dot(c2, dpos));
-
-        var vnode = vel + apic;
-        if (ms > 0.0) {
-          vnode = clamp(vnode, vec3<f32>(-ms), vec3<f32>(ms));
+  // -------------------------------------------------------------------------
+  // 3) MAC V-face scatter: (base_c.x + ox, base_f.y + oy, base_c.z + oz)
+  // -------------------------------------------------------------------------
+  var wv_sum: f32 = 0.0;
+  for (var oz: i32 = 0; oz < 3; oz = oz + 1) {
+    let zc = base_c.z + oz;
+    if (zc < 0 || zc >= nz) { continue; }
+    for (var oy: i32 = 0; oy < 3; oy = oy + 1) {
+      let yf = base_f.y + oy;
+      if (yf < 0 || yf > ny) { continue; }
+      for (var ox: i32 = 0; ox < 3; ox = ox + 1) {
+        let xc = base_c.x + ox;
+        if (xc < 0 || xc >= nx) { continue; }
+        let s_lo = cell_is_solid(xc, yf - 1, zc, nx, ny, nz);
+        let s_hi = cell_is_solid(xc, yf, zc, nx, ny, nz);
+        if (s_lo && s_hi) { continue; }
+        wv_sum = wv_sum + wxc[ox] * wyf[oy] * wzc[oz];
+      }
+    }
+  }
+  if (wv_sum > 1e-6) {
+    let inv_wv = 1.0 / wv_sum;
+    for (var oz: i32 = 0; oz < 3; oz = oz + 1) {
+      let zc = base_c.z + oz;
+      if (zc < 0 || zc >= nz) { continue; }
+      for (var oy: i32 = 0; oy < 3; oy = oy + 1) {
+        let yf = base_f.y + oy;
+        if (yf < 0 || yf > ny) { continue; }
+        for (var ox: i32 = 0; ox < 3; ox = ox + 1) {
+          let xc = base_c.x + ox;
+          if (xc < 0 || xc >= nx) { continue; }
+          let s_lo = cell_is_solid(xc, yf - 1, zc, nx, ny, nz);
+          let s_hi = cell_is_solid(xc, yf, zc, nx, ny, nz);
+          if (s_lo && s_hi) { continue; }
+          let w3 = wxc[ox] * wyf[oy] * wzc[oz] * inv_wv;
+          if (!(w3 > 0.0)) { continue; }
+          let dpos = vec3<f32>(
+            f32(ox) - frac_c.x,
+            f32(oy) - frac_f.y,
+            f32(oz) - frac_c.z,
+          ) * dx;
+          var v_node = vel.y + dot(c1, dpos);
+          if (ms > 0.0) { v_node = clamp(v_node, -ms, ms); }
+          let mw = m_norm * w3;
+          let fi = face_idx(u32(xc), u32(yf), u32(zc), fx_dim, fy_dim);
+          let b = fi * 8u;
+          atomicAdd(&grid_fixed[b + 2u], i32(clamp(round(mw * v_node * P2G_VEL_SCALE), -MOMENTUM_FIXED_LIMIT, MOMENTUM_FIXED_LIMIT)));
+          atomicAdd(&grid_fixed[b + 3u], i32(clamp(round(mw * P2G_MASS_SCALE), 0.0, MASS_FIXED_LIMIT)));
         }
+      }
+    }
+  }
 
-        let grad = vec3<f32>(
-          dwx[ox] * wy[oy] * wz[oz],
-          wx[ox] * dwy[oy] * wz[oz],
-          wx[ox] * wy[oy] * dwz[oz],
-        ) * inv_dx;
-
-        let mom = mass_w * vnode + (stress * inv_cell_rest_mass) * grad;
-
-        let cell = u32(xc)
-          + u32(yc) * params.grid_dims.x
-          + u32(zc) * params.grid_dims.x * params.grid_dims.y;
-        let b = cell * 4u;
-
-        atomicAdd(&grid_fixed[b], i32(clamp(mom.x * FIXED_POINT_VEL_SCALE, -MOMENTUM_FIXED_LIMIT, MOMENTUM_FIXED_LIMIT)));
-        atomicAdd(&grid_fixed[b + 1u], i32(clamp(mom.y * FIXED_POINT_VEL_SCALE, -MOMENTUM_FIXED_LIMIT, MOMENTUM_FIXED_LIMIT)));
-        atomicAdd(&grid_fixed[b + 2u], i32(clamp(mom.z * FIXED_POINT_VEL_SCALE, -MOMENTUM_FIXED_LIMIT, MOMENTUM_FIXED_LIMIT)));
-        atomicAdd(&grid_fixed[b + 3u], i32(clamp(mass_w * FIXED_POINT_MASS_SCALE, 0.0, MASS_FIXED_LIMIT)));
+  // -------------------------------------------------------------------------
+  // 4) MAC W-face scatter: (base_c.x + ox, base_c.y + oy, base_f.z + oz)
+  // -------------------------------------------------------------------------
+  var ww_sum: f32 = 0.0;
+  for (var oz: i32 = 0; oz < 3; oz = oz + 1) {
+    let zf = base_f.z + oz;
+    if (zf < 0 || zf > nz) { continue; }
+    for (var oy: i32 = 0; oy < 3; oy = oy + 1) {
+      let yc = base_c.y + oy;
+      if (yc < 0 || yc >= ny) { continue; }
+      for (var ox: i32 = 0; ox < 3; ox = ox + 1) {
+        let xc = base_c.x + ox;
+        if (xc < 0 || xc >= nx) { continue; }
+        let s_lo = cell_is_solid(xc, yc, zf - 1, nx, ny, nz);
+        let s_hi = cell_is_solid(xc, yc, zf, nx, ny, nz);
+        if (s_lo && s_hi) { continue; }
+        ww_sum = ww_sum + wxc[ox] * wyc[oy] * wzf[oz];
+      }
+    }
+  }
+  if (ww_sum > 1e-6) {
+    let inv_ww = 1.0 / ww_sum;
+    for (var oz: i32 = 0; oz < 3; oz = oz + 1) {
+      let zf = base_f.z + oz;
+      if (zf < 0 || zf > nz) { continue; }
+      for (var oy: i32 = 0; oy < 3; oy = oy + 1) {
+        let yc = base_c.y + oy;
+        if (yc < 0 || yc >= ny) { continue; }
+        for (var ox: i32 = 0; ox < 3; ox = ox + 1) {
+          let xc = base_c.x + ox;
+          if (xc < 0 || xc >= nx) { continue; }
+          let s_lo = cell_is_solid(xc, yc, zf - 1, nx, ny, nz);
+          let s_hi = cell_is_solid(xc, yc, zf, nx, ny, nz);
+          if (s_lo && s_hi) { continue; }
+          let w3 = wxc[ox] * wyc[oy] * wzf[oz] * inv_ww;
+          if (!(w3 > 0.0)) { continue; }
+          let dpos = vec3<f32>(
+            f32(ox) - frac_c.x,
+            f32(oy) - frac_c.y,
+            f32(oz) - frac_f.z,
+          ) * dx;
+          var w_node = vel.z + dot(c2, dpos);
+          if (ms > 0.0) { w_node = clamp(w_node, -ms, ms); }
+          let mw = m_norm * w3;
+          let fi = face_idx(u32(xc), u32(yc), u32(zf), fx_dim, fy_dim);
+          let b = fi * 8u;
+          atomicAdd(&grid_fixed[b + 4u], i32(clamp(round(mw * w_node * P2G_VEL_SCALE), -MOMENTUM_FIXED_LIMIT, MOMENTUM_FIXED_LIMIT)));
+          atomicAdd(&grid_fixed[b + 5u], i32(clamp(round(mw * P2G_MASS_SCALE), 0.0, MASS_FIXED_LIMIT)));
+        }
       }
     }
   }
