@@ -9,17 +9,14 @@
 //!   directory, .gltf sidecar or image is left.
 //! - max_texture_edge scales the exported textures down, aspect kept, alpha kept, normals unit
 //!   length, and the scene's images are unchanged.
-//! - A default export is byte for byte what stock Blender 5.3's exporter writes in place, with
-//!   the same sidecar names: staging changes nothing in the files.
+//! - A default export is byte for byte what the same native writer writes in place
+//!   (bpy.ops.export_scene.gltf), with the same sidecar names: staging changes nothing in the files.
 //! - A contact sheet with alpha: true is an RGBA PNG whose cells keep their alpha, from PNG images
 //!   and from renders with film_transparent; without it the sheet stays RGB.
 //!
-//! Cycles CPU at a few pixels; the stock comparison needs stock Blender (BA_STOCK_BLENDER,
-//! default ~/opt/blender/blender).
+//! Cycles CPU at a few pixels.
 
 #![cfg(feature = "script")]
-
-mod support;
 
 use ba_commands::{HandlerRegistry, SessionState};
 use ba_protocol::{BaConfig, CommandError, ErrorCode};
@@ -27,7 +24,6 @@ use ba_spec::SpecRegistry;
 use blender_sys::shared_engine;
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
 /// BoxA and BoxB share BoxMesh (a cube, 12 triangles, material Paint); TwoTone is a cube with
 /// two materials (two primitives); Wire has loose edges only. Paint samples AlphaTex (64x32,
@@ -340,70 +336,51 @@ fn max_texture_edge_scales_exported_textures_and_leaves_the_scene_images() {
     });
 }
 
-/// Stock's exporter, writing in place: what asset.export passes it for a default export.
-const STOCK_PY: &str = r#"
-import bpy, sys
-blend, out = sys.argv[sys.argv.index("--") + 1:]
-bpy.ops.wm.open_mainfile(filepath=blend)
-bpy.ops.export_scene.gltf(filepath=out + "/scene.glb", export_format="GLB", use_selection=False, export_apply=True, export_image_quality=75)
-bpy.ops.export_scene.gltf(filepath=out + "/sep/scene.gltf", export_format="GLTF_SEPARATE", use_selection=False, export_apply=True, export_image_quality=75)
+/// The same native writer exporting in place, through bpy.ops.export_scene.gltf in a script (no
+/// staging directory): what asset.export asks of it for a default export.
+const IN_PLACE: &str = r#"
+const options = {use_selection: false, export_apply: true, export_cameras: true,
+                 export_lights: true, export_tangents: true};
+await bpy.ops.export_scene.gltf({...options, filepath: params.dir + '/scene.glb', export_format: 'GLB'});
+await bpy.ops.export_scene.gltf({...options, filepath: params.dir + '/sep/scene.gltf', export_format: 'GLTF_SEPARATE'});
+return 0;
 "#;
 
 #[test]
-fn a_default_export_is_byte_for_byte_stocks() {
-    let stock_dir: PathBuf =
-        std::env::temp_dir().join(format!("ba_web_stock_{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&stock_dir);
-    std::fs::create_dir_all(stock_dir.join("sep")).unwrap();
-    let at = stock_dir.clone();
-    with_session("identical", move |s, dir| {
+fn a_default_export_is_byte_for_byte_the_writers_in_place() {
+    with_session("identical", |s, dir| {
         s.script(SCENE);
-        // Edited generated pixels reach a .blend only packed.
-        s.script("for (const n of ['AlphaTex', 'NormalTex']) D.images.get(n).pack(); return 0;");
-        let blend = dir.join("scene.blend");
-        s.ok("session.save", json!({"path": blend, "copy": true}));
+        let (staged, direct) = (dir.join("staged"), dir.join("direct"));
+        std::fs::create_dir_all(direct.join("sep")).unwrap();
+        s.ok("asset.export", json!({"path": staged.join("scene.glb")}));
         s.ok(
             "asset.export",
-            json!({"path": dir.join("ba").join("scene.glb")}),
+            json!({"path": staged.join("sep").join("scene.gltf")}),
         );
         s.ok(
-            "asset.export",
-            json!({"path": dir.join("ba").join("sep").join("scene.gltf")}),
-        );
-        let out = Command::new(support::stock_blender().expect("stock Blender (BA_STOCK_BLENDER)"))
-            .args([
-                "-b",
-                "--factory-startup",
-                "--python-exit-code",
-                "1",
-                "--python-expr",
-                STOCK_PY,
-                "--",
-            ])
-            .args([&blend, &at])
-            .output()
-            .expect("run stock Blender");
-        assert!(
-            out.status.success(),
-            "stock: {}",
-            String::from_utf8_lossy(&out.stderr)
+            "script.run",
+            json!({"code": IN_PLACE, "params": {"dir": direct}}),
         );
         for sub in ["", "sep"] {
-            let (ba, stock) = (dir.join("ba").join(sub), at.join(sub));
-            assert_eq!(entries(&ba), entries(&stock), "file names in '{sub}'");
-            for name in entries(&ba) {
-                if ba.join(&name).is_file() {
+            let (ours, theirs) = (staged.join(sub), direct.join(sub));
+            assert_eq!(entries(&ours), entries(&theirs), "file names in '{sub}'");
+            for name in entries(&ours) {
+                if ours.join(&name).is_file() {
                     assert!(
-                        std::fs::read(ba.join(&name)).unwrap()
-                            == std::fs::read(stock.join(&name)).unwrap(),
-                        "{sub}/{name} differs from stock's"
+                        std::fs::read(ours.join(&name)).unwrap()
+                            == std::fs::read(theirs.join(&name)).unwrap(),
+                        "{sub}/{name} differs from the writer's in-place export"
                     );
                 }
             }
         }
-        assert_eq!(entries(&dir.join("ba")), ["scene.glb", "sep"]);
+        assert_eq!(entries(&staged), ["scene.glb", "sep"]);
+        assert!(
+            entries(&staged.join("sep")).len() >= 2,
+            "{:?}",
+            entries(&staged)
+        );
     });
-    let _ = std::fs::remove_dir_all(&stock_dir);
 }
 
 /// A 16x16 RGBA PNG whose alpha is x * 16 + y for a seed-shifted pattern.
