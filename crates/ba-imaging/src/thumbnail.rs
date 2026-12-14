@@ -264,6 +264,50 @@ pub fn fit_image_rgb8(path: &Path, max_w: u32, max_h: u32) -> Result<RgbImage, S
     ))
 }
 
+/// fit_image_rgb8 with the alpha kept: scaled (up or down) with premultiplied alpha, so a
+/// transparent pixel's colour never bleeds into its opaque neighbours.
+pub fn fit_image_rgba8(path: &Path, max_w: u32, max_h: u32) -> Result<image::RgbaImage, String> {
+    if max_w == 0 || max_h == 0 {
+        return Err("fit size must be greater than 0".to_string());
+    }
+    let img = image::open(path)
+        .map_err(|e| format!("failed to open image {}: {e}", path.display()))?
+        .to_rgba8();
+    let (w, h) = img.dimensions();
+    if w == 0 || h == 0 {
+        return Err(format!("image {} has an empty size", path.display()));
+    }
+    let scale = (max_w as f64 / w as f64).min(max_h as f64 / h as f64);
+    let tw = ((w as f64 * scale).round() as u32).clamp(1, max_w);
+    let th = ((h as f64 * scale).round() as u32).clamp(1, max_h);
+    if (tw, th) == (w, h) {
+        return Ok(img);
+    }
+    let mut premultiplied = image::Rgba32FImage::new(w, h);
+    for (out, px) in premultiplied.pixels_mut().zip(img.pixels()) {
+        let a = px[3] as f32 / 255.0;
+        *out = image::Rgba([
+            px[0] as f32 / 255.0 * a,
+            px[1] as f32 / 255.0 * a,
+            px[2] as f32 / 255.0 * a,
+            a,
+        ]);
+    }
+    let resized = image::imageops::resize(
+        &premultiplied,
+        tw,
+        th,
+        image::imageops::FilterType::Triangle,
+    );
+    let byte = |v: f32| (v.clamp(0.0, 1.0) * 255.0).round() as u8;
+    Ok(image::RgbaImage::from_fn(tw, th, |x, y| {
+        let px = resized.get_pixel(x, y);
+        let a = px[3];
+        let c = |v: f32| if a > 0.0 { byte(v / a) } else { 0 };
+        image::Rgba([c(px[0]), c(px[1]), c(px[2]), byte(a)])
+    }))
+}
+
 /// Decode an encoded image (PNG, ...) into (width, height, top-down RGBA8).
 pub fn decode_rgba8(bytes: &[u8]) -> Result<(u32, u32, Vec<u8>), String> {
     let img = image::load_from_memory(bytes)

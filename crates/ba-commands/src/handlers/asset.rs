@@ -11,6 +11,7 @@
 //!                  selected_only: bool, apply_modifiers: bool, export_animations: bool,
 //!                  frame_start/frame_end: int}
 
+use super::asset_gltf::{GltfFile, Staging};
 use crate::handlers::session::map_shim_err;
 use crate::{CommandContext, HandlerRegistry};
 use ba_protocol::{CommandError, ErrorCode};
@@ -209,6 +210,11 @@ fn exporter_options(
         AssetFormat::Glb | AssetFormat::Gltf => {
             set("use_selection", json!(selection));
             set("export_apply", json!(request.apply_modifiers));
+            // The exporter's own default, named so a resized JPEG is encoded as it encoded it.
+            set(
+                "export_image_quality",
+                json!(super::asset_gltf::GLTF_IMAGE_QUALITY),
+            );
             if let Some(animate) = animate {
                 set("export_animations", json!(animate));
             }
@@ -485,6 +491,114 @@ fn export_asset_via_blender(
     Ok(val)
 }
 
+/// max_texture_edge and budget, which only a glTF export takes.
+struct WebPolicy {
+    max_texture_edge: Option<u32>,
+    budget: Option<Map<String, Value>>,
+}
+
+fn web_policy(params: &Value, gltf: bool) -> Result<WebPolicy, CommandError> {
+    let max_texture_edge = match params.get("max_texture_edge") {
+        None | Some(Value::Null) => None,
+        Some(value) => Some(
+            value
+                .as_u64()
+                .filter(|v| (1..=16384).contains(v))
+                .ok_or_else(|| {
+                    invalid(
+                        "max_texture_edge must be an integer from 1 to 16384",
+                        "Pass the longest texture side in pixels, e.g. 1024.",
+                    )
+                })? as u32,
+        ),
+    };
+    let budget = match params.get("budget") {
+        None | Some(Value::Null) => None,
+        Some(Value::Object(limits)) => {
+            for (key, value) in limits {
+                if !super::asset_gltf::LIMITS.contains(&key.as_str()) {
+                    return Err(invalid(
+                        format!("Unknown budget limit '{key}'"),
+                        format!("Limits: {}.", super::asset_gltf::LIMITS.join(", ")),
+                    ));
+                }
+                if value.as_u64().is_none_or(|v| v < 1) {
+                    return Err(invalid(
+                        format!("budget.{key} must be a positive integer"),
+                        "Pass the most the export may have, e.g. {\"triangles\": 100000}.",
+                    ));
+                }
+            }
+            Some(limits.clone())
+        }
+        Some(_) => {
+            return Err(invalid(
+                "budget must be an object of limits",
+                "e.g. {\"triangles\": 100000, \"texture_bytes\": 67108864}.",
+            ));
+        }
+    };
+    if !gltf && (max_texture_edge.is_some() || budget.is_some()) {
+        return Err(invalid(
+            "max_texture_edge and budget need a glTF export",
+            "Export to a .glb or .gltf path, or omit them.",
+        ));
+    }
+    Ok(WebPolicy {
+        max_texture_edge,
+        budget,
+    })
+}
+
+/// The staged glTF export capped, measured and held to its budget: its receipt and its file's
+/// bytes.
+fn finish_gltf(
+    file: &Path,
+    max_texture_edge: Option<u32>,
+    budget: Option<&Map<String, Value>>,
+) -> Result<(Value, u64), CommandError> {
+    let failed = |e: String| {
+        CommandError::new(
+            ErrorCode::BlenderError,
+            format!("Could not read back the exported glTF: {e}"),
+        )
+        .with_hint("Nothing was written. Report the scene if it exports with another format.")
+    };
+    let mut written = GltfFile::read(file).map_err(failed)?;
+    if let Some(edge) = max_texture_edge {
+        written.cap_textures(edge).map_err(|e| {
+            CommandError::new(ErrorCode::BlenderError, format!("max_texture_edge: {e}"))
+                .with_hint("Nothing was written. Omit max_texture_edge for this file.")
+        })?;
+    }
+    let receipt = written.measure().map_err(failed)?;
+    if let Some(budget) = budget {
+        let violations = receipt.violations(budget);
+        if !violations.is_empty() {
+            let summary: Vec<String> = violations
+                .iter()
+                .map(|v| {
+                    format!(
+                        "{} {} > {}",
+                        v["limit"].as_str().unwrap_or(""),
+                        v["actual"],
+                        v["max"]
+                    )
+                })
+                .collect();
+            return Err(invalid(
+                format!("Export over budget: {}", summary.join("; ")),
+                "Nothing was written. Reduce what details.violations[].top lists, or raise the limits.",
+            )
+            .with_details(json!({"violations": violations, "gltf": receipt.value})));
+        }
+    }
+    let bytes = std::fs::metadata(file)
+        .map_err(|e| failed(e.to_string()))?
+        .len();
+    Ok((receipt.value, bytes))
+}
+
 /// asset.export - export the current scene or selected objects to a 3D asset.
 pub fn handle_export(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Value, CommandError> {
     let started = Instant::now();
@@ -496,6 +610,8 @@ pub fn handle_export(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Val
         ));
     }
     let format = resolve_format(params, &path)?;
+    let gltf = matches!(format, AssetFormat::Glb | AssetFormat::Gltf);
+    let web = web_policy(params, gltf)?;
     let objects = string_list(params, &["objects"])?;
     let apply_modifiers = bool_param(params, "apply_modifiers", true)?;
     let selected_only = bool_param(params, "selected_only", false)?;
@@ -549,8 +665,21 @@ pub fn handle_export(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Val
         AssetFormat::Gltf => "GLTF_SEPARATE",
         _ => "",
     };
+    // Every glTF export is written beside the destination first: measured, its textures capped
+    // and its budget checked there, then published; nothing is left behind otherwise.
+    let staging = match gltf {
+        true => Some(Staging::new(&path).map_err(|e| {
+            CommandError::new(ErrorCode::BlenderError, format!("Could not export: {e}"))
+                .with_hint("Check that the destination's directory is writable.")
+        })?),
+        false => None,
+    };
+    let export_path = match &staging {
+        Some(staging) => staging.file().to_string_lossy().into_owned(),
+        None => path_text.clone(),
+    };
     let request = ExportRequest {
-        path: path_text,
+        path: export_path,
         format,
         objects,
         selected_only,
@@ -560,8 +689,20 @@ pub fn handle_export(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Val
         gltf_format,
     };
     let mut result = export_asset_via_blender(ctx.engine, &request)?;
+    if let Some(staging) = staging {
+        let (receipt, bytes) =
+            finish_gltf(staging.file(), web.max_texture_edge, web.budget.as_ref())?;
+        staging.publish(&path).map_err(|e| {
+            CommandError::new(ErrorCode::BlenderError, format!("Could not export: {e}"))
+                .with_hint("Check that the destination's directory is writable.")
+        })?;
+        if let Some(obj) = result.as_object_mut() {
+            obj.insert("bytes".to_string(), json!(bytes));
+            obj.insert("gltf".to_string(), receipt);
+        }
+    }
     if let Some(obj) = result.as_object_mut() {
-        obj.insert("path".to_string(), json!(request.path));
+        obj.insert("path".to_string(), json!(path_text));
         obj.insert("format".to_string(), json!(format.name()));
         obj.insert("apply_modifiers".to_string(), json!(apply_modifiers));
         obj.insert(
@@ -665,7 +806,7 @@ mod tests {
         gltf.frame_range = Some((10, 20));
         assert_eq!(
             options(&gltf),
-            json!({"use_selection": true, "export_apply": false, "export_animations": true, "export_frame_range": true})
+            json!({"use_selection": true, "export_apply": false, "export_image_quality": 75, "export_animations": true, "export_frame_range": true})
         );
         let mut fbx = request(AssetFormat::Fbx);
         fbx.selected_only = true;
