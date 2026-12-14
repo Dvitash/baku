@@ -59,7 +59,10 @@ fn the_guide_generates_its_signatures_exit_codes_and_groups() {
     for name in ba_spec::guide::KEY_COMMANDS {
         let spec = registry.get(name).expect(name);
         assert!(
-            text.contains(&ba_spec::describe::signature(spec, 220)),
+            text.contains(&ba_spec::describe::signature(
+                spec,
+                ba_spec::guide::SIGNATURE_BYTES
+            )),
             "the guide does not print {name}'s generated signature"
         );
     }

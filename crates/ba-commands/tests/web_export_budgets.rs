@@ -491,3 +491,78 @@ fn an_alpha_sheet_keeps_each_cells_alpha() {
         assert_eq!(png.get_pixel(35, 18)[3], 0, "gutter");
     });
 }
+
+/// Every file and directory under `dir`, by relative path, with each file's bytes.
+fn snapshot(dir: &Path) -> std::collections::BTreeMap<PathBuf, Option<Vec<u8>>> {
+    let mut out = std::collections::BTreeMap::new();
+    let mut stack = vec![PathBuf::new()];
+    while let Some(rel) = stack.pop() {
+        for entry in std::fs::read_dir(dir.join(&rel)).unwrap() {
+            let entry = entry.unwrap();
+            let rel = rel.join(entry.file_name());
+            if entry.file_type().unwrap().is_dir() {
+                out.insert(rel.clone(), None);
+                stack.push(rel);
+            } else {
+                out.insert(rel.clone(), Some(std::fs::read(dir.join(&rel)).unwrap()));
+            }
+        }
+    }
+    out
+}
+
+#[test]
+fn a_gltf_publish_that_cannot_finish_leaves_the_previous_export() {
+    with_session("probe", |s, dir| {
+        s.script(SCENE);
+        // Its sidecar sorts after scene.bin, so a publication reaches it after the .bin.
+        s.script("D.images.get('AlphaTex').name = 'tex'; return 0;");
+        let sep = dir.join("sep");
+        s.ok("asset.export", json!({"path": sep.join("scene.gltf")}));
+        // A directory where the next export writes tex.png.
+        std::fs::remove_file(sep.join("tex.png")).unwrap();
+        std::fs::create_dir_all(sep.join("tex.png").join("inside")).unwrap();
+        let before = snapshot(&sep);
+        // Another export (one object: another .gltf and .bin) cannot put tex.png in place.
+        let error = s.err(
+            "asset.export",
+            json!({"path": sep.join("scene.gltf"), "objects": ["TwoTone"]}),
+        );
+        assert_eq!(error.code, ErrorCode::BlenderError, "{error:?}");
+        assert!(error.message.contains("tex.png"), "{error:?}");
+        assert!(
+            snapshot(&sep) == before,
+            "the previous export changed: {:?}",
+            entries(&sep)
+        );
+        assert_eq!(
+            entries(&sep),
+            ["NormalTex.png", "scene.bin", "scene.gltf", "tex.png"]
+        );
+        assert_eq!(entries(dir), ["sep"]);
+    });
+}
+
+#[cfg(unix)]
+#[test]
+fn an_export_writes_through_a_link_chain_and_refuses_a_dangling_link() {
+    with_session("links", |s, dir| {
+        s.script(SCENE);
+        let real = dir.join("real.glb");
+        std::fs::write(&real, b"old").unwrap();
+        std::os::unix::fs::symlink("real.glb", dir.join("b.glb")).unwrap();
+        std::os::unix::fs::symlink("b.glb", dir.join("a.glb")).unwrap();
+        s.ok("asset.export", json!({"path": dir.join("a.glb")}));
+        assert_eq!(&std::fs::read(&real).unwrap()[..4], b"glTF");
+        for link in ["a.glb", "b.glb"] {
+            let meta = std::fs::symlink_metadata(dir.join(link)).unwrap();
+            assert!(meta.file_type().is_symlink(), "{link} is no longer a link");
+        }
+        // A link to nothing is refused, and nothing is made where it points.
+        std::os::unix::fs::symlink("missing/target.glb", dir.join("dangling.glb")).unwrap();
+        let error = s.err("asset.export", json!({"path": dir.join("dangling.glb")}));
+        assert_eq!(error.code, ErrorCode::BlenderError, "{error:?}");
+        assert!(!dir.join("missing").exists());
+        assert_eq!(entries(dir), ["a.glb", "b.glb", "dangling.glb", "real.glb"]);
+    });
+}
