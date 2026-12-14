@@ -19,7 +19,8 @@ Switches in the address:
 
 ## Edit
 
-- Every string and link of the page is in `src/content.js`. After changing it, run `bun src/ui/bake.js` (or `node src/ui/bake.js`) to write the strings into `index.html`, so the page is complete without JavaScript. `--check` only reports whether `index.html` is up to date.
+- **Stable releases:** Before promoting `dev` to `production`, update the version in `<p class="download-version">` in `site/index.html` to match the published tag (including the `v`). This is plain HTML: no bake step or runtime lookup. The site deploys independently of the CLI release workflow.
+- Other page copy and links live in `src/content.js`. After changing it, run `bun src/ui/bake.js` (or `node src/ui/bake.js`) to write the strings into `index.html`, so the page is complete without JavaScript. `--check` only reports whether `index.html` is up to date.
 - `src/ui/app.js` is the page's behaviour (scroll, install pill, fallbacks); `src/gl/` is the 3D scene.
 
 ## Build
