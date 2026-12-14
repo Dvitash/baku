@@ -35526,3 +35526,45 @@ index 6621a9b9..9a674794 100644
    /* Needed for sanitizers. Based on:
     * llvm/compiler-rt/lib/sanitizer_common/scripts/gen_dynamic_list.py. */
    __asan*;
+diff --git a/source/blender/blenloader/intern/versioning_common.cc b/source/blender/blenloader/intern/versioning_common.cc
+index eabe8df4..6a0ee4f7 100644
+--- a/source/blender/blenloader/intern/versioning_common.cc
++++ b/source/blender/blenloader/intern/versioning_common.cc
+@@ -907,9 +907,14 @@ void do_versions_after_setup(Main *new_bmain,
+ 
+       version_compositing_node_group_to_effect(scene, *ntree);
+ 
++      /* The update on file read ran before this tree had an effect: update it again, as reading
++       * the saved file would, so the effect gets the properties of the group interface. */
++      BKE_ntree_update_tag_all(ntree);
++
+       /* NOTE: The user count remains zero at this point. It will get automatically updated after
+        * blend file reading is done. */
+     }
++    BKE_ntree_update(*new_bmain);
+   }
+ 
+   if (!blendfile_or_libraries_versions_atleast(new_bmain, 501, 29)) {
+diff --git a/source/blender/editors/object/object_add.cc b/source/blender/editors/object/object_add.cc
+index cb897a1b..8986e47d 100644
+--- a/source/blender/editors/object/object_add.cc
++++ b/source/blender/editors/object/object_add.cc
+@@ -4176,6 +4176,18 @@ static Object *convert_font_to_curve_legacy_generic(Object *ob,
+   newob->type = OB_CURVES_LEGACY;
+   cu->ob_type = OB_CURVES_LEGACY;
+ 
++  /* A curve that is no font writes no text data, but would still write the counts and pointers
++   * of the text it had; reading the file then drops them. Drop them here, so the scene saved now
++   * is the scene read back. */
++  MEM_SAFE_DELETE(cu->str);
++  MEM_SAFE_DELETE(cu->strinfo);
++  MEM_SAFE_DELETE(cu->tb);
++  cu->len = 0;
++  cu->len_char32 = 0;
++  cu->pos = 0;
++  cu->totbox = 0;
++  cu->actbox = 0;
++
+ #define CURVE_VFONT_CLEAR(vfont_member) \
+   if (cu->vfont_member) { \
+     id_us_min(&cu->vfont_member->id); \

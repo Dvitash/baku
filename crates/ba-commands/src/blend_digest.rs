@@ -339,6 +339,9 @@ struct Layout {
     /// Offsets of `char *` pointer members whose target `DATA` block is a path string visited by
     /// `clean_paths()`.
     path_pointers: Vec<usize>,
+    /// Offsets of `**` members: their target is a pointer array (`write_pointer_array`), a
+    /// `raw_data` block whose words are saved addresses.
+    pointer_arrays: Vec<usize>,
     /// `bNodeSocketValueString`: `(subtype_offset, (value_offset, value_len))`, normalized only
     /// when `subtype == PROP_FILEPATH`.
     filepath_socket: Option<(usize, (usize, usize))>,
@@ -379,6 +382,11 @@ impl Sdna {
                 layout
                     .pointers
                     .extend((0..size / 8).map(|k| base + off + 8 * k));
+                if name.starts_with("**") {
+                    layout
+                        .pointer_arrays
+                        .extend((0..size / 8).map(|k| base + off + 8 * k));
+                }
             } else if self.types.get(*t).is_some_and(|n| n == "char") && self.text_field(si, name) {
                 layout.strings.push((base + off, size));
             } else if depth < 32
@@ -870,6 +878,9 @@ impl<'a> Canon<'a> {
         h.write(g.name.as_bytes());
         let mut seen: BTreeSet<usize> = BTreeSet::new();
         let mut path_blocks: BTreeSet<usize> = BTreeSet::new();
+        // Pointer arrays of this datablock, found through the `**` members that point at them
+        // (Blender writes the array after the struct holding the member).
+        let mut pointer_array_blocks: BTreeSet<usize> = BTreeSet::new();
         for bi in g.blocks.clone() {
             if seen.contains(&bi) {
                 continue;
@@ -887,6 +898,19 @@ impl<'a> Canon<'a> {
                 let mut data = b.data.to_vec();
                 normalize_path_cstr(&mut data);
                 h.write(&data);
+                continue;
+            }
+            // Each element is a saved address: hash what it points at. The writer numbers
+            // addresses in the order it meets them, so an unchanged array of sub-data (a node
+            // tree interface panel's items) can be saved with other addresses after a reload.
+            if pointer_array_blocks.contains(&bi)
+                && st == "raw_data"
+                && b.data.len().is_multiple_of(8)
+            {
+                for w in b.data.as_chunks::<8>().0 {
+                    let reference = self.pointer(gi, u64::from_le_bytes(*w), scan);
+                    M::write_ref(&mut h, reference);
+                }
                 continue;
             }
             let size = self.dna.struct_size(st).unwrap_or(0);
@@ -916,6 +940,13 @@ impl<'a> Canon<'a> {
                         && let Some(t) = self.local_block(gi, v)
                     {
                         path_blocks.insert(t);
+                    }
+                }
+                for &p in &layout.pointer_arrays {
+                    if let Some(v) = read_u64(&data, base + p)
+                        && let Some(t) = self.local_block(gi, v)
+                    {
+                        pointer_array_blocks.insert(t);
                     }
                 }
                 for p in pointers {
@@ -1591,7 +1622,6 @@ pub fn diff_id_digests(
 #[cfg(test)]
 mod tests {
     use super::*;
-
     #[test]
     fn member_sizes_follow_dna_rules() {
         let dna = Sdna {
@@ -1799,6 +1829,64 @@ mod tests {
         let mut v = vec![0u8; cap];
         v[..text.len()].copy_from_slice(text);
         v
+    }
+
+    /// Blender numbers saved addresses in the order its writer meets them, so a reload can save
+    /// a pointer array (a node tree interface panel's `items_array`) with other words for the
+    /// same items: the digest follows what each word points at, in array order.
+    #[test]
+    fn pointer_arrays_hash_their_targets_not_saved_addresses() {
+        // Types: 0=char, 1=short, 2=int, 3=raw_data, 4=ID(26), 5=Thing(34), 6=Item(4)
+        let types = [
+            ("char", 1),
+            ("short", 2),
+            ("int", 4),
+            ("raw_data", 0),
+            ("ID", 26),
+            ("Thing", 34),
+            ("Item", 4),
+        ];
+        let structs: &[(usize, &[(&str, usize)])] = &[
+            (3, &[]),
+            (4, &[("name[16]", 0), ("flag", 1), ("*lib", 0)]),
+            (5, &[("id", 4), ("**items", 6)]),
+            (6, &[("value", 2)]),
+        ];
+        let thing = |array: u64| {
+            let mut d = fixed_str(b"THthing", 16);
+            d.extend_from_slice(&[0; 10]);
+            d.extend_from_slice(&array.to_le_bytes());
+            d
+        };
+        let words = |a: u64, b: u64| [a.to_le_bytes(), b.to_le_bytes()].concat();
+        let (one, two) = (1i32.to_le_bytes(), 2i32.to_le_bytes());
+        let file = |array: u64, items: [u64; 2], order: [u64; 2]| {
+            let (t, w) = (thing(array), words(order[0], order[1]));
+            synthetic_blend(
+                &types,
+                structs,
+                &[
+                    (*b"TH\0\0", 2, 0x1000, 1, &t),
+                    (*b"DATA", 0, array, 1, &w),
+                    (*b"DATA", 3, items[0], 1, &one),
+                    (*b"DATA", 3, items[1], 1, &two),
+                ],
+            )
+        };
+        let saved = file(0x20, [0x30, 0x40], [0x30, 0x40]);
+        let reloaded = file(0x10, [0x20, 0x18], [0x20, 0x18]);
+        let swapped = file(0x10, [0x20, 0x18], [0x18, 0x20]);
+        let global = |b: &[u8]| digest_blend(b, &[]).unwrap().global;
+        assert_eq!(global(&saved), global(&reloaded));
+        assert_eq!(
+            digest_blend_ids(&saved).unwrap(),
+            digest_blend_ids(&reloaded).unwrap()
+        );
+        assert_eq!(
+            sequence_digest(&saved).unwrap(),
+            sequence_digest(&reloaded).unwrap()
+        );
+        assert_ne!(global(&saved), global(&swapped), "item order is content");
     }
 
     #[test]
