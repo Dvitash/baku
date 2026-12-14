@@ -97,8 +97,8 @@ impl ThinFilmConfig {
     pub fn arterial_blood_wall() -> Self {
         Self {
             resolution: [256, 256],
-            origin: [0.55, -0.95, 0.0],
-            tangent_u: [0.0, 1.0, 0.0],
+            origin: [0.55, 0.95, 0.0],
+            tangent_u: [0.0, -1.0, 0.0],
             tangent_v: [0.0, 0.0, 1.0],
             width_m: 1.9,
             height_m: 2.0,
